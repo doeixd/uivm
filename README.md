@@ -32,6 +32,26 @@ npx skills add doeixd/uivm --skill uivm
 
 ---
 
+## Get Started with a Template
+
+Scaffold the full-stack **Pulse** template (**Vite+**, **Drizzle ORM**, **SQLite**, **SolidJS 2.0**, HTML SSR, nested `@doeixd/uivm/router`, live BFCache, offline queue, and DevTools) in one command:
+
+```bash
+# Option A: Clone the monorepo & launch Pulse right away
+git clone --depth 1 https://github.com/doeixd/uivm.git && cd uivm && npm install && npm run build && cd examples/fullstack-vite-plus && npm install && npm run dev
+
+# Option B: Copy just the template folder with degit (switch `@doeixd/uivm` in package.json once published)
+npx degit doeixd/uivm/examples/fullstack-vite-plus my-uivm-app
+```
+
+Or try the **SolidJS 2.0 JSX + `@solidjs/router` 2.x** starter:
+
+```bash
+npx degit doeixd/uivm/examples/solid-router-starter my-solid-uivm-app
+```
+
+---
+
 ## Architecture
 
 Instead of reimplementing databases, serialization, or reactivity from scratch, `@doeixd/uivm` is a thin, strictly typed packaging layer over three foundations:

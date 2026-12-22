@@ -1347,26 +1347,29 @@ export function createServer(config: ServerConfig): IvmServer {
 
   const unsubPubSub = config.pubsub?.subscribe((event) => {
     if (closed || !event || event.nodeId === nodeId || !Array.isArray(event.ops)) return;
-    let changed = false;
-    for (const item of event.ops) {
-      const tbl = tables.get(item.table);
-      if (!tbl) continue;
-      if (item.op === "delete") {
-        if (tbl.collection.has(item.key)) {
-          tbl.apply([{ type: "delete", key: item.key }]);
+    enqueueMutation(async () => {
+      if (closed) return;
+      let changed = false;
+      for (const item of event.ops) {
+        const tbl = tables.get(item.table);
+        if (!tbl) continue;
+        if (item.op === "delete") {
+          if (tbl.collection.has(item.key)) {
+            tbl.apply([{ type: "delete", key: item.key }]);
+            changed = true;
+          }
+        } else if (item.row) {
+          const clean = cleanRow(item.row as AnyRow);
+          if (tbl.collection.has(item.key)) {
+            tbl.apply([{ type: "update", key: item.key, value: clean }]);
+          } else {
+            tbl.apply([{ type: "insert", key: item.key, value: clean }]);
+          }
           changed = true;
         }
-      } else if (item.row) {
-        const clean = cleanRow(item.row as AnyRow);
-        if (tbl.collection.has(item.key)) {
-          tbl.apply([{ type: "update", key: item.key, value: clean }]);
-        } else {
-          tbl.apply([{ type: "insert", key: item.key, value: clean }]);
-        }
-        changed = true;
       }
-    }
-    if (changed) recordAndBroadcast();
+      if (changed) recordAndBroadcast();
+    });
   });
 
   // Ephemeral presence rooms (never touches SQL or bumps LSN!)
@@ -1468,36 +1471,91 @@ export function createServer(config: ServerConfig): IvmServer {
     if (!allowed) {
       throw makeAuthError(tableName, authKey);
     }
-    const prevRow = table.collection.has(authKey)
-      ? cleanRow(table.collection.get(authKey) as AnyRow)
-      : undefined;
-    const result = applyAuthorizedMutation(tableName, table, op, keyInput, rowInput, authKey);
+
+    // Validate & check key/existence constraints BEFORE calling async persistence so
+    // uncommitted rows are NEVER visible to `dehydrateCut` or new cuts mid-IO (PersistVisibilityFixed.tla).
+    let stagedKey = keyInput;
+    let stagedRow: AnyRow | undefined;
+    if (op === "insert") {
+      if (!rowInput || typeof rowInput !== "object" || Array.isArray(rowInput)) {
+        throw makeValidationError(tableName, keyInput, "insert requires a row object");
+      }
+      const incoming = cleanRow(rowInput as AnyRow);
+      const validated = validateRow(tableName, meta, safeKeyOf(meta, incoming), incoming);
+      stagedKey = String(meta.getKey(validated));
+      if (stagedKey === "" || stagedKey === "undefined" || stagedKey === "null") {
+        throw makeValidationError(tableName, stagedKey, `Missing or invalid primary key for table ${tableName}`);
+      }
+      if (stagedKey !== authKey) {
+        throw makeValidationError(
+          tableName,
+          stagedKey,
+          `Validated key "${stagedKey}" does not match authorized key "${authKey}"`,
+        );
+      }
+      if (table.collection.has(stagedKey)) {
+        throw new IvmConflictError({
+          message: `Duplicate key ${stagedKey} in table ${tableName}`,
+          table: tableName,
+          key: stagedKey,
+        });
+      }
+      stagedRow = cleanRow(validated);
+    } else if (op === "update") {
+      if (!rowInput || typeof rowInput !== "object" || Array.isArray(rowInput)) {
+        throw makeValidationError(tableName, keyInput, "update requires a row object");
+      }
+      const incoming = cleanRow(rowInput as AnyRow);
+      const validated = validateRow(tableName, meta, keyInput, incoming);
+      const validatedKey = String(meta.getKey(validated));
+      if (validatedKey !== keyInput) {
+        throw makeValidationError(
+          tableName,
+          keyInput,
+          `Update row key "${validatedKey}" does not match target key "${keyInput}"`,
+        );
+      }
+      if (!table.collection.has(keyInput)) {
+        throw new IvmNotFoundError({
+          message: `Missing row ${keyInput} in table ${tableName}`,
+          table: tableName,
+          key: keyInput,
+        });
+      }
+      stagedRow = cleanRow(validated);
+    } else if (!table.collection.has(keyInput)) {
+      throw new IvmNotFoundError({
+        message: `Missing row ${keyInput} in table ${tableName}`,
+        table: tableName,
+        key: keyInput,
+      });
+    }
+
     if (config.persistence) {
-      try {
-        const persisted = await config.persistence.persist([
-          {
-            table: tableName,
-            op,
-            key: result.key,
-            ...(result.row !== undefined ? { row: result.row } : {}),
-          },
-        ]);
-        const canonical = persisted?.[`${tableName}:${result.key}`];
-        if (canonical && op !== "delete") {
-          const cleaned = cleanRow(canonical as AnyRow);
-          table.apply([{ type: "update", key: result.key, value: cleaned }]);
-          result.row = cleaned;
-        }
-      } catch (persistErr) {
-        // Roll back in-memory mutation if DB persistence rejected (e.g. SQL constraint error)
-        if (op === "insert") {
-          table.apply([{ type: "delete", key: result.key }]);
-        } else if (prevRow !== undefined) {
-          table.apply([{ type: op === "delete" ? "insert" : "update", key: result.key, value: prevRow }]);
-        }
-        throw persistErr;
+      const persisted = await config.persistence.persist([
+        {
+          table: tableName,
+          op,
+          key: stagedKey,
+          ...(stagedRow !== undefined ? { row: stagedRow } : {}),
+        },
+      ]);
+      if (closed) return { key: stagedKey };
+      const canonical = persisted?.[`${tableName}:${stagedKey}`];
+      if (canonical && op !== "delete") {
+        stagedRow = cleanRow(canonical as AnyRow);
       }
     }
+
+    if (op === "insert") {
+      table.apply([{ type: "insert", key: stagedKey, value: stagedRow! }]);
+    } else if (op === "update") {
+      table.apply([{ type: "update", key: stagedKey, value: stagedRow! }]);
+    } else {
+      table.apply([{ type: "delete", key: stagedKey }]);
+    }
+    const result: { key: string; row?: AnyRow } =
+      stagedRow !== undefined ? { key: stagedKey, row: stagedRow } : { key: stagedKey };
     recordAndBroadcast();
     publishPubSub([
       { table: tableName, op, key: result.key, ...(result.row !== undefined ? { row: result.row } : {}) },

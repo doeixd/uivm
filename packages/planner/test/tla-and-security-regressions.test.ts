@@ -482,4 +482,87 @@ describe("Security, RLS limit, and resource cleanup hardening", () => {
     leader.close();
     server.close();
   });
+
+  it("never triggers false @resync before eviction and triggers exact @resync after eviction (SseResyncFixed.tla)", async () => {
+    const sse = createSseTransportHandler({ maxHistoryFrames: 2, heartbeatMs: 0 });
+    sse.serverTransport.send({ type: "frame", frame: { cutId: "c1", watermark: 1n, deltas: [] } });
+    sse.serverTransport.send({ type: "frame", frame: { cutId: "c1", watermark: 2n, deltas: [] } });
+
+    const readChunk = async (url: string) => {
+      const abort = new AbortController();
+      const res = sse.GET(new Request(url, { signal: abort.signal }));
+      const reader = res.body!.getReader();
+      const text = new TextDecoder().decode((await reader.read()).value);
+      abort.abort();
+      return text;
+    };
+
+    // Nothing evicted -> `?lastWatermark=0` MUST replay frame 1 (NO false @resync!)
+    const noGap = await readChunk("http://localhost/events?lastWatermark=0");
+    expect(noGap).not.toContain('"@resync"');
+    expect(noGap).toContain('"watermark":"1"');
+
+    // Emit 3rd frame -> frame 1 is evicted (`evictedWatermark = 1n`)!
+    sse.serverTransport.send({ type: "frame", frame: { cutId: "c1", watermark: 3n, deltas: [] } });
+
+    // `?lastWatermark=0` (< evictedWatermark 1) -> MUST emit `@resync`!
+    const withGap = await readChunk("http://localhost/events?lastWatermark=0");
+    expect(withGap).toContain('"@resync"');
+
+    // `?lastWatermark=1` (== evictedWatermark 1) -> NO gap, replays frame 2!
+    const exactBoundary = await readChunk("http://localhost/events?lastWatermark=1");
+    expect(exactBoundary).not.toContain('"@resync"');
+    expect(exactBoundary).toContain('"watermark":"2"');
+
+    sse.close();
+  });
+
+  it("never exposes uncommitted rows to dehydrateCut while async persistence is in flight (PersistVisibilityFixed.tla)", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const view = defineView({
+      name: "persistVis",
+      tables: { todos },
+      query: (q, t) =>
+        q.from({ todos: t.todos }).select(({ todos: todo }) => ({ id: todo.id, title: todo.title })),
+    });
+
+    let releasePersist!: (fail: boolean) => void;
+    const wire = createInMemoryTransport();
+    const server = createServer({
+      transport: wire.server,
+      views: [view],
+      tables: [todos],
+      persistence: {
+        persist: () =>
+          new Promise<void>((resolve, reject) => {
+            releasePersist = (fail) => (fail ? reject(new Error("SQL_ERR")) : resolve());
+          }),
+      },
+    });
+    const client = createClient({ transport: wire.client, views: [view] });
+    const mounted = client.mount(view);
+    await wire.idle();
+
+    const tx = client.tx.insert(todos, {
+      id: "t-uncommitted",
+      tenantId: "a",
+      projectId: "p1",
+      title: "Uncommitted",
+      done: false,
+    });
+    tx.settled.catch(() => {});
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Mid-persist SSR snapshot MUST NOT contain uncommitted row!
+    expect(dehydrateCut(server).tables.todos ?? []).toEqual([]);
+
+    releasePersist(true);
+    await wire.idle();
+    expect(dehydrateCut(server).tables.todos ?? []).toEqual([]);
+    expect(mounted.rows.keys()).toEqual([]);
+
+    mounted.dispose();
+    client.dispose();
+    server.close();
+  });
 });

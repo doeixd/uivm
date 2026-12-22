@@ -397,7 +397,7 @@ export function createSseTransportHandler(
   const pendingInbound: unknown[] = [];
   const backlog: Array<{ encoded: string; eventId?: string }> = [];
   const frameHistory: Array<{ watermark: bigint; encoded: string; eventId: string }> = [];
-  let oldestHistoryWatermark: bigint | undefined;
+  let evictedWatermark: bigint | undefined;
   let closed = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -450,10 +450,10 @@ export function createSseTransportHandler(
       ) {
         frameHistory.push({ watermark: frameWatermark, encoded, eventId });
         if (frameHistory.length > maxHistoryFrames) {
-          frameHistory.shift();
-          oldestHistoryWatermark = frameHistory[0]?.watermark;
-        } else if (oldestHistoryWatermark === undefined) {
-          oldestHistoryWatermark = frameWatermark;
+          const evicted = frameHistory.shift();
+          if (evicted && (evictedWatermark === undefined || evicted.watermark > evictedWatermark)) {
+            evictedWatermark = evicted.watermark;
+          }
         }
       }
       if (connections.size === 0) {
@@ -555,12 +555,8 @@ export function createSseTransportHandler(
           resumeWatermark < serverWatermark
         ) {
           backlog.length = 0;
-          if (
-            oldestHistoryWatermark !== undefined &&
-            resumeWatermark < oldestHistoryWatermark &&
-            frameHistory.length >= maxHistoryFrames
-          ) {
-            // Client slept past server frame retention -> emit compact `@resync` signal!
+          if (evictedWatermark !== undefined && resumeWatermark < evictedWatermark) {
+            // Client slept past evicted server frames -> emit compact `@resync` signal!
             const resyncMsg: ServerMessage = {
               type: "frame",
               frame: {
