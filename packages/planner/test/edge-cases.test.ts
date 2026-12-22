@@ -17,9 +17,11 @@ import {
 import {
   createClient,
   createMemoryHarness,
+  createMemoryUrlAdapter,
   createOfflineTransport,
   createServer,
   defineSurface,
+  defineUrlState,
   defineView,
   dehydrateClient,
   eq,
@@ -32,7 +34,9 @@ import {
   localTable,
   persistLocalTable,
   service,
+  syncUrlTable,
   table,
+  urlParam,
   validateTableRow,
   type ClientMessage,
   type ServerMessage,
@@ -1186,6 +1190,123 @@ describe("Planner, protocol & Z-set edge cases", () => {
     expect(patchErr?._tag).toBe("IvmValidationError");
     expect(patchErr?.issues?.[0]?.path).toBe("title");
 
+    mounted.dispose();
+    await harness.dispose();
+  });
+
+  it("synchronizes path routes + typed query params (including Effect Schema codecs) bidirectionally with localSingleton tables and live server cuts", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const route = localSingleton("route", {
+      page: "overview" as "overview" | "project",
+      projectId: "p1",
+    });
+    const filters = localSingleton("filters", {
+      status: "all" as "all" | "open" | "done",
+      minPriority: 1,
+      search: "",
+      tags: [] as readonly string[],
+    });
+
+    const routeUrl = defineUrlState(route, {
+      routes: [
+        { pattern: "/projects/:projectId", fixed: { page: "project" as const } },
+        { pattern: "/", fixed: { page: "overview" as const, projectId: "p1" } },
+      ],
+      history: "push",
+    });
+
+    const filtersUrl = defineUrlState(filters, {
+      query: {
+        status: urlParam.enum(["all", "open", "done"] as const, "all"),
+        minPriority: urlParam.schema(Schema.FiniteFromString, 1, { key: "min" }),
+        search: urlParam.string("", { key: "q" }),
+        tags: urlParam.array(urlParam.string(), [], { key: "tag" }),
+      },
+      history: "replace",
+      fieldHistory: { status: "push" },
+    });
+
+    const view = defineView({
+      name: "urlDrivenTodos",
+      tables: { todos, route },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ route: t.route }, ({ todos: td, route: r }) => eq(td.projectId, r.projectId))
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    // 1. SSR / isomorphic parse handles encoded params & falls back safely on invalid/tampered values
+    expect(routeUrl.parse("/projects/p2")).toEqual({ page: "project", projectId: "p2" });
+    expect(filtersUrl.parse("/projects/p2?status=bogus&min=notanumber&q=hi&tag=a&tag=b")).toEqual({
+      status: "all",
+      minPriority: 1,
+      search: "hi",
+      tags: ["a", "b"],
+    });
+
+    const harness = createMemoryHarness({
+      views: [view],
+      tables: [todos],
+      localTables: [route, filters],
+      initialData: {
+        todos: [
+          { id: "t1", projectId: "p1", assigneeId: "u1", title: "P1 item", priority: 1, done: false },
+          { id: "t2", projectId: "p2", assigneeId: "u1", title: "P2 item", priority: 5, done: false },
+        ],
+      },
+    });
+
+    // 2. Startup hydration from deep-linked URL (`/projects/p2?status=open&min=3&q=hello`)
+    const adapter = createMemoryUrlAdapter("/projects/p2?status=open&min=3&q=hello");
+    const routeSync = syncUrlTable(harness.client, routeUrl, { adapter });
+    const filterSync = syncUrlTable(harness.client, filtersUrl, { adapter });
+
+    expect(harness.client.singleton(route).get()).toEqual({ page: "project", projectId: "p2" });
+    expect(harness.client.singleton(filters).get()).toEqual({
+      status: "open",
+      minPriority: 3,
+      search: "hello",
+      tags: [],
+    });
+
+    // Mounting the view immediately subscribes to `p2` from the URL!
+    const mounted = harness.client.mount(view);
+    await harness.flush();
+    expect(mounted.rows.keys()).toEqual(["t2"]);
+
+    // 3. Updating search uses `replace` (preserves pathname & other params!), default elision cleans URL
+    harness.client.singleton(filters).set({ search: "" });
+    expect(adapter.getUrl()).toBe("/projects/p2?status=open&min=3");
+    expect(adapter.history.length).toBe(1);
+
+    // 4. Updating `status` (fieldHistory: "push") + `route` (history: "push") creates history entries
+    harness.client.singleton(filters).set({ status: "done" });
+    expect(adapter.getUrl()).toBe("/projects/p2?status=done&min=3");
+    expect(adapter.history.length).toBe(2);
+
+    routeSync.navigate({ page: "project", projectId: "p1" });
+    await harness.flush();
+    expect(adapter.getUrl()).toBe("/projects/p1?status=done&min=3");
+    expect(mounted.rows.keys()).toEqual(["t1"]);
+    expect(adapter.history.length).toBe(3);
+
+    // 5. Browser Back (`adapter.back()`) automatically updates BOTH localSingleton AND live server cut!
+    adapter.back();
+    await harness.flush();
+    expect(harness.client.singleton(route).get().projectId).toBe("p2");
+    expect(mounted.rows.keys()).toEqual(["t2"]);
+
+    adapter.back();
+    expect(harness.client.singleton(filters).get().status).toBe("open");
+
+    // Clean default elision removes all query params when back to defaults
+    harness.client.singleton(filters).set({ status: "all", minPriority: 1, search: "", tags: [] });
+    expect(adapter.getUrl()).toBe("/projects/p2");
+
+    routeSync.dispose();
+    filterSync.dispose();
     mounted.dispose();
     await harness.dispose();
   });

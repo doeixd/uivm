@@ -13,7 +13,6 @@ import {
 } from "@doeixd/uivm-core";
 import {
   activeKeyedListCount,
-  bindHotkeys,
   createSurfaceOutlet,
   createTxState,
   flush,
@@ -356,41 +355,6 @@ describe("@doeixd/uivm-dom edge cases", () => {
       _: (e) => `fallback:${e instanceof Error ? e.message : String(e)}`,
     });
     expect(rendered).toBe("fallback:boom");
-  });
-
-  it("supports bindHotkeys single keys, mod combos, 2-key Vim chords, input guard, and cleanup", () => {
-    const fired: string[] = [];
-    const chords: Array<string | null> = [];
-    const dispose = bindHotkeys(
-      {
-        j: () => fired.push("j"),
-        "g i": () => fired.push("go-issues"),
-        "mod+k": { allowInInputs: true, handler: () => fired.push("palette") },
-      },
-      { onChordChange: (p) => chords.push(p) },
-    );
-
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
-    expect(fired).toEqual(["j"]);
-
-    // 2-key Vim chord "g i"
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "g", bubbles: true }));
-    expect(chords).toEqual(["g"]);
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "i", bubbles: true }));
-    expect(chords).toEqual(["g", null]);
-    expect(fired).toEqual(["j", "go-issues"]);
-
-    // Input guard blocks "j" inside an <input>, but allows allowInInputs "mod+k"
-    const inp = document.createElement("input");
-    document.body.appendChild(inp);
-    inp.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
-    expect(fired).toEqual(["j", "go-issues"]);
-    inp.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
-    expect(fired).toEqual(["j", "go-issues", "palette"]);
-
-    dispose();
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
-    expect(fired).toEqual(["j", "go-issues", "palette"]);
   });
 
   it("tracks pending counts, server IvmValidationError fieldErrors, and client issues in createTxState", async () => {

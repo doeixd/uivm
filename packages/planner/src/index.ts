@@ -8,6 +8,7 @@ export * from "./client.js";
 export * from "./db.js";
 export * from "./surface.js";
 export * from "./sync.js";
+export * from "./url.js";
 export * from "./hydrate.js";
 export * from "./testing.js";
 export * from "./drizzle.js";
