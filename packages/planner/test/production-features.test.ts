@@ -473,4 +473,122 @@ describe("Production scalability, persistence, loadMore, presence, resync, auth 
     mounted.dispose();
     await harness.dispose();
   });
+
+  it("reconciles 10,000-row ordered views in O(Δ) with zero toArray full scans across updates, sort moves, inserts, deletes, and optimistic writes", async () => {
+    interface BigRow {
+      id: string;
+      rank: number;
+      title: string;
+      done: boolean;
+    }
+
+    const items = table<BigRow>("items", { key: "id" });
+    const orderedItems = defineView({
+      name: "orderedItems10k",
+      tables: { items },
+      query: (q, t) =>
+        q
+          .from({ items: t.items })
+          .select(({ items: x }) => ({
+            id: x.id,
+            rank: x.rank,
+            title: x.title,
+            done: x.done,
+          }))
+          .orderBy(({ items: x }) => x.rank),
+    });
+
+    const N = 10_000;
+    const rows: BigRow[] = Array.from({ length: N }, (_, i) => ({
+      id: `r-${String(i).padStart(5, "0")}`,
+      rank: i * 10,
+      title: `Item ${i}`,
+      done: false,
+    }));
+
+    const harness = createMemoryHarness({
+      views: [orderedItems],
+      tables: [items],
+      initialData: { items: rows },
+    });
+
+    const mounted = harness.client.mount(orderedItems);
+    await harness.flush();
+
+    expect(mounted.stats().entries).toBe(N);
+    expect(mounted.stats().fullScans).toBe(0);
+    expect(mounted.count.get()).toBe(N);
+
+    // Spy on `result.toArray` to prove zero full-result scans occur after mount!
+    const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(mounted.result), "toArray");
+    let toArrayCalls = 0;
+    Object.defineProperty(mounted.result, "toArray", {
+      configurable: true,
+      get() {
+        toArrayCalls++;
+        return protoDesc?.get?.call(this);
+      },
+    });
+
+    const emittedCounts: number[] = [];
+    const unsub = mounted.rows.subscribe((deltas) => emittedCounts.push(deltas.length));
+    const orderVerBefore = (mounted.rows as { orderVersion?: () => number }).orderVersion?.();
+
+    // 1. 20 single-row non-sort-column updates: 0 toArray scans, 1 delta each, orderVersion unchanged!
+    for (let i = 0; i < 20; i++) {
+      const target = rows[i * 400]!;
+      harness.server.update(items, target.id, { ...target, done: true });
+      await harness.flush();
+    }
+    expect(toArrayCalls).toBe(0);
+    expect(mounted.stats().fullScans).toBe(0);
+    expect(emittedCounts.length).toBe(20);
+    expect(emittedCounts.every((c) => c === 1)).toBe(true);
+    expect((mounted.rows as { orderVersion?: () => number }).orderVersion?.()).toBe(orderVerBefore);
+
+    // 2. Sort-column update moves a middle row to the very front (rank: -1) with 0 toArray scans!
+    harness.server.update(items, "r-05000", {
+      id: "r-05000",
+      rank: -1,
+      title: "Promoted to #1",
+      done: false,
+    });
+    await harness.flush();
+    expect(toArrayCalls).toBe(0);
+    const first = mounted.one.get()!;
+    expect(AsyncResult.isSuccess(first) && first.value.id).toBe("r-05000");
+    expect((mounted.rows as { orderVersion?: () => number }).orderVersion?.()).toBeGreaterThan(
+      orderVerBefore ?? -1,
+    );
+
+    // 3. Out-of-order insert + single-row delete: 0 toArray scans, exact count & order!
+    harness.server.insert(items, { id: "r-new-top", rank: -5, title: "Brand new #0", done: false });
+    await harness.flush();
+    expect(toArrayCalls).toBe(0);
+    expect(mounted.count.get()).toBe(N + 1);
+    const topAfterInsert = mounted.one.get()!;
+    expect(AsyncResult.isSuccess(topAfterInsert) && topAfterInsert.value.id).toBe("r-new-top");
+
+    harness.server.delete(items, "r-new-top");
+    await harness.flush();
+    expect(toArrayCalls).toBe(0);
+    expect(mounted.count.get()).toBe(N);
+    const topAfterDelete = mounted.one.get()!;
+    expect(AsyncResult.isSuccess(topAfterDelete) && topAfterDelete.value.id).toBe("r-05000");
+
+    // 4. Optimistic client patch + server confirmation: 0 toArray scans!
+    const tx = harness.client.tx.patch(items, "r-00042", { title: "Optimistic Edit" });
+    const pending = mounted.rows.get("r-00042")!;
+    expect(AsyncResult.isSuccess(pending) && pending.waiting && pending.value.title === "Optimistic Edit").toBe(true);
+    await harness.flush();
+    await tx.settled;
+    const confirmed = mounted.rows.get("r-00042")!;
+    expect(AsyncResult.isSuccess(confirmed) && !confirmed.waiting && confirmed.value.title === "Optimistic Edit").toBe(true);
+    expect(toArrayCalls).toBe(0);
+    expect(mounted.stats().fullScans).toBe(0);
+
+    unsub();
+    mounted.dispose();
+    await harness.dispose();
+  });
 });

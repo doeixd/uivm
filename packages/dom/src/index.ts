@@ -689,6 +689,7 @@ class KeyedListMount<A, E> {
   private disposed = false;
   private owned = false;
   private lastOrder: string[] = [];
+  private lastOrderVer: number | undefined;
   private emptyCleanup: (() => void) | undefined;
 
   constructor(
@@ -711,6 +712,7 @@ class KeyedListMount<A, E> {
       const entry = stream.get(key);
       if (entry !== undefined) this.createSlot(key, entry);
     }
+    this.lastOrderVer = (stream as { orderVersion?: () => number }).orderVersion?.();
     this.syncOrder(this.desiredKeys());
     this.syncEmpty();
   }
@@ -801,6 +803,18 @@ class KeyedListMount<A, E> {
 
     // Clear empty fallback BEFORE syncing slot DOM order so empty nodes never interleave
     this.syncEmpty();
+    const orderVersionFn = (this.stream as { orderVersion?: () => number }).orderVersion;
+    const nextVer = orderVersionFn?.();
+    if (
+      !structureChanged &&
+      nextVer !== undefined &&
+      nextVer === this.lastOrderVer
+    ) {
+      // O(1) fast path: in-place update with unchanged sort order skips stream.keys() completely!
+      flush();
+      return;
+    }
+    this.lastOrderVer = nextVer;
     const nextKeys = this.desiredKeys();
     if (structureChanged || !sameKeyOrder(this.lastOrder, nextKeys)) {
       this.syncOrder(nextKeys);

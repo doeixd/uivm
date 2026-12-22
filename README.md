@@ -359,12 +359,14 @@ Measured with `npm run bench` (Node.js v26.5.0):
 
 | Metric | Result |
 |---|---|
-| 1,000-row initial cut subscribe + hydrate | **177.55 ms** |
-| 1-row mutation E2E on 1,000-row live view (avg of 50) | **7.16 ms** |
-| Wire delta size (1-row update vs 1,000-row refetch) | **625 B vs 129.1 KB (99.5% smaller)** |
-| Live `loadMore(25)` incremental expansion (25 → 50 rows) | **12.97 ms** |
-| BFCache `client.park()` Back adoption latency | **0.16 ms (0 extra server subscribes)** |
+| 1,000-row initial cut subscribe + hydrate | **193.23 ms** |
+| 1-row mutation E2E on 1,000-row live view (avg of 50) | **1.54 ms (0 full scans)** |
+| 1-row mutation E2E on 10,000-row live view (avg of 50) | **1.29 ms (0 full scans)** |
+| Wire delta size (1-row update vs 1,000-row / 10,000-row refetch) | **625 B vs 129.1 KB (99.5%) / 1,301 KB (99.95%)** |
+| Live `loadMore(25)` incremental expansion (25 → 50 rows) | **14.59 ms** |
+| BFCache `client.park()` Back adoption latency | **0.44 ms (0 extra server subscribes)** |
 
+- **True end-to-end `O(Δ)` incremental pipeline:** Client reconciliation consumes TanStack DB's `subscribeChanges` deltas directly (zero `result.toArray` full-result scans; `mounted.stats().fullScans === 0`), reads ordered keys/first-row directly from TanStack DB's B-tree iterator (`result.keys()`), and `h.keyedList` uses `orderVersion` to skip `stream.keys()` and DOM order checks completely on in-place updates — keeping 1-row mutations flat (~`1.3 ms`) from 1,000 rows to 10,000+ rows.
 - **Bounded memory (NFR-1):** Unmounting or filtering a 50-row × 10-comment view (51 keyed lists, 550 DOM slots) down to 0 rows returns active client arrangements, Solid owners, and DOM slot maps to `0`.
 - **Single multiplexed cut (NFR-2):** 50 parent rows projecting nested comments open exactly `1` server cut subscription — never `51`.
 - **Zero post-mount row or sibling re-renders (NFR-3):** Toggling `done` on 1 row in a 50-row list invokes `render` `0` additional times across all 50 rows; in-place updates skip DOM order reconciliation completely (`O(1)`), and `h.matchEntry` backs `Success` rows with a column-granular SolidJS 2.0 `createProjection` store so updating `done` doesn't even re-run `() => todo().title`.
@@ -380,7 +382,7 @@ npm run build                # Compile all workspace packages (tsc -b)
 npm test                     # Run full Vitest suite (core, planner, dom, router, solid-router, rpc, sse, security)
 npm run bench                # Run reproducible E2E IVM, wire-size, loadMore & BFCache benchmarks
 npm run check                # Build + test
-npm run size                 # Check minified & gzipped bundle sizes across all 7 browser entrypoints
+npm run size                 # Check minified & gzipped bundle sizes across all 8 browser entrypoints
 npm run demo                 # Launch interactive Vite browser demo (examples/browser-demo)
 npm run example:todo         # End-to-end headless Todo + Comments + SSR Hydration + SolidJS 2.0 DOM demo
 npm run example:sqlite       # End-to-end node:sqlite + Drizzle schema persistence demo

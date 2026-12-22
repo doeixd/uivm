@@ -206,6 +206,13 @@ describe("integration NFR-1, NFR-2, NFR-3", () => {
     expect([...renderCounts.values()].every((n) => n === 1)).toBe(true);
 
     const button = root.querySelector('[data-key="t07"] .toggle') as HTMLButtonElement;
+    // Spy on mounted.rows.keys() to verify DOM keyedList skips O(n) key-list reconciliation on in-place updates!
+    let keysCalls = 0;
+    const origKeys = mounted.rows.keys.bind(mounted.rows);
+    (mounted.rows as any).keys = () => {
+      keysCalls++;
+      return origKeys();
+    };
     button.dispatchEvent(new Event("click", { bubbles: true }));
 
     const optimistic = mounted.rows.get("t07")!;
@@ -221,6 +228,7 @@ describe("integration NFR-1, NFR-2, NFR-3", () => {
     expect(AsyncResult.isSuccess(confirmed) && confirmed.waiting).toBe(false);
     expect(renderCounts.get("t07")).toBe(1);
     expect(renderCounts.size).toBe(50);
+    expect(keysCalls).toBe(0);
     expect(domRow.querySelector(".state")!.textContent).toBe("saved");
     expect(root.querySelectorAll('[data-key="t00"] .comments > li').length).toBe(10);
 

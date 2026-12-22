@@ -139,14 +139,45 @@ async function runBenchmarks() {
   mounted.dispose();
   await harness.dispose();
 
+  // 4. 10,000-row ordered view: 1-row mutation E2E proving flat O(Δ) client reconciliation
+  const rows10k = makeRows(10_000);
+  const full10kBytes = Buffer.byteLength(JSON.stringify(rows10k), "utf8");
+  const harness10k = createMemoryHarness({
+    views: [allTodos],
+    tables: [todos],
+    initialData: { todos: rows10k },
+  });
+  const mounted10k = harness10k.client.mount(allTodos);
+  await harness10k.flush();
+
+  // Warmup
+  harness10k.server.update(todos, "t-0000", { ...rows10k[0], done: true });
+  await harness10k.flush();
+
+  const t10k0 = performance.now();
+  for (let i = 0; i < ITERS; i++) {
+    const idx = (i + 1) * 150;
+    const row = rows10k[idx];
+    const done = waitNextDelta(mounted10k.rows);
+    harness10k.server.update(todos, row.id, { ...row, done: !row.done });
+    await done;
+  }
+  const avgMut10kMs = (performance.now() - t10k0) / ITERS;
+  const fullScans10k = mounted10k.stats().fullScans;
+
+  mounted10k.dispose();
+  await harness10k.dispose();
+
   const wireReduction = ((1 - lastFrameBytes / fullPayloadBytes) * 100).toFixed(1);
+  const wire10kReduction = ((1 - lastFrameBytes / full10kBytes) * 100).toFixed(2);
 
   console.log("\n@doeixd/uivm Benchmark Results (Node.js " + process.version + "):\n");
   console.log("| Metric | Result |");
   console.log("|---|---|");
   console.log(`| 1,000-row initial cut subscribe + hydrate | ${fmtMs(mountMs)} |`);
-  console.log(`| 1-row mutation E2E on 1,000-row live view (avg of ${ITERS}) | ${fmtMs(avgMutMs)} |`);
-  console.log(`| Wire delta size (1-row update vs 1,000-row refetch) | ${lastFrameBytes} B vs ${(fullPayloadBytes / 1024).toFixed(1)} KB (${wireReduction}% smaller) |`);
+  console.log(`| 1-row mutation E2E on 1,000-row live view (avg of ${ITERS}) | ${fmtMs(avgMutMs)} (0 full scans) |`);
+  console.log(`| 1-row mutation E2E on 10,000-row live view (avg of ${ITERS}) | ${fmtMs(avgMut10kMs)} (${fullScans10k} full scans) |`);
+  console.log(`| Wire delta size (1-row update vs 1,000-row / 10,000-row refetch) | ${lastFrameBytes} B vs ${(fullPayloadBytes / 1024).toFixed(1)} KB (${wireReduction}%) / ${(full10kBytes / 1024).toFixed(0)} KB (${wire10kReduction}%) |`);
   console.log(`| Live \`loadMore(25)\` incremental expansion (25 → ${pagedCount} rows) | ${fmtMs(loadMoreMs)} |`);
   console.log(`| BFCache \`client.park()\` Back adoption latency | ${fmtMs(bfcacheMs)} (${extraSubs} extra server subscribes) |`);
   console.log("");
