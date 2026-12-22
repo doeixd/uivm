@@ -160,18 +160,50 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     await wait(80);
     expect(container.querySelectorAll("[data-issue-row]").length).toBe(3);
 
-    // 4a. Instant submit via "Add Issue" button (even without awaiting flush after input, and while a filter is active!)
-    client.db.filters.set({ status: "done" });
+    // 4a. Validation UI: too-short title triggers structured inline error & does NOT create a row
     const input = container.querySelector("[data-new-issue-input]") as HTMLInputElement;
+    input.value = "ab";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    (container.querySelector("[data-create-issue]") as HTMLButtonElement).click();
+    flush();
+    expect(container.querySelector("[data-validation-error]")?.textContent).toContain("at least 3");
+    expect(runtime1.repo.counts().issues).toBe(6);
+
+    // 4b. Instant submit via "Add Issue" button (even without awaiting flush after input, and while a filter is active!)
+    client.db.filters.set({ status: "done" });
     input.value = "Instant Add Issue test";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     (container.querySelector("[data-create-issue]") as HTMLButtonElement).click();
     await wait(90);
+    expect(container.querySelector("[data-validation-error]")).toBeNull();
     expect(container.querySelectorAll("[data-issue-row]:not(.hidden)").length).toBe(4);
     expect(client.db.filters.get().status).toBe("all");
     expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 7, comments: 3 });
 
-    // 4b. Atomic tx.batch: create issue + welcome comment under 1 LSN
+    // 4c. Keyboard / Vim navigation & Theme toggle (`t`, `j`, `x`, `?`, `mod+k`, `g o`, `g i`)
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "t", bubbles: true }));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "t", bubbles: true }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    // Open & close shortcuts modal via `?` + `Escape`
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "?", shiftKey: true, bubbles: true }));
+    expect(document.body.querySelector("[data-shortcuts-modal]")).toBeTruthy();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(document.body.querySelector("[data-shortcuts-modal]")).toBeNull();
+
+    // Open & close command palette via `mod+k` + `Escape`
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+    expect(document.body.querySelector("[data-command-palette]")).toBeTruthy();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(document.body.querySelector("[data-command-palette]")).toBeNull();
+
+    // Vim `j` moves cursor to first issue row
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
+    expect(container.querySelector('[data-kb-focused="true"]')).toBeTruthy();
+
+    // 4d. Atomic tx.batch: create issue + welcome comment under 1 LSN
     input.value = "Ship full-stack Vite+ template";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     flush();

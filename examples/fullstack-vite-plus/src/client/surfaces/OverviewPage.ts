@@ -1,11 +1,17 @@
 import { createSignal, onCleanup } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
-import { defineSurface } from "@doeixd/uivm/client";
-import { flush, h } from "@doeixd/uivm/dom";
+import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
+import { bindHotkeys, createTxState, flush, h } from "@doeixd/uivm/dom";
 import { projects } from "../../shared/tables.js";
 import { allProjectsView, projectStatsView } from "../../shared/views.js";
-import { ArrowUpRightIcon, CloseIcon, PlusIcon } from "../icons.js";
-import { RouterService } from "../router.js";
+import {
+  AlertCircleIcon,
+  ArrowUpRightIcon,
+  CloseIcon,
+  PlusIcon,
+  SpinnerIcon,
+} from "../icons.js";
+import { FeedbackService, RouterService } from "../router.js";
 
 const COLORS = ["#38bdf8", "#a78bfa", "#22c55e", "#eab308", "#f43f5e"] as const;
 
@@ -16,7 +22,10 @@ export const OverviewPage = defineSurface(
       stats: projectStatsView,
     },
     writes: { projects },
-    services: { router: RouterService },
+    services: {
+      router: RouterService,
+      feedback: FeedbackService,
+    },
   },
   (req) => {
     const [modalOpen, setModalOpen] = createSignal(false);
@@ -26,6 +35,39 @@ export const OverviewPage = defineSurface(
     const [statsVersion, setStatsVersion] = createSignal(0);
     let nameInputEl: HTMLInputElement | undefined;
     let descInputEl: HTMLInputElement | undefined;
+
+    const projectTx = createTxState({
+      onSuccess: (label) => {
+        req.services.feedback.setPendingDelta(-1);
+        if (label) req.services.feedback.notify("success", label);
+      },
+      onError: (_err, message) => {
+        req.services.feedback.setPendingDelta(-1);
+        req.services.feedback.notify("error", message);
+      },
+    });
+
+    const openModal = () => {
+      projectTx.clear();
+      setModalOpen(true);
+      flush();
+      queueMicrotask(() => nameInputEl?.focus());
+    };
+
+    bindHotkeys({
+      c: () => openModal(),
+      n: () => openModal(),
+      Escape: {
+        allowInInputs: true,
+        preventDefault: false,
+        handler: () => {
+          if (modalOpen()) {
+            setModalOpen(false);
+            flush();
+          }
+        },
+      },
+    });
 
     // Trigger lightweight stats re-read whenever grouped aggregate deltas arrive
     onCleanup(
@@ -59,23 +101,30 @@ export const OverviewPage = defineSurface(
     const createProject = (e: Event) => {
       e.preventDefault();
       const name = (nameInputEl?.value ?? newName()).trim();
-      if (!name) {
-        nameInputEl?.focus();
-        return;
-      }
       const slug =
         name
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
-          .replace(/(^-|-$)/g, "") || `project-${Date.now()}`;
-      const id = `p-${slug}-${Math.random().toString(36).slice(2, 5)}`;
-      req.writes.projects.insert({
+          .replace(/(^-|-$)/g, "") || "";
+      const id = `p-${slug || Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const candidate = {
         id,
-        slug,
+        slug: slug || `project-${Date.now()}`,
         name,
         description: (descInputEl?.value ?? newDesc()).trim() || "New @doeixd/uivm project workspace.",
         color: newColor(),
         createdAt: new Date().toISOString(),
+      };
+      const check = validateTableRow(projects, candidate);
+      if (!check.ok) {
+        projectTx.setValidationIssues(check.issues, check.message);
+        nameInputEl?.focus();
+        return;
+      }
+
+      req.services.feedback.setPendingDelta(1);
+      projectTx.track(req.writes.projects.insert(candidate), {
+        label: `Created project "${name}"`,
       });
       setNewName("");
       setNewDesc("");
@@ -97,12 +146,9 @@ export const OverviewPage = defineSurface(
             h.Type("button"),
             h.Class("btn btn-primary"),
             h.Attr("data-open-project-modal", "true"),
-            h.OnClick(() => {
-              setModalOpen(true);
-              flush();
-            }),
+            h.OnClick(() => openModal()),
           ],
-          [PlusIcon(13), h.span([], ["New Project"])],
+          [PlusIcon(13), h.span([], ["New Project"]), h.span([h.Class("kbd")], ["c"])],
         ),
       ]),
 
@@ -163,15 +209,7 @@ export const OverviewPage = defineSurface(
                     h.span([h.Class("slug")], [h.text(() => `/${p().slug}`)]),
                     h.span([h.Class("count-pill")], [
                       h.text(() => `${countForProject(key)} issues`),
-                    ]),
-                    h.span([h.Class("sync-tag")], [
-                      h.span([
-                        h.Class(() => ({
-                          "sync-dot": true,
-                          waiting: res().waiting,
-                        })),
-                      ]),
-                      h.text(() => (res().waiting ? "saving…" : "synced")),
+                      h.text(() => (res().waiting ? " · syncing…" : "")),
                     ]),
                   ]),
                 ],
@@ -180,7 +218,7 @@ export const OverviewPage = defineSurface(
           ),
       }),
 
-      // Create Project Modal rendered via h.portal into document.body
+      // Create Project Modal rendered into document.body via h.portal
       h.when(
         () => modalOpen(),
         () =>
@@ -197,10 +235,10 @@ export const OverviewPage = defineSurface(
               ],
               [
                 h.form(
-                  [h.Class("modal-card"), h.OnSubmit(createProject)],
+                  [h.Class("modal-card"), h.Novalidate(true), h.OnSubmit(createProject)],
                   [
                     h.div([h.Class("modal-header")], [
-                      h.h2([], ["Create Project"]),
+                      h.h2([], ["New Project"]),
                       h.button(
                         [
                           h.Type("button"),
@@ -219,14 +257,33 @@ export const OverviewPage = defineSurface(
                         h.span([], ["Project Name"]),
                         h.input([
                           h.Type("text"),
-                          h.Class("input"),
+                          h.Class(() => ({
+                            input: true,
+                            "input-invalid": Boolean(projectTx.fieldError("name")),
+                          })),
                           h.Placeholder("e.g. Mobile App"),
-                          h.Required(true),
+                          h.Attr("aria-invalid", () =>
+                            projectTx.fieldError("name") ? "true" : "false",
+                          ),
                           h.ref((el) => {
                             nameInputEl = el as HTMLInputElement;
                           }),
-                          h.bindInput(() => newName(), (v) => setNewName(v)),
+                          h.bindInput(
+                            () => newName(),
+                            (v) => {
+                              setNewName(v);
+                              if (projectTx.errorMessage()) projectTx.clear();
+                            },
+                          ),
                         ]),
+                        h.when(
+                          () => Boolean(projectTx.fieldError("name")),
+                          () =>
+                            h.span([h.Class("field-error-inline"), h.Role("alert")], [
+                              AlertCircleIcon(12),
+                              h.text(() => projectTx.fieldError("name") ?? ""),
+                            ]),
+                        ),
                       ]),
                       h.label([h.Class("field")], [
                         h.span([], ["Description"]),
@@ -275,7 +332,17 @@ export const OverviewPage = defineSurface(
                         ],
                         ["Cancel"],
                       ),
-                      h.button([h.Type("submit"), h.Class("btn btn-primary")], ["Create Project"]),
+                      h.button(
+                        [
+                          h.Type("submit"),
+                          h.Class("btn btn-primary"),
+                          h.Attr("aria-busy", () => (projectTx.pending() ? "true" : "false")),
+                        ],
+                        [
+                          () => (projectTx.pending() ? SpinnerIcon(12) : null),
+                          "Create Project",
+                        ],
+                      ),
                     ]),
                   ],
                 ),

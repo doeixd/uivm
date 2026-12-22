@@ -10,6 +10,28 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
     />
+    <!-- Pre-paint theme script: prevents any dark/light flash (zero FOUC) -->
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem("pulse:theme");
+          var mode = null;
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            var row = Array.isArray(parsed) ? parsed[0] : parsed;
+            if (row && (row.mode === "light" || row.mode === "dark")) mode = row.mode;
+          }
+          if (!mode) {
+            mode = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+              ? "light"
+              : "dark";
+          }
+          document.documentElement.dataset.theme = mode;
+        } catch (e) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      })();
+    </script>
     <!--uivm-ssr-->
   </head>
   <body>

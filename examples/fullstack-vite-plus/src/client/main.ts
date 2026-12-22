@@ -4,11 +4,12 @@ import {
   createOfflineTransport,
   createSseTransport,
   hydrateClient,
+  persistLocalTable,
   type ConfirmedSnapshot,
 } from "@doeixd/uivm/client";
 import { flush, mount } from "@doeixd/uivm/dom";
 import { mountDevtools } from "@doeixd/uivm/devtools";
-import { pulseDb } from "../shared/tables.js";
+import { pulseDb, theme } from "../shared/tables.js";
 import { allPulseViews } from "../shared/views.js";
 import { createPulseApp } from "./App.js";
 import { createPulseRouter, type AppControls } from "./router.js";
@@ -46,7 +47,13 @@ if (window.__UIVM_SSR__?.snapshot) {
   hydrateClient(client, window.__UIVM_SSR__.snapshot);
 }
 
-// Mirror local filters/route seamlessly across browser tabs
+// Persist & hydrate Dark/Light theme via localStorage (synced with pre-paint script in index.html)
+const initialDomTheme =
+  document.documentElement.dataset.theme === "light" ? "light" : "dark";
+client.singleton(theme).set({ mode: initialDomTheme });
+persistLocalTable(client, theme, { key: "pulse:theme" });
+
+// Mirror local filters, theme, and route seamlessly across browser tabs
 attachBroadcastSync(client, { channelName: "pulse:local" });
 
 const router = createPulseRouter(client);

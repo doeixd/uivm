@@ -61,8 +61,17 @@ export interface AppControls {
   setRole(role: "admin" | "member"): Promise<void>;
 }
 
+export interface FeedbackHandle {
+  notify(kind: "error" | "success" | "info", message: string): void;
+  setPendingDelta(delta: number): void;
+}
+
 export const RouterService = service<PulseRouter>("PulseRouter");
 export const AppControlsService = service<AppControls>("AppControls");
+export const FeedbackService = service<FeedbackHandle>("PulseFeedback", {
+  notify() {},
+  setPendingDelta() {},
+});
 
 export function createPulseRouter(
   client: IvmClient,

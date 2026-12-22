@@ -1,25 +1,36 @@
-import { defineSurface } from "@doeixd/uivm/client";
-import { h } from "@doeixd/uivm/dom";
-import { projects } from "../../shared/tables.js";
+import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
+import { createTxState, h } from "@doeixd/uivm/dom";
+import { projects, theme } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
-import { AppControlsService, RouterService } from "../router.js";
+import { AlertCircleIcon } from "../icons.js";
+import { AppControlsService, FeedbackService, RouterService } from "../router.js";
 
 export const SettingsPage = defineSurface(
   {
     views: { project: activeProjectView },
     writes: { projects },
+    state: { theme },
     services: {
       router: RouterService,
       controls: AppControlsService,
+      feedback: FeedbackService,
     },
   },
-  (req) =>
-    h.div([h.Class("page")], [
+  (req) => {
+    const saveTx = createTxState({
+      onSuccess: () => req.services.feedback.setPendingDelta(-1),
+      onError: (_err, message) => {
+        req.services.feedback.setPendingDelta(-1);
+        req.services.feedback.notify("error", message);
+      },
+    });
+
+    return h.div([h.Class("page")], [
       h.div([h.Class("page-header")], [
         h.div([h.Class("page-header-copy")], [
           h.h1([], ["Project Settings"]),
           h.p([h.Class("page-subtitle")], [
-            "Manage workspace metadata, offline mutation replay, and RBAC authorization simulation.",
+            "Manage workspace metadata, theme preference, offline mutation replay, and RBAC authorization simulation.",
           ]),
         ]),
       ]),
@@ -38,10 +49,10 @@ export const SettingsPage = defineSurface(
                 h.span([
                   h.Class(() => ({
                     "sync-dot": true,
-                    waiting: res().waiting,
+                    waiting: res().waiting || saveTx.pending(),
                   })),
                 ]),
-                h.text(() => (res().waiting ? "saving…" : "persisted in SQLite")),
+                h.text(() => (res().waiting || saveTx.pending() ? "saving…" : "persisted in SQLite")),
               ]),
             ]),
             h.div([h.Class("settings-panel-body")], [
@@ -49,14 +60,33 @@ export const SettingsPage = defineSurface(
                 h.span([], ["Project Name"]),
                 h.input([
                   h.Type("text"),
-                  h.Class("input"),
+                  h.Class(() => ({
+                    input: true,
+                    "input-invalid": Boolean(saveTx.fieldError("name")),
+                  })),
                   h.Attr("data-settings-name", "true"),
                   h.Value(() => project().name),
                   h.OnChange((name) => {
                     const trimmed = String(name).trim();
-                    if (trimmed) req.writes.projects.patch(project().id, { name: trimmed });
+                    const cur = project();
+                    const check = validateTableRow(projects, { ...cur, name: trimmed });
+                    if (!check.ok) {
+                      saveTx.setValidationIssues(check.issues, check.message);
+                      return;
+                    }
+                    saveTx.clear();
+                    req.services.feedback.setPendingDelta(1);
+                    saveTx.track(req.writes.projects.patch(cur.id, { name: trimmed }));
                   }),
                 ]),
+                h.when(
+                  () => Boolean(saveTx.fieldError("name")),
+                  () =>
+                    h.span([h.Class("field-error-inline"), h.Role("alert")], [
+                      AlertCircleIcon(12),
+                      h.text(() => saveTx.fieldError("name") ?? ""),
+                    ]),
+                ),
               ]),
               h.label([h.Class("field")], [
                 h.span([], ["Description"]),
@@ -64,24 +94,27 @@ export const SettingsPage = defineSurface(
                   h.Class("detail-textarea"),
                   h.Rows(3),
                   h.Value(() => project().description),
-                  h.OnChange((description) =>
-                    req.writes.projects.patch(project().id, { description: String(description) }),
-                  ),
+                  h.OnChange((description) => {
+                    req.services.feedback.setPendingDelta(1);
+                    saveTx.track(
+                      req.writes.projects.patch(project().id, { description: String(description) }),
+                    );
+                  }),
                 ]),
               ]),
             ]),
             h.div([h.Class("settings-panel-footer")], [
-              "Edits commit optimistically and persist directly to SQLite on blur or change.",
+              "Edits validate against shared Drizzle table rules, commit optimistically, and persist directly to SQLite.",
             ]),
           ]),
 
-          // Panel 2: Runtime & Resilience Controls
+          // Panel 2: Runtime, Theme & Resilience Controls
           h.section([h.Class("settings-panel")], [
             h.div([h.Class("settings-panel-header")], [
               h.div([], [
                 h.h2([], ["Runtime & Resilience"]),
                 h.p([], [
-                  "Simulate offline queueing and server-enforced RBAC rollbacks in real time.",
+                  "Simulate offline queueing, server-enforced RBAC rollbacks, and cross-tab persisted theme sync.",
                 ]),
               ]),
             ]),
@@ -146,8 +179,28 @@ export const SettingsPage = defineSurface(
                 ],
               ),
             ]),
+            h.div([h.Class("settings-row")], [
+              h.div([h.Class("settings-row-info")], [
+                h.span([h.Class("settings-row-title")], ["Theme (localSingleton + persistLocalTable)"]),
+                h.span([h.Class("settings-row-desc")], [
+                  "Stored in localStorage and broadcast across tabs with zero FOUC on reload (shortcut: t).",
+                ]),
+              ]),
+              h.button(
+                [
+                  h.Type("button"),
+                  h.Class("btn"),
+                  h.OnClick(() => {
+                    const next = req.state.theme.get().mode === "dark" ? "light" : "dark";
+                    req.state.theme.set({ mode: next });
+                  }),
+                ],
+                ["Toggle Theme (t)"],
+              ),
+            ]),
           ]),
         ],
       }),
-    ]),
+    ]);
+  },
 );

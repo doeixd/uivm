@@ -121,6 +121,60 @@ export function ShieldAlertIcon(size = 14) {
   ]);
 }
 
+/** Sun icon for Light mode */
+export function SunIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.circle([h.Attr("cx", "8"), h.Attr("cy", "8"), h.Attr("r", "2.75")]),
+    h.path([h.Attr("d", "M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06")]),
+  ]);
+}
+
+/** Moon icon for Dark mode */
+export function MoonIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M12.75 9.75A5.25 5.25 0 0 1 6.25 3.25a5.25 5.25 0 1 0 6.5 6.5Z")]),
+  ]);
+}
+
+/** Command glyph for Cmd+K palette */
+export function CommandIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M5.5 5.5v5a1.5 1.5 0 1 1-1.5-1.5h8a1.5 1.5 0 1 1-1.5 1.5v-5a1.5 1.5 0 1 1 1.5 1.5H4a1.5 1.5 0 1 1 1.5-1.5Z")]),
+  ]);
+}
+
+/** Keyboard icon for shortcuts cheat-sheet */
+export function KeyboardIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.rect([h.Attr("x", "1.75"), h.Attr("y", "3.5"), h.Attr("width", "12.5"), h.Attr("height", "9"), h.Attr("rx", "1.75")]),
+    h.path([h.Attr("d", "M4.5 6.5h.5M7.5 6.5h1M11 6.5h.5M4.5 9.5h7")]),
+  ]);
+}
+
+/** Check circle for success toasts */
+export function CheckCircleIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.circle([h.Attr("cx", "8"), h.Attr("cy", "8"), h.Attr("r", "5.75")]),
+    h.path([h.Attr("d", "M5.5 8.15l1.6 1.6 3.4-3.5")]),
+  ]);
+}
+
+/** Alert circle for validation & error banners */
+export function AlertCircleIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.circle([h.Attr("cx", "8"), h.Attr("cy", "8"), h.Attr("r", "5.75")]),
+    h.path([h.Attr("d", "M8 5.25v3")]),
+    h.circle([h.Attr("cx", "8"), h.Attr("cy", "10.75"), h.Attr("r", "0.5"), h.Attr("fill", "currentColor"), h.Attr("stroke", "none")]),
+  ]);
+}
+
+/** Crisp 13px spinner for pending states */
+export function SpinnerIcon(size = 13) {
+  return h.svg(svgBase(size, [h.Class("icon spinner")]), [
+    h.path([h.Attr("d", "M8 2.25a5.75 5.75 0 1 1-4.8 2.55")]),
+  ]);
+}
+
 export type IssueStatus = "backlog" | "in_progress" | "done";
 export type IssuePriority = "low" | "medium" | "high";
 
@@ -131,7 +185,7 @@ function renderStatusSvg(status: IssueStatus, size: number) {
       h.path([
         h.Attr("d", "M5.4 8.15l1.75 1.75 3.45-3.65"),
         h.Attr("fill", "none"),
-        h.Attr("stroke", "#09090b"),
+        h.Attr("stroke", "var(--bg-canvas)"),
         h.Attr("stroke-width", "1.7"),
         h.Attr("stroke-linecap", "round"),
         h.Attr("stroke-linejoin", "round"),
@@ -181,7 +235,7 @@ export function PriorityIcon(priority: () => IssuePriority, size = 14) {
     if (p === "medium") return "#eab308";
     return "#a1a1aa";
   };
-  const dim = "rgba(255, 255, 255, 0.16)";
+  const dim = "var(--border-hover)";
 
   return h.svg(
     [

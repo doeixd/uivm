@@ -1,19 +1,21 @@
 import { createSignal, onCleanup, untrack } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
-import { defineSurface } from "@doeixd/uivm/client";
-import { flush, h } from "@doeixd/uivm/dom";
+import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
+import { bindHotkeys, createTxState, flush, h } from "@doeixd/uivm/dom";
 import { comments, filters, issues, route } from "../../shared/tables.js";
 import { activeProjectView, projectIssuesView } from "../../shared/views.js";
 import {
+  AlertCircleIcon,
   CommentIcon,
   PlusIcon,
   PriorityIcon,
   SearchIcon,
   ShieldAlertIcon,
+  SpinnerIcon,
   StatusIcon,
   TrashIcon,
 } from "../icons.js";
-import { RouterService } from "../router.js";
+import { FeedbackService, RouterService } from "../router.js";
 
 const NEXT_STATUS = {
   backlog: "in_progress",
@@ -35,14 +37,39 @@ export const IssuesPage = defineSurface(
     },
     writes: { issues, comments },
     state: { filters, route },
-    services: { router: RouterService },
+    services: {
+      router: RouterService,
+      feedback: FeedbackService,
+    },
   },
   (req) => {
     const [draftTitle, setDraftTitle] = createSignal("");
     const [draftPriority, setDraftPriority] = createSignal<"low" | "medium" | "high">("medium");
     const [filterState, setFilterState] = createSignal(req.state.filters.get());
+    const [focusedId, setFocusedId] = createSignal<string | null>(null);
     let titleInputEl: HTMLInputElement | undefined;
+    let searchInputEl: HTMLInputElement | undefined;
     let formEl: HTMLFormElement | undefined;
+    let listEl: HTMLUListElement | undefined;
+
+    const createTx = createTxState({
+      onSuccess: (label) => {
+        req.services.feedback.setPendingDelta(-1);
+        if (label) req.services.feedback.notify("success", label);
+      },
+      onError: (_err, message) => {
+        req.services.feedback.setPendingDelta(-1);
+        req.services.feedback.notify("error", message);
+      },
+    });
+
+    const rowTx = createTxState({
+      onSuccess: () => req.services.feedback.setPendingDelta(-1),
+      onError: (_err, message) => {
+        req.services.feedback.setPendingDelta(-1);
+        req.services.feedback.notify("error", message);
+      },
+    });
 
     onCleanup(
       req.state.filters.subscribe((next) => {
@@ -64,6 +91,130 @@ export const IssuesPage = defineSurface(
       return true;
     };
 
+    const visibleIssueIds = (): string[] => {
+      const out: string[] = [];
+      for (const id of req.views.issues.rows.keys()) {
+        const entry = req.views.issues.rows.get(id);
+        if (!entry) continue;
+        if (!AsyncResult.isSuccess(entry) || matchesFilters(entry.value)) {
+          out.push(id);
+        }
+      }
+      return out;
+    };
+
+    const focusRowById = (id: string | null) => {
+      setFocusedId(id);
+      flush();
+      if (id) {
+        req.services.router.preloadIssue(id);
+        const rowEl = listEl?.querySelector(`[data-issue-row="${id}"]`);
+        if (rowEl && typeof (rowEl as HTMLElement).scrollIntoView === "function") {
+          (rowEl as HTMLElement).scrollIntoView({ block: "nearest" });
+        }
+      }
+    };
+
+    const moveFocus = (delta: number) => {
+      const ids = visibleIssueIds();
+      if (ids.length === 0) {
+        focusRowById(null);
+        return;
+      }
+      const cur = focusedId();
+      const idx = cur ? ids.indexOf(cur) : -1;
+      const nextIdx =
+        idx === -1
+          ? delta > 0
+            ? 0
+            : ids.length - 1
+          : Math.max(0, Math.min(ids.length - 1, idx + delta));
+      focusRowById(ids[nextIdx] ?? null);
+    };
+
+    const getFocusedRow = () => {
+      const id = focusedId() ?? visibleIssueIds()[0] ?? null;
+      if (!id) return undefined;
+      const entry = req.views.issues.rows.get(id);
+      if (!entry || !AsyncResult.isSuccess(entry)) return undefined;
+      return { id, row: entry.value };
+    };
+
+    const trackRowMutation = <T extends { readonly settled: Promise<unknown> }>(
+      tx: T,
+      label?: string,
+    ) => {
+      req.services.feedback.setPendingDelta(1);
+      return rowTx.track(tx, label ? { label } : undefined);
+    };
+
+    // Page-scoped Vim & keyboard navigation (auto-disposed on route exit via Solid 2.0 onCleanup!)
+    bindHotkeys({
+      j: () => moveFocus(1),
+      ArrowDown: () => moveFocus(1),
+      k: () => moveFocus(-1),
+      ArrowUp: () => moveFocus(-1),
+      "g g": () => {
+        const ids = visibleIssueIds();
+        if (ids[0]) focusRowById(ids[0]);
+      },
+      G: () => {
+        const ids = visibleIssueIds();
+        if (ids.length > 0) focusRowById(ids[ids.length - 1]!);
+      },
+      o: () => {
+        const focused = getFocusedRow();
+        if (!focused) return;
+        req.services.router.navigate({
+          page: "issueDetail",
+          projectId: focused.row.projectId,
+          issueId: focused.id,
+        });
+      },
+      Enter: () => {
+        const focused = getFocusedRow();
+        if (!focused) return;
+        req.services.router.navigate({
+          page: "issueDetail",
+          projectId: focused.row.projectId,
+          issueId: focused.id,
+        });
+      },
+      x: () => {
+        const focused = getFocusedRow();
+        if (!focused) return;
+        const done = !focused.row.done;
+        trackRowMutation(
+          req.writes.issues.patch(focused.id, {
+            done,
+            status: done ? "done" : "in_progress",
+          }),
+        );
+      },
+      s: () => {
+        const focused = getFocusedRow();
+        if (!focused) return;
+        const next = NEXT_STATUS[focused.row.status];
+        trackRowMutation(
+          req.writes.issues.patch(focused.id, {
+            status: next,
+            done: next === "done",
+          }),
+        );
+      },
+      d: () => {
+        const focused = getFocusedRow();
+        if (!focused) return;
+        trackRowMutation(req.writes.issues.delete(focused.id));
+      },
+      c: () => {
+        titleInputEl?.focus();
+      },
+      "/": () => {
+        searchInputEl?.focus();
+      },
+    });
+
     const makeIssuePayload = (title: string) => {
       const projectId = req.state.route.get().projectId;
       const prefix = projectId.replace(/^p-/, "").slice(0, 4).toUpperCase() || "ISS";
@@ -82,19 +233,39 @@ export const IssuesPage = defineSurface(
       };
     };
 
+    const pulseAttention = () => {
+      titleInputEl?.focus();
+      if (formEl) {
+        formEl.classList.remove("attention");
+        void formEl.offsetWidth;
+        formEl.classList.add("attention");
+        setTimeout(() => formEl?.classList.remove("attention"), 420);
+      }
+    };
+
     const handleCreate = (withWelcomeComment: boolean) => {
       // Read live input value directly so instant submit/Enter never sees a stale Solid 2.0 microtask signal.
       const title = (titleInputEl?.value ?? draftTitle()).trim();
       if (!title) {
-        titleInputEl?.focus();
-        if (formEl) {
-          formEl.classList.remove("attention");
-          void formEl.offsetWidth;
-          formEl.classList.add("attention");
-          setTimeout(() => formEl?.classList.remove("attention"), 420);
-        }
+        createTx.setValidationIssues(
+          [{ path: "title", message: "Enter an issue title (at least 3 characters)." }],
+          "Enter an issue title (at least 3 characters).",
+        );
+        pulseAttention();
         return;
       }
+
+      const newIssue = makeIssuePayload(title);
+      // Run shared table validation rules synchronously on client before firing mutation!
+      const check = validateTableRow(issues, newIssue);
+      if (!check.ok) {
+        createTx.setValidationIssues(check.issues, check.message);
+        pulseAttention();
+        return;
+      }
+
+      createTx.clear();
+
       // If active filters would immediately hide the newly created "backlog" issue, reset them so it appears right away.
       const currentFilters = req.state.filters.get();
       if (
@@ -105,21 +276,27 @@ export const IssuesPage = defineSurface(
       ) {
         req.state.filters.set({ status: "all", priority: "all", search: "" });
       }
-      const newIssue = makeIssuePayload(title);
+
+      req.services.feedback.setPendingDelta(1);
       if (withWelcomeComment) {
         // Multi-table atomic tx.batch: inserts issue + welcome comment under 1 server LSN!
-        req.tx.batch((tx) => {
-          tx.insert(issues, newIssue);
-          tx.insert(comments, {
-            id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-            issueId: newIssue.id,
-            author: "Pulse Bot",
-            body: "Issue created atomically with initial comment via `tx.batch` (1 LSN).",
-            createdAt: new Date().toISOString(),
-          });
-        });
+        createTx.track(
+          req.tx.batch((tx) => {
+            tx.insert(issues, newIssue);
+            tx.insert(comments, {
+              id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              issueId: newIssue.id,
+              author: "Pulse Bot",
+              body: "Issue created atomically with initial comment via `tx.batch` (1 LSN).",
+              createdAt: new Date().toISOString(),
+            });
+          }),
+          { label: `Created ${newIssue.key} + welcome note` },
+        );
       } else {
-        req.writes.issues.insert(newIssue);
+        createTx.track(req.writes.issues.insert(newIssue), {
+          label: `Created ${newIssue.key}`,
+        });
       }
       if (titleInputEl) titleInputEl.value = "";
       setDraftTitle("");
@@ -130,7 +307,10 @@ export const IssuesPage = defineSurface(
       // Unified command / create bar
       h.form(
         [
-          h.Class("create-bar"),
+          h.Class(() => ({
+            "create-bar": true,
+            "has-error": Boolean(createTx.errorMessage()),
+          })),
           h.ref((el) => {
             formEl = el as HTMLFormElement;
           }),
@@ -145,11 +325,18 @@ export const IssuesPage = defineSurface(
             h.Type("text"),
             h.Class("create-bar-input"),
             h.Attr("data-new-issue-input", "true"),
-            h.Placeholder("New issue title…"),
+            h.Attr("aria-invalid", () => (createTx.fieldError("title") ? "true" : "false")),
+            h.Placeholder("New issue title… (press c to focus)"),
             h.ref((el) => {
               titleInputEl = el as HTMLInputElement;
             }),
-            h.bindInput(() => draftTitle(), (v) => setDraftTitle(v)),
+            h.bindInput(
+              () => draftTitle(),
+              (v) => {
+                setDraftTitle(v);
+                if (createTx.errorMessage()) createTx.clear();
+              },
+            ),
           ]),
           h.span([h.Class("create-bar-divider")]),
           h.select(
@@ -173,6 +360,7 @@ export const IssuesPage = defineSurface(
               h.Type("button"),
               h.Class("btn btn-sm"),
               h.Attr("data-create-batch", "true"),
+              h.Attr("aria-busy", () => (createTx.pending() ? "true" : "false")),
               h.Title("Atomically insert issue + initial comment under 1 LSN"),
               h.OnClick(() => handleCreate(true)),
             ],
@@ -183,10 +371,24 @@ export const IssuesPage = defineSurface(
               h.Type("submit"),
               h.Class("btn btn-primary btn-sm"),
               h.Attr("data-create-issue", "true"),
+              h.Attr("aria-busy", () => (createTx.pending() ? "true" : "false")),
             ],
-            ["Add Issue"],
+            [
+              () => (createTx.pending() ? SpinnerIcon(12) : null),
+              h.span([], [h.text(() => (createTx.pending() ? "Adding…" : "Add Issue"))]),
+            ],
           ),
         ],
+      ),
+
+      // Inline field validation / server error banner
+      h.when(
+        () => Boolean(createTx.errorMessage()),
+        () =>
+          h.div([h.Class("field-error"), h.Role("alert"), h.Attr("data-validation-error", "true")], [
+            AlertCircleIcon(14),
+            h.span([], [h.text(() => createTx.fieldError("title") ?? createTx.errorMessage() ?? "")]),
+          ]),
       ),
 
       // Minimal segmented status filter bar + inline search
@@ -208,7 +410,10 @@ export const IssuesPage = defineSurface(
           h.input([
             h.Type("search"),
             h.Class("input search-input"),
-            h.Placeholder("Filter issues…"),
+            h.Placeholder("Filter issues… (/)"),
+            h.ref((el) => {
+              searchInputEl = el as HTMLInputElement;
+            }),
             h.bindInput(
               () => filterState().search,
               (search) => req.state.filters.set({ search }),
@@ -220,17 +425,31 @@ export const IssuesPage = defineSurface(
       // Linear-style continuous hairline issues list
       h.list(req.views.issues, {
         tag: "ul",
-        attrs: h.Class("issue-list"),
+        attrs: [
+          h.Class("issue-list"),
+          h.ref((el) => {
+            listEl = el as HTMLUListElement;
+          }),
+        ],
         empty: () => h.li([h.Class("empty-box")], ["No issues in this project yet."]),
         render: (entry, id) =>
           h.li(
             [
               h.Attr("data-issue-row", id),
+              h.Attr("data-kb-focused", () => (focusedId() === id ? "true" : "false")),
+              h.OnMouseEnter(() => {
+                if (focusedId() !== id) {
+                  setFocusedId(id);
+                  flush();
+                }
+                req.services.router.preloadIssue(id);
+              }),
               h.Class(() => {
                 const e = entry();
                 const visible = !AsyncResult.isSuccess(e) || matchesFilters(e.value);
                 return {
                   "issue-row": true,
+                  "kb-focus": focusedId() === id,
                   done: AsyncResult.isSuccess(e) && e.value.done,
                   waiting: e.waiting,
                   hidden: !visible,
@@ -276,10 +495,12 @@ export const IssuesPage = defineSurface(
                       h.bindCheckbox(
                         () => issue().done,
                         (done) =>
-                          req.writes.issues.patch(id, {
-                            done,
-                            status: done ? "done" : "in_progress",
-                          }),
+                          trackRowMutation(
+                            req.writes.issues.patch(id, {
+                              done,
+                              status: done ? "done" : "in_progress",
+                            }),
+                          ),
                       ),
                     ]),
                     h.span(
@@ -294,13 +515,15 @@ export const IssuesPage = defineSurface(
                       [
                         h.Type("button"),
                         h.Class("status-btn"),
-                        h.Title(() => `Status: ${STATUS_LABEL[issue().status]} (click to cycle)`),
+                        h.Title(() => `Status: ${STATUS_LABEL[issue().status]} (click or press s)`),
                         h.OnClick(() => {
                           const next = NEXT_STATUS[issue().status];
-                          req.writes.issues.patch(id, {
-                            status: next,
-                            done: next === "done",
-                          });
+                          trackRowMutation(
+                            req.writes.issues.patch(id, {
+                              status: next,
+                              done: next === "done",
+                            }),
+                          );
                         }),
                       ],
                       [StatusIcon(() => issue().status, 14)],
@@ -346,8 +569,8 @@ export const IssuesPage = defineSurface(
                           h.Class("btn-icon danger issue-delete-btn"),
                           h.Attr("data-delete-issue", id),
                           h.Attr("aria-label", "Delete issue"),
-                          h.Title("Delete issue (denied when role=member)"),
-                          h.OnClick(() => req.writes.issues.delete(id)),
+                          h.Title("Delete issue (shortcut: d — denied when role=member)"),
+                          h.OnClick(() => trackRowMutation(req.writes.issues.delete(id))),
                         ],
                         [TrashIcon(13)],
                       ),
@@ -358,6 +581,18 @@ export const IssuesPage = defineSurface(
             ],
           ),
       }),
+
+      // Subtle Vim / keyboard discoverability footer
+      h.div([h.Class("kb-hint-bar")], [
+        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["j/k"]), "move"]),
+        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["o"]), "open"]),
+        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["x"]), "done"]),
+        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["s"]), "status"]),
+        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["d"]), "delete"]),
+        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["c"]), "new"]),
+        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["/"]), "filter"]),
+        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["?"]), "all shortcuts"]),
+      ]),
     ]);
   },
 );

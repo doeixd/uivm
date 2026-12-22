@@ -1,15 +1,24 @@
 import { createSignal, untrack } from "solid-js";
-import { defineSurface } from "@doeixd/uivm/client";
-import { flush, h } from "@doeixd/uivm/dom";
+import { AsyncResult } from "@doeixd/uivm/core";
+import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
+import { bindHotkeys, createTxState, flush, h } from "@doeixd/uivm/dom";
 import { comments, issues } from "../../shared/tables.js";
 import { issueDetailView } from "../../shared/views.js";
 import {
+  AlertCircleIcon,
   ChevronLeftIcon,
   PriorityIcon,
+  SpinnerIcon,
   StatusIcon,
   TrashIcon,
 } from "../icons.js";
-import { RouterService } from "../router.js";
+import { FeedbackService, RouterService } from "../router.js";
+
+const NEXT_STATUS = {
+  backlog: "in_progress",
+  in_progress: "done",
+  done: "backlog",
+} as const;
 
 function initialsOf(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -22,13 +31,74 @@ export const IssueDetailPage = defineSurface(
   {
     views: { detail: issueDetailView },
     writes: { issues, comments },
-    services: { router: RouterService },
+    services: {
+      router: RouterService,
+      feedback: FeedbackService,
+    },
   },
   (req) => {
     const [commentBody, setCommentBody] = createSignal("");
     const [commentAuthor, setCommentAuthor] = createSignal("Ada");
     let commentInputEl: HTMLInputElement | undefined;
     let authorInputEl: HTMLInputElement | undefined;
+
+    const commentTx = createTxState({
+      onSuccess: () => req.services.feedback.setPendingDelta(-1),
+      onError: (_err, message) => {
+        req.services.feedback.setPendingDelta(-1);
+        req.services.feedback.notify("error", message);
+      },
+    });
+
+    const editTx = createTxState({
+      onSuccess: () => req.services.feedback.setPendingDelta(-1),
+      onError: (_err, message) => {
+        req.services.feedback.setPendingDelta(-1);
+        req.services.feedback.notify("error", message);
+      },
+    });
+
+    const goBack = () =>
+      req.services.router.navigate({
+        page: "issues",
+        projectId: req.services.router.current().projectId,
+        issueId: "",
+      });
+
+    const activeIssue = () => {
+      const entry = req.views.detail.one.get();
+      return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
+    };
+
+    bindHotkeys({
+      u: () => goBack(),
+      h: () => goBack(),
+      c: () => commentInputEl?.focus(),
+      x: () => {
+        const cur = activeIssue();
+        if (!cur) return;
+        const done = !cur.done;
+        req.services.feedback.setPendingDelta(1);
+        editTx.track(
+          req.writes.issues.patch(cur.id, {
+            done,
+            status: done ? "done" : "in_progress",
+          }),
+        );
+      },
+      s: () => {
+        const cur = activeIssue();
+        if (!cur) return;
+        const next = NEXT_STATUS[cur.status];
+        req.services.feedback.setPendingDelta(1);
+        editTx.track(
+          req.writes.issues.patch(cur.id, {
+            status: next,
+            done: next === "done",
+          }),
+        );
+      },
+    });
 
     return h.div([h.Class("page page-wide")], [
       h.matchOne(req.views.detail, {
@@ -39,13 +109,7 @@ export const IssueDetailPage = defineSurface(
               [
                 h.Type("button"),
                 h.Class("btn"),
-                h.OnClick(() =>
-                  req.services.router.navigate({
-                    page: "issues",
-                    projectId: req.services.router.current().projectId,
-                    issueId: "",
-                  }),
-                ),
+                h.OnClick(() => goBack()),
               ],
               [ChevronLeftIcon(14), h.span([], ["Back to Issues"])],
             ),
@@ -56,15 +120,9 @@ export const IssueDetailPage = defineSurface(
               [
                 h.Type("button"),
                 h.Class("link-btn"),
-                h.OnClick(() =>
-                  req.services.router.navigate({
-                    page: "issues",
-                    projectId: issue().projectId,
-                    issueId: "",
-                  }),
-                ),
+                h.OnClick(() => goBack()),
               ],
-              [ChevronLeftIcon(14), h.span([], ["Issues"])],
+              [ChevronLeftIcon(14), h.span([], ["Issues"]), h.span([h.Class("kbd")], ["u"])],
             ),
             h.span([h.Class("crumb-sep")], ["/"]),
             h.span([h.Class("issue-key")], [h.text(() => issue().key)]),
@@ -72,10 +130,10 @@ export const IssueDetailPage = defineSurface(
               h.span([
                 h.Class(() => ({
                   "sync-dot": true,
-                  waiting: res().waiting,
+                  waiting: res().waiting || editTx.pending(),
                 })),
               ]),
-              h.text(() => (res().waiting ? "syncing…" : "saved to SQLite")),
+              h.text(() => (res().waiting || editTx.pending() ? "syncing…" : "saved to SQLite")),
             ]),
           ]),
 
@@ -91,18 +149,37 @@ export const IssueDetailPage = defineSurface(
                 h.Value(() => issue().title),
                 h.OnChange((title) => {
                   const trimmed = String(title).trim();
-                  if (trimmed) req.writes.issues.patch(issue().id, { title: trimmed });
+                  const cur = issue();
+                  const check = validateTableRow(issues, { ...cur, title: trimmed });
+                  if (!check.ok) {
+                    editTx.setValidationIssues(check.issues, check.message);
+                    return;
+                  }
+                  editTx.clear();
+                  req.services.feedback.setPendingDelta(1);
+                  editTx.track(req.writes.issues.patch(cur.id, { title: trimmed }));
                 }),
               ]),
+              h.when(
+                () => Boolean(editTx.fieldError("title")),
+                () =>
+                  h.div([h.Class("field-error"), h.Role("alert")], [
+                    AlertCircleIcon(14),
+                    h.text(() => editTx.fieldError("title") ?? ""),
+                  ]),
+              ),
 
               h.textarea([
                 h.Class("detail-textarea detail-description"),
                 h.Rows(5),
                 h.Placeholder("Add a description…"),
                 h.Value(() => issue().description),
-                h.OnChange((description) =>
-                  req.writes.issues.patch(issue().id, { description: String(description) }),
-                ),
+                h.OnChange((description) => {
+                  req.services.feedback.setPendingDelta(1);
+                  editTx.track(
+                    req.writes.issues.patch(issue().id, { description: String(description) }),
+                  );
+                }),
               ]),
 
               h.div([h.Class("detail-divider")]),
@@ -136,7 +213,10 @@ export const IssueDetailPage = defineSurface(
                                 h.Type("button"),
                                 h.Class("btn-icon danger"),
                                 h.Attr("aria-label", "Delete comment"),
-                                h.OnClick(() => req.writes.comments.delete(cId)),
+                                h.OnClick(() => {
+                                  req.services.feedback.setPendingDelta(1);
+                                  commentTx.track(req.writes.comments.delete(cId));
+                                }),
                               ],
                               [TrashIcon(12)],
                             ),
@@ -148,21 +228,29 @@ export const IssueDetailPage = defineSurface(
                 }),
                 h.form(
                   [
-                    h.Class("comment-composer"),
+                    h.Class(() => ({
+                      "comment-composer": true,
+                      "has-error": Boolean(commentTx.errorMessage()),
+                    })),
                     h.OnSubmit((e) => {
                       e.preventDefault();
                       const body = (commentInputEl?.value ?? commentBody()).trim();
-                      if (!body) {
-                        commentInputEl?.focus();
-                        return;
-                      }
-                      req.writes.comments.insert({
+                      const candidate = {
                         id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
                         issueId: issue().id,
                         author: (authorInputEl?.value ?? commentAuthor()).trim() || "Ada",
                         body,
                         createdAt: new Date().toISOString(),
-                      });
+                      };
+                      const check = validateTableRow(comments, candidate);
+                      if (!check.ok) {
+                        commentTx.setValidationIssues(check.issues, check.message);
+                        commentInputEl?.focus();
+                        return;
+                      }
+                      commentTx.clear();
+                      req.services.feedback.setPendingDelta(1);
+                      commentTx.track(req.writes.comments.insert(candidate));
                       if (commentInputEl) commentInputEl.value = "";
                       setCommentBody("");
                       flush();
@@ -182,21 +270,39 @@ export const IssueDetailPage = defineSurface(
                       h.Type("text"),
                       h.Class("comment-composer-input"),
                       h.Attr("data-comment-input", "true"),
-                      h.Placeholder("Leave a comment…"),
+                      h.Placeholder("Leave a comment… (press c)"),
                       h.ref((el) => {
                         commentInputEl = el as HTMLInputElement;
                       }),
-                      h.bindInput(() => commentBody(), (v) => setCommentBody(v)),
+                      h.bindInput(
+                        () => commentBody(),
+                        (v) => {
+                          setCommentBody(v);
+                          if (commentTx.errorMessage()) commentTx.clear();
+                        },
+                      ),
                     ]),
                     h.button(
                       [
                         h.Type("submit"),
                         h.Class("btn btn-primary btn-sm"),
                         h.Attr("data-add-comment", "true"),
+                        h.Attr("aria-busy", () => (commentTx.pending() ? "true" : "false")),
                       ],
-                      ["Comment"],
+                      [
+                        () => (commentTx.pending() ? SpinnerIcon(12) : null),
+                        "Comment",
+                      ],
                     ),
                   ],
+                ),
+                h.when(
+                  () => Boolean(commentTx.errorMessage()),
+                  () =>
+                    h.div([h.Class("field-error"), h.Role("alert")], [
+                      AlertCircleIcon(14),
+                      h.text(() => commentTx.fieldError("body") ?? commentTx.errorMessage() ?? ""),
+                    ]),
                 ),
               ]),
             ]),
@@ -216,10 +322,13 @@ export const IssueDetailPage = defineSurface(
                         h.Value(() => issue().status),
                         h.OnChange((status) => {
                           const next = String(status) as "backlog" | "in_progress" | "done";
-                          req.writes.issues.patch(issue().id, {
-                            status: next,
-                            done: next === "done",
-                          });
+                          req.services.feedback.setPendingDelta(1);
+                          editTx.track(
+                            req.writes.issues.patch(issue().id, {
+                              status: next,
+                              done: next === "done",
+                            }),
+                          );
                         }),
                       ],
                       [
@@ -240,9 +349,12 @@ export const IssueDetailPage = defineSurface(
                         h.Attr("aria-label", "Priority"),
                         h.Value(() => issue().priority),
                         h.OnChange((priority) => {
-                          req.writes.issues.patch(issue().id, {
-                            priority: String(priority) as "low" | "medium" | "high",
-                          });
+                          req.services.feedback.setPendingDelta(1);
+                          editTx.track(
+                            req.writes.issues.patch(issue().id, {
+                              priority: String(priority) as "low" | "medium" | "high",
+                            }),
+                          );
                         }),
                       ],
                       [
@@ -256,39 +368,29 @@ export const IssueDetailPage = defineSurface(
                 h.div([h.Class("prop-row")], [
                   h.span([h.Class("prop-label")], ["Assignee"]),
                   h.div([h.Class("prop-control")], [
-                    h.span([h.Class("avatar-circle")], [
+                    h.span([h.Class("avatar-circle avatar-sm")], [
                       h.text(() => initialsOf(issue().assignee)),
                     ]),
-                    h.input([
-                      h.Type("text"),
-                      h.Class("input prop-input"),
-                      h.Attr("aria-label", "Assignee"),
-                      h.Value(() => issue().assignee),
-                      h.OnChange((assignee) =>
-                        req.writes.issues.patch(issue().id, { assignee: String(assignee) }),
-                      ),
-                    ]),
+                    h.span([h.Class("prop-value")], [h.text(() => issue().assignee)]),
                   ]),
                 ]),
                 h.div([h.Class("prop-row")], [
                   h.span([h.Class("prop-label")], ["Sync"]),
                   h.div([h.Class("prop-control")], [
-                    h.span([h.Class("sync-tag")], [
-                      h.span([
-                        h.Class(() => ({
-                          "sync-dot": true,
-                          waiting: res().waiting,
-                        })),
-                      ]),
-                      h.text(() => (res().waiting ? "Syncing…" : "Synced")),
+                    h.span([
+                      h.Class(() => ({
+                        "sync-dot": true,
+                        waiting: res().waiting,
+                      })),
+                    ]),
+                    h.span([h.Class("prop-value muted")], [
+                      h.text(() => (res().waiting ? "Syncing" : "Confirmed")),
                     ]),
                   ]),
                 ]),
                 h.div([h.Class("prop-row")], [
                   h.span([h.Class("prop-label")], ["Issue ID"]),
-                  h.div([h.Class("prop-control")], [
-                    h.span([h.Class("prop-value-mono")], [h.text(() => issue().id)]),
-                  ]),
+                  h.span([h.Class("prop-value mono muted")], [h.text(() => issue().key)]),
                 ]),
               ]),
             ]),
