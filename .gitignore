@@ -1,5 +1,11 @@
 node_modules/
+**/node_modules/
+examples/*/package-lock.json
 **/dist/
+**/data/
+*.db
+*.db-shm
+*.db-wal
 **/*.tsbuildinfo
 *.log
 .DS_Store

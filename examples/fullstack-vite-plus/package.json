@@ -1,0 +1,30 @@
+{
+  "name": "uivm-fullstack-vite-plus-template",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Full-stack nested-route Issue Tracker template built with @doeixd/uivm, Vite+, Drizzle ORM, SQLite (node:sqlite), and SolidJS 2.0",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "preview": "vp preview",
+    "start": "node --conditions=browser src/server/prod.ts",
+    "check": "vp check",
+    "test": "vp test run",
+    "lint": "vp lint",
+    "fmt": "vp fmt"
+  },
+  "dependencies": {
+    "@doeixd/uivm": "file:../../packages/uivm",
+    "@tanstack/db": "1.0.0-rc.1.10",
+    "drizzle-orm": "^0.45.4",
+    "effect": "4.1.7",
+    "solid-js": "^2.0.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "happy-dom": "^20.0.0",
+    "typescript": "^5.9.0",
+    "vite-plus": "^1.11.1"
+  }
+}

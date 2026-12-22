@@ -1,0 +1,242 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createSignal } from "solid-js";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createOfflineTransport,
+  createSseTransport,
+  hydrateClient,
+  type EventSourceLike,
+} from "@doeixd/uivm/client";
+import { activeKeyedListCount, flush, mount } from "@doeixd/uivm/dom";
+import { createPulseRuntime, type PulseServerRuntime } from "../src/server/runtime.js";
+import { pulseDb } from "../src/shared/tables.js";
+import { allPulseViews } from "../src/shared/views.js";
+import { createPulseApp } from "../src/client/App.js";
+import { createPulseRouter, type AppControls } from "../src/client/router.js";
+
+function createSseBridge(runtime: PulseServerRuntime) {
+  class InProcessEventSource implements EventSourceLike {
+    readonly listeners = new Map<string, Set<(e: any) => void>>();
+    readonly abort = new AbortController();
+    readyState = 0;
+
+    constructor(public readonly url: string) {
+      void this.pump();
+    }
+
+    private async pump() {
+      const res = await runtime.handleApiRequest(
+        new Request(`http://localhost${this.url}`, { signal: this.abort.signal }),
+      );
+      this.readyState = 1;
+      this.emit("open", {});
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const parts = buf.split("\n\n");
+          buf = parts.pop() ?? "";
+          for (const part of parts) {
+            let id: string | undefined;
+            const dataLines: string[] = [];
+            for (const line of part.split("\n")) {
+              if (line.startsWith("id: ")) id = line.slice(4);
+              else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
+            }
+            if (dataLines.length > 0) {
+              this.emit("message", { data: dataLines.join("\n"), lastEventId: id });
+            }
+          }
+        }
+      } catch {
+        /* aborted */
+      }
+    }
+
+    emit(type: string, event: any) {
+      for (const l of [...(this.listeners.get(type) ?? [])]) l(event);
+    }
+    addEventListener(type: string, l: (e: any) => void) {
+      let set = this.listeners.get(type);
+      if (!set) this.listeners.set(type, (set = new Set()));
+      set.add(l);
+    }
+    removeEventListener(type: string, l: (e: any) => void) {
+      this.listeners.get(type)?.delete(l);
+    }
+    close() {
+      this.readyState = 2;
+      this.abort.abort();
+    }
+  }
+
+  return createSseTransport({
+    url: "/api/uivm/events",
+    controlUrl: "/api/uivm/control",
+    eventSourceCtor: InProcessEventSource,
+    fetch: (input, init) =>
+      Promise.resolve(
+        runtime.handleApiRequest(new Request(`http://localhost${String(input)}`, init)),
+      ),
+  });
+}
+
+const wait = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  document.body.innerHTML = "";
+  for (const dir of tempDirs.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () => {
+  it("runs nested pages, SSR hydration, atomic tx.batch, RBAC rollback, offline replay, and persists across SQLite restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pulse-uivm-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "pulse.db");
+
+    const runtime1 = createPulseRuntime({ dbPath });
+    const sse = createSseBridge(runtime1);
+    const offline = createOfflineTransport(sse);
+
+    const client = pulseDb.createClient({
+      transport: offline,
+      views: allPulseViews,
+    });
+
+    // 1. Hydrate synchronously from confirmed SSR snapshot for `/`
+    const ssrSnap = runtime1.ssrSnapshotForPath("/");
+    hydrateClient(client, ssrSnap);
+
+    const router = createPulseRouter(client, "/");
+    const [online, setOnlineSig] = createSignal(true);
+    const [queuedCount, setQueuedSig] = createSignal(0);
+    const [role, setRoleSig] = createSignal<"admin" | "member">("admin");
+    offline.onQueueChange((n) => {
+      setQueuedSig(n);
+      flush();
+    });
+
+    const controls: AppControls = {
+      online,
+      queuedCount,
+      role,
+      setOnline(next) {
+        offline.setOnline(next);
+        setOnlineSig(next);
+        flush();
+      },
+      async setRole(next) {
+        runtime1.setRole(next);
+        setRoleSig(next);
+        flush();
+      },
+    };
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const handle = mount(container, () => createPulseApp(client, router, controls));
+    await wait(80);
+
+    // 2. Overview page renders all 3 seeded projects & live aggregate count (6 seeded issues)
+    expect(container.querySelectorAll("[data-project-card]").length).toBe(3);
+    expect(container.querySelector("[data-total-issues]")!.textContent).toBe("6");
+
+    // 3. Navigate into nested Project Issues page (/projects/p-core/issues)
+    (container.querySelector('[data-project-card="p-core"]') as HTMLElement).click();
+    flush();
+    await wait(80);
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(3);
+
+    // 4. Atomic tx.batch: create issue + welcome comment under 1 LSN
+    const input = container.querySelector("[data-new-issue-input]") as HTMLInputElement;
+    input.value = "Ship full-stack Vite+ template";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    (container.querySelector("[data-create-batch]") as HTMLButtonElement).click();
+    flush();
+    await wait(90);
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(4);
+    expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 7, comments: 4 });
+
+    // 5. Navigate into nested Issue Detail page (/projects/p-core/issues/i-102) & add a comment
+    (container.querySelector('[data-open-issue="i-102"]') as HTMLButtonElement).click();
+    flush();
+    await wait(90);
+    const titleInput = container.querySelector("[data-detail-title]") as HTMLInputElement;
+    expect(titleInput.value).toContain("paramEpoch");
+    expect(container.querySelectorAll("[data-comment-id]").length).toBe(2);
+
+    const commentInput = container.querySelector("[data-comment-input]") as HTMLInputElement;
+    commentInput.value = "Persisted straight into SQLite!";
+    commentInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    (container.querySelector("[data-add-comment]") as HTMLButtonElement).click();
+    flush();
+    await wait(90);
+    expect(container.querySelectorAll("[data-comment-id]").length).toBe(3);
+    expect(runtime1.repo.counts().comments).toBe(5);
+
+    // 6. Navigate to nested Project Settings page -> test offline mode & RBAC role toggle
+    (container.querySelector("[data-nav-settings]") as HTMLButtonElement).click();
+    flush();
+    await wait(80);
+    const settingsName = container.querySelector("[data-settings-name]") as HTMLInputElement;
+    expect(settingsName.value).toBe("Core Runtime");
+
+    // Go offline -> edit project name -> buffered in offline queue -> reconnect & replay!
+    (container.querySelector("[data-toggle-offline]") as HTMLButtonElement).click();
+    expect(online()).toBe(false);
+    settingsName.value = "Core Runtime v2";
+    settingsName.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    await wait(40);
+    expect(offline.queuedCount()).toBe(1);
+
+    (container.querySelector("[data-toggle-offline]") as HTMLButtonElement).click();
+    await wait(100);
+    expect(offline.queuedCount()).toBe(0);
+
+    // Switch role to member -> attempt delete on Issues page -> denied with RBAC error!
+    await controls.setRole("member");
+    router.navigate({ page: "issues", projectId: "p-core", issueId: "" });
+    flush();
+    await wait(80);
+    (container.querySelector('[data-delete-issue="i-101"]') as HTMLButtonElement).click();
+    flush();
+    await wait(90);
+    expect(container.textContent).toContain("RBAC Denied");
+    expect(runtime1.repo.counts().issues).toBe(7); // Not deleted!
+
+    // Clean teardown -> zero leaks!
+    handle.unmount();
+    router.dispose();
+    client.dispose();
+    offline.close();
+    sse.close();
+    await wait(40);
+    expect(activeKeyedListCount()).toBe(0);
+    expect(runtime1.server.stats().activeCuts).toBe(0);
+    runtime1.close();
+
+    // 7. Restart server from the SAME SQLite file -> verify ALL mutations survived!
+    const runtime2 = createPulseRuntime({ dbPath });
+    const reloaded = runtime2.repo.loadAll();
+    expect(reloaded.projects.find((p) => p.id === "p-core")?.name).toBe("Core Runtime v2");
+    expect(reloaded.issues.some((i) => i.title === "Ship full-stack Vite+ template")).toBe(true);
+    expect(reloaded.comments.some((c) => c.body === "Persisted straight into SQLite!")).toBe(true);
+    runtime2.close();
+  });
+});

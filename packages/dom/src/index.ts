@@ -1244,6 +1244,7 @@ export function mount(
   let disposeRoot: (() => void) | undefined;
   let unmounted = false;
 
+  const hasOuterOwner = getOwner() !== null;
   disposeRoot = createRoot((dispose) => {
     rootNode = typeof root === "function" ? root() : root;
     adoptUnownedSubtree(rootNode);
@@ -1251,7 +1252,7 @@ export function mount(
     return dispose;
   });
 
-  flush();
+  if (!hasOuterOwner) flush();
 
   const collectStats = (): MountStats => {
     let lists = 0;

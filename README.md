@@ -334,6 +334,7 @@ npm run example:sqlite  # End-to-end node:sqlite + Drizzle schema persistence de
 ```
 
 See also:
+- [examples/fullstack-vite-plus/](./examples/fullstack-vite-plus/) — **Full-stack template ("Pulse" Issue Tracker)** using **Vite+ (`vp`)**, **Drizzle ORM**, **SQLite (`node:sqlite`)**, **SolidJS 2.0**, nested pages (`/`, `/projects/:id/issues`, `/projects/:id/issues/:issueId`, `/projects/:id/settings`), SSR hydration, co-located fragments/surfaces, atomic `tx.batch`, offline queue, and live DevTools.
 - [examples/browser-demo/](./examples/browser-demo/) — Interactive Vite browser app with configurable latency, live render counters (`render #1`), optimistic toggles, `IvmAuthError` rollback, and project route switching.
 - [examples/todo-app/run.mjs](./examples/todo-app/run.mjs) — Headless end-to-end demo exercising SSR hydration, SolidJS 2.0 DOM patching, optimistic updates, validation/auth rollback, and route transitions.
 - [examples/sqlite-drizzle/run.mjs](./examples/sqlite-drizzle/run.mjs) — Real `node:sqlite` + `@doeixd/uivm/drizzle` persistence demo surviving server restarts.
