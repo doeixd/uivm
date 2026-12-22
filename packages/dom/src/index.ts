@@ -6,12 +6,15 @@
 import {
   createEffect,
   createMemo,
+  createProjection,
   createRoot,
   createSignal,
   flush,
   getOwner,
+  markRaw,
   onCleanup,
   runWithOwner,
+  untrack,
   type Accessor,
   type Owner,
   type Setter,
@@ -832,6 +835,33 @@ function createBranchEffect(
   );
 }
 
+const isLiveStreamLike = (v: unknown): boolean =>
+  v !== null &&
+  typeof v === "object" &&
+  typeof (v as { subscribe?: unknown }).subscribe === "function" &&
+  typeof (v as { keys?: unknown }).keys === "function";
+
+const isPlainRecord = (v: unknown): v is Record<string, unknown> => {
+  if (v === null || typeof v !== "object") return false;
+  const proto = Object.getPrototypeOf(v);
+  return (proto === Object.prototype || proto === null) && !isLiveStreamLike(v);
+};
+
+function sanitizeRowField(v: unknown): unknown {
+  if (isLiveStreamLike(v) && Object.isExtensible(v)) {
+    return markRaw(v as object);
+  }
+  return v;
+}
+
+function shallowSeedRecord(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    out[k] = sanitizeRowField(v);
+  }
+  return out;
+}
+
 function matchEntry<A, E>(entry: Accessor<Entry<A, E>>, options: MatchEntryOptions<A, E>): Node {
   const anchor = document.createComment("");
   const tag = createMemo(() => entry()._tag);
@@ -840,8 +870,37 @@ function matchEntry<A, E>(entry: Accessor<Entry<A, E>>, options: MatchEntryOptio
     () => tag(),
     (nextTag) => {
       if (nextTag === "Success") {
-        const value: Accessor<A> = () => (entry() as { value: A }).value;
-        return options.onSuccess(value, entry);
+        const initial = untrack(() => (entry() as { value: A }).value);
+        if (isPlainRecord(initial)) {
+          // Column-granular Solid 2.0 projection store: updating one field (e.g. `done`)
+          // only re-runs reactive bindings that read that field, leaving unrelated
+          // columns (`title`, `assignee`, etc.) at 0 compute executions.
+          const rowStore = createProjection<Record<string, unknown>>(
+            (draft) => {
+              const current = entry();
+              if (current._tag !== "Success") return;
+              const next = (current as { value: unknown }).value;
+              if (!isPlainRecord(next)) return;
+              for (const k of Object.keys(draft)) {
+                if (!(k in next)) delete draft[k];
+              }
+              for (const [k, v] of Object.entries(next)) {
+                const sanitized = sanitizeRowField(v);
+                if (!Object.is(draft[k], sanitized)) {
+                  draft[k] = sanitized;
+                }
+              }
+            },
+            shallowSeedRecord(initial),
+          );
+          const value: Accessor<A> = () => rowStore as unknown as A;
+          return options.onSuccess(value, entry);
+        }
+        const memoValue = createMemo<A>((prev) => {
+          const current = entry();
+          return current._tag === "Success" ? (current as { value: A }).value : (prev as A);
+        });
+        return options.onSuccess(memoValue, entry);
       }
       if (nextTag === "Initial") {
         return options.onInitial ? options.onInitial(entry) : undefined;

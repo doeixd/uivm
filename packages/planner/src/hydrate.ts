@@ -64,14 +64,16 @@ export function dehydrateCut(
   server: IvmServer,
   view?: ViewDef<any, any>,
   params?: Params,
+  options?: { readonly session?: unknown },
 ): ConfirmedSnapshot {
   const provider = (server as unknown as {
     __ivmSnapshotTables?: (
       view?: ViewDef<any, any>,
       params?: Params,
+      options?: { readonly session?: unknown },
     ) => Record<string, ReadonlyArray<Record<string, unknown>>>;
   }).__ivmSnapshotTables;
-  const tables = provider ? provider(view, params) : {};
+  const tables = provider ? provider(view, params, options) : {};
   return {
     watermark: server.stats().lsn.toString(),
     tables,

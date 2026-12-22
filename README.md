@@ -69,6 +69,7 @@ All packages are ESM-only and marked `"sideEffects": false`:
 | **`@doeixd/uivm/dom`** | Strictly typed SolidJS 2.0 `h` proxy API, `h.keyedList`, `h.matchEntry`, `h.when`, `h.text`, `mount`, `flush`, and `activeKeyedListCount`. |
 | **`@doeixd/uivm/testing`** | Zero-production-cost test helpers (`createMemoryHarness`, `fixture`). |
 | **`@doeixd/uivm/drizzle`** | Structural Drizzle ORM helpers (`tableFromDrizzle`, `drizzleWhereAst`, `drizzleOrderBy`, `drizzleLoadSubset`) with zero runtime dependency on `drizzle-orm`. |
+| **`@doeixd/uivm/rpc`** | Optional Effect RPC (`effect/rpc`) transport adapter (`IvmRpcGroup`, `createRpcServerBridge`, `createTransportFromRpcClient`) supporting WebSocket, HTTP/NDJSON, Web Workers, and binary `SchemaBinary`. |
 
 Modular underlying packages are also available individually: `@doeixd/uivm-core`, `@doeixd/uivm-planner`, and `@doeixd/uivm-dom`.
 
@@ -276,8 +277,11 @@ hydrateClient(client, snapshot);
 ### Pluggable Transports
 - `createInMemoryTransport()` — deterministic in-process transport for tests & demos.
 - `createTransportFromSocket(ws)` — WebSocket adapter using `effect/Schema` `DeltaFrame` encoding, exposing `status` and `lastWatermark`.
-- `createSseTransportHandler({ maxQueueSize, heartbeatMs })` — Web Standard `Request → Response` SSE + control POST handler with bounded backpressure and watermark `id:` frames.
-- **Escape hatches:** `mounted.result` (raw TanStack DB live query `Collection`), `client.localTable(t)`, and `createClient({ nativeCollections })` let you plug in Electric, PowerSync, Query, or `effect/rpc` transports without fighting the framework.
+- `createSseTransport({ url, controlUrl })` + `createSseTransportHandler({ maxQueueSize, heartbeatMs, cors })` — full browser ↔ server Web Standard SSE + control POST transport with automatic exponential backoff reconnect, `Last-Event-ID` / `?lastWatermark=` resume, and bounded backpressure.
+- **`@doeixd/uivm/rpc` (`effect/rpc`):** `IvmRpcGroup` + `createRpcServerBridge()` + `createTransportFromRpcClient(rpcClient)` — stream `DeltaFrame` cuts and `@ack` mutations over WebSockets, HTTP/NDJSON, Web Workers, or binary `SchemaBinary`.
+- **Read-side row-level security (`scope`):** Pass `scope: ({ session }) => (row) => row.tenantId === session.tenantId` on `table(...)` (or `createServer({ scope })`) to enforce multi-tenant isolation on every live cut, nested `include()`, and `dehydrateCut(server, view, params, { session })` SSR snapshot.
+- **Observability & DevTools hooks:** Pass `onEvent` to `createClient` / `createServer` for zero-overhead lifecycle telemetry (`cut:mount`, `cut:frame`, `cut:params`, `mutation:send`, `mutation:ack`, …), and call `client.inspect()` / `server.inspect()` for live `CutPlan`, watermark, pending mutation, and table snapshots.
+- **Escape hatches:** `mounted.result` (raw TanStack DB live query `Collection`), `client.localTable(t)`, and `createClient({ nativeCollections })` let you plug in Electric, PowerSync, or Query collections without fighting the framework.
 
 ### Optional Drizzle ORM Seam (`@doeixd/uivm/drizzle`)
 ```ts
@@ -292,7 +296,7 @@ const todos = tableFromDrizzle(pgTodos); // infers Row ($inferSelect), InputRow 
 
 - **Bounded memory (NFR-1):** Unmounting or filtering a 50-row × 10-comment view (51 keyed lists, 550 DOM slots) down to 0 rows returns active client arrangements, Solid owners, and DOM slot maps to `0`.
 - **Single multiplexed cut (NFR-2):** 50 parent rows projecting nested comments open exactly `1` server cut subscription — never `51`.
-- **Zero post-mount row or sibling re-renders (NFR-3):** Toggling `done` on 1 row in a 50-row list invokes `render` `0` additional times across all 50 rows; in-place updates skip DOM order reconciliation completely (`O(1)`).
+- **Zero post-mount row or sibling re-renders (NFR-3):** Toggling `done` on 1 row in a 50-row list invokes `render` `0` additional times across all 50 rows; in-place updates skip DOM order reconciliation completely (`O(1)`), and `h.matchEntry` backs `Success` rows with a column-granular SolidJS 2.0 `createProjection` store so updating `done` doesn't even re-run `() => todo().title`.
 - **Indexed by default (NFR-4):** All collections run with `autoIndex: "eager"` and `BasicIndex` (zero scan-fallback warnings).
 
 ---
@@ -301,13 +305,19 @@ const todos = tableFromDrizzle(pgTodos); // infers Row ($inferSelect), InputRow 
 
 ```bash
 npm install
-npm run build         # Compile all workspace packages (tsc -b)
-npm test              # Run full Vitest suite (core, planner, dom, integration, umbrella)
-npm run check         # Build + test
-npm run example:todo  # Run end-to-end Todo + Comments + SSR Hydration + SolidJS 2.0 DOM demo
+npm run build           # Compile all workspace packages (tsc -b)
+npm test                # Run full Vitest suite (core, planner, dom, integration, rpc, sse, security)
+npm run bench           # Run Vitest microbenchmarks (column-granular updates & keyedList mount)
+npm run check           # Build + test
+npm run size            # Check minified & gzipped bundle sizes
+npm run demo            # Launch interactive Vite browser demo (examples/browser-demo)
+npm run example:todo    # End-to-end headless Todo + Comments + SSR Hydration + SolidJS 2.0 DOM demo
+npm run example:sqlite  # End-to-end node:sqlite + Drizzle schema persistence demo
 ```
 
 See also:
-- [examples/todo-app/run.mjs](./examples/todo-app/run.mjs) — End-to-end demo exercising server cuts, SSR hydration, fine-grained SolidJS 2.0 DOM patching, optimistic updates, validation rollback, `authorize` gates, and route transitions.
+- [examples/browser-demo/](./examples/browser-demo/) — Interactive Vite browser app with configurable latency, live render counters (`render #1`), optimistic toggles, `IvmAuthError` rollback, and project route switching.
+- [examples/todo-app/run.mjs](./examples/todo-app/run.mjs) — Headless end-to-end demo exercising SSR hydration, SolidJS 2.0 DOM patching, optimistic updates, validation/auth rollback, and route transitions.
+- [examples/sqlite-drizzle/run.mjs](./examples/sqlite-drizzle/run.mjs) — Real `node:sqlite` + `@doeixd/uivm/drizzle` persistence demo surviving server restarts.
 - [examples/sse-server/server.mjs](./examples/sse-server/server.mjs) — Standalone Web Standard SSE + control POST server using `createSseTransportHandler`.
 - [PLAN.md](./PLAN.md) — Full technical specification and architectural invariants.

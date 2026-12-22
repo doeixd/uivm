@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>@doeixd/uivm — Live Interactive Demo</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+        --bg: #0b0e14;
+        --card: #131824;
+        --border: #232b3e;
+        --text: #e6ecf5;
+        --muted: #8a96ad;
+        --accent: #6aa9ff;
+        --ok: #3dd68c;
+        --warn: #f5b942;
+        --err: #ff6b7d;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        padding: 24px;
+      }
+      .shell { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
+      header h1 { margin: 0 0 6px; font-size: 1.5rem; }
+      header p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+      .panel {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 14px 16px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .tabs, .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      button {
+        background: #1c2436;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 7px 12px;
+        cursor: pointer;
+        font: inherit;
+        font-size: 0.88rem;
+      }
+      button:hover { border-color: var(--accent); }
+      button.active { background: #1e3357; border-color: var(--accent); color: #fff; }
+      button.danger:hover { border-color: var(--err); color: var(--err); }
+      input[type="text"] {
+        background: #0d121d;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 7px 10px;
+        font: inherit;
+        min-width: 240px;
+      }
+      label { display: inline-flex; gap: 6px; align-items: center; font-size: 0.88rem; color: var(--muted); }
+      .stats { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.85rem; color: var(--muted); }
+      .stats strong { color: var(--accent); }
+      ul.todo-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+      li.row {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px 14px;
+        display: grid;
+        gap: 8px;
+        transition: opacity 0.15s ease, border-color 0.15s ease;
+      }
+      li.row.waiting { border-color: var(--warn); opacity: 0.85; }
+      li.row.error { border-color: var(--err); }
+      li.row.done .title { text-decoration: line-through; color: var(--muted); }
+      .row-top { display: flex; align-items: center; gap: 10px; }
+      .row-top .title { flex: 1; font-weight: 500; }
+      .badge {
+        font-size: 0.74rem;
+        padding: 2px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .badge.saving { color: var(--warn); border-color: var(--warn); }
+      .badge.saved { color: var(--ok); border-color: #214d3a; }
+      .error-banner { color: var(--err); font-size: 0.82rem; }
+      ul.comments {
+        list-style: none;
+        margin: 0;
+        padding: 6px 0 0 26px;
+        border-top: 1px dashed var(--border);
+        display: grid;
+        gap: 4px;
+        color: var(--muted);
+        font-size: 0.84rem;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

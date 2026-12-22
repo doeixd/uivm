@@ -294,6 +294,106 @@ describe("h.matchEntry", () => {
     expect(Cause.findErrorOption((failure as { cause: Cause.Cause<unknown> }).cause)).toBeTruthy();
     handle.unmount();
   });
+
+  it("tracks row fields column-granularly via Solid 2.0 projection stores (#8)", () => {
+    interface WideRow {
+      id: string;
+      title: string;
+      done: boolean;
+      priority: number;
+      assignee: string;
+    }
+    const { stream } = makeStream<WideRow>({
+      t1: succ({ id: "t1", title: "Ship uivm", done: false, priority: 1, assignee: "Ada" }),
+    });
+
+    let titleComputes = 0;
+    let doneComputes = 0;
+    let priorityComputes = 0;
+    let waitingComputes = 0;
+
+    const handle = mount(root, () =>
+      h.keyedList(stream, {
+        tag: "ul",
+        render: (entry, key) =>
+          h.li(
+            [h.DataKey(key)],
+            [
+              h.matchEntry(entry, {
+                onSuccess: (value, entryAccessor) => [
+                  h.span([h.Class("title")], [
+                    h.text(() => {
+                      titleComputes++;
+                      return value().title;
+                    }),
+                  ]),
+                  h.input([
+                    h.Type("checkbox"),
+                    h.Checked(() => {
+                      doneComputes++;
+                      return value().done;
+                    }),
+                  ]),
+                  h.span([h.Class("prio")], [
+                    h.text(() => {
+                      priorityComputes++;
+                      return value().priority;
+                    }),
+                  ]),
+                  h.span([h.Class("state")], [
+                    h.text(() => {
+                      waitingComputes++;
+                      return entryAccessor().waiting ? "saving" : "saved";
+                    }),
+                  ]),
+                ],
+              }),
+            ],
+          ),
+      }),
+    );
+
+    try {
+      expect([titleComputes, doneComputes, priorityComputes, waitingComputes]).toEqual([1, 1, 1, 1]);
+
+      // Toggle ONLY `done` + flip `waiting`: title and priority bindings must NOT re-compute!
+      stream.emit([
+        delta(
+          "t1",
+          succ({ id: "t1", title: "Ship uivm", done: true, priority: 1, assignee: "Ada" }, true),
+          1,
+        ),
+      ]);
+      expect((root.querySelector("input") as HTMLInputElement).checked).toBe(true);
+      expect(root.querySelector(".state")!.textContent).toBe("saving");
+      expect([titleComputes, doneComputes, priorityComputes, waitingComputes]).toEqual([1, 2, 1, 2]);
+
+      // Server ack clears `waiting` with identical row columns: ZERO column bindings re-compute!
+      stream.emit([
+        delta(
+          "t1",
+          succ({ id: "t1", title: "Ship uivm", done: true, priority: 1, assignee: "Ada" }, false),
+          1,
+        ),
+      ]);
+      expect(root.querySelector(".state")!.textContent).toBe("saved");
+      expect([titleComputes, doneComputes, priorityComputes, waitingComputes]).toEqual([1, 2, 1, 3]);
+
+      // Update ONLY `title`: done and priority must NOT re-compute!
+      stream.emit([
+        delta(
+          "t1",
+          succ({ id: "t1", title: "Ship uivm 2.0", done: true, priority: 1, assignee: "Ada" }, false),
+          1,
+        ),
+      ]);
+      expect(root.querySelector(".title")!.textContent).toBe("Ship uivm 2.0");
+      // `entryAccessor()` itself updated so waitingComputes re-ran, while untouched columns stayed flat.
+      expect([titleComputes, doneComputes, priorityComputes, waitingComputes]).toEqual([2, 2, 1, 4]);
+    } finally {
+      handle.unmount();
+    }
+  });
 });
 
 describe("keyedList (FR-13, FR-14, NFR-1, NFR-3)", () => {

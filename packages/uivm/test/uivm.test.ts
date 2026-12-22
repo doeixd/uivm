@@ -6,6 +6,7 @@ import * as serverPkg from "../src/server.js";
 import * as domPkg from "../src/dom.js";
 import * as testingPkg from "../src/testing.js";
 import * as drizzlePkg from "../src/drizzle.js";
+import * as rpcPkg from "../src/rpc.js";
 
 describe("@doeixd/uivm umbrella & subpath exports", () => {
   it("exposes all expected runtime entrypoints with clean server/client separation", () => {
@@ -19,5 +20,8 @@ describe("@doeixd/uivm umbrella & subpath exports", () => {
     expect(typeof domPkg.mount).toBe("function");
     expect(typeof testingPkg.createMemoryHarness).toBe("function");
     expect(typeof drizzlePkg.tableFromDrizzle).toBe("function");
+    expect(typeof rpcPkg.createRpcServerBridge).toBe("function");
+    expect(typeof rpcPkg.createTransportFromRpcClient).toBe("function");
+    expect("IvmRpcGroup" in clientPkg).toBe(false);
   });
 });

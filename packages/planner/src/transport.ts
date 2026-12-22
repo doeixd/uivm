@@ -316,6 +316,10 @@ export interface SseTransportHandlerOptions {
   readonly maxQueueSize?: number;
   readonly heartbeatMs?: number;
   readonly codec?: SocketCodec;
+  /** Optional CORS origin header (true -> "*", or explicit origin string). */
+  readonly cors?: boolean | string;
+  /** Optional hook notified when a client connects (with any Last-Event-ID / lastWatermark). */
+  readonly onConnect?: (ctx: { readonly lastWatermark?: bigint }) => void;
 }
 
 export interface SseTransportHandler {
@@ -339,6 +343,15 @@ export function createSseTransportHandler(
   const codec = options.codec ?? defaultSocketCodec;
   const maxQueueSize = Math.max(1, options.maxQueueSize ?? 1000);
   const heartbeatMs = options.heartbeatMs ?? 30_000;
+  const corsOrigin =
+    options.cors === true ? "*" : typeof options.cors === "string" ? options.cors : undefined;
+  const corsHeaders: Record<string, string> = corsOrigin
+    ? {
+        "access-control-allow-origin": corsOrigin,
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "content-type, last-event-id",
+      }
+    : {};
   const encoder = new TextEncoder();
 
   const listeners = new Set<(message: unknown) => void>();
@@ -409,10 +422,20 @@ export function createSseTransportHandler(
     },
   };
 
-  const createConnection = (): { response: Response; connection: SseConnection } => {
+  const createConnection = (request: Request): { response: Response; connection: SseConnection } => {
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let connectionClosed = false;
     const queue: string[] = [];
+
+    let resumeWatermark: bigint | undefined;
+    try {
+      const url = new URL(request.url);
+      const raw = request.headers.get("last-event-id") ?? url.searchParams.get("lastWatermark");
+      if (raw && /^\d+$/.test(raw)) resumeWatermark = BigInt(raw);
+    } catch {
+      /* ignore invalid URL */
+    }
+    options.onConnect?.({ ...(resumeWatermark !== undefined ? { lastWatermark: resumeWatermark } : {}) });
 
     const closeConnection = () => {
       if (connectionClosed) return;
@@ -468,6 +491,7 @@ export function createSseTransportHandler(
         controller = c;
         connections.add(connection);
         ensureHeartbeat();
+        request.signal?.addEventListener("abort", closeConnection, { once: true });
         if (backlog.length > 0) {
           const pending = backlog.splice(0);
           for (const item of pending) connection.enqueue(item.encoded, item.eventId);
@@ -488,18 +512,20 @@ export function createSseTransportHandler(
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
+        ...corsHeaders,
       },
     });
     return { response, connection };
   };
 
-  const handleGet = (_request: Request): Response => {
-    if (closed) return new Response("closed", { status: 503 });
-    return createConnection().response;
+  const handleGet = (request: Request): Response => {
+    if (closed) return new Response("closed", { status: 503, headers: corsHeaders });
+    if (request.signal?.aborted) return new Response(null, { status: 499, headers: corsHeaders });
+    return createConnection(request).response;
   };
 
   const handlePost = async (request: Request): Promise<Response> => {
-    if (closed) return new Response("closed", { status: 503 });
+    if (closed) return new Response("closed", { status: 503, headers: corsHeaders });
     try {
       const text = await request.text();
       const decoded = codec.decode(text);
@@ -510,25 +536,28 @@ export function createSseTransportHandler(
       }
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...corsHeaders },
       });
     } catch (error) {
       return new Response(
         JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }),
         {
           status: 400,
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", ...corsHeaders },
         },
       );
     }
   };
 
   const handle = (request: Request): Response | Promise<Response> => {
+    if (request.method === "OPTIONS" && corsOrigin) {
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
     if (request.method === "GET") return handleGet(request);
     if (request.method === "POST") return handlePost(request);
     return new Response("method not allowed", {
       status: 405,
-      headers: { allow: "GET, POST" },
+      headers: { allow: "GET, POST", ...corsHeaders },
     });
   };
 
@@ -554,3 +583,254 @@ export function createSseTransportHandler(
 }
 
 export { defaultSocketCodec };
+
+// ---------------------------------------------------------------------------
+// Browser SSE client transport (EventSource + fetch POST + watermark resume)
+// ---------------------------------------------------------------------------
+
+export interface EventSourceLike {
+  addEventListener(type: string, listener: (event: any) => void): void;
+  removeEventListener(type: string, listener: (event: any) => void): void;
+  close(): void;
+  readonly readyState?: number;
+}
+
+export type EventSourceCtorLike = new (
+  url: string,
+  init?: { readonly withCredentials?: boolean },
+) => EventSourceLike;
+
+export interface SseClientTransportOptions {
+  /** SSE stream URL (e.g. "/api/uivm/events"). */
+  readonly url: string;
+  /** Control POST URL (defaults to `url`, or pass e.g. "/api/uivm/control"). */
+  readonly controlUrl?: string;
+  /** Custom `fetch` implementation (defaults to `globalThis.fetch`). */
+  readonly fetch?: typeof fetch;
+  /** Custom `EventSource` constructor (defaults to `globalThis.EventSource`). */
+  readonly eventSourceCtor?: EventSourceCtorLike;
+  /** Pass credentials on EventSource and fetch requests. */
+  readonly withCredentials?: boolean;
+  /** Extra headers attached to control POST requests. */
+  readonly headers?: Record<string, string>;
+  /** Automatically reconnect on EventSource error. Defaults to `true`. */
+  readonly reconnect?: boolean;
+  /** Initial reconnect delay in ms. Defaults to `500`. */
+  readonly reconnectDelayMs?: number;
+  /** Maximum reconnect delay in ms. Defaults to `30_000`. */
+  readonly maxReconnectDelayMs?: number;
+  /** Custom wire codec (defaults to Effect Schema DeltaFrame codec). */
+  readonly codec?: SocketCodec;
+  /** Called on transport or decode errors. */
+  readonly onError?: (error: unknown, kind: "sse" | "send" | "decode") => void;
+}
+
+export interface SseClientTransport extends Transport {
+  readonly status: TransportStatus;
+  readonly lastWatermark: bigint | undefined;
+  onStatusChange(listener: (status: TransportStatus) => void): () => void;
+  /** Force an immediate reconnect. */
+  reconnect(): void;
+  /** Close EventSource, clear reconnect timers, and detach listeners. */
+  close(): void;
+}
+
+/**
+ * Browser-side SSE + control POST transport matching `createSseTransportHandler`.
+ * Tracks `lastWatermark` automatically and appends `?lastWatermark=<n>` on reconnect.
+ */
+export function createSseTransport(options: SseClientTransportOptions): SseClientTransport {
+  const codec = options.codec ?? defaultSocketCodec;
+  const controlUrl = options.controlUrl ?? options.url;
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  const EventSourceImpl =
+    options.eventSourceCtor ?? (globalThis.EventSource as unknown as EventSourceCtorLike | undefined);
+  const autoReconnect = options.reconnect ?? true;
+  const baseDelay = Math.max(10, options.reconnectDelayMs ?? 500);
+  const maxDelay = Math.max(baseDelay, options.maxReconnectDelayMs ?? 30_000);
+
+  const listeners = new Set<(message: any) => void>();
+  const statusListeners = new Set<(status: TransportStatus) => void>();
+  let status: TransportStatus = "idle";
+  let lastWatermark: bigint | undefined;
+  let source: EventSourceLike | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let attempt = 0;
+  let closed = false;
+
+  const setStatus = (next: TransportStatus) => {
+    if (status === next) return;
+    status = next;
+    for (const listener of [...statusListeners]) listener(next);
+  };
+
+  const buildStreamUrl = (): string => {
+    if (lastWatermark === undefined) return options.url;
+    const sep = options.url.includes("?") ? "&" : "?";
+    return `${options.url}${sep}lastWatermark=${lastWatermark.toString()}`;
+  };
+
+  const teardownSource = () => {
+    if (!source) return;
+    const current = source;
+    source = undefined;
+    try {
+      current.removeEventListener("open", handleOpen);
+      current.removeEventListener("message", handleMessage);
+      current.removeEventListener("error", handleError);
+    } catch {
+      /* ignore */
+    }
+    try {
+      current.close();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const clearTimer = () => {
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+  };
+
+  const handleOpen = () => {
+    if (closed) return;
+    attempt = 0;
+    setStatus("open");
+  };
+
+  const handleMessage = (event: { data?: unknown; lastEventId?: string }) => {
+    if (closed) return;
+    if (typeof event.lastEventId === "string" && /^\d+$/.test(event.lastEventId)) {
+      const idWatermark = BigInt(event.lastEventId);
+      if (lastWatermark === undefined || idWatermark > lastWatermark) {
+        lastWatermark = idWatermark;
+      }
+    }
+    if (typeof event.data !== "string") return;
+    let decoded: unknown;
+    try {
+      decoded = codec.decode(event.data);
+    } catch (error) {
+      options.onError?.(error, "decode");
+      return;
+    }
+    if (isFrameMessage(decoded)) {
+      const wm = decoded.frame.watermark;
+      if (lastWatermark === undefined || wm > lastWatermark) {
+        lastWatermark = wm;
+      }
+    }
+    for (const listener of [...listeners]) listener(decoded);
+  };
+
+  const scheduleReconnect = () => {
+    if (closed || !autoReconnect) return;
+    clearTimer();
+    const delay = Math.min(maxDelay, baseDelay * Math.pow(2, attempt));
+    attempt++;
+    setStatus("reconnecting");
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (!closed) connect();
+    }, delay);
+    (reconnectTimer as { unref?: () => void }).unref?.();
+  };
+
+  const handleError = (event: unknown) => {
+    if (closed) return;
+    options.onError?.(event, "sse");
+    teardownSource();
+    if (autoReconnect) {
+      scheduleReconnect();
+    } else {
+      setStatus("error");
+    }
+  };
+
+  const connect = () => {
+    if (closed) return;
+    if (!EventSourceImpl) {
+      setStatus("error");
+      options.onError?.(new Error("EventSource is not available in this environment"), "sse");
+      return;
+    }
+    teardownSource();
+    setStatus(attempt > 0 ? "reconnecting" : "connecting");
+    const next = new EventSourceImpl(
+      buildStreamUrl(),
+      options.withCredentials !== undefined
+        ? { withCredentials: options.withCredentials }
+        : undefined,
+    );
+    source = next;
+    next.addEventListener("open", handleOpen);
+    next.addEventListener("message", handleMessage);
+    next.addEventListener("error", handleError);
+    if (next.readyState === 1) handleOpen();
+  };
+
+  connect();
+
+  return {
+    send(message) {
+      if (closed) return;
+      if (!fetchFn) {
+        options.onError?.(new Error("fetch is not available in this environment"), "send");
+        return;
+      }
+      const body = codec.encode(message);
+      void Promise.resolve()
+        .then(() =>
+          fetchFn(controlUrl, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(options.headers ?? {}),
+            },
+            ...(options.withCredentials ? { credentials: "include" as const } : {}),
+            body,
+          }),
+        )
+        .then((res) => {
+          if (!res.ok) {
+            options.onError?.(new Error(`SSE control POST failed with status ${res.status}`), "send");
+          }
+        })
+        .catch((error) => {
+          options.onError?.(error, "send");
+        });
+    },
+    onMessage(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    onStatusChange(listener) {
+      statusListeners.add(listener);
+      return () => statusListeners.delete(listener);
+    },
+    reconnect() {
+      if (closed) return;
+      clearTimer();
+      attempt = 0;
+      connect();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      clearTimer();
+      teardownSource();
+      listeners.clear();
+      setStatus("closed");
+      statusListeners.clear();
+    },
+    get status() {
+      return status;
+    },
+    get lastWatermark() {
+      return lastWatermark;
+    },
+  };
+}

@@ -36,6 +36,55 @@ import {
 import { getTableMeta, type Table, type TableMeta, type ViewDef } from "./query.js";
 import type { ClientMessage, ServerMessage, Transport } from "./transport.js";
 
+export type ServerDevEvent =
+  | {
+      readonly type: "cut:subscribe";
+      readonly cutId: string;
+      readonly view: string;
+      readonly params: Params;
+    }
+  | {
+      readonly type: "cut:updateParams";
+      readonly cutId: string;
+      readonly view: string;
+      readonly params: Params;
+    }
+  | {
+      readonly type: "cut:unsubscribe";
+      readonly cutId: string;
+      readonly view: string;
+    }
+  | {
+      readonly type: "frame:send";
+      readonly cutId: string;
+      readonly watermark: bigint;
+      readonly deltaCount: number;
+    }
+  | {
+      readonly type: "mutation";
+      readonly source: "client" | "server";
+      readonly table: string;
+      readonly op: "insert" | "update" | "delete";
+      readonly key: string;
+      readonly ok: boolean;
+      readonly clientSeq?: number;
+    };
+
+export interface ServerInspectSnapshot {
+  readonly lsn: bigint;
+  readonly subscribeCount: number;
+  readonly frameCount: number;
+  readonly activeCuts: ReadonlyArray<{
+    readonly cutId: string;
+    readonly view: string;
+    readonly plan: CutPlan;
+    readonly rootRows: number;
+    readonly sideRows: number;
+    readonly includeRows: number;
+  }>;
+  readonly tables: Readonly<Record<string, number>>;
+}
+
 export interface ServerConfig {
   readonly transport: Transport;
   readonly views: readonly ViewDef<any, any>[];
@@ -49,7 +98,14 @@ export interface ServerConfig {
     readonly row?: unknown;
     readonly session?: unknown;
   }) => boolean | Promise<boolean>;
+  /** Optional server-wide read-side row-level security scope (FR-4). */
+  readonly scope?: (ctx: {
+    readonly table: string;
+    readonly session: unknown;
+  }) => ((row: Readonly<Record<string, unknown>>) => boolean) | undefined;
   readonly maxQueueSize?: number;
+  /** Optional zero-overhead observability / DevTools hook. */
+  readonly onEvent?: (event: ServerDevEvent) => void;
 }
 
 export interface IvmServer {
@@ -64,6 +120,8 @@ export interface IvmServer {
     lsn: bigint;
     frameCount: number;
   };
+  /** Snapshot active cuts, CutPlans, LSN, and table sizes for DevTools / telemetry. */
+  inspect(): ServerInspectSnapshot;
   close(): void;
 }
 
@@ -171,6 +229,7 @@ class CutSession {
       readonly send: (message: ServerMessage) => void;
       readonly getLsn: () => bigint;
       readonly nextLiveId: () => string;
+      readonly isRowVisible: (tableName: string, meta: TableMeta<any, any>, row: AnyRow) => boolean;
     },
   ) {}
 
@@ -280,7 +339,18 @@ class CutSession {
             continue;
           }
           const raw = change.value ? cleanRow(change.value as AnyRow) : undefined;
-          if (!raw) continue;
+          if (!raw || !this.ctx.isRowVisible(this.ctx.plan.root, this.ctx.rootMeta, raw)) {
+            const old = arrangement.rootRows.get(key);
+            if (old !== undefined) {
+              arrangement.rootRows.delete(key);
+              this.pushDelta(arrangement, {
+                path: [key],
+                value: success(old),
+                weight: -1,
+              });
+            }
+            continue;
+          }
           const old = arrangement.rootRows.get(key);
           if (old === undefined) {
             arrangement.rootRows.set(key, raw);
@@ -346,7 +416,25 @@ class CutSession {
             }
             continue;
           }
-          if (!row) continue;
+          if (!row || !this.ctx.isRowVisible(joinSpec.table, rightMeta, row)) {
+            const entryKey = arrangement.sideChangeToEntry.get(changeMapKey);
+            if (entryKey) {
+              const entry = arrangement.sideEntries.get(entryKey);
+              if (entry) {
+                entry.refs.delete(changeKey);
+                arrangement.sideChangeToEntry.delete(changeMapKey);
+                if (entry.refs.size === 0) {
+                  arrangement.sideEntries.delete(entryKey);
+                  this.pushDelta(arrangement, {
+                    path: ["__tables", alias, entry.key],
+                    value: success(entry.row),
+                    weight: -1,
+                  });
+                }
+              }
+            }
+            continue;
+          }
           let key: string;
           try {
             key = String(rightMeta.getKey(row));
@@ -444,7 +532,29 @@ class CutSession {
             });
             continue;
           }
-          if (!cleanChild || parentKey === undefined || childKey === undefined) continue;
+          if (
+            !cleanChild ||
+            !cleanParent ||
+            parentKey === undefined ||
+            childKey === undefined ||
+            !this.ctx.isRowVisible(this.ctx.plan.root, rootMeta, cleanParent) ||
+            !this.ctx.isRowVisible(includeSpec.table, childMeta, cleanChild)
+          ) {
+            const entryKey = arrangement.includeChangeToEntry.get(changeMapKey);
+            if (entryKey) {
+              const entry = arrangement.includeEntries.get(entryKey);
+              if (entry) {
+                arrangement.includeEntries.delete(entryKey);
+                arrangement.includeChangeToEntry.delete(changeMapKey);
+                this.pushDelta(arrangement, {
+                  path: [entry.parentKey, field, entry.key],
+                  value: success(entry.row),
+                  weight: -1,
+                });
+              }
+            }
+            continue;
+          }
           const entryKey = `${field}\u0000${parentKey}\u0000${childKey}`;
           const old = arrangement.includeEntries.get(entryKey);
           if (!old) {
@@ -606,6 +716,22 @@ class CutSession {
     arrangement.includeChangeToEntry.clear();
   }
 
+  get viewName(): string {
+    return this.ctx.view.name;
+  }
+
+  inspectCut() {
+    const arr = this.current;
+    return {
+      cutId: this.ctx.cutId,
+      view: this.ctx.view.name,
+      plan: this.ctx.plan,
+      rootRows: arr?.rootRows.size ?? 0,
+      sideRows: arr?.sideEntries.size ?? 0,
+      includeRows: arr?.includeEntries.size ?? 0,
+    };
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -628,6 +754,7 @@ interface ServerInternals {
   snapshotTables(
     view?: ViewDef<any, any>,
     params?: Params,
+    options?: { readonly session?: unknown },
   ): Record<string, ReadonlyArray<Record<string, unknown>>>;
 }
 
@@ -637,8 +764,9 @@ export function serverTablesSnapshot(
   server: IvmServer,
   view?: ViewDef<any, any>,
   params?: Params,
+  options?: { readonly session?: unknown },
 ): Record<string, ReadonlyArray<Record<string, unknown>>> {
-  return serverInternals.get(server)?.snapshotTables(view, params) ?? {};
+  return serverInternals.get(server)?.snapshotTables(view, params, options) ?? {};
 }
 
 export function createServer(config: ServerConfig): IvmServer {
@@ -666,6 +794,15 @@ export function createServer(config: ServerConfig): IvmServer {
   let closed = false;
   const cuts = new Map<string, CutSession>();
   const session = config.session;
+  const onEventHandler = config.onEvent;
+  const emitEvent = (event: ServerDevEvent) => {
+    if (!onEventHandler) return;
+    try {
+      onEventHandler(event);
+    } catch {
+      /* ignore observer errors */
+    }
+  };
 
   const maxQueueSize = Math.max(1, config.maxQueueSize ?? 1000);
   const outbound: ServerMessage[] = [];
@@ -693,6 +830,14 @@ export function createServer(config: ServerConfig): IvmServer {
     }
     outbound.push(message);
     frameCount++;
+    if (onEventHandler && message.type === "frame") {
+      emitEvent({
+        type: "frame:send",
+        cutId: message.frame.cutId,
+        watermark: message.frame.watermark,
+        deltaCount: message.frame.deltas.length,
+      });
+    }
     if (!drainingOutbound) {
       drainingOutbound = true;
       queueMicrotask(drainOutbound);
@@ -701,6 +846,23 @@ export function createServer(config: ServerConfig): IvmServer {
 
   const flushAll = () => {
     for (const cut of cuts.values()) cut.flush();
+  };
+
+  const isRowVisible = (
+    tableName: string,
+    meta: TableMeta<any, any>,
+    row: AnyRow,
+    effectiveSession: unknown = session,
+  ): boolean => {
+    if (meta.scope) {
+      const pred = meta.scope({ session: effectiveSession });
+      if (pred && !pred(row)) return false;
+    }
+    if (config.scope) {
+      const pred = config.scope({ table: tableName, session: effectiveSession });
+      if (pred && !pred(row)) return false;
+    }
+    return true;
   };
 
   const makeAuthError = (table: string, key: string) =>
@@ -1000,7 +1162,25 @@ export function createServer(config: ServerConfig): IvmServer {
     }
     try {
       await performMutation(msg.table, table, msg.op, msg.key, msg.row, msg.clientSeq);
+      emitEvent({
+        type: "mutation",
+        source: "client",
+        table: msg.table,
+        op: msg.op,
+        key: msg.key,
+        ok: true,
+        clientSeq: msg.clientSeq,
+      });
     } catch (error) {
+      emitEvent({
+        type: "mutation",
+        source: "client",
+        table: msg.table,
+        op: msg.op,
+        key: msg.key,
+        ok: false,
+        clientSeq: msg.clientSeq,
+      });
       sendAck(msg.clientSeq, msg.table, msg.key, false, error);
     }
   };
@@ -1025,14 +1205,38 @@ export function createServer(config: ServerConfig): IvmServer {
         send,
         getLsn: () => lsn,
         nextLiveId: () => `${++liveSeq}`,
+        isRowVisible: (tableName, meta, row) => isRowVisible(tableName, meta, row, session),
       });
       cuts.set(msg.cutId, sessionCut);
+      emitEvent({
+        type: "cut:subscribe",
+        cutId: msg.cutId,
+        view: view.name,
+        params: msg.params ?? {},
+      });
       sessionCut.start(msg.params ?? {});
     } else if (msg.type === "updateParams") {
-      cuts.get(msg.cutId)?.updateParams(msg.params ?? {});
+      const cut = cuts.get(msg.cutId);
+      if (cut) {
+        emitEvent({
+          type: "cut:updateParams",
+          cutId: msg.cutId,
+          view: cut.viewName,
+          params: msg.params ?? {},
+        });
+        cut.updateParams(msg.params ?? {});
+      }
     } else if (msg.type === "unsubscribe") {
-      cuts.get(msg.cutId)?.dispose();
-      cuts.delete(msg.cutId);
+      const cut = cuts.get(msg.cutId);
+      if (cut) {
+        emitEvent({
+          type: "cut:unsubscribe",
+          cutId: msg.cutId,
+          view: cut.viewName,
+        });
+        cut.dispose();
+        cuts.delete(msg.cutId);
+      }
     } else if (msg.type === "mutate") {
       void handleMutate(msg);
     }
@@ -1041,11 +1245,16 @@ export function createServer(config: ServerConfig): IvmServer {
   const snapshotTables = (
     view?: ViewDef<any, any>,
     params?: Params,
+    options?: { readonly session?: unknown },
   ): Record<string, ReadonlyArray<Record<string, unknown>>> => {
+    const effectiveSession =
+      options && "session" in options ? options.session : session;
     if (!view) {
       const out: Record<string, ReadonlyArray<Record<string, unknown>>> = {};
       for (const [name, table] of tables) {
-        out[name] = table.collection.toArray.map((row) => cleanRow(row as AnyRow));
+        out[name] = table.collection.toArray
+          .map((row) => cleanRow(row as AnyRow))
+          .filter((row) => isRowVisible(name, table.meta, row, effectiveSession));
       }
       return out;
     }
@@ -1054,9 +1263,10 @@ export function createServer(config: ServerConfig): IvmServer {
     if (!rootTable) return {};
     const out: Record<string, Map<string, Record<string, unknown>>> = {};
     const addRow = (tableName: string, meta: TableMeta<any, any>, row: AnyRow) => {
+      const cleaned = cleanRow(row);
+      if (!isRowVisible(tableName, meta, cleaned, effectiveSession)) return;
       let bucket = out[tableName];
       if (!bucket) out[tableName] = bucket = new Map();
-      const cleaned = cleanRow(row);
       const key = safeKeyOf(meta, cleaned);
       bucket.set(key, cleaned);
     };
@@ -1081,8 +1291,12 @@ export function createServer(config: ServerConfig): IvmServer {
               "root",
             )
           : (rootTable.collection as AnyCollection);
+      const visibleRootKeys = new Set<string>();
       for (const row of rootLive.toArray) {
-        addRow(plan.root, rootTable.meta, row as AnyRow);
+        const cleaned = cleanRow(row as AnyRow);
+        if (!isRowVisible(plan.root, rootTable.meta, cleaned, effectiveSession)) continue;
+        visibleRootKeys.add(safeKeyOf(rootTable.meta, cleaned));
+        addRow(plan.root, rootTable.meta, cleaned);
       }
       for (const joinSpec of plan.server.joins) {
         const rightTable = tables.get(joinSpec.table);
@@ -1098,6 +1312,9 @@ export function createServer(config: ServerConfig): IvmServer {
           `side:${joinSpec.alias}`,
         );
         for (const row of live.toArray as AnyRow[]) {
+          if (row?.__root && !visibleRootKeys.has(safeKeyOf(rootTable.meta, cleanRow(row.__root as AnyRow)))) {
+            continue;
+          }
           if (row?.__right) addRow(joinSpec.table, rightTable.meta, row.__right as AnyRow);
         }
       }
@@ -1109,6 +1326,9 @@ export function createServer(config: ServerConfig): IvmServer {
           `include:${incSpec.field}`,
         );
         for (const row of live.toArray as AnyRow[]) {
+          if (row?.__parent && !visibleRootKeys.has(safeKeyOf(rootTable.meta, cleanRow(row.__parent as AnyRow)))) {
+            continue;
+          }
           if (row?.__child) addRow(incSpec.table, childTable.meta, row.__child as AnyRow);
         }
       }
@@ -1146,6 +1366,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       const result = applyAuthorizedMutation(tableName, table, "insert", key, row);
       recordAndBroadcast();
+      emitEvent({ type: "mutation", source: "server", table: tableName, op: "insert", key: result.key, ok: true });
       return result as never;
     },
     update(
@@ -1166,6 +1387,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       applyAuthorizedMutation(tableName, table, "update", key, row);
       recordAndBroadcast();
+      emitEvent({ type: "mutation", source: "server", table: tableName, op: "update", key, ok: true });
     },
     delete(tableOrName: Table<any, any, any> | string, key: string) {
       const { tableName, table } = resolveTable(tableOrName);
@@ -1183,6 +1405,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       applyAuthorizedMutation(tableName, table, "delete", key, undefined);
       recordAndBroadcast();
+      emitEvent({ type: "mutation", source: "server", table: tableName, op: "delete", key, ok: true });
     },
     stats: () => ({
       subscribeCount,
@@ -1190,6 +1413,17 @@ export function createServer(config: ServerConfig): IvmServer {
       lsn,
       frameCount,
     }),
+    inspect: (): ServerInspectSnapshot => {
+      const tableCounts: Record<string, number> = {};
+      for (const [name, tbl] of tables) tableCounts[name] = tbl.collection.toArray.length;
+      return {
+        lsn,
+        subscribeCount,
+        frameCount,
+        activeCuts: [...cuts.values()].map((cut) => cut.inspectCut()),
+        tables: tableCounts,
+      };
+    },
     close() {
       if (closed) return;
       closed = true;

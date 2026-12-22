@@ -19,7 +19,7 @@ const allTodos = defineView({
       .orderBy(({ todos: todo }) => todo.id),
 });
 
-const sse = createSseTransportHandler({ maxQueueSize: 1000, heartbeatMs: 15_000 });
+const sse = createSseTransportHandler({ maxQueueSize: 1000, heartbeatMs: 15_000, cors: true });
 const ivmServer = createServer({
   transport: sse.serverTransport,
   views: [allTodos],

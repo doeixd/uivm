@@ -95,6 +95,70 @@ export interface MountedView<RowType = unknown> {
   stats(): MountStats;
 }
 
+export type ClientDevEvent =
+  | {
+      readonly type: "cut:mount";
+      readonly cutId: string;
+      readonly view: string;
+      readonly params: Params;
+      readonly plan: CutPlan;
+      readonly fromPreload: boolean;
+    }
+  | {
+      readonly type: "cut:dispose";
+      readonly cutId: string;
+      readonly view: string;
+    }
+  | {
+      readonly type: "cut:params";
+      readonly cutId: string;
+      readonly view: string;
+      readonly params: Params;
+    }
+  | {
+      readonly type: "cut:frame";
+      readonly cutId: string;
+      readonly view: string;
+      readonly watermark: bigint;
+      readonly deltaCount: number;
+    }
+  | {
+      readonly type: "mutation:send";
+      readonly clientSeq: number;
+      readonly table: string;
+      readonly op: "insert" | "update" | "delete";
+      readonly key: string;
+    }
+  | {
+      readonly type: "mutation:ack";
+      readonly clientSeq: number;
+      readonly table: string;
+      readonly op: string;
+      readonly key: string;
+      readonly ok: boolean;
+      readonly watermark: bigint;
+    };
+
+export interface ClientInspectSnapshot {
+  readonly lastWatermark: bigint;
+  readonly activeCuts: ReadonlyArray<{
+    readonly cutId: string;
+    readonly view: string;
+    readonly params: Params;
+    readonly watermark: bigint;
+    readonly plan: CutPlan;
+    readonly stats: MountStats;
+  }>;
+  readonly pendingMutations: ReadonlyArray<{
+    readonly clientSeq: number;
+    readonly table: string;
+    readonly op: string;
+    readonly key: string;
+  }>;
+  readonly localTables: Readonly<Record<string, number>>;
+  readonly preloadCount: number;
+}
+
 export interface IvmClient {
   readonly tx: ClientTx;
   readonly lastWatermark: bigint;
@@ -113,6 +177,8 @@ export interface IvmClient {
   ): Collection<Row, string> | undefined;
   activeCuts(): number;
   pendingMutations(): number;
+  /** Snapshot active cuts, CutPlans, watermarks, pending mutations, and local tables for DevTools. */
+  inspect(): ClientInspectSnapshot;
   dispose(): void;
 }
 
@@ -123,6 +189,8 @@ export interface ClientConfig {
   readonly localTables?: readonly Table<any, any, any>[];
   readonly cutIdPrefix?: string;
   readonly nativeCollections?: Record<string, Collection<any, string>>;
+  /** Optional zero-overhead observability / DevTools hook. */
+  readonly onEvent?: (event: ClientDevEvent) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -883,6 +951,12 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   private sendParamsUpdate(next: Params): void {
     this.currentParams = next;
+    this.client.emitEvent({
+      type: "cut:params",
+      cutId: this.cutId,
+      view: this.view.name,
+      params: next,
+    });
     try {
       this.client.transport.send({
         type: "updateParams",
@@ -918,6 +992,13 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (this.disposed) return;
     this.lastWatermarkValue = frame.watermark;
     this.client.noteWatermark(frame.watermark);
+    this.client.emitEvent({
+      type: "cut:frame",
+      cutId: this.cutId,
+      view: this.view.name,
+      watermark: frame.watermark,
+      deltaCount: frame.deltas.length,
+    });
     const wasAwaiting = this.awaitingParamFrame;
     if (wasAwaiting) {
       this.awaitingParamFrame = false;
@@ -1142,6 +1223,11 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (this.disposed) return;
     this.disposed = true;
     this.client.unregisterMount(this);
+    this.client.emitEvent({
+      type: "cut:dispose",
+      cutId: this.cutId,
+      view: this.view.name,
+    });
     try {
       this.client.transport.send({ type: "unsubscribe", cutId: this.cutId });
     } catch {
@@ -1230,6 +1316,7 @@ class ClientRuntime implements IvmClient {
   private clientSeq = 0;
   private cutCounter = 0;
   private readonly cutIdPrefix: string;
+  private readonly onEventHandler?: (event: ClientDevEvent) => void;
   private readonly transportUnsub: () => void;
   private localUnsubs: Array<() => void> = [];
   private disposed = false;
@@ -1238,6 +1325,7 @@ class ClientRuntime implements IvmClient {
   constructor(config: ClientConfig) {
     this.transport = config.transport;
     this.cutIdPrefix = config.cutIdPrefix ?? "cut";
+    this.onEventHandler = config.onEvent;
     const clientId = ++clientCounter;
 
     const viewList = Array.isArray(config.views)
@@ -1463,6 +1551,15 @@ class ClientRuntime implements IvmClient {
     return view;
   }
 
+  emitEvent(event: ClientDevEvent): void {
+    if (!this.onEventHandler) return;
+    try {
+      this.onEventHandler(event);
+    } catch {
+      /* ignore observer errors */
+    }
+  }
+
   mount(
     viewOrName: ViewDef<any, any> | string,
     options?: { cutId?: string },
@@ -1477,12 +1574,28 @@ class ClientRuntime implements IvmClient {
         clearTimeout(preloaded.timer);
         preloaded.adopted = true;
         this.preloads.delete(key);
+        this.emitEvent({
+          type: "cut:mount",
+          cutId: preloaded.runtime.cutId,
+          view: view.name,
+          params: preloaded.runtime.params(),
+          plan: view.plan,
+          fromPreload: true,
+        });
         return preloaded.runtime;
       }
     }
     const cutId = options?.cutId ?? `${this.cutIdPrefix}:${view.name}:${++this.cutCounter}`;
     const runtime = new MountRuntime(this, view, cutId);
     this.mounts.set(cutId, runtime);
+    this.emitEvent({
+      type: "cut:mount",
+      cutId,
+      view: view.name,
+      params: runtime.params(),
+      plan: view.plan,
+      fromPreload: false,
+    });
     return runtime;
   }
 
@@ -1769,6 +1882,13 @@ class ClientRuntime implements IvmClient {
         key: message.key,
         op: message.op,
       });
+      this.emitEvent({
+        type: "mutation:send",
+        clientSeq,
+        table: meta.name,
+        op: message.op,
+        key: message.key,
+      });
       try {
         this.transport.send({
           type: "mutate",
@@ -1797,6 +1917,13 @@ class ClientRuntime implements IvmClient {
         table,
         key: message.key,
         op: message.op,
+      });
+      this.emitEvent({
+        type: "mutation:send",
+        clientSeq,
+        table,
+        op: message.op as "insert" | "update" | "delete",
+        key: message.key,
       });
       try {
         this.transport.send({
@@ -1832,9 +1959,19 @@ class ClientRuntime implements IvmClient {
       const pending = this.pendingAcks.get(seq);
       if (!pending) continue;
       this.pendingAcks.delete(seq);
-      if (delta.weight === 1 && AsyncResult.isSuccess(delta.value)) {
-        pending.onSuccess?.(delta.value.value);
-        pending.resolve(delta.value.value);
+      const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
+      this.emitEvent({
+        type: "mutation:ack",
+        clientSeq: seq,
+        table: pending.table,
+        op: pending.op,
+        key: pending.key,
+        ok,
+        watermark: frame.watermark,
+      });
+      if (ok) {
+        pending.onSuccess?.((delta.value as AsyncResult.Success<unknown, unknown>).value);
+        pending.resolve((delta.value as AsyncResult.Success<unknown, unknown>).value);
       } else if (AsyncResult.isFailure(delta.value)) {
         const cause = delta.value.cause as Cause.Cause<unknown>;
         pending.onReject?.(cause);
@@ -1851,6 +1988,34 @@ class ClientRuntime implements IvmClient {
 
   pendingMutations(): number {
     return this.pendingAcks.size;
+  }
+
+  inspect(): ClientInspectSnapshot {
+    const activeCuts = [...this.mounts.values()].map((runtime) => ({
+      cutId: runtime.cutId,
+      view: runtime.view.name,
+      params: runtime.params(),
+      watermark: runtime.watermark,
+      plan: runtime.plan,
+      stats: runtime.stats(),
+    }));
+    const pendingMutations = [...this.pendingAcks.entries()].map(([clientSeq, pending]) => ({
+      clientSeq,
+      table: pending.table,
+      op: pending.op,
+      key: pending.key,
+    }));
+    const localTables: Record<string, number> = {};
+    for (const [name, collection] of this.localCollections) {
+      localTables[name] = collection.toArray.length;
+    }
+    return {
+      lastWatermark: this.lastWatermark,
+      activeCuts,
+      pendingMutations,
+      localTables,
+      preloadCount: this.preloads.size,
+    };
   }
 
   dispose(): void {

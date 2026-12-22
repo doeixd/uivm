@@ -19,8 +19,13 @@
     "typecheck": "tsc -b",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench": "vitest bench --run",
     "check": "npm run build && npm test",
-    "example:todo": "npm run build && node --conditions=browser examples/todo-app/run.mjs"
+    "size": "npm run build && node scripts/bundle-size.mjs",
+    "demo": "vite --config examples/browser-demo/vite.config.ts",
+    "demo:build": "vite build --config examples/browser-demo/vite.config.ts",
+    "example:todo": "npm run build && node --conditions=browser examples/todo-app/run.mjs",
+    "example:sqlite": "npm run build && node --conditions=browser examples/sqlite-drizzle/run.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -106,6 +106,8 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
     readonly row?: Row;
     readonly session?: unknown;
   }) => boolean | Promise<boolean>;
+  /** Optional read-side row-level security scope (FR-4): returns a predicate selecting rows visible to `session`. */
+  readonly scope?: (ctx: { readonly session: unknown }) => (row: Readonly<Row>) => boolean;
 }
 
 export interface TableOptions<Row extends object, InputRow extends object = Row> {
@@ -114,6 +116,7 @@ export interface TableOptions<Row extends object, InputRow extends object = Row>
   readonly schema?: StandardSchemaV1<InputRow, Row>;
   readonly validate?: (row: Row) => void | boolean;
   readonly authorize?: TableMeta<Row, InputRow>["authorize"];
+  readonly scope?: TableMeta<Row, InputRow>["scope"];
 }
 
 export interface Table<
@@ -154,6 +157,7 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
     ...(options?.schema ? { schema: options.schema } : {}),
     ...(options?.validate ? { validate: options.validate } : {}),
     ...(options?.authorize ? { authorize: options.authorize } : {}),
+    ...(options?.scope ? { scope: options.scope } : {}),
   };
   return { __ivmTable: meta } as Table<Row, Kind, InputRow>;
 }
