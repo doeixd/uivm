@@ -20,7 +20,6 @@ import {
   CloseIcon,
   CommandIcon,
   IssuesIcon,
-  KeyboardIcon,
   MoonIcon,
   OverviewGridIcon,
   PulseMarkIcon,
@@ -340,78 +339,83 @@ export function createPulseApp(
 
     // Persistent left sidebar
     h.aside([h.Class("sidebar")], [
-      h.button(
-        [
-          h.Type("button"),
-          h.Class("brand"),
-          h.OnClick(() => router.navigate({ page: "overview", projectId: "p-core", issueId: "" })),
-        ],
-        [
-          h.span([h.Class("brand-mark")], [PulseMarkIcon(13)]),
-          h.span([], ["Pulse"]),
-          h.span([h.Class("brand-tag")], ["uivm"]),
-        ],
-      ),
-
-      h.div([h.Class("nav-section")], [
-        h.div([h.Class("nav-heading")], ["Workspace"]),
+      h.div([h.Class("sidebar-header")], [
         h.button(
           [
             h.Type("button"),
-            h.Class(() => ({
-              "nav-item": true,
-              active: router.current().page === "overview",
-            })),
-            h.OnClick(() =>
-              router.navigate({
-                page: "overview",
-                projectId: router.current().projectId,
-                issueId: "",
-              }),
-            ),
+            h.Class("brand"),
+            h.OnClick(() => router.navigate({ page: "overview", projectId: "p-core", issueId: "" })),
           ],
           [
-            OverviewGridIcon(14),
-            h.span([h.Class("nav-item-label")], ["Overview"]),
-            h.span([h.Class("kbd"), h.Style({ marginLeft: "auto" })], ["g o"]),
+            h.span([h.Class("brand-mark")], [PulseMarkIcon(13)]),
+            h.span([], ["Pulse"]),
+            h.span([h.Class("brand-tag")], ["uivm"]),
           ],
         ),
       ]),
 
-      h.div([h.Class("nav-section")], [
-        h.div([h.Class("nav-heading")], ["Projects"]),
-        h.list(sidebarProjects, {
-          tag: "div",
-          attrs: h.Class("nav-list"),
-          render: (entry, id) =>
-            h.button(
-              [
-                h.Type("button"),
-                h.Attr("data-nav-project", id),
-                h.Class(() => ({
-                  "nav-item": true,
-                  active: router.current().page !== "overview" && router.current().projectId === id,
-                })),
-                h.OnMouseEnter(() => router.preloadProject(id)),
-                h.OnClick(() => router.navigate({ page: "issues", projectId: id, issueId: "" })),
-              ],
-              [
-                h.matchEntry(entry, {
-                  onSuccess: (p) => [
-                    h.span([
-                      h.Class("dot"),
-                      h.Style(() => ({ background: p().color })),
-                    ]),
-                    h.span([h.Class("nav-item-label")], [h.text(() => p().name)]),
-                  ],
+      h.div([h.Class("sidebar-body")], [
+        h.div([h.Class("nav-section")], [
+          h.div([h.Class("nav-heading")], ["Workspace"]),
+          h.button(
+            [
+              h.Type("button"),
+              h.Class(() => ({
+                "nav-item": true,
+                active: router.current().page === "overview",
+              })),
+              h.OnClick(() =>
+                router.navigate({
+                  page: "overview",
+                  projectId: router.current().projectId,
+                  issueId: "",
                 }),
-              ],
-            ),
-        }),
+              ),
+            ],
+            [
+              OverviewGridIcon(14),
+              h.span([h.Class("nav-item-label")], ["Overview"]),
+              h.span([h.Class("nav-kbd")], ["g o"]),
+            ],
+          ),
+        ]),
+
+        h.div([h.Class("nav-section")], [
+          h.div([h.Class("nav-heading")], ["Projects"]),
+          h.list(sidebarProjects, {
+            tag: "div",
+            attrs: h.Class("nav-list"),
+            render: (entry, id) =>
+              h.button(
+                [
+                  h.Type("button"),
+                  h.Attr("data-nav-project", id),
+                  h.Class(() => ({
+                    "nav-item": true,
+                    active: router.current().page !== "overview" && router.current().projectId === id,
+                  })),
+                  h.OnMouseEnter(() => router.preloadProject(id)),
+                  h.OnClick(() => router.navigate({ page: "issues", projectId: id, issueId: "" })),
+                ],
+                [
+                  h.matchEntry(entry, {
+                    onSuccess: (p) => [
+                      h.span([
+                        h.Class("dot"),
+                        h.Style(() => ({ background: p().color })),
+                      ]),
+                      h.span([h.Class("nav-item-label")], [h.text(() => p().name)]),
+                    ],
+                  }),
+                ],
+              ),
+          }),
+        ]),
       ]),
 
       h.div([h.Class("sidebar-footer")], [
         h.div([h.Class("status-row")], [
+          h.span([h.Class("footer-label")], ["Status"]),
           h.div([h.Class("status-indicator")], [
             h.span(
               [
@@ -424,17 +428,26 @@ export function createPulseApp(
               ],
               [() => (controls.online() ? WifiIcon(13) : WifiOffIcon(13))],
             ),
-            h.span([h.Class("status-indicator-text")], [
-              h.text(() =>
-                controls.online()
-                  ? "Connected · SSE"
-                  : `Offline · ${controls.queuedCount()} queued`,
-              ),
-            ]),
+            h.span(
+              [
+                h.Class(() => ({
+                  "status-indicator-text": true,
+                  online: controls.online(),
+                  offline: !controls.online(),
+                })),
+              ],
+              [
+                h.text(() =>
+                  controls.online()
+                    ? "Live · SSE"
+                    : `Offline · ${controls.queuedCount()}`,
+                ),
+              ],
+            ),
           ]),
         ]),
         h.div([h.Class("status-row")], [
-          h.span([h.Class("subtle")], ["Theme"]),
+          h.span([h.Class("footer-label")], ["Theme"]),
           h.button(
             [
               h.Type("button"),
@@ -446,12 +459,11 @@ export function createPulseApp(
             [
               () => (themeMode() === "dark" ? SunIcon(12) : MoonIcon(12)),
               h.span([], [h.text(() => (themeMode() === "dark" ? "Light" : "Dark"))]),
-              h.span([h.Class("kbd")], ["t"]),
             ],
           ),
         ]),
         h.div([h.Class("status-row")], [
-          h.span([h.Class("subtle")], ["Role"]),
+          h.span([h.Class("footer-label")], ["Role"]),
           h.div([h.Class("role-segmented"), h.Role("group"), h.Attr("aria-label", "RBAC role")], [
             h.button(
               [
@@ -557,6 +569,10 @@ export function createPulseApp(
                   ),
                 ]),
             ),
+            h.when(
+              () => router.current().page !== "overview",
+              () => h.span([h.Class("header-divider"), h.Attr("aria-hidden", "true")]),
+            ),
             h.button(
               [
                 h.Type("button"),
@@ -565,20 +581,21 @@ export function createPulseApp(
                 h.Title("Command Palette (Ctrl/Cmd + K)"),
                 h.OnClick(() => openPalette()),
               ],
-              [CommandIcon(12), h.span([h.Class("kbd")], ["⌘K"])],
+              [SearchIcon(12), h.span([h.Class("header-cmd-key")], ["⌘K"])],
             ),
             h.button(
               [
                 h.Type("button"),
-                h.Class("header-cmd-btn"),
+                h.Class("header-help-btn"),
                 h.Attr("data-open-shortcuts", "true"),
+                h.Attr("aria-label", "Keyboard & Vim Shortcuts"),
                 h.Title("Keyboard & Vim Shortcuts (?)"),
                 h.OnClick(() => {
                   setShortcutsOpen((v) => !v);
                   flush();
                 }),
               ],
-              [KeyboardIcon(12), h.span([h.Class("kbd")], ["?"])],
+              ["?"],
             ),
           ]),
         ]),

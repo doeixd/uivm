@@ -286,7 +286,11 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     // Tab A opens `/projects/p-core/issues`, Tab B opens `/projects/p-core/issues/i-102`
     const tabA = makeClientApp("/projects/p-core/issues", "tabA");
     const tabB = makeClientApp("/projects/p-core/issues/i-102", "tabB");
-    await wait(160);
+    await waitFor(
+      () =>
+        tabA.rootEl.querySelectorAll("[data-issue-row]").length === 3 &&
+        tabB.rootEl.querySelectorAll("[data-comment-id]").length === 2,
+    );
 
     expect(tabA.rootEl.querySelectorAll("[data-issue-row]").length).toBe(3);
     expect(tabB.rootEl.querySelectorAll("[data-comment-id]").length).toBe(2);
@@ -385,7 +389,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
       client.dispose();
     });
 
-    await wait(120);
+    await waitFor(() => rootEl.querySelectorAll("[data-project-card]").length === 3);
     expect(rootEl.querySelectorAll("[data-project-card]").length).toBe(3);
 
     // Open h.portal modal on document.body

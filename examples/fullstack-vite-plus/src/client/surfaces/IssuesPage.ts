@@ -318,120 +318,140 @@ export const IssuesPage = defineSurface(
     };
 
     return h.div([h.Class("page")], [
-      // Unified command / create bar
-      h.form(
-        [
-          h.Class(() => ({
-            "create-bar": true,
-            "has-error": Boolean(createTx.errorMessage()),
-          })),
-          h.ref((el) => {
-            formEl = el as HTMLFormElement;
-          }),
-          h.OnSubmit((e) => {
-            e.preventDefault();
-            handleCreate(false);
-          }),
-        ],
-        [
-          h.span([h.Class("create-bar-icon")], [PlusIcon(14)]),
-          h.input([
-            h.Type("text"),
-            h.Class("create-bar-input"),
-            h.Attr("data-new-issue-input", "true"),
-            h.Attr("aria-invalid", () => (createTx.fieldError("title") ? "true" : "false")),
-            h.Placeholder("New issue title… (press c to focus)"),
+      // Compact page heading with live project name & count for clear hierarchy
+      h.div([h.Class("issues-page-head")], [
+        h.matchOne(req.views.project, {
+          onEmpty: () => h.h1([], ["Issues"]),
+          onSuccess: (p) =>
+            h.div([h.Class("issues-page-title-group")], [
+              h.h1([], [h.text(() => p().name)]),
+              h.span([h.Class("issues-count-badge")], [
+                h.text(() => {
+                  listVersion();
+                  const total = req.views.issues.rows.keys().length;
+                  return `${total} ${total === 1 ? "issue" : "issues"}`;
+                }),
+              ]),
+            ]),
+        }),
+      ]),
+
+      // Grouped create + filter toolbar
+      h.div([h.Class("issues-toolbar")], [
+        h.form(
+          [
+            h.Class(() => ({
+              "create-bar": true,
+              "has-error": Boolean(createTx.errorMessage()),
+            })),
             h.ref((el) => {
-              titleInputEl = el as HTMLInputElement;
+              formEl = el as HTMLFormElement;
             }),
-            h.bindInput(
-              () => draftTitle(),
-              (v) => {
-                setDraftTitle(v);
-                if (createTx.errorMessage()) createTx.clear();
-              },
-            ),
-          ]),
-          h.span([h.Class("create-bar-divider")]),
-          h.select(
-            [
-              h.Class("select create-bar-select"),
-              h.Attr("aria-label", "Priority"),
-              h.Value(() => draftPriority()),
-              h.OnChange((v) => {
-                setDraftPriority(String(v) as "low" | "medium" | "high");
-                flush();
+            h.OnSubmit((e) => {
+              e.preventDefault();
+              handleCreate(false);
+            }),
+          ],
+          [
+            h.span([h.Class("create-bar-icon")], [PlusIcon(14)]),
+            h.input([
+              h.Type("text"),
+              h.Class("create-bar-input"),
+              h.Attr("data-new-issue-input", "true"),
+              h.Attr("aria-invalid", () => (createTx.fieldError("title") ? "true" : "false")),
+              h.Placeholder("New issue title…"),
+              h.ref((el) => {
+                titleInputEl = el as HTMLInputElement;
               }),
-            ],
-            [
-              h.option([h.Value("low")], ["Low"]),
-              h.option([h.Value("medium")], ["Medium"]),
-              h.option([h.Value("high")], ["High"]),
-            ],
-          ),
-          h.button(
-            [
-              h.Type("button"),
-              h.Class("btn btn-sm"),
-              h.Attr("data-create-batch", "true"),
-              h.Attr("aria-busy", () => (createTx.pending() ? "true" : "false")),
-              h.Title("Atomically insert issue + initial comment under 1 LSN"),
-              h.OnClick(() => handleCreate(true)),
-            ],
-            ["Batch w/ Note"],
-          ),
-          h.button(
-            [
-              h.Type("submit"),
-              h.Class("btn btn-primary btn-sm"),
-              h.Attr("data-create-issue", "true"),
-              h.Attr("aria-busy", () => (createTx.pending() ? "true" : "false")),
-            ],
-            [
-              () => (createTx.pending() ? SpinnerIcon(12) : null),
-              h.span([], [h.text(() => (createTx.pending() ? "Adding…" : "Add Issue"))]),
-            ],
-          ),
-        ],
-      ),
-
-      // Inline field validation / server error banner
-      h.when(
-        () => Boolean(createTx.errorMessage()),
-        () =>
-          h.div([h.Class("field-error"), h.Role("alert"), h.Attr("data-validation-error", "true")], [
-            AlertCircleIcon(14),
-            h.span([], [h.text(() => createTx.fieldError("title") ?? createTx.errorMessage() ?? "")]),
-          ]),
-      ),
-
-      // Minimal segmented status filter bar + inline search
-      h.div([h.Class("filter-bar")], [
-        h.div([h.Class("segmented"), h.Role("tablist")], [
-          ...(["all", "backlog", "in_progress", "done"] as const).map((status) =>
+              h.bindInput(
+                () => draftTitle(),
+                (v) => {
+                  setDraftTitle(v);
+                  if (createTx.errorMessage()) createTx.clear();
+                },
+              ),
+            ]),
+            h.span([h.Class("create-bar-divider")]),
+            h.select(
+              [
+                h.Class("select create-bar-select"),
+                h.Attr("aria-label", "Priority"),
+                h.Value(() => draftPriority()),
+                h.OnChange((v) => {
+                  setDraftPriority(String(v) as "low" | "medium" | "high");
+                  flush();
+                }),
+              ],
+              [
+                h.option([h.Value("low")], ["Low"]),
+                h.option([h.Value("medium")], ["Medium"]),
+                h.option([h.Value("high")], ["High"]),
+              ],
+            ),
             h.button(
               [
                 h.Type("button"),
-                h.Class(() => ({ "seg-btn": true, active: filterState().status === status })),
-                h.OnClick(() => req.state.filters.set({ status })),
+                h.Class("btn btn-sm"),
+                h.Attr("data-create-batch", "true"),
+                h.Attr("aria-busy", () => (createTx.pending() ? "true" : "false")),
+                h.Title("Atomically insert issue + initial comment under 1 LSN"),
+                h.OnClick(() => handleCreate(true)),
               ],
-              [status === "in_progress" ? "In Progress" : status[0]!.toUpperCase() + status.slice(1)],
+              ["Batch w/ Note"],
             ),
-          ),
-        ]),
-        h.div([h.Class("search-wrap")], [
-          h.span([h.Class("search-icon")], [SearchIcon(13)]),
-          h.input([
-            h.Type("search"),
-            h.Class("input search-input"),
-            h.Placeholder("Filter issues… (/)"),
-            h.ref((el) => {
-              searchInputEl = el as HTMLInputElement;
-            }),
-            h.bindInput(
-              () => filterState().search,
-              (search) => req.state.filters.set({ search }),
+            h.button(
+              [
+                h.Type("submit"),
+                h.Class("btn btn-primary btn-sm"),
+                h.Attr("data-create-issue", "true"),
+                h.Attr("aria-busy", () => (createTx.pending() ? "true" : "false")),
+              ],
+              [
+                () => (createTx.pending() ? SpinnerIcon(12) : null),
+                h.span([], [h.text(() => (createTx.pending() ? "Adding…" : "Add Issue"))]),
+              ],
             ),
+          ],
+        ),
+
+        // Inline field validation / server error banner
+        h.when(
+          () => Boolean(createTx.errorMessage()),
+          () =>
+            h.div([h.Class("field-error"), h.Role("alert"), h.Attr("data-validation-error", "true")], [
+              AlertCircleIcon(14),
+              h.span([], [h.text(() => createTx.fieldError("title") ?? createTx.errorMessage() ?? "")]),
+            ]),
+        ),
+
+        // Minimal segmented status filter bar + inline search
+        h.div([h.Class("filter-bar")], [
+          h.div([h.Class("segmented"), h.Role("tablist")], [
+            ...(["all", "backlog", "in_progress", "done"] as const).map((status) =>
+              h.button(
+                [
+                  h.Type("button"),
+                  h.Class(() => ({ "seg-btn": true, active: filterState().status === status })),
+                  h.OnClick(() => req.state.filters.set({ status })),
+                ],
+                [status === "in_progress" ? "In Progress" : status[0]!.toUpperCase() + status.slice(1)],
+              ),
+            ),
+          ]),
+          h.div([h.Class("search-wrap")], [
+            h.span([h.Class("search-icon")], [SearchIcon(13)]),
+            h.input([
+              h.Type("search"),
+              h.Class("input search-input"),
+              h.Placeholder("Filter issues…"),
+              h.ref((el) => {
+                searchInputEl = el as HTMLInputElement;
+              }),
+              h.bindInput(
+                () => filterState().search,
+                (search) => req.state.filters.set({ search }),
+              ),
+            ]),
           ]),
         ]),
       ]),
@@ -596,15 +616,18 @@ export const IssuesPage = defineSurface(
                           ]),
                         ],
                       ),
-                      h.span([h.Class("sync-tag")], [
-                        h.span([
+                      h.span(
+                        [
                           h.Class(() => ({
-                            "sync-dot": true,
-                            waiting: res().waiting,
+                            "sync-tag": true,
+                            "sync-tag-waiting": res().waiting,
                           })),
-                        ]),
-                        h.text(() => (res().waiting ? "saving…" : "synced")),
-                      ]),
+                        ],
+                        [
+                          () => (res().waiting ? SpinnerIcon(11) : null),
+                          h.text(() => (res().waiting ? "saving…" : "synced")),
+                        ],
+                      ),
                       h.button(
                         [
                           h.Type("button"),
