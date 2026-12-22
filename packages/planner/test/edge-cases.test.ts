@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { RpcTest } from "effect/rpc";
 import {
   AsyncResult,
@@ -1104,6 +1104,88 @@ describe("Planner, protocol & Z-set edge cases", () => {
     expect(AsyncResult.isFailure(entry)).toBe(true);
 
     cancelPreload();
+    mounted.dispose();
+    await harness.dispose();
+  });
+
+  it("validates raw Effect Schema directly (and via Schema.toStandardSchemaV1) across client validateTableRow and server wire IvmValidationError.issues", async () => {
+    const EffectTodoSchema = Schema.Struct({
+      id: Schema.String,
+      projectId: Schema.String,
+      assigneeId: Schema.String,
+      title: Schema.String.pipe(
+        Schema.check(
+          Schema.makeFilter((s: string) =>
+            s.trim().length >= 3 || "Title must be at least 3 characters",
+          ),
+        ),
+      ),
+      priority: Schema.Number.pipe(
+        Schema.check(Schema.isGreaterThanOrEqualTo(1, { message: "Priority must be >= 1" })),
+      ),
+      done: Schema.Boolean,
+    });
+
+    // Pass raw Effect Schema directly (auto-adapted via Schema.toStandardSchemaV1!)
+    const todos = table<Todo>("todos", {
+      key: "id",
+      schema: EffectTodoSchema,
+    });
+
+    const view = defineView({
+      name: "effectSchemaTodos",
+      tables: { todos },
+      query: (q, t) =>
+        q.from({ todos: t.todos }).select(({ todos: td }) => ({ id: td.id, title: td.title })),
+    });
+
+    const bad: Todo = {
+      id: "t1",
+      projectId: "p1",
+      assigneeId: "u1",
+      title: "  ",
+      priority: 0,
+      done: false,
+    };
+
+    // 1. Client pre-validation extracts ALL Effect Schema field errors
+    const pre = validateTableRow(todos, bad);
+    expect(pre.ok).toBe(false);
+    if (!pre.ok) {
+      expect(pre.fieldErrors.title).toContain("at least 3");
+      expect(pre.fieldErrors.priority).toContain(">= 1");
+    }
+
+    // 2. Server wire validation round-trips Effect Schema issues in IvmValidationError.issues
+    const harness = createMemoryHarness({ views: [view], tables: [todos] });
+    const mounted = harness.client.mount(view);
+    await harness.flush();
+
+    let caught: any;
+    try {
+      await harness.client.tx.insert(todos, bad).settled;
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught?._tag).toBe("IvmValidationError");
+    expect(caught?.issues?.some((i: any) => i.path === "title")).toBe(true);
+    expect(caught?.issues?.some((i: any) => i.path === "priority")).toBe(true);
+
+    // 3. Valid row commits cleanly and invalid patch rejects & rolls back with Effect Schema issues
+    const good: Todo = { ...bad, title: "Valid Effect row", priority: 2 };
+    await harness.client.tx.insert(todos, good).settled;
+    await harness.flush();
+    expect(mounted.rows.keys()).toEqual(["t1"]);
+
+    let patchErr: any;
+    try {
+      await harness.client.tx.patch(todos, "t1", { title: "no" }).settled;
+    } catch (err) {
+      patchErr = err;
+    }
+    expect(patchErr?._tag).toBe("IvmValidationError");
+    expect(patchErr?.issues?.[0]?.path).toBe("title");
+
     mounted.dispose();
     await harness.dispose();
   });

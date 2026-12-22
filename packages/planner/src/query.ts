@@ -43,7 +43,7 @@ import {
   type QueryResult,
 } from "@tanstack/db";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
-import type { LiveStream, ValidationIssue } from "@doeixd/uivm-core";
+import { Schema, type LiveStream, type ValidationIssue } from "@doeixd/uivm-core";
 import { createLocalCollection, safeCleanupCollection } from "./collections.js";
 import { analyzeCutPlan, type CutPlan } from "./plan.js";
 
@@ -116,10 +116,15 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly scope?: (ctx: { readonly session: unknown }) => (row: Readonly<Row>) => boolean;
 }
 
+export type TableSchemaInput<Row extends object, InputRow extends object = Row> =
+  | StandardSchemaV1<InputRow, Row>
+  | Schema.Codec<Row, InputRow, never, never>;
+
 export interface TableOptions<Row extends object, InputRow extends object = Row> {
   readonly key?: (keyof Row & string) | ((row: Row) => string | number);
   readonly keyColumn?: keyof Row & string;
-  readonly schema?: StandardSchemaV1<InputRow, Row>;
+  /** Standard Schema v1 (Zod, Valibot, ArkType, `Schema.toStandardSchemaV1`) or an Effect `Schema` directly. */
+  readonly schema?: TableSchemaInput<Row, InputRow>;
   readonly validate?: (row: Row) => TableValidateResult;
   readonly authorize?: TableMeta<Row, InputRow>["authorize"];
   readonly scope?: TableMeta<Row, InputRow>["scope"];
@@ -139,6 +144,17 @@ export interface Table<
 export type TableOutput<T> = T extends Table<infer R, any, any> ? R : never;
 export type TableInput<T> = T extends Table<any, any, infer I> ? I : never;
 
+function normalizeTableSchema<Row extends object, InputRow extends object>(
+  schema: TableSchemaInput<Row, InputRow> | undefined,
+): StandardSchemaV1<InputRow, Row> | undefined {
+  if (!schema || (typeof schema !== "object" && typeof schema !== "function")) return undefined;
+  if ("~standard" in schema) return schema as StandardSchemaV1<InputRow, Row>;
+  if (Schema.isSchema(schema)) {
+    return Schema.toStandardSchemaV1(schema as any) as unknown as StandardSchemaV1<InputRow, Row>;
+  }
+  return undefined;
+}
+
 function makeTable<Row extends object, InputRow extends object, Kind extends TableKind>(
   kind: Kind,
   name: string,
@@ -155,12 +171,13 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
           const value = (row as Record<string, unknown>)[String(keyColumn)];
           return String(value);
         };
+  const normalizedSchema = normalizeTableSchema(options?.schema);
   const meta: TableMeta<Row, InputRow> = {
     kind,
     name,
     keyColumn: String(keyColumn),
     getKey,
-    ...(options?.schema ? { schema: options.schema } : {}),
+    ...(normalizedSchema ? { schema: normalizedSchema } : {}),
     ...(options?.validate ? { validate: options.validate } : {}),
     ...(options?.authorize ? { authorize: options.authorize } : {}),
     ...(options?.scope ? { scope: options.scope } : {}),
