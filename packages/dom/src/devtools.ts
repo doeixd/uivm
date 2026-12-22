@@ -412,17 +412,37 @@ export function mountDevtools(
   });
 
   if (client.subscribeEvents) {
-    unsubEvents = client.subscribeEvents((event) => {
+    let pendingRecords: RecordedEvent[] = [];
+    let scheduled = false;
+    let disposed = false;
+    const rawUnsub = client.subscribeEvents((event) => {
       const now = new Date();
       const time = now.toISOString().slice(11, 23);
-      const record: RecordedEvent = { id: ++eventSeq, time, event };
-      setEvents((prev) => {
-        const next = [record, ...prev];
-        return next.length > maxEvents ? next.slice(0, maxEvents) : next;
+      pendingRecords.push({ id: ++eventSeq, time, event });
+      if (scheduled) return;
+      scheduled = true;
+      // Defer reactive writes & flush to a microtask so synchronous client events
+      // emitted during Solid 2.0 effect callbacks / mount cleanups never trigger
+      // [FLUSH_IN_EFFECT_CALLBACK] or [REACTIVE_WRITE_IN_OWNED_SCOPE].
+      queueMicrotask(() => {
+        scheduled = false;
+        if (disposed) return;
+        const batch = pendingRecords.splice(0);
+        if (batch.length > 0) {
+          setEvents((prev) => {
+            const next = [...batch.reverse(), ...prev];
+            return next.length > maxEvents ? next.slice(0, maxEvents) : next;
+          });
+        }
+        setSnapshot(client.inspect());
+        flush();
       });
-      setSnapshot(client.inspect());
-      flush();
     });
+    unsubEvents = () => {
+      disposed = true;
+      pendingRecords = [];
+      rawUnsub();
+    };
   }
 
   return {

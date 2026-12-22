@@ -431,6 +431,19 @@ function applyAttrs(el: Element, attrs: AttrsInput | undefined): void {
 // Reactive child branches
 // ---------------------------------------------------------------------------
 
+const anchorOwnedNodes = new WeakMap<Node, Node[]>();
+
+function collectExpandedNodes(roots: readonly Node[], out: Node[] = []): Node[] {
+  for (const node of roots) {
+    out.push(node);
+    const owned = anchorOwnedNodes.get(node);
+    if (owned && owned.length > 0) {
+      collectExpandedNodes(owned, out);
+    }
+  }
+  return out;
+}
+
 function insertAfterAnchor(anchor: Node, nodes: ReadonlyArray<Node>): void {
   const parent = anchor.parentNode;
   if (!parent) return;
@@ -450,8 +463,12 @@ function mountBranch(
       return disposeRoot;
     }),
   );
+  anchorOwnedNodes.set(anchor, nodes);
   insertAfterAnchor(anchor, nodes);
   return () => {
+    if (anchorOwnedNodes.get(anchor) === nodes) {
+      anchorOwnedNodes.delete(anchor);
+    }
     try {
       disposeBranch();
     } catch {
@@ -700,12 +717,13 @@ class KeyedListMount<A, E> {
     const slot = this.slots.get(key);
     if (!slot) return;
     this.slots.delete(key);
+    const expanded = collectExpandedNodes(slot.nodes);
     try {
       slot.dispose();
     } catch {
       /* ignore */
     }
-    for (const node of slot.nodes) {
+    for (const node of expanded) {
       try {
         node.parentNode?.removeChild(node);
       } catch {
@@ -716,21 +734,24 @@ class KeyedListMount<A, E> {
 
   private onDeltas(deltas: readonly Delta<A, E>[]): void {
     if (this.disposed) return;
-    const ops = new Map<string, { weight: 1 | -1; entry?: Entry<A, E> }>();
+    // Accumulate Z-set multiset weights so `[+1, -1]` and `[-1, +1]` in the same
+    // batch behave identically and commutatively.
+    const ops = new Map<string, { weight: number; entry?: Entry<A, E> }>();
     for (const delta of deltas) {
       const path = delta.path;
       const key = String(path[path.length - 1]);
+      let op = ops.get(key);
+      if (!op) ops.set(key, (op = { weight: 0 }));
+      op.weight += delta.weight;
       if (delta.weight === 1) {
-        ops.set(key, { weight: 1, entry: delta.value as Entry<A, E> });
-      } else {
-        ops.set(key, { weight: -1 });
+        op.entry = delta.value as Entry<A, E>;
       }
     }
 
     let structureChanged = false;
     for (const [key, op] of ops) {
       const existing = this.slots.get(key);
-      if (op.weight === 1 && op.entry !== undefined) {
+      if (op.weight >= 0 && op.entry !== undefined) {
         if (existing) {
           const nextEntry = op.entry;
           runWithOwner(null, () => {
@@ -740,19 +761,20 @@ class KeyedListMount<A, E> {
           structureChanged = true;
           this.createSlot(key, op.entry);
         }
-      } else if (existing) {
+      } else if (op.weight < 0 && existing) {
         structureChanged = true;
         this.removeSlot(key);
       }
     }
 
+    // Clear empty fallback BEFORE syncing slot DOM order so empty nodes never interleave
+    this.syncEmpty();
     const nextKeys = this.desiredKeys();
     if (structureChanged || !sameKeyOrder(this.lastOrder, nextKeys)) {
       this.syncOrder(nextKeys);
     } else {
       this.lastOrder = nextKeys;
     }
-    this.syncEmpty();
     flush();
   }
 
@@ -809,7 +831,7 @@ class KeyedListMount<A, E> {
     for (const key of keys) {
       const slot = this.slots.get(key);
       if (!slot) continue;
-      for (const node of slot.nodes) {
+      for (const node of collectExpandedNodes(slot.nodes)) {
         if (node === cursor) {
           cursor = cursor.nextSibling;
         } else {
@@ -838,12 +860,13 @@ class KeyedListMount<A, E> {
     const slots = [...this.slots.values()];
     this.slots.clear();
     for (const slot of slots) {
+      const expanded = collectExpandedNodes(slot.nodes);
       try {
         slot.dispose();
       } catch {
         /* ignore */
       }
-      for (const node of slot.nodes) {
+      for (const node of expanded) {
         try {
           node.parentNode?.removeChild(node);
         } catch {
@@ -851,10 +874,12 @@ class KeyedListMount<A, E> {
         }
       }
     }
-    try {
-      this.stream.dispose?.();
-    } catch {
-      /* ignore */
+    if (this.options.disposeStream !== false) {
+      try {
+        this.stream.dispose?.();
+      } catch {
+        /* ignore */
+      }
     }
   }
 }
@@ -1113,12 +1138,13 @@ function createPortal(target: Element | string, child: () => DomChild): Node {
   );
   for (const node of nodes) targetEl.appendChild(node);
   const cleanup = () => {
+    const expanded = collectExpandedNodes(nodes);
     try {
       disposePortal();
     } catch {
       /* ignore */
     }
-    for (const node of nodes) {
+    for (const node of expanded) {
       try {
         node.parentNode?.removeChild(node);
       } catch {

@@ -11,7 +11,7 @@ import type { IvmClient, MountedView, SingletonHandle, ClientTx } from "./client
 import type { BoundTableHandle } from "./db.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
 import type { Params } from "./plan.js";
-import type { LocalSingleton, Table, TableOutput, ViewDef } from "./query.js";
+import { getTableMeta, type LocalSingleton, type Table, type TableMeta, type TableOutput, type ViewDef } from "./query.js";
 import type { IvmServer } from "./server.js";
 
 export const SERVICE_TAG_BRAND: unique symbol = Symbol("uivm.service") as never;
@@ -176,21 +176,43 @@ export function defineSurface<
     requires,
     render,
     resolve(client, options) {
+      // Validate required services FIRST so a missing service never leaks mounted views/cuts.
+      const services: Record<string, unknown> = {};
+      const provided = (options as { services?: Record<string, unknown> } | undefined)?.services ?? {};
+      for (const [alias, tag] of Object.entries(requires.services ?? {}) as Array<
+        [string, ServiceTag<any>]
+      >) {
+        if (alias in provided && provided[alias] !== undefined) {
+          services[alias] = provided[alias];
+        } else if (tag.defaultValue !== undefined) {
+          services[alias] = tag.defaultValue;
+        } else {
+          throw new Error(
+            `Missing required service "${alias}" (${tag.name}) when resolving surface`,
+          );
+        }
+      }
+
       const mountedViews: Record<string, MountedView<any>> = {};
       const mountedList: MountedView<any>[] = [];
 
       // Deduplicate identical ViewDef references if two keys share the same view name
       const byViewName = new Map<string, MountedView<any>>();
-      for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
-        [string, ViewDef<any, any>]
-      >) {
-        let mounted = byViewName.get(viewDef.name);
-        if (!mounted) {
-          mounted = client.mount(viewDef);
-          byViewName.set(viewDef.name, mounted);
-          mountedList.push(mounted);
+      try {
+        for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
+          [string, ViewDef<any, any>]
+        >) {
+          let mounted = byViewName.get(viewDef.name);
+          if (!mounted) {
+            mounted = client.mount(viewDef);
+            byViewName.set(viewDef.name, mounted);
+            mountedList.push(mounted);
+          }
+          mountedViews[alias] = mounted;
         }
-        mountedViews[alias] = mounted;
+      } catch (error) {
+        for (const mounted of mountedList) mounted.dispose();
+        throw error;
       }
 
       const writes: Record<string, BoundTableHandle<any>> = {};
@@ -211,22 +233,6 @@ export function defineSurface<
         [string, LocalSingleton<any>]
       >) {
         state[alias] = client.singleton(singletonDef);
-      }
-
-      const services: Record<string, unknown> = {};
-      const provided = (options as { services?: Record<string, unknown> } | undefined)?.services ?? {};
-      for (const [alias, tag] of Object.entries(requires.services ?? {}) as Array<
-        [string, ServiceTag<any>]
-      >) {
-        if (alias in provided && provided[alias] !== undefined) {
-          services[alias] = provided[alias];
-        } else if (tag.defaultValue !== undefined) {
-          services[alias] = tag.defaultValue;
-        } else {
-          throw new Error(
-            `Missing required service "${alias}" (${tag.name}) when resolving surface`,
-          );
-        }
       }
 
       const req = {
@@ -272,10 +278,19 @@ export function defineSurface<
 
     dehydrate(server, params, options) {
       const mergedTables: Record<string, Map<string, Record<string, unknown>>> = {};
+      const tableMetas = new Map<string, TableMeta>();
       let watermark = server.stats().lsn;
       for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
         [string, ViewDef<any, any>]
       >) {
+        for (const tbl of Object.values(viewDef.tables ?? {}) as Array<Table<any, any, any>>) {
+          try {
+            const meta = getTableMeta(tbl);
+            tableMetas.set(meta.name, meta);
+          } catch {
+            /* ignore */
+          }
+        }
         const viewParams = (params as Record<string, Params> | undefined)?.[alias];
         const snap = dehydrateCut(server, viewDef, viewParams, options);
         const snapWm = BigInt(snap.watermark);
@@ -283,8 +298,14 @@ export function defineSurface<
         for (const [tableName, rows] of Object.entries(snap.tables)) {
           let map = mergedTables[tableName];
           if (!map) mergedTables[tableName] = map = new Map();
+          const meta = tableMetas.get(tableName);
           for (const row of rows) {
-            const key = String(row.id ?? JSON.stringify(row));
+            let key: string;
+            try {
+              key = meta ? String(meta.getKey(row)) : String(row.id ?? JSON.stringify(row));
+            } catch {
+              key = String(row.id ?? JSON.stringify(row));
+            }
             map.set(key, row);
           }
         }

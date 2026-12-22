@@ -121,6 +121,7 @@ export const DeltaFrameSchema = Schema.Struct({
   watermark: Schema.BigIntFromString,
   deltas: Schema.Array(DeltaSchema),
   paramEpoch: Schema.optionalKey(Schema.Number),
+  clientId: Schema.optionalKey(Schema.String),
 });
 
 export type DeltaFrame = {
@@ -128,6 +129,7 @@ export type DeltaFrame = {
   readonly watermark: bigint;
   readonly deltas: ReadonlyArray<Delta>;
   readonly paramEpoch?: number;
+  readonly clientId?: string;
 };
 
 export const DeltaFrameWireCodec = Schema.toCodecJson(DeltaFrameSchema);

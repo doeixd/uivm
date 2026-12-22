@@ -1121,6 +1121,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
 
     interface Op {
+      weight: number;
       insert?: AnyRow;
       retract?: unknown;
     }
@@ -1128,6 +1129,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     const rootOps = new Map<string, Op>();
     const sideOps = new Map<string, Map<string, Op>>();
     const includeOps = new Map<string, Map<string, Op>>();
+    const includeParentWeights = new Map<string, Map<string, Map<string, number>>>();
 
     for (const delta of frame.deltas) {
       if (delta.ackClientSeq !== undefined) continue;
@@ -1135,7 +1137,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       if (path.length === 1) {
         const key = path[0]!;
         let op = rootOps.get(key);
-        if (!op) rootOps.set(key, (op = {}));
+        if (!op) rootOps.set(key, (op = { weight: 0 }));
+        op.weight += delta.weight;
         if (delta.weight === 1) {
           if (AsyncResult.isSuccess(delta.value)) {
             op.insert = clean(delta.value.value as AnyRow);
@@ -1149,7 +1152,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         let byKey = sideOps.get(alias);
         if (!byKey) sideOps.set(alias, (byKey = new Map()));
         let op = byKey.get(key);
-        if (!op) byKey.set(key, (op = {}));
+        if (!op) byKey.set(key, (op = { weight: 0 }));
+        op.weight += delta.weight;
         if (delta.weight === 1) {
           if (AsyncResult.isSuccess(delta.value)) {
             op.insert = clean(delta.value.value as AnyRow);
@@ -1163,24 +1167,49 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         const childKey = path[2]!;
         let byKey = includeOps.get(field);
         if (!byKey) includeOps.set(field, (byKey = new Map()));
-        let refsByChild = this.includeRefs.get(field);
-        if (!refsByChild) this.includeRefs.set(field, (refsByChild = new Map()));
-        let parents = refsByChild.get(childKey);
+        let op = byKey.get(childKey);
+        if (!op) byKey.set(childKey, (op = { weight: 0 }));
+        op.weight += delta.weight;
+        let weightsByChild = includeParentWeights.get(field);
+        if (!weightsByChild) includeParentWeights.set(field, (weightsByChild = new Map()));
+        let weightsByParent = weightsByChild.get(childKey);
+        if (!weightsByParent) weightsByChild.set(childKey, (weightsByParent = new Map()));
+        weightsByParent.set(parentKey, (weightsByParent.get(parentKey) ?? 0) + delta.weight);
         if (delta.weight === 1) {
-          if (!parents) refsByChild.set(childKey, (parents = new Set()));
-          parents.add(parentKey);
-          let op = byKey.get(childKey);
-          if (!op) byKey.set(childKey, (op = {}));
           if (AsyncResult.isSuccess(delta.value)) {
             op.insert = clean(delta.value.value as AnyRow);
           }
         } else {
-          parents?.delete(parentKey);
-          if (!parents || parents.size === 0) {
-            refsByChild.delete(childKey);
-            let op = byKey.get(childKey);
-            if (!op) byKey.set(childKey, (op = {}));
-            op.retract = delta.value;
+          op.retract = delta.value;
+        }
+      }
+    }
+
+    // Reconcile per-parent include refcounts using exact per-(field, childKey, parentKey) net weights
+    for (const [field, weightsByChild] of includeParentWeights) {
+      let refsByChild = this.includeRefs.get(field);
+      if (!refsByChild) this.includeRefs.set(field, (refsByChild = new Map()));
+      const byKey = includeOps.get(field)!;
+      for (const [childKey, weightsByParent] of weightsByChild) {
+        let parents = refsByChild.get(childKey);
+        for (const [parentKey, netWeight] of weightsByParent) {
+          if (netWeight > 0) {
+            if (!parents) refsByChild.set(childKey, (parents = new Set()));
+            parents.add(parentKey);
+          } else if (netWeight < 0) {
+            parents?.delete(parentKey);
+          }
+        }
+        const op = byKey.get(childKey)!;
+        if (parents && parents.size > 0) {
+          // At least one parent still references this child: never delete from mirror
+          if (op.weight < 0) op.weight = 0;
+          op.retract = undefined;
+        } else {
+          refsByChild.delete(childKey);
+          if (op.retract !== undefined) {
+            op.weight = -1;
+            op.insert = undefined;
           }
         }
       }
@@ -1212,7 +1241,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   private buildChanges(
     mirror: ManualCollection,
-    ops: Map<string, { insert?: AnyRow; retract?: unknown }>,
+    ops: Map<string, { weight: number; insert?: AnyRow; retract?: unknown }>,
   ): Array<
     | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
     | { readonly type: "delete"; readonly key: string }
@@ -1223,9 +1252,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     > = [];
     for (const [key, op] of ops) {
       const exists = mirror.collection.has(key);
-      if (op.insert !== undefined) {
+      if (op.weight >= 0 && op.insert !== undefined) {
         changes.push({ type: exists ? "update" : "insert", key, value: op.insert });
-      } else if (op.retract !== undefined) {
+      } else if (op.weight < 0 && op.retract !== undefined) {
         // Always write deletes even when hidden by an optimistic delete.
         changes.push({ type: "delete", key });
       }
@@ -1443,10 +1472,10 @@ class ClientRuntime implements IvmClient {
 
   constructor(config: ClientConfig) {
     this.transport = config.transport;
-    this.cutIdPrefix = config.cutIdPrefix ?? "cut";
     if (config.onEvent) this.eventListeners.add(config.onEvent);
     const clientId = ++clientCounter;
     this.clientInstanceId = `c${clientId}-${Math.random().toString(36).slice(2, 7)}`;
+    this.cutIdPrefix = config.cutIdPrefix ?? `cut:${this.clientInstanceId}`;
 
     const viewList = Array.isArray(config.views)
       ? config.views
@@ -2373,6 +2402,9 @@ class ClientRuntime implements IvmClient {
   }
 
   private handleAck(frame: DeltaFrame): void {
+    if (frame.clientId !== undefined && frame.clientId !== this.clientInstanceId) {
+      return;
+    }
     for (const delta of frame.deltas) {
       const seq = delta.ackClientSeq;
       if (seq === undefined) continue;

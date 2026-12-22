@@ -244,7 +244,11 @@ export function analyzeCutPlan(
     } else {
       serverJoins.push(spec);
     }
-    extractParams(clause.on);
+    // Only INNER joins with a local table constrain the server cut; LEFT joins
+    // must preserve unmatched server root rows!
+    if (spec.joinType === "inner") {
+      extractParams(clause.on);
+    }
   }
 
   const serverWhere: unknown[] = [];
@@ -318,11 +322,26 @@ export function analyzeCutPlan(
     collectRefs(order.expression).every((ref) => aliasOf(ref) === rootAlias),
   );
 
+  const isParamClause = (expression: unknown): boolean => {
+    if (expression === null || typeof expression !== "object") return false;
+    const expr = expression as Record<string, any>;
+    if (expr.type === "func" && expr.name === "eq" && Array.isArray(expr.args) && expr.args.length === 2) {
+      const left = expr.args[0] as IrRef;
+      const right = expr.args[1] as IrRef;
+      if (left?.type !== "ref" || right?.type !== "ref") return false;
+      const lKind = aliasMeta.get(aliasOf(left) ?? "")?.kind;
+      const rKind = aliasMeta.get(aliasOf(right) ?? "")?.kind;
+      return (lKind === "server" && rKind === "local") || (lKind === "local" && rKind === "server");
+    }
+    return false;
+  };
+  const hasUnpushedClientFilter = clientWhere.some((expr) => !isParamClause(expr));
+
   let serverOrderBy: OrderBySpec[] = [];
   let serverLimit: { count: number; overscan: number } | undefined;
   if (rootOrderable) {
     serverOrderBy = [...orderBy];
-    if (ir.limit != null) {
+    if (ir.limit != null && !hasUnpushedClientFilter) {
       serverLimit = { count: ir.limit, overscan };
       if (serverOrderBy.length === 0) {
         serverOrderBy = [

@@ -201,6 +201,8 @@ export interface KeyedListOptions<
   readonly render: (entry: Accessor<Entry<A, E>>, key: string) => DomChild;
   /** Optional fallback rendered while the stream has 0 keys; auto-disposed when rows arrive. */
   readonly empty?: () => DomChild;
+  /** Whether unmounting this list calls `stream.dispose?.()` (defaults to `true`; set `false` when sharing a stream across lists or `h.when` branches). */
+  readonly disposeStream?: boolean;
 }
 
 export type StreamOrView<A, E = unknown> =

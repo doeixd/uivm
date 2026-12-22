@@ -1087,6 +1087,7 @@ export function createServer(config: ServerConfig): IvmServer {
     const frame: DeltaFrame = {
       cutId: "@ack",
       watermark: lsn,
+      ...(clientId !== undefined ? { clientId } : {}),
       deltas: [
         {
           path: [tableName, key],
@@ -1122,6 +1123,9 @@ export function createServer(config: ServerConfig): IvmServer {
         incoming,
       );
       const key = String(meta.getKey(validated));
+      if (key === "" || key === "undefined" || key === "null") {
+        throw makeValidationError(tableName, key, `Missing or invalid primary key for table ${tableName}`);
+      }
       if (authorizedKey !== undefined && key !== authorizedKey) {
         throw makeValidationError(
           tableName,
@@ -1320,6 +1324,9 @@ export function createServer(config: ServerConfig): IvmServer {
           const incoming = cleanRow(op.row as AnyRow);
           const validated = validateRow(op.table, meta, safeKeyOf(meta, incoming), incoming);
           const key = String(meta.getKey(validated));
+          if (key === "" || key === "undefined" || key === "null") {
+            throw makeValidationError(op.table, key, `Missing or invalid primary key for table ${op.table}`);
+          }
           if (key !== authKey) {
             throw makeValidationError(
               op.table,

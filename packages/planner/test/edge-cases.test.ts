@@ -1,0 +1,985 @@
+import { describe, expect, it } from "vitest";
+import { Effect } from "effect";
+import { RpcTest } from "effect/rpc";
+import {
+  AsyncResult,
+  IvmAuthError,
+  IvmHydrationError,
+  Option,
+  clock,
+  isIvmAuthError,
+  isNewerClock,
+  liftInnerJoin,
+  liftLeftJoin,
+  type DeltaFrame,
+  type Entry,
+} from "@doeixd/uivm-core";
+import {
+  createClient,
+  createMemoryHarness,
+  createOfflineTransport,
+  createServer,
+  defineSurface,
+  defineView,
+  dehydrateClient,
+  eq,
+  fragment,
+  gt,
+  hydrateClient,
+  include,
+  includeFragment,
+  localSingleton,
+  localTable,
+  service,
+  table,
+  type ClientMessage,
+  type ServerMessage,
+  type Transport,
+} from "../src/index.js";
+import {
+  IvmRpcGroup,
+  createRpcServerBridge,
+  createTransportFromRpcClient,
+} from "../src/rpc.js";
+
+interface Todo {
+  id: string;
+  projectId: string;
+  assigneeId: string;
+  title: string;
+  priority: number;
+  done: boolean;
+}
+
+interface User {
+  id: string;
+  name: string;
+}
+
+interface Comment {
+  id: string;
+  todoId: string;
+  body: string;
+}
+
+describe("Planner, protocol & Z-set edge cases", () => {
+  it("preserves unmatched server rows on leftJoin with a localTable (does not turn LEFT JOIN into INNER JOIN)", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const drafts = localTable<{ id: string; todoId: string; note: string }>("drafts", { key: "id" });
+
+    const view = defineView({
+      name: "todosWithLocalDrafts",
+      tables: { todos, drafts },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .leftJoin({ drafts: t.drafts }, ({ todos: td, drafts: d }) => eq(td.id, d.todoId))
+          .select(({ todos: td, drafts: d }) => ({
+            id: td.id,
+            title: td.title,
+            draftNote: d?.note,
+          }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    // CutPlan must NOT extract a server-side IN param from a LEFT JOIN!
+    expect(view.plan.params).toEqual([]);
+
+    const harness = createMemoryHarness({
+      views: [view],
+      tables: [todos],
+      localTables: [drafts],
+      localData: { drafts: [] }, // Empty local table!
+      initialData: {
+        todos: [
+          { id: "t1", projectId: "p1", assigneeId: "u1", title: "One", priority: 1, done: false },
+          { id: "t2", projectId: "p1", assigneeId: "u1", title: "Two", priority: 2, done: false },
+        ],
+      },
+    });
+
+    const mounted = harness.client.mount(view);
+    await harness.flush();
+
+    // Both server rows MUST survive even with 0 local drafts
+    expect(mounted.rows.keys()).toEqual(["t1", "t2"]);
+
+    // Adding a local draft attaches cleanly to t1 without dropping t2
+    harness.client.tx.insert(drafts, { id: "d1", todoId: "t1", note: "WIP" });
+    await harness.flush();
+    expect(mounted.rows.keys()).toEqual(["t1", "t2"]);
+    const t1 = mounted.rows.get("t1")!;
+    const t2 = mounted.rows.get("t2")!;
+    expect(AsyncResult.isSuccess(t1) && t1.value.draftNote).toBe("WIP");
+    expect(AsyncResult.isSuccess(t2) && t2.value.draftNote).toBeUndefined();
+
+    mounted.dispose();
+    await harness.dispose();
+  });
+
+  it("does not starve client-filtered views when limit() is combined with an unpushed local WHERE predicate", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const filter = localSingleton("filter", { projectId: "p1", minPriority: 5 });
+
+    const view = defineView({
+      name: "highPriorityTop2",
+      tables: { todos, filter },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ filter: t.filter }, ({ todos: td, filter: f }) =>
+            eq(td.projectId, f.projectId),
+          )
+          .where(({ todos: td, filter: f }) => gt(td.priority, f.minPriority))
+          .select(({ todos: td }) => ({ id: td.id, priority: td.priority }))
+          .orderBy(({ todos: td }) => td.id)
+          .limit(2),
+    });
+
+    // Server must NOT prematurely truncate to limit 2 before client evaluates `gt(priority, minPriority)`
+    expect(view.plan.server.limit).toBeUndefined();
+
+    const harness = createMemoryHarness({
+      views: [view],
+      tables: [todos],
+      localTables: [filter],
+      initialData: {
+        todos: [
+          { id: "a1", projectId: "p1", assigneeId: "u1", title: "Low 1", priority: 1, done: false },
+          { id: "a2", projectId: "p1", assigneeId: "u1", title: "Low 2", priority: 2, done: false },
+          { id: "a3", projectId: "p1", assigneeId: "u1", title: "Low 3", priority: 3, done: false },
+          { id: "z1", projectId: "p1", assigneeId: "u1", title: "High 1", priority: 8, done: false },
+          { id: "z2", projectId: "p1", assigneeId: "u1", title: "High 2", priority: 9, done: false },
+          { id: "z3", projectId: "p1", assigneeId: "u1", title: "High 3", priority: 10, done: false },
+        ],
+      },
+    });
+
+    const mounted = harness.client.mount(view);
+    await harness.flush();
+
+    expect(mounted.rows.keys()).toEqual(["z1", "z2"]);
+
+    mounted.dispose();
+    await harness.dispose();
+  });
+
+  it("handles commutative Z-set delta ordering ([+1, -1] and [-1, +1, -1]) in client handleFrame", () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const view = defineView({
+      name: "zsetTodos",
+      tables: { todos },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    let deliver!: (msg: ServerMessage) => void;
+    const transport: Transport = {
+      send() {},
+      onMessage(l) {
+        deliver = l;
+        return () => {};
+      },
+    };
+    const client = createClient({ transport, views: [view] });
+    const mounted = client.mount(view);
+
+    const rowV1 = { id: "t1", projectId: "p1", assigneeId: "u1", title: "V1", priority: 1, done: false };
+    const rowV2 = { ...rowV1, title: "V2" };
+
+    // Initial insert
+    deliver({
+      type: "frame",
+      frame: {
+        cutId: mounted.cutId,
+        watermark: 1n,
+        deltas: [{ path: ["t1"], value: AsyncResult.success(rowV1), weight: 1, clock: clock(1n, 0) }],
+      },
+    });
+    expect(mounted.rows.keys()).toEqual(["t1"]);
+
+    // Update emitted as [+1 (new), -1 (old)] (reversed Z-set order): must update to V2, NOT delete!
+    deliver({
+      type: "frame",
+      frame: {
+        cutId: mounted.cutId,
+        watermark: 2n,
+        deltas: [
+          { path: ["t1"], value: AsyncResult.success(rowV2), weight: 1, clock: clock(2n, 0) },
+          { path: ["t1"], value: AsyncResult.success(rowV1), weight: -1, clock: clock(2n, 0) },
+        ],
+      },
+    });
+    const t1 = mounted.rows.get("t1")!;
+    expect(AsyncResult.isSuccess(t1) && t1.value.title).toBe("V2");
+
+    // Net negative [-1, +1, -1] in a single frame must delete t1!
+    deliver({
+      type: "frame",
+      frame: {
+        cutId: mounted.cutId,
+        watermark: 3n,
+        deltas: [
+          { path: ["t1"], value: AsyncResult.success(rowV2), weight: -1, clock: clock(3n, 0) },
+          { path: ["t1"], value: AsyncResult.success(rowV1), weight: 1, clock: clock(3n, 0) },
+          { path: ["t1"], value: AsyncResult.success(rowV1), weight: -1, clock: clock(3n, 0) },
+        ],
+      },
+    });
+    expect(mounted.rows.keys()).toEqual([]);
+
+    mounted.dispose();
+    client.dispose();
+  });
+
+  it("rejects missing or undefined primary keys on server insert and client mutations", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const view = defineView({
+      name: "pkCheck",
+      tables: { todos },
+      query: (q, t) => q.from({ todos: t.todos }).select(({ todos: td }) => ({ id: td.id })),
+    });
+    const harness = createMemoryHarness({ views: [view], tables: [todos] });
+
+    expect(() =>
+      harness.server.insert("todos", { projectId: "p1", title: "No id" } as any),
+    ).toThrow(/primary key/i);
+    expect(() =>
+      harness.server.insert("todos", { id: "", projectId: "p1", title: "Empty id" } as any),
+    ).toThrow(/primary key/i);
+
+    const badTx = harness.client.tx.insert("todos", { title: "Missing key" } as any);
+    await expect(badTx.settled).rejects.toThrow(/primary key/i);
+    expect(harness.server.inspect().tables.todos).toBe(0);
+
+    await harness.dispose();
+  });
+
+  it("maintains side-join refcounts across shared rows and dynamically enters/exits rows on server updates", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const users = table<User>("users", { key: "id" });
+    const comments = table<Comment>("comments", { key: "id" });
+    const route = localSingleton("route", { projectId: "p1" });
+
+    const view = defineView({
+      name: "joinedTodos",
+      tables: { todos, users, comments, route },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ route: t.route }, ({ todos: td, route: r }) => eq(td.projectId, r.projectId))
+          .leftJoin({ users: t.users }, ({ todos: td, users: u }) => eq(td.assigneeId, u.id))
+          .select(({ todos: td, users: u }) => ({
+            id: td.id,
+            title: td.title,
+            assigneeName: u?.name,
+            comments: include(
+              q
+                .from({ comments: t.comments })
+                .where(({ comments: c }) => eq(c.todoId, td.id))
+                .select(({ comments: c }) => ({ id: c.id, body: c.body })),
+            ),
+          }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    const harness = createMemoryHarness({
+      views: [view],
+      tables: [todos, users, comments],
+      localTables: [route],
+      initialData: {
+        users: [{ id: "u1", name: "Ada" }],
+        todos: [
+          { id: "t1", projectId: "p1", assigneeId: "u1", title: "One", priority: 1, done: false },
+          { id: "t2", projectId: "p1", assigneeId: "u1", title: "Two", priority: 2, done: false },
+          { id: "t3", projectId: "p2", assigneeId: "u1", title: "Other", priority: 3, done: false },
+        ],
+        comments: [{ id: "c1", todoId: "t1", body: "Note" }],
+      },
+    });
+
+    const mounted = harness.client.mount(view);
+    await harness.flush();
+    expect(mounted.rows.keys()).toEqual(["t1", "t2"]);
+
+    // Deleting t1 must KEEP shared side-join user u1 alive for t2!
+    harness.server.delete(todos, "t1");
+    await harness.flush();
+    expect(mounted.rows.keys()).toEqual(["t2"]);
+    const t2 = mounted.rows.get("t2")!;
+    expect(AsyncResult.isSuccess(t2) && t2.value.assigneeName).toBe("Ada");
+
+    // Moving t3 from p2 -> p1 via server.update causes it to enter the live cut dynamically!
+    harness.server.update(todos, "t3", {
+      id: "t3",
+      projectId: "p1",
+      assigneeId: "u1",
+      title: "Moved into p1",
+      priority: 3,
+      done: false,
+    });
+    await harness.flush();
+    expect(mounted.rows.keys()).toEqual(["t2", "t3"]);
+    const t3 = mounted.rows.get("t3")!;
+    expect(AsyncResult.isSuccess(t3) && t3.value.assigneeName).toBe("Ada");
+
+    // Deleting remaining rows retracts u1 from server cut cleanly (0 sideRows)
+    harness.server.delete(todos, "t2");
+    harness.server.delete(todos, "t3");
+    await harness.flush();
+    expect(mounted.rows.keys()).toEqual([]);
+    expect(harness.server.inspect().activeCuts[0]!.sideRows).toBe(0);
+
+    // dehydrateClient never leaks in-flight optimistic writes
+    harness.server.insert(todos, {
+      id: "t9",
+      projectId: "p1",
+      assigneeId: "u1",
+      title: "Confirmed",
+      priority: 1,
+      done: false,
+    });
+    await harness.flush();
+    const pendingTx = harness.client.tx.patch(todos, "t9", { title: "Unconfirmed optimistic" });
+    const snap = dehydrateClient(harness.client);
+    expect(snap.tables.todos?.find((r) => r.id === "t9")?.title).toBe("Confirmed");
+    await pendingTx.when("settled");
+
+    mounted.dispose();
+    await harness.dispose();
+  });
+
+  it("satisfies the full 9-cell truth table for liftInnerJoin and liftLeftJoin + BigInt clock ordering", () => {
+    const init = AsyncResult.initial<number, string>(true) as Entry<number, string>;
+    const ok1 = AsyncResult.success(1, { waiting: false }) as Entry<number, string>;
+    const ok2 = AsyncResult.success("a", { waiting: true }) as Entry<string, string>;
+    const failPrev = AsyncResult.fail("errL", {
+      waiting: false,
+      previousSuccess: Option.some(AsyncResult.success(10, { waiting: false })),
+    }) as Entry<number, string>;
+    const failRight = AsyncResult.fail("errR", {
+      waiting: false,
+      previousSuccess: Option.some(AsyncResult.success("prevR", { waiting: false })),
+    }) as Entry<string, string>;
+
+    // Inner join matrix
+    expect(AsyncResult.isInitial(liftInnerJoin(init, ok2))).toBe(true);
+    expect(AsyncResult.isInitial(liftInnerJoin(ok1, AsyncResult.initial(false)))).toBe(true);
+    const ijOk = liftInnerJoin(ok1, ok2);
+    expect(AsyncResult.isSuccess(ijOk) && ijOk.waiting && ijOk.value[0] === 1 && ijOk.value[1] === "a").toBe(true);
+    const ijFailR = liftInnerJoin(ok1, failRight);
+    expect(AsyncResult.isFailure(ijFailR) && Option.isSome(ijFailR.previousSuccess)).toBe(true);
+    const ijFailL = liftInnerJoin(failPrev, ok2);
+    expect(AsyncResult.isFailure(ijFailL) && Option.isSome(ijFailL.previousSuccess)).toBe(true);
+
+    // Left join preserves right as Entry
+    const ljInitR = liftLeftJoin(ok1, AsyncResult.initial(false));
+    expect(AsyncResult.isSuccess(ljInitR) && ljInitR.waiting && AsyncResult.isInitial(ljInitR.value[1])).toBe(true);
+    const ljFailR = liftLeftJoin(ok1, failRight);
+    expect(AsyncResult.isSuccess(ljFailR) && AsyncResult.isFailure(ljFailR.value[1])).toBe(true);
+    const ljFailL = liftLeftJoin(failPrev, ok2);
+    expect(AsyncResult.isFailure(ljFailL) && Option.isSome(ljFailL.previousSuccess)).toBe(true);
+
+    // Clock comparison with large BigInt LSNs
+    expect(isNewerClock(clock(9007199254740993n, 0), clock(9007199254740992n, 99))).toBe(true);
+    expect(isNewerClock(clock(5n, 2), clock(5n, 1))).toBe(true);
+    expect(isNewerClock(clock(5n, 1), clock(5n, 1))).toBe(false);
+  });
+
+  it("isolates default cutIds and broadcast @ack frames across multiple clients sharing 1 server", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const view = defineView({
+      name: "sharedTodos",
+      tables: { todos },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    // Shared broadcast bus (simulating SSE where every client receives all outbound server frames)
+    const serverListeners = new Set<(msg: ClientMessage) => void>();
+    const clientListeners = new Set<(msg: ServerMessage) => void>();
+    const serverTransport: Transport = {
+      send(msg) {
+        queueMicrotask(() => {
+          for (const l of [...clientListeners]) l(msg as ServerMessage);
+        });
+      },
+      onMessage(l) {
+        serverListeners.add(l);
+        return () => serverListeners.delete(l);
+      },
+    };
+    const makeClientTransport = (): Transport => ({
+      send(msg) {
+        queueMicrotask(() => {
+          for (const l of [...serverListeners]) l(msg as ClientMessage);
+        });
+      },
+      onMessage(l) {
+        clientListeners.add(l);
+        return () => clientListeners.delete(l);
+      },
+    });
+
+    const server = createServer({
+      transport: serverTransport,
+      views: [view],
+      tables: [todos],
+      initialData: {
+        todos: [{ id: "t1", projectId: "p1", assigneeId: "u1", title: "Seed", priority: 1, done: false }],
+      },
+      authorize: async ({ op, key }) => {
+        // Delay t-fail slightly so t-ok's @ack (clientSeq 1) is broadcast FIRST!
+        if (op === "insert" && key === "t-fail") {
+          await new Promise((r) => setTimeout(r, 15));
+          return false;
+        }
+        return true;
+      },
+    });
+
+    // Neither client passes `cutIdPrefix` — defaults MUST NOT collide!
+    const clientA = createClient({ transport: makeClientTransport(), views: [view] });
+    const clientB = createClient({ transport: makeClientTransport(), views: [view] });
+
+    const mountA = clientA.mount(view);
+    const mountB = clientB.mount(view);
+    expect(mountA.cutId).not.toBe(mountB.cutId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(server.stats().activeCuts).toBe(2);
+    expect(mountA.rows.keys()).toEqual(["t1"]);
+    expect(mountB.rows.keys()).toEqual(["t1"]);
+
+    // Both clients send clientSeq: 1 concurrently! Client A succeeds; Client B is unauthorized!
+    const txA = clientA.tx.insert(todos, {
+      id: "t-ok",
+      projectId: "p1",
+      assigneeId: "u1",
+      title: "Allowed",
+      priority: 1,
+      done: false,
+    });
+    const txB = clientB.tx.insert(todos, {
+      id: "t-fail",
+      projectId: "p1",
+      assigneeId: "u1",
+      title: "Forbidden",
+      priority: 1,
+      done: false,
+    });
+
+    await expect(txA.settled).resolves.toBeUndefined();
+    await expect(txB.settled).rejects.toSatisfy((err: unknown) => isIvmAuthError(err));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(mountA.rows.keys()).toEqual(["t-ok", "t1"]);
+    expect(mountB.rows.keys()).toEqual(["t-ok", "t1"]);
+
+    mountA.dispose();
+    mountB.dispose();
+    clientA.dispose();
+    clientB.dispose();
+    server.close();
+  });
+
+  it("reconciles per-parent include refcounts when one parent leaves while another updates the same child in one frame", () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const comments = table<Comment>("comments", { key: "id" });
+
+    const view = defineView({
+      name: "sharedChildView",
+      tables: { todos, comments },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({
+            id: td.id,
+            title: td.title,
+            comments: include(
+              q
+                .from({ comments: t.comments })
+                .where(({ comments: c }) => eq(c.todoId, td.id))
+                .select(({ comments: c }) => ({ id: c.id, body: c.body })),
+            ),
+          }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    let deliver!: (msg: ServerMessage) => void;
+    const transport: Transport = {
+      send() {},
+      onMessage(l) {
+        deliver = l;
+        return () => {};
+      },
+    };
+    const client = createClient({ transport, views: [view] });
+    const mounted = client.mount(view);
+
+    const p1 = { id: "p1", projectId: "x", assigneeId: "u1", title: "P1", priority: 1, done: false };
+    const p2 = { id: "p2", projectId: "x", assigneeId: "u1", title: "P2", priority: 1, done: false };
+    const c1v1 = { id: "c1", todoId: "p2", body: "V1" };
+    const c1v2 = { id: "c1", todoId: "p2", body: "V2" };
+
+    // Both p1 and p2 reference c1 initially
+    deliver({
+      type: "frame",
+      frame: {
+        cutId: mounted.cutId,
+        watermark: 1n,
+        deltas: [
+          { path: ["p1"], value: AsyncResult.success(p1), weight: 1, clock: clock(1n, 0) },
+          { path: ["p2"], value: AsyncResult.success(p2), weight: 1, clock: clock(1n, 0) },
+          { path: ["p1", "comments", "c1"], value: AsyncResult.success(c1v1), weight: 1, clock: clock(1n, 0) },
+          { path: ["p2", "comments", "c1"], value: AsyncResult.success(c1v1), weight: 1, clock: clock(1n, 0) },
+        ],
+      },
+    });
+
+    // In ONE frame: p1 drops c1 (-1), while p2 updates c1 (-1 then +1)!
+    // Net total weight for c1 across the frame is -1, yet p2 STILL holds a live reference!
+    deliver({
+      type: "frame",
+      frame: {
+        cutId: mounted.cutId,
+        watermark: 2n,
+        deltas: [
+          { path: ["p1"], value: AsyncResult.success(p1), weight: -1, clock: clock(2n, 0) },
+          { path: ["p1", "comments", "c1"], value: AsyncResult.success(c1v1), weight: -1, clock: clock(2n, 0) },
+          { path: ["p2", "comments", "c1"], value: AsyncResult.success(c1v1), weight: -1, clock: clock(2n, 0) },
+          { path: ["p2", "comments", "c1"], value: AsyncResult.success(c1v2), weight: 1, clock: clock(2n, 0) },
+        ],
+      },
+    });
+
+    expect(mounted.rows.keys()).toEqual(["p2"]);
+    const p2Entry = mounted.rows.get("p2")!;
+    expect(AsyncResult.isSuccess(p2Entry)).toBe(true);
+    if (AsyncResult.isSuccess(p2Entry)) {
+      const c1 = p2Entry.value.comments.get("c1")!;
+      expect(c1).toBeDefined();
+      expect(AsyncResult.isSuccess(c1) && c1.value.body).toBe("V2");
+    }
+
+    mounted.dispose();
+    client.dispose();
+  });
+
+  it("handles tx.batch intra-batch chained ops on the same key, mixed local+server ops, and atomic rollback", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const ui = localSingleton("ui", { lastAction: "none" });
+    const view = defineView({
+      name: "batchEdgeView",
+      tables: { todos, ui },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title, done: td.done }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    const harness = createMemoryHarness({
+      views: [view],
+      tables: [todos],
+      localTables: [ui],
+      initialData: {
+        todos: [{ id: "t0", projectId: "p1", assigneeId: "u1", title: "Base", priority: 1, done: false }],
+      },
+      server: {
+        authorize: ({ key }) => key !== "forbidden",
+      },
+    });
+
+    const mounted = harness.client.mount(view);
+    await harness.flush();
+
+    // 1. Mixed local + server batch with intra-batch insert -> patch on same key "t1"
+    await harness.client.tx.batch((tx) => {
+      tx.upsert(ui, { id: "singleton", lastAction: "batched" });
+      tx.insert(todos, {
+        id: "t1",
+        projectId: "p1",
+        assigneeId: "u1",
+        title: "Draft",
+        priority: 1,
+        done: false,
+      });
+      tx.patch(todos, "t1", { title: "Final", done: true });
+    });
+    await harness.flush();
+
+    expect(harness.client.singleton(ui).get().lastAction).toBe("batched");
+    expect(mounted.rows.keys()).toEqual(["t0", "t1"]);
+    const t1 = mounted.rows.get("t1")!;
+    expect(AsyncResult.isSuccess(t1) && t1.value.title === "Final" && t1.value.done === true).toBe(true);
+
+    // 2. Atomic batch rollback when second op fails authorization (t0 update MUST roll back too!)
+    const badBatch = harness.client.tx.batch((tx) => {
+      tx.patch(todos, "t0", { title: "Should rollback" });
+      tx.insert(todos, {
+        id: "forbidden",
+        projectId: "p1",
+        assigneeId: "u1",
+        title: "Blocked",
+        priority: 1,
+        done: false,
+      });
+    });
+    await expect(badBatch.settled).rejects.toSatisfy((err: unknown) => isIvmAuthError(err));
+    await harness.flush();
+
+    expect(mounted.rows.keys()).toEqual(["t0", "t1"]);
+    const t0 = mounted.rows.get("t0")!;
+    expect(AsyncResult.isFailure(t0)).toBe(true);
+    expect(harness.server.inspect().tables.todos).toBe(2);
+
+    mounted.dispose();
+    await harness.dispose();
+  });
+
+  it("maintains consistency across multiple mounted views over the same server table and expires unmatched preloads", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const route = localSingleton("route", { projectId: "p1" });
+
+    const allView = defineView({
+      name: "allTodos",
+      tables: { todos },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title, done: td.done }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    const projectView = defineView({
+      name: "projectTodos",
+      tables: { todos, route },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ route: t.route }, ({ todos: td, route: r }) => eq(td.projectId, r.projectId))
+          .select(({ todos: td }) => ({ id: td.id, title: td.title, done: td.done }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    const harness = createMemoryHarness({
+      views: [allView, projectView],
+      tables: [todos],
+      localTables: [route],
+      initialData: {
+        todos: [
+          { id: "t1", projectId: "p1", assigneeId: "u1", title: "P1 task", priority: 1, done: false },
+          { id: "t2", projectId: "p2", assigneeId: "u1", title: "P2 task", priority: 2, done: false },
+        ],
+      },
+    });
+
+    // Preload for p2 with short TTL, then mount while route is p1 -> MUST NOT adopt p2 preload!
+    harness.client.preload(projectView, { projectId: ["p2"] }, { ttlMs: 35 });
+    const mAll = harness.client.mount(allView);
+    const mProj = harness.client.mount(projectView);
+    await harness.flush();
+
+    expect(mAll.rows.keys()).toEqual(["t1", "t2"]);
+    expect(mProj.rows.keys()).toEqual(["t1"]);
+
+    // Wait for unused preload to expire cleanly
+    await new Promise((r) => setTimeout(r, 60));
+    expect(harness.client.inspect().preloadCount).toBe(0);
+    expect(harness.client.activeCuts()).toBe(2);
+
+    // Mutating through client.tx updates BOTH mounted views consistently
+    await harness.client.tx.patch(todos, "t1", { title: "Updated everywhere" });
+    await harness.flush();
+
+    const a1 = mAll.rows.get("t1")!;
+    const p1 = mProj.rows.get("t1")!;
+    expect(AsyncResult.isSuccess(a1) && a1.value.title).toBe("Updated everywhere");
+    expect(AsyncResult.isSuccess(p1) && p1.value.title).toBe("Updated everywhere");
+
+    // Optimistic delete then re-insert of same key "t1"
+    await harness.client.tx.delete(todos, "t1");
+    await harness.flush();
+    expect(mProj.rows.keys()).toEqual([]);
+
+    await harness.client.tx.insert(todos, {
+      id: "t1",
+      projectId: "p1",
+      assigneeId: "u1",
+      title: "Reborn",
+      priority: 5,
+      done: false,
+    });
+    await harness.flush();
+    expect(mProj.rows.keys()).toEqual(["t1"]);
+    const reborn = mProj.rows.get("t1")!;
+    expect(AsyncResult.isSuccess(reborn) && reborn.value.title).toBe("Reborn");
+
+    mAll.dispose();
+    mProj.dispose();
+    await harness.dispose();
+  });
+
+  it("validates malformed hydration snapshots, prevents surface cut leaks on missing services, and supports custom PKs in surface.dehydrate", async () => {
+    interface Article {
+      slug: string;
+      title: string;
+    }
+    const articles = table<Article>("articles", { key: "slug" });
+    const view = defineView({
+      name: "articlesView",
+      tables: { articles },
+      query: (q, t) =>
+        q
+          .from({ articles: t.articles })
+          .select(({ articles: a }) => ({ slug: a.slug, title: a.title }))
+          .orderBy(({ articles: a }) => a.slug),
+    });
+
+    const harness = createMemoryHarness({
+      views: [view],
+      tables: [articles],
+      initialData: {
+        articles: [
+          { slug: "alpha", title: "Alpha" },
+          { slug: "beta", title: "Beta" },
+        ],
+      },
+    });
+
+    // Malformed snapshots throw IvmHydrationError
+    expect(() => hydrateClient(harness.client, null as any)).toThrow(IvmHydrationError);
+    expect(() => hydrateClient(harness.client, { watermark: "-1", tables: {} })).toThrow(IvmHydrationError);
+    expect(() => hydrateClient(harness.client, { watermark: "1", tables: { articles: "bad" as any } })).toThrow(
+      IvmHydrationError,
+    );
+    expect(() => hydrateClient(harness.client, { watermark: "1", tables: { articles: [42 as any] } })).toThrow(
+      IvmHydrationError,
+    );
+    // Unknown tables are ignored safely
+    expect(() =>
+      hydrateClient(harness.client, {
+        watermark: "1",
+        tables: { articles: [{ slug: "alpha", title: "Alpha" }], unknownTbl: [{ id: "x" }] },
+      }),
+    ).not.toThrow();
+
+    // Surface with a required service MUST NOT leak mounted cuts when service is missing!
+    const AnalyticsSvc = service<{ track(ev: string): void }>("Analytics");
+    const ThemeSvc = service<string>("Theme", "dark");
+
+    const PageSurface = defineSurface(
+      {
+        views: { articles: view },
+        services: { analytics: AnalyticsSvc, theme: ThemeSvc },
+      },
+      (req) => req.services.theme,
+    );
+
+    expect(() => PageSurface.resolve(harness.client, {} as any)).toThrow(/Missing required service "analytics"/);
+    expect(harness.client.activeCuts()).toBe(0);
+
+    // Providing required service resolves with ThemeSvc defaultValue
+    const resolved = PageSurface.resolve(harness.client, {
+      services: { analytics: { track() {} }, theme: undefined as any },
+    });
+    expect(resolved.req.services.theme).toBe("dark");
+    expect(harness.client.activeCuts()).toBe(1);
+    resolved.dispose();
+    expect(harness.client.activeCuts()).toBe(0);
+
+    // surface.dehydrate preserves all custom-PK rows (slug, not id)
+    const snap = PageSurface.dehydrate(harness.server);
+    expect(snap.tables.articles?.map((r) => r.slug).sort()).toEqual(["alpha", "beta"]);
+
+    await harness.dispose();
+  });
+
+  it("replays in-flight mutations idempotently on offline reconnect without duplicate conflict errors", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const view = defineView({
+      name: "offlineReplayView",
+      tables: { todos },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    // Drop the VERY FIRST @ack frame from server -> client to simulate disconnect right after server commit!
+    let dropNextAck = true;
+    const serverListeners = new Set<(msg: ClientMessage) => void>();
+    const clientListeners = new Set<(msg: ServerMessage) => void>();
+    const serverTransport: Transport = {
+      send(msg) {
+        const m = msg as ServerMessage;
+        if (dropNextAck && m.type === "frame" && m.frame.cutId === "@ack") {
+          dropNextAck = false;
+          return; // Drop @ack in transit!
+        }
+        queueMicrotask(() => {
+          for (const l of [...clientListeners]) l(m);
+        });
+      },
+      onMessage(l) {
+        serverListeners.add(l);
+        return () => serverListeners.delete(l);
+      },
+    };
+    const baseClientTransport: Transport = {
+      send(msg) {
+        queueMicrotask(() => {
+          for (const l of [...serverListeners]) l(msg as ClientMessage);
+        });
+      },
+      onMessage(l) {
+        clientListeners.add(l);
+        return () => clientListeners.delete(l);
+      },
+    };
+
+    const server = createServer({ transport: serverTransport, views: [view], tables: [todos] });
+    const offline = createOfflineTransport(baseClientTransport, { initialOnline: true });
+    const client = createClient({ transport: offline, views: [view] });
+    const mounted = client.mount(view);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Send insert -> server commits it, but @ack is dropped in transit!
+    const tx = client.tx.insert(todos, {
+      id: "t-idemp",
+      projectId: "p1",
+      assigneeId: "u1",
+      title: "Once",
+      priority: 1,
+      done: false,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(server.inspect().tables.todos).toBe(1);
+
+    // Connection drops -> offline transport re-enqueues unacked in-flight mutation -> reconnects & replays!
+    offline.setOnline(false);
+    expect(offline.queuedCount()).toBe(1);
+    offline.setOnline(true);
+
+    // Server replays cached @ack idempotently instead of throwing IvmConflictError!
+    await expect(tx.settled).resolves.toBeUndefined();
+    expect(offline.queuedCount()).toBe(0);
+    expect(mounted.rows.keys()).toEqual(["t-idemp"]);
+
+    mounted.dispose();
+    client.dispose();
+    offline.close();
+    server.close();
+  });
+
+  it("supports concurrent multi-client Effect RPC mutations, tx.batch rollback, and fragment edge cases", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const comments = table<Comment>("comments", { key: "id" });
+    const users = table<User>("users", { key: "id" });
+
+    // Fragment edge cases: where, direction: "desc", limit, custom tableKey, merge mismatch throw
+    const CommentFrag = fragment(comments, { id: true, body: true });
+    const UserFrag = fragment(users, { id: true, name: true });
+    expect(() => CommentFrag.merge(UserFrag as any)).toThrow(/different tables/i);
+
+    const TodoFrag = fragment(todos, {
+      id: true,
+      title: true,
+      topComments: includeFragment(CommentFrag, {
+        on: (td, c) => eq(c.todoId, td.id),
+        orderBy: (c) => c.id,
+        direction: "desc",
+        limit: 1,
+        tableKey: "commentRows",
+      }),
+    });
+
+    const view = defineView({
+      name: "rpcFragView",
+      tables: { todos, commentRows: comments },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => TodoFrag.select(q, td, t))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    const bridge = createRpcServerBridge();
+    const server = createServer({
+      transport: bridge.serverTransport,
+      views: [view],
+      tables: [todos, comments],
+      initialData: {
+        todos: [{ id: "t1", projectId: "p1", assigneeId: "u1", title: "One", priority: 1, done: false }],
+        comments: [
+          { id: "c1", todoId: "t1", body: "First" },
+          { id: "c2", todoId: "t1", body: "Latest" },
+        ],
+      },
+      authorize: ({ key }) => key !== "deny",
+    });
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const rpcClientA = yield* RpcTest.makeClient(IvmRpcGroup);
+          const rpcClientB = yield* RpcTest.makeClient(IvmRpcGroup);
+          const transportA = createTransportFromRpcClient(rpcClientA);
+          const transportB = createTransportFromRpcClient(rpcClientB);
+          const clientA = createClient({ transport: transportA, views: [view] });
+          const clientB = createClient({ transport: transportB, views: [view] });
+
+          const mountA = clientA.mount(view);
+          const mountB = clientB.mount(view);
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)));
+
+          // Fragment include with direction: "desc" + limit: 1 returns ONLY "c2" ("Latest")
+          const rowA = mountA.rows.get("t1")!;
+          expect(AsyncResult.isSuccess(rowA)).toBe(true);
+          if (AsyncResult.isSuccess(rowA)) {
+            expect(rowA.value.topComments.keys()).toEqual(["c2"]);
+          }
+
+          // Concurrent mutations with SAME clientSeq (1) from 2 RPC clients over 1 shared bridge!
+          const txA = clientA.tx.patch(todos, "t1", { title: "From A" });
+          const txB = clientB.tx.batch((tx) => {
+            tx.insert(todos, {
+              id: "deny",
+              projectId: "p1",
+              assigneeId: "u1",
+              title: "Blocked",
+              priority: 1,
+              done: false,
+            });
+          });
+
+          yield* Effect.promise(async () => {
+            await expect(txA.settled).resolves.toBeUndefined();
+            await expect(txB.settled).rejects.toSatisfy((err: unknown) => isIvmAuthError(err));
+          });
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 30)));
+
+          const updatedB = mountB.rows.get("t1")!;
+          expect(AsyncResult.isSuccess(updatedB) && updatedB.value.title).toBe("From A");
+
+          mountA.dispose();
+          mountB.dispose();
+          clientA.dispose();
+          clientB.dispose();
+          yield* Effect.promise(() => Promise.all([transportA.close(), transportB.close()]));
+        }),
+      ).pipe(Effect.provide(bridge.handlersLayer)),
+    );
+
+    server.close();
+    bridge.dispose();
+  });
+});

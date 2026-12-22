@@ -45,6 +45,7 @@ export const UnsubscribeRpc = Rpc.make("uivm.unsubscribe", {
 export const MutateRpc = Rpc.make("uivm.mutate", {
   payload: {
     clientSeq: Schema.Number,
+    clientId: Schema.optionalKey(Schema.String),
     table: Schema.String,
     op: Schema.Literals(["insert", "update", "delete"]),
     key: Schema.String,
@@ -63,6 +64,7 @@ const BatchOpSchema = Schema.Struct({
 export const MutateBatchRpc = Rpc.make("uivm.mutateBatch", {
   payload: {
     clientSeq: Schema.Number,
+    clientId: Schema.optionalKey(Schema.String),
     ops: Schema.Array(BatchOpSchema),
   },
   success: DeltaFrameSchema,
@@ -96,9 +98,10 @@ export function createRpcServerBridge(): RpcServerBridge {
   const inboundListeners = new Set<(message: ClientMessage) => void>();
   const cutQueues = new Map<string, Queue.Queue<DeltaFrame, Cause.Done>>();
   const pendingAcks = new Map<
-    number,
+    string,
     { resolve(frame: DeltaFrame): void; reject(error: unknown): void }
   >();
+  const ackKey = (clientSeq: number, clientId?: string) => `${clientId ?? ""}:${clientSeq}`;
   let serverWatermark: bigint | undefined;
   let disposed = false;
 
@@ -123,9 +126,11 @@ export function createRpcServerBridge(): RpcServerBridge {
       if (frame.cutId === "@ack") {
         for (const delta of frame.deltas) {
           if (delta.ackClientSeq === undefined) continue;
-          const pending = pendingAcks.get(delta.ackClientSeq);
+          const primaryKey = ackKey(delta.ackClientSeq, frame.clientId);
+          const fallbackKey = ackKey(delta.ackClientSeq, undefined);
+          const pending = pendingAcks.get(primaryKey) ?? pendingAcks.get(fallbackKey);
           if (pending) {
-            pendingAcks.delete(delta.ackClientSeq);
+            pendingAcks.delete(pendingAcks.has(primaryKey) ? primaryKey : fallbackKey);
             pending.resolve(frame);
           }
         }
@@ -201,10 +206,11 @@ export function createRpcServerBridge(): RpcServerBridge {
               reject(new Error("RPC server bridge is disposed"));
               return;
             }
-            pendingAcks.set(payload.clientSeq, { resolve, reject });
+            pendingAcks.set(ackKey(payload.clientSeq, payload.clientId), { resolve, reject });
             dispatchInbound({
               type: "mutate",
               clientSeq: payload.clientSeq,
+              ...(payload.clientId !== undefined ? { clientId: payload.clientId } : {}),
               table: payload.table,
               op: payload.op,
               key: payload.key,
@@ -220,10 +226,11 @@ export function createRpcServerBridge(): RpcServerBridge {
               reject(new Error("RPC server bridge is disposed"));
               return;
             }
-            pendingAcks.set(payload.clientSeq, { resolve, reject });
+            pendingAcks.set(ackKey(payload.clientSeq, payload.clientId), { resolve, reject });
             dispatchInbound({
               type: "mutateBatch",
               clientSeq: payload.clientSeq,
+              ...(payload.clientId !== undefined ? { clientId: payload.clientId } : {}),
               ops: payload.ops.map((op) => ({
                 table: op.table,
                 op: op.op,
@@ -342,6 +349,7 @@ export function createTransportFromRpcClient(
         void Effect.runPromise(
           rpcClient["uivm.mutate"]({
             clientSeq: msg.clientSeq,
+            ...(msg.clientId !== undefined ? { clientId: msg.clientId } : {}),
             table: msg.table,
             op: msg.op,
             key: msg.key,
@@ -358,6 +366,7 @@ export function createTransportFromRpcClient(
         void Effect.runPromise(
           rpcClient["uivm.mutateBatch"]({
             clientSeq: msg.clientSeq,
+            ...(msg.clientId !== undefined ? { clientId: msg.clientId } : {}),
             ops: msg.ops.map((op) => ({
               table: op.table,
               op: op.op,

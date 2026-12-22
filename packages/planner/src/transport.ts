@@ -840,25 +840,29 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
         return;
       }
       const body = codec.encode(message);
-      void Promise.resolve()
-        .then(() =>
-          fetchFn(controlUrl, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              ...(options.headers ?? {}),
-            },
-            ...(options.withCredentials ? { credentials: "include" as const } : {}),
-            body,
-          }),
-        )
+      let req: Promise<Response>;
+      try {
+        req = fetchFn(controlUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(options.headers ?? {}),
+          },
+          ...(options.withCredentials ? { credentials: "include" as const } : {}),
+          body,
+        });
+      } catch (error) {
+        if (!closed) options.onError?.(error, "send");
+        return;
+      }
+      void req
         .then((res) => {
-          if (!res.ok) {
+          if (!res.ok && !closed) {
             options.onError?.(new Error(`SSE control POST failed with status ${res.status}`), "send");
           }
         })
         .catch((error) => {
-          options.onError?.(error, "send");
+          if (!closed) options.onError?.(error, "send");
         });
     },
     onMessage(listener) {

@@ -79,7 +79,8 @@ export function createOfflineTransport(
     string,
     { readonly view: string; params: Record<string, readonly unknown[]>; paramEpoch?: number }
   >();
-  const inFlight = new Map<number, QueuedMutationMessage>();
+  const inFlight = new Map<string, QueuedMutationMessage>();
+  const mutationKey = (clientSeq: number, clientId?: string) => `${clientId ?? ""}:${clientSeq}`;
 
   let queue: QueuedMutationMessage[] = [];
   if (storage) {
@@ -121,7 +122,8 @@ export function createOfflineTransport(
   };
 
   const enqueue = (msg: QueuedMutationMessage, front = false) => {
-    if (queue.some((item) => item.clientSeq === msg.clientSeq)) return;
+    const key = mutationKey(msg.clientSeq, msg.clientId);
+    if (queue.some((item) => mutationKey(item.clientSeq, item.clientId) === key)) return;
     if (queue.length >= maxQueueSize) queue.shift();
     if (front) queue.unshift(msg);
     else queue.push(msg);
@@ -129,11 +131,12 @@ export function createOfflineTransport(
   };
 
   const sendLiveMutation = (msg: QueuedMutationMessage) => {
-    inFlight.set(msg.clientSeq, msg);
+    const key = mutationKey(msg.clientSeq, msg.clientId);
+    inFlight.set(key, msg);
     try {
       base.send(msg);
     } catch {
-      inFlight.delete(msg.clientSeq);
+      inFlight.delete(key);
       enqueue(msg, true);
     }
   };
@@ -193,9 +196,16 @@ export function createOfflineTransport(
   const unsubBase = base.onMessage((message: ServerMessage) => {
     if (closed) return;
     if (message && message.type === "frame" && message.frame.cutId === "@ack") {
+      const ackClientId = message.frame.clientId;
       for (const delta of message.frame.deltas) {
-        if (delta.ackClientSeq !== undefined) {
-          inFlight.delete(delta.ackClientSeq);
+        if (delta.ackClientSeq === undefined) continue;
+        if (ackClientId !== undefined) {
+          inFlight.delete(mutationKey(delta.ackClientSeq, ackClientId));
+        } else {
+          // Backwards-compat for transports/mocks that omit frame.clientId
+          for (const [k, pending] of [...inFlight]) {
+            if (pending.clientSeq === delta.ackClientSeq) inFlight.delete(k);
+          }
         }
       }
     }
