@@ -45,7 +45,7 @@ import {
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { Schema, type LiveStream, type ValidationIssue } from "@doeixd/uivm-core";
 import { createLocalCollection, safeCleanupCollection } from "./collections.js";
-import { analyzeCutPlan, type CutPlan } from "./plan.js";
+import { analyzeCutPlan, type CutPlan, type WireProjection } from "./plan.js";
 
 export {
   Query,
@@ -307,6 +307,12 @@ export interface DefineViewConfig<
   readonly tables: TTables;
   readonly query: (q: InitialQueryBuilder, t: BoundCollections<TTables>) => TQuery;
   readonly overscan?: number;
+  /**
+   * Controls which source-table columns are streamed over the wire:
+   * - `"full"` (default): streams complete source rows so optimistic `tx.update` over full row schemas stays lossless.
+   * - `"minimal"`: prunes unreferenced columns on the server (ideal for read-heavy views over wide tables).
+   */
+  readonly wireProjection?: WireProjection;
 }
 
 function buildView<
@@ -317,6 +323,7 @@ function buildView<
   tables: TTables,
   query: (q: InitialQueryBuilder, t: BoundCollections<TTables>) => TQuery,
   overscan: number,
+  wireProjection: WireProjection = "full",
 ): ViewDef<TTables, InferViewRow<TQuery>> {
   const stubs = {} as Record<string, Collection<any, string>>;
   const idToMeta = new Map<string, TableMeta<any, any>>();
@@ -333,7 +340,7 @@ function buildView<
   try {
     const builder = query(new Query(), stubs as unknown as BoundCollections<TTables>);
     const ir = (builder as unknown as { _getQuery(): any })._getQuery();
-    const plan = analyzeCutPlan(ir, idToMeta, overscan);
+    const plan = analyzeCutPlan(ir, idToMeta, overscan, wireProjection);
     return {
       name,
       tables,
@@ -361,25 +368,32 @@ export function defineView<
   name: string,
   tables: TTables,
   query: (q: InitialQueryBuilder, t: BoundCollections<TTables>) => TQuery,
-  options?: { readonly overscan?: number },
+  options?: { readonly overscan?: number; readonly wireProjection?: WireProjection },
 ): ViewDef<TTables, InferViewRow<TQuery>>;
 export function defineView(
   configOrName: DefineViewConfig<any, any> | string,
   maybeTables?: Record<string, Table<any, any, any>>,
   maybeQuery?: (q: InitialQueryBuilder, t: any) => QueryBuilder<any>,
-  options?: { readonly overscan?: number },
+  options?: { readonly overscan?: number; readonly wireProjection?: WireProjection },
 ): ViewDef<any, any> {
   if (typeof configOrName === "string") {
     if (!maybeTables || !maybeQuery) {
       throw new TypeError("defineView(name, tables, query) requires tables and query");
     }
-    return buildView(configOrName, maybeTables, maybeQuery, options?.overscan ?? 0);
+    return buildView(
+      configOrName,
+      maybeTables,
+      maybeQuery,
+      options?.overscan ?? 0,
+      options?.wireProjection ?? "full",
+    );
   }
   return buildView(
     configOrName.name,
     configOrName.tables,
     configOrName.query,
     configOrName.overscan ?? 0,
+    configOrName.wireProjection ?? "full",
   );
 }
 

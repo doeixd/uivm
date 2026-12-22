@@ -970,8 +970,13 @@ describe("Planner, protocol & Z-set edge cases", () => {
           yield* Effect.promise(async () => {
             await expect(txA.settled).resolves.toBeUndefined();
             await expect(txB.settled).rejects.toSatisfy((err: unknown) => isIvmAuthError(err));
+            const deadline = Date.now() + 1500;
+            while (Date.now() < deadline) {
+              const e = mountB.rows.get("t1");
+              if (e && AsyncResult.isSuccess(e) && e.value.title === "From A") break;
+              await new Promise((r) => setTimeout(r, 15));
+            }
           });
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 30)));
 
           const updatedB = mountB.rows.get("t1")!;
           expect(AsyncResult.isSuccess(updatedB) && updatedB.value.title).toBe("From A");

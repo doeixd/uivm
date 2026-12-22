@@ -350,6 +350,7 @@ const server = createServer({
 - **Undo/Redo & remote conflict notices:** `createUndoHistory(client, { onConflict })` provides bounded `undo()`/`redo()` stacks and remote-edit conflict detection via `trackEditing(...)`.
 - **Nested routing & `@solidjs/router` 2.x:** Use `@doeixd/uivm/router` (`defineRoute`, `defineRouter`, `mountRouterOutlet`, `routerLink`, parallel `loader()`s, `client.park()` live BFCache) or `@doeixd/uivm/solid-router` (`createSolidRouterBridge`, `bridge.route`, `bridge.sync`, `bridge.useView`, `bridge.dehydrate`) for Solid 2.0 JSX + `@solidjs/router` 2.x apps.
 - **Typed URL state:** `defineUrlState` + `urlParam` codecs (`string`, `number`, `boolean`, `enum`, `array`, `schema`) + `syncUrlTable` keep `localSingleton` tables synced bidirectionally with URL paths and query params.
+- **Optional wire column pruning (`wireProjection: "minimal"`):** For read-heavy views over wide tables, pass `wireProjection: "minimal"` to `defineView(...)` so the server strips unreferenced columns from wire `DeltaFrame`s and `dehydrateCut` snapshots (default `"full"` preserves complete source rows for lossless optimistic `tx.update` mutations).
 
 ---
 

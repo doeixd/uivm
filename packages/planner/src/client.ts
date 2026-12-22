@@ -301,32 +301,25 @@ function isCollectionLike(value: unknown): value is Collection<any, string> {
   );
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object") return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
+const sendSafe = (transport: Transport, msg: any): void => {
+  try {
+    transport.send(msg);
+  } catch {
+    /* transport closed */
+  }
+};
 
 function sameValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
-  if (typeof a !== typeof b) return false;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
   if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!sameValue(a[i], b[i])) return false;
-    }
-    return true;
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameValue(v, b[i]));
   }
-  if (isPlainObject(a) && isPlainObject(b)) {
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    if (aKeys.length !== bKeys.length) return false;
-    for (const key of aKeys) {
-      if (!(key in b)) return false;
-      if (!sameValue(a[key], b[key])) return false;
-    }
-    return true;
+  const pa = Object.getPrototypeOf(a);
+  const pb = Object.getPrototypeOf(b);
+  if ((pa === Object.prototype || pa === null) && (pb === Object.prototype || pb === null)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((k) => k in b && sameValue((a as AnyRow)[k], (b as AnyRow)[k]));
   }
   try {
     return deepEquals(a, b);
@@ -444,11 +437,12 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
     private readonly collection: Collection<any, string>,
   ) {
     this.path = [parentKey, field];
-    for (const row of collection.toArray) {
-      const key = childKeyOf(row as AnyRow);
-      if (key === undefined) continue;
-      const waiting = (row as AnyRow).$hasPendingWrites === true;
-      this.entriesMap.set(key, AsyncResult.success(clean(row as AnyRow) as A, { waiting }) as Entry<A, E>);
+    for (const [rawKey, row] of collection.entries()) {
+      const key = String(rawKey);
+      this.entriesMap.set(
+        key,
+        AsyncResult.success(clean(row as AnyRow) as A, { waiting: (row as AnyRow).$hasPendingWrites === true }) as Entry<A, E>,
+      );
     }
     this.subscription = collection.subscribeChanges(
       (changes: any[]) => this.onChanges(changes),
@@ -462,23 +456,20 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
 
   private keysFromCollection(): string[] {
     const out: string[] = [];
-    const seen = new Set<string>();
-    for (const row of this.collection.toArray) {
-      const key = childKeyOf(row as AnyRow);
-      if (key === undefined || seen.has(key)) continue;
-      if (!this.entriesMap.has(key)) continue;
-      seen.add(key);
-      out.push(key);
+    for (const rawKey of this.collection.keys()) {
+      const key = String(rawKey);
+      if (this.entriesMap.has(key)) out.push(key);
     }
-    for (const key of this.entriesMap.keys()) {
-      if (!seen.has(key)) out.push(key);
+    if (out.length < this.entriesMap.size) {
+      for (const key of this.entriesMap.keys()) {
+        if (!out.includes(key)) out.push(key);
+      }
     }
     return out;
   }
 
   keys(): readonly string[] {
-    if (this.disposed) return [];
-    return this.keysFromCollection();
+    return this.disposed ? [] : this.keysFromCollection();
   }
 
   get(key: string): Entry<A, E> | undefined {
@@ -486,8 +477,8 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
   }
 
   entries(): ReadonlyMap<string, Entry<A, E>> {
-    if (this.disposed) return new Map();
     const out = new Map<string, Entry<A, E>>();
+    if (this.disposed) return out;
     for (const key of this.keysFromCollection()) {
       const entry = this.entriesMap.get(key);
       if (entry) out.set(key, entry);
@@ -503,41 +494,23 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
   private onChanges(changes: any[]): void {
     if (this.disposed) return;
     const deltas: Delta<A, E>[] = [];
+    const clk = clock(this.runtime.watermark, 0);
     for (const change of changes) {
       const key = String(change.key);
+      const old = this.entriesMap.get(key);
       if (change.type === "delete") {
-        const old = this.entriesMap.get(key);
         if (!old) continue;
         this.entriesMap.delete(key);
-        deltas.push({
-          path: [this.parentKey, this.field, key],
-          value: old,
-          weight: -1,
-          clock: clock(this.runtime.watermark, 0),
-        });
+        deltas.push({ path: [this.parentKey, this.field, key], value: old, weight: -1, clock: clk });
         continue;
       }
       const raw = change.value as AnyRow | undefined;
       if (!raw) continue;
-      const waiting = raw.$hasPendingWrites === true;
-      const next = AsyncResult.success(clean(raw) as A, { waiting }) as Entry<A, E>;
-      const old = this.entriesMap.get(key);
+      const next = AsyncResult.success(clean(raw) as A, { waiting: raw.$hasPendingWrites === true }) as Entry<A, E>;
       if (old && entryEqual(old, next)) continue;
       this.entriesMap.set(key, next);
-      if (old) {
-        deltas.push({
-          path: [this.parentKey, this.field, key],
-          value: old,
-          weight: -1,
-          clock: clock(this.runtime.watermark, 0),
-        });
-      }
-      deltas.push({
-        path: [this.parentKey, this.field, key],
-        value: next,
-        weight: 1,
-        clock: clock(this.runtime.watermark, 0),
-      });
+      if (old) deltas.push({ path: [this.parentKey, this.field, key], value: old, weight: -1, clock: clk });
+      deltas.push({ path: [this.parentKey, this.field, key], value: next, weight: 1, clock: clk });
     }
     if (deltas.length) {
       for (const listener of [...this.listeners]) listener(deltas);
@@ -547,24 +520,11 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    try {
-      unsubscribeOf(this.subscription);
-    } catch {
-      /* ignore */
-    }
+    unsubscribeOf(this.subscription);
     this.subscription = undefined;
     this.listeners.clear();
     this.entriesMap.clear();
   }
-}
-
-function childKeyOf(row: AnyRow): string | undefined {
-  const key = row?.["$key"];
-  if (typeof key === "string" || typeof key === "number") return String(key);
-  if (Array.isArray(key)) {
-    return key.length === 1 ? String(key[0]) : JSON.stringify(key);
-  }
-  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -595,6 +555,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private readonly exposed = new Map<string, Entry<RowType, unknown>>();
   private readonly rKey2Key = new Map<string, string>();
   private readonly key2RKey = new Map<string, string>();
+  private readonly key2Root = new Map<string, string>();
   private readonly pendingKeys = new Set<string>();
   private readonly bufChanges: any[] = [];
   private readonly refreshSet = new Set<string>();
@@ -689,25 +650,16 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     const bound: Record<string, Collection<any, string>> = {};
     for (const [key, tableDef] of Object.entries(view.tables) as Array<[string, unknown]>) {
       const meta = getTableMeta(tableDef as Table<any, any, any>);
-      if (meta.kind === "local") {
-        const local = client.localCollection(meta.name);
-        if (local) bound[key] = local;
-        continue;
-      }
-      const native = client.nativeCollection(meta.name);
-      if (native) {
-        bound[key] = native;
-        continue;
-      }
-      if (meta.name === rootMeta.name) {
-        bound[key] = this.rootMirror.collection;
-      } else if (this.sideMirrors.has(meta.name)) {
-        bound[key] = this.sideMirrors.get(meta.name)!.collection;
-      } else if (this.includeMirrors.has(meta.name)) {
-        bound[key] = this.includeMirrors.get(meta.name)!.collection;
-      } else if (this.extraMirrors.has(meta.name)) {
-        bound[key] = this.extraMirrors.get(meta.name)!.collection;
-      }
+      const coll =
+        meta.kind === "local"
+          ? client.localCollection(meta.name)
+          : (client.nativeCollection(meta.name) ??
+            (meta.name === rootMeta.name
+              ? this.rootMirror
+              : (this.sideMirrors.get(meta.name) ??
+                this.includeMirrors.get(meta.name) ??
+                this.extraMirrors.get(meta.name)))?.collection);
+      if (coll) bound[key] = coll;
     }
 
     this.currentLimit = this.plan.server.limit?.count;
@@ -726,7 +678,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
               const rootAlias = ir.from?.alias ?? this.plan.rootAlias;
               const bindingId = ir.from?.bindingId;
               const serverEnforcesLimit =
-                this.plan.server.limit !== undefined && this.plan.client.where.length === 0;
+                this.plan.server.limit !== undefined &&
+                this.plan.client.where.length === 0 &&
+                this.plan.server.joins.length === 0 &&
+                ir.offset == null;
               if (!hasOrder || serverEnforcesLimit) {
                 const effectiveOrderBy = hasOrder
                   ? ir.orderBy
@@ -845,17 +800,13 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       { includeInitialState: true },
     );
 
-    try {
-      client.transport.send({
-        type: "subscribe",
-        cutId: this.cutId,
-        view: this.view.name,
-        params: this.currentParams,
-        paramEpoch: this.paramEpoch,
-      });
-    } catch {
-      /* transport closed */
-    }
+    sendSafe(client.transport, {
+      type: "subscribe",
+      cutId: this.cutId,
+      view: this.view.name,
+      params: this.currentParams,
+      paramEpoch: this.paramEpoch,
+    });
   }
 
   get watermark(): bigint {
@@ -952,15 +903,28 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       if (typeof virtualKey === "string" && virtualKey.startsWith("[")) {
         try {
           const parsed = JSON.parse(virtualKey);
-          if (Array.isArray(parsed) && parsed.length > 0) return String(parsed[0]);
+          if (Array.isArray(parsed) && parsed.length === 1) return String(parsed[0]);
         } catch {
           /* ignore */
         }
       }
       return String(virtualKey);
     }
-    if (Array.isArray(virtualKey) && virtualKey.length > 0) return String(virtualKey[0]);
+    if (Array.isArray(virtualKey)) {
+      return virtualKey.length === 1 ? String(virtualKey[0]) : JSON.stringify(virtualKey);
+    }
     return JSON.stringify(virtualKey ?? "");
+  }
+
+  private resolveExposedKey(rKey: string, raw: AnyRow): { readonly key: string; readonly rootKey: string } {
+    const rootKey = this.resultRowKey(raw);
+    const existing = this.rKey2Key.get(rKey);
+    if (existing !== undefined) return { key: existing, rootKey };
+    const owner = this.key2RKey.get(rootKey);
+    if (owner !== undefined && owner !== rKey) {
+      return { key: rKey, rootKey };
+    }
+    return { key: rootKey, rootKey };
   }
 
   private materializeRow(
@@ -996,10 +960,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     return false;
   }
 
-  private buildEntry(key: string, raw: AnyRow): Entry<RowType, unknown> {
+  private buildEntry(key: string, raw: AnyRow, rootKey = key): Entry<RowType, unknown> {
     const { value, pending: resultPending } = this.materializeRow(key, raw);
-    const pending = resultPending || this.isRootPending(key, raw);
-    const rejection = this.rejections.get(key);
+    const pending = resultPending || this.isRootPending(rootKey, raw);
+    const rejection = this.rejections.get(rootKey);
     if (rejection && !pending) {
       return AsyncResult.failure<RowType, unknown>(rejection as Cause.Cause<unknown>, {
         previousSuccess: Option.some(
@@ -1058,6 +1022,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
           (change.previousValue ? this.resultRowKey(change.previousValue as AnyRow) : rKey);
         this.rKey2Key.delete(rKey);
         if (this.key2RKey.get(key) === rKey) this.key2RKey.delete(key);
+        this.key2Root.delete(key);
         const old = this.exposed.get(key);
         if (!old) continue;
         this.exposed.delete(key);
@@ -1069,11 +1034,12 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
       const raw = change.value as AnyRow | undefined;
       if (!raw) continue;
-      const key = this.resultRowKey(raw);
+      const { key, rootKey } = this.resolveExposedKey(rKey, raw);
       this.rKey2Key.set(rKey, key);
       this.key2RKey.set(key, rKey);
+      if (key !== rootKey) this.key2Root.set(key, rootKey);
 
-      const entry = this.buildEntry(key, raw);
+      const entry = this.buildEntry(key, raw, rootKey);
       const prev = this.exposed.get(key);
       if (prev === undefined) {
         orderDirty = true;
@@ -1106,12 +1072,19 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   private refreshKeys(keys: Iterable<string>): void {
     if (this.disposed || this.awaitingParamFrame) return;
+    const targets = new Set<string>(keys);
+    if (this.key2Root.size > 0) {
+      for (const [expKey, rk] of this.key2Root) {
+        if (targets.has(rk)) targets.add(expKey);
+      }
+    }
     const deltas: Delta<RowType, unknown>[] = [];
-    for (const key of keys) {
+    for (const key of targets) {
       const rKey = this.key2RKey.get(key) ?? key;
       const raw = (this.result.get(rKey) ?? this.result.get(key)) as AnyRow | undefined;
       if (!raw) continue;
-      const entry = this.buildEntry(key, raw);
+      const rootKey = this.key2Root.get(key) ?? key;
+      const entry = this.buildEntry(key, raw, rootKey);
       const prev = this.exposed.get(key);
       if (prev && entryEqual(prev, entry)) continue;
       this.exposed.set(key, entry);
@@ -1189,16 +1162,12 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       view: this.view.name,
       params: next,
     });
-    try {
-      this.client.transport.send({
-        type: "updateParams",
-        cutId: this.cutId,
-        params: next,
-        paramEpoch: this.paramEpoch,
-      });
-    } catch {
-      /* transport closed */
-    }
+    sendSafe(this.client.transport, {
+      type: "updateParams",
+      cutId: this.cutId,
+      params: next,
+      paramEpoch: this.paramEpoch,
+    });
   }
 
   applyLocalParams(): void {
@@ -1390,39 +1359,32 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   // ---- confirmation snapshot ---------------------------------------------
 
+  private allMirrors(): ManualCollection[] {
+    return [this.rootMirror, ...this.sideMirrors.values(), ...this.includeMirrors.values()];
+  }
+
   snapshotConfirmedTables(): Record<string, ReadonlyArray<AnyRow>> {
     if (this.disposed) return {};
     const out: Record<string, Array<AnyRow>> = {};
-    const collect = (mirror: ManualCollection) => {
-      const name = mirror.meta.name;
-      let list = out[name];
-      if (!list) out[name] = list = [];
-      const collection = mirror.collection as any;
-      const base = collection.base;
+    for (const mirror of this.allMirrors()) {
+      const list = (out[mirror.meta.name] ??= []);
+      const coll = mirror.collection as any;
       let rows: Iterable<any> | undefined;
       try {
-        rows = base && typeof base.values === "function" ? base.values() : undefined;
+        rows = typeof coll.base?.values === "function" ? coll.base.values() : undefined;
       } catch {
         rows = undefined;
       }
-      if (rows) {
-        for (const row of rows) list.push(cleanRow(row as AnyRow));
-      } else {
-        for (const row of collection.toArray as AnyRow[]) list.push(cleanRow(row));
-      }
-    };
-    collect(this.rootMirror);
-    for (const mirror of this.sideMirrors.values()) collect(mirror);
-    for (const mirror of this.includeMirrors.values()) collect(mirror);
+      for (const row of rows ?? (coll.toArray as AnyRow[])) list.push(cleanRow(row as AnyRow));
+    }
     return out;
   }
 
-  // ---- stats / dispose ----------------------------------------------------
-
   seedFromHydration(tables: ReadonlyMap<string, ReadonlyArray<AnyRow>>): void {
     if (this.disposed || this.awaitingParamFrame) return;
-    const applyMirror = (mirror: ManualCollection, rows: readonly AnyRow[] | undefined) => {
-      if (!rows) return;
+    for (const mirror of this.allMirrors()) {
+      const rows = tables.get(mirror.meta.name);
+      if (!rows) continue;
       const nextKeys = new Set(rows.map((row) => String(mirror.meta.getKey(row))));
       const changes: Array<
         | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
@@ -1434,20 +1396,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
       for (const row of rows) {
         const key = String(mirror.meta.getKey(row));
-        changes.push({
-          type: mirror.collection.has(key) ? "update" : "insert",
-          key,
-          value: cleanRow(row),
-        });
+        changes.push({ type: mirror.collection.has(key) ? "update" : "insert", key, value: cleanRow(row) });
       }
       if (changes.length) mirror.apply(changes);
-    };
-    applyMirror(this.rootMirror, tables.get(this.rootMeta.name));
-    for (const mirror of this.sideMirrors.values()) {
-      applyMirror(mirror, tables.get(mirror.meta.name));
-    }
-    for (const mirror of this.includeMirrors.values()) {
-      applyMirror(mirror, tables.get(mirror.meta.name));
     }
   }
 
@@ -1455,15 +1406,11 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (this.disposed || !Number.isFinite(delta) || delta <= 0) return;
     const base = this.currentLimit ?? this.exposed.size;
     this.currentLimit = base + Math.floor(delta);
-    try {
-      this.client.transport.send({
-        type: "setLimit",
-        cutId: this.cutId,
-        limit: this.currentLimit,
-      });
-    } catch {
-      /* transport closed */
-    }
+    sendSafe(this.client.transport, {
+      type: "setLimit",
+      cutId: this.cutId,
+      limit: this.currentLimit,
+    });
   }
 
   windowLimit(): number | undefined {
@@ -1474,23 +1421,19 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (this.disposed) return;
     this.paramEpoch += 1;
     this.awaitingParamFrame = true;
-    try {
-      this.client.transport.send({
-        type: "subscribe",
+    sendSafe(this.client.transport, {
+      type: "subscribe",
+      cutId: this.cutId,
+      view: this.view.name,
+      params: this.currentParams,
+      paramEpoch: this.paramEpoch,
+    });
+    if (this.currentLimit !== undefined && this.currentLimit !== this.plan.server.limit?.count) {
+      sendSafe(this.client.transport, {
+        type: "setLimit",
         cutId: this.cutId,
-        view: this.view.name,
-        params: this.currentParams,
-        paramEpoch: this.paramEpoch,
+        limit: this.currentLimit,
       });
-      if (this.currentLimit !== undefined && this.currentLimit !== this.plan.server.limit?.count) {
-        this.client.transport.send({
-          type: "setLimit",
-          cutId: this.cutId,
-          limit: this.currentLimit,
-        });
-      }
-    } catch {
-      /* transport closed */
     }
   }
 
@@ -1532,11 +1475,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       cutId: this.cutId,
       view: this.view.name,
     });
-    try {
-      this.client.transport.send({ type: "unsubscribe", cutId: this.cutId });
-    } catch {
-      /* ignore */
-    }
+    sendSafe(this.client.transport, { type: "unsubscribe", cutId: this.cutId });
     unsubscribeOf(this.resultSub);
     unsubscribeOf(this.rootSub);
     this.disposeAllNested();
@@ -1547,6 +1486,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.waitingKeys = undefined;
     this.rKey2Key.clear();
     this.key2RKey.clear();
+    this.key2Root.clear();
     this.pendingKeys.clear();
     this.bufChanges.length = 0;
     this.refreshSet.clear();
@@ -1556,10 +1496,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     } catch {
       /* ignore */
     }
-    for (const mirror of this.includeMirrors.values()) mirror.cleanup();
-    for (const mirror of this.sideMirrors.values()) mirror.cleanup();
-    for (const mirror of this.extraMirrors.values()) mirror.cleanup();
-    this.rootMirror.cleanup();
+    for (const mirror of [...this.allMirrors(), ...this.extraMirrors.values()]) mirror.cleanup();
     this.sideMirrors.clear();
     this.includeMirrors.clear();
     this.extraMirrors.clear();
@@ -1982,6 +1919,12 @@ class ClientRuntime implements IvmClient {
     return `${viewName}\u0000${canonicalParams(params)}`;
   }
 
+  private makePreloadTimer(key: string, ttlMs: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => this.expirePreload(key), ttlMs);
+    (timer as { unref?: () => void }).unref?.();
+    return timer;
+  }
+
   preload(
     viewOrName: ViewDef<any, any> | string,
     params?: Params,
@@ -1991,25 +1934,17 @@ class ClientRuntime implements IvmClient {
     const view = this.resolveView(viewOrName);
     const effectiveParams = params ?? this.computeParamsFor(view);
     const key = this.preloadKey(view.name, effectiveParams);
+    const ttlMs = options?.ttlMs ?? 5_000;
     const existing = this.preloads.get(key);
     if (existing && !existing.adopted) {
       clearTimeout(existing.timer);
-      const timer = setTimeout(() => this.expirePreload(key), options?.ttlMs ?? 5_000);
-      (timer as { unref?: () => void }).unref?.();
-      existing.timer = timer;
+      existing.timer = this.makePreloadTimer(key, ttlMs);
       return () => this.cancelPreload(key);
     }
     const cutId = `${this.cutIdPrefix}:preload:${view.name}:${++this.cutCounter}`;
     const runtime = new MountRuntime(this, view, cutId, effectiveParams);
     this.mounts.set(cutId, runtime);
-    const timer = setTimeout(() => this.expirePreload(key), options?.ttlMs ?? 5_000);
-    (timer as { unref?: () => void }).unref?.();
-    const entry: PreloadEntry = {
-      runtime,
-      timer,
-      adopted: false,
-    };
-    this.preloads.set(key, entry);
+    this.preloads.set(key, { runtime, timer: this.makePreloadTimer(key, ttlMs), adopted: false });
     return () => this.cancelPreload(key);
   }
 
@@ -2029,23 +1964,14 @@ class ClientRuntime implements IvmClient {
     if (existing) {
       clearTimeout(existing.timer);
       this.preloads.delete(key);
-      if (existing.runtime !== runtime && !existing.adopted) {
-        existing.runtime.dispose();
-      }
+      if (existing.runtime !== runtime && !existing.adopted) existing.runtime.dispose();
     }
-    // Enforce bounded LRU cache size (evict oldest unadopted parked/preloaded cut)
     while (this.preloads.size >= maxParked) {
       const oldestKey = this.preloads.keys().next().value;
       if (oldestKey === undefined) break;
       this.expirePreload(oldestKey);
     }
-    const timer = setTimeout(() => this.expirePreload(key), ttlMs);
-    (timer as { unref?: () => void }).unref?.();
-    this.preloads.set(key, {
-      runtime,
-      timer,
-      adopted: false,
-    });
+    this.preloads.set(key, { runtime, timer: this.makePreloadTimer(key, ttlMs), adopted: false });
   }
 
   private expirePreload(key: string): void {
@@ -2081,23 +2007,12 @@ class ClientRuntime implements IvmClient {
 
   private makeTx(preferredRuntime?: MountRuntime): ClientTx {
     return {
-      insert: ((table: Table<any, any> | string, row: AnyRow) =>
-        this.txInsert(table, row, preferredRuntime)) as ClientTx["insert"],
-      update: ((
-        table: Table<any, any> | string,
-        key: string,
-        fn: (row: AnyRow) => AnyRow,
-      ) => this.txUpdate(table, key, fn, preferredRuntime)) as ClientTx["update"],
-      patch: ((
-        table: Table<any, any> | string,
-        key: string,
-        partial: Record<string, unknown>,
-      ) => this.txPatch(table, key, partial, preferredRuntime)) as ClientTx["patch"],
-      upsert: ((table: Table<any, any> | string, row: AnyRow) =>
-        this.txUpsert(table, row, preferredRuntime)) as ClientTx["upsert"],
-      delete: ((table: Table<any, any> | string, key: string) =>
-        this.txDelete(table, key, preferredRuntime)) as ClientTx["delete"],
-      batch: (fn: (tx: BatchTxBuilder) => void) => this.txBatch(fn, preferredRuntime),
+      insert: ((t: any, r: AnyRow) => this.txInsert(t, r, preferredRuntime)) as ClientTx["insert"],
+      update: ((t: any, k: string, fn: (r: AnyRow) => AnyRow) => this.txUpdate(t, k, fn, preferredRuntime)) as ClientTx["update"],
+      patch: ((t: any, k: string, p: Record<string, unknown>) => this.txUpdate(t, k, (r) => ({ ...r, ...p }), preferredRuntime)) as ClientTx["patch"],
+      upsert: ((t: any, r: AnyRow) => this.txUpsert(t, r, preferredRuntime)) as ClientTx["upsert"],
+      delete: ((t: any, k: string) => this.txDelete(t, k, preferredRuntime)) as ClientTx["delete"],
+      batch: (fn) => this.txBatch(fn, preferredRuntime),
     };
   }
 
@@ -2187,7 +2102,7 @@ class ClientRuntime implements IvmClient {
     }
     const meta = this.resolveServerMeta(table);
     const key = meta ? String(meta.getKey(cleanValue)) : String(cleanValue.id ?? "");
-    return txResultFromPromise(this.sendRaw({ op: "insert", key, row: cleanValue }, name));
+    return txResultFromPromise(this.sendMutation(undefined, name, { op: "insert", key, row: cleanValue }));
   }
 
   private txUpdate(
@@ -2211,16 +2126,7 @@ class ClientRuntime implements IvmClient {
     }
     const meta = this.resolveServerMeta(table);
     const prev = (meta ? this.findServerRow(meta, key) : undefined) ?? {};
-    return txResultFromPromise(this.sendRaw({ op: "update", key, row: clean(fn(prev)) }, name));
-  }
-
-  private txPatch(
-    table: Table<any, any> | string,
-    key: string,
-    partial: Record<string, unknown>,
-    preferredRuntime?: MountRuntime,
-  ): TxResult {
-    return this.txUpdate(table, key, (row) => ({ ...row, ...partial }), preferredRuntime);
+    return txResultFromPromise(this.sendMutation(undefined, name, { op: "update", key, row: clean(fn(prev)) }));
   }
 
   private txUpsert(
@@ -2250,28 +2156,19 @@ class ClientRuntime implements IvmClient {
   ): TxResult {
     type Queued =
       | { kind: "insert"; table: Table<any, any> | string; row: AnyRow }
-      | { kind: "update"; table: Table<any, any> | string; key: string; fn: (r: AnyRow) => AnyRow }
-      | { kind: "patch"; table: Table<any, any> | string; key: string; partial: Record<string, unknown> }
       | { kind: "upsert"; table: Table<any, any> | string; row: AnyRow }
+      | { kind: "update"; table: Table<any, any> | string; key: string; fn: (r: AnyRow) => AnyRow }
       | { kind: "delete"; table: Table<any, any> | string; key: string };
 
     const queued: Queued[] = [];
     const builder: BatchTxBuilder = {
-      insert: ((table: Table<any, any> | string, row: AnyRow) => {
-        queued.push({ kind: "insert", table, row });
-      }) as BatchTxBuilder["insert"],
-      update: ((table: Table<any, any> | string, key: string, updater: (r: AnyRow) => AnyRow) => {
-        queued.push({ kind: "update", table, key, fn: updater });
-      }) as BatchTxBuilder["update"],
-      patch: ((table: Table<any, any> | string, key: string, partial: Record<string, unknown>) => {
-        queued.push({ kind: "patch", table, key, partial });
+      insert: ((table: any, row: AnyRow) => { queued.push({ kind: "insert", table, row }); }) as BatchTxBuilder["insert"],
+      update: ((table: any, key: string, updater: (r: AnyRow) => AnyRow) => { queued.push({ kind: "update", table, key, fn: updater }); }) as BatchTxBuilder["update"],
+      patch: ((table: any, key: string, partial: Record<string, unknown>) => {
+        queued.push({ kind: "update", table, key, fn: (row) => ({ ...row, ...partial }) });
       }) as BatchTxBuilder["patch"],
-      upsert: ((table: Table<any, any> | string, row: AnyRow) => {
-        queued.push({ kind: "upsert", table, row });
-      }) as BatchTxBuilder["upsert"],
-      delete: (table: Table<any, any> | string, key: string) => {
-        queued.push({ kind: "delete", table, key });
-      },
+      upsert: ((table: any, row: AnyRow) => { queued.push({ kind: "upsert", table, row }); }) as BatchTxBuilder["upsert"],
+      delete: (table, key) => { queued.push({ kind: "delete", table, key }); },
     };
     fn(builder);
     if (queued.length === 0) return txResultFromPromise(Promise.resolve());
@@ -2284,7 +2181,7 @@ class ClientRuntime implements IvmClient {
     const stagedServer = new Map<string, Map<string, AnyRow | null>>();
     const readServerRow = (tableName: string, key: string): AnyRow | undefined => {
       const stage = stagedServer.get(tableName);
-      if (stage && stage.has(key)) return stage.get(key) ?? undefined;
+      if (stage?.has(key)) return stage.get(key) ?? undefined;
       const meta = this.tableMetas.get(tableName);
       return meta ? this.findServerRow(meta, key) : undefined;
     };
@@ -2297,52 +2194,42 @@ class ClientRuntime implements IvmClient {
     for (const item of queued) {
       const name = tableNameOf(item.table);
       if (this.isLocalTable(item.table) || this.nativeCollections.has(name)) {
-        localOps.push(() => {
-          if (item.kind === "insert") return this.txInsert(item.table, item.row, preferredRuntime);
-          if (item.kind === "update") return this.txUpdate(item.table, item.key, item.fn, preferredRuntime);
-          if (item.kind === "patch") return this.txPatch(item.table, item.key, item.partial, preferredRuntime);
-          if (item.kind === "upsert") return this.txUpsert(item.table, item.row, preferredRuntime);
-          return this.txDelete(item.table, item.key, preferredRuntime);
-        });
+        localOps.push(() =>
+          item.kind === "insert"
+            ? this.txInsert(item.table, item.row, preferredRuntime)
+            : item.kind === "upsert"
+              ? this.txUpsert(item.table, item.row, preferredRuntime)
+              : item.kind === "update"
+                ? this.txUpdate(item.table, item.key, item.fn, preferredRuntime)
+                : this.txDelete(item.table, item.key, preferredRuntime),
+        );
         continue;
       }
 
       const target = this.findTargetFor(item.table, preferredRuntime);
       const meta = target?.meta ?? this.resolveServerMeta(item.table);
 
-      if (item.kind === "insert") {
+      if (item.kind === "insert" || item.kind === "upsert") {
         const cleaned = clean(item.row);
         const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
+        const isUpdate = item.kind === "upsert" && readServerRow(name, key) !== undefined;
         writeStage(name, key, cleaned);
-        wireOps.push({ table: name, op: "insert", key, row: cleaned });
+        wireOps.push({ table: name, op: isUpdate ? "update" : "insert", key, row: cleaned });
         if (target) {
           touchedRuntimes.push({ runtime: target.runtime, key });
-          optimisticApplies.push(() => this.txInsert(item.table, cleaned, target.runtime));
+          optimisticApplies.push(() =>
+            isUpdate
+              ? this.txUpdate(item.table, key, () => cleaned, target.runtime)
+              : this.txInsert(item.table, cleaned, target.runtime),
+          );
         }
-      } else if (item.kind === "update" || item.kind === "patch") {
-        const prev = readServerRow(name, item.key) ?? {};
-        const next = clean(
-          item.kind === "patch" ? { ...prev, ...item.partial } : item.fn(prev),
-        );
+      } else if (item.kind === "update") {
+        const next = clean(item.fn(readServerRow(name, item.key) ?? {}));
         writeStage(name, item.key, next);
         wireOps.push({ table: name, op: "update", key: item.key, row: next });
         if (target) {
           touchedRuntimes.push({ runtime: target.runtime, key: item.key });
           optimisticApplies.push(() => this.txUpdate(item.table, item.key, () => next, target.runtime));
-        }
-      } else if (item.kind === "upsert") {
-        const cleaned = clean(item.row);
-        const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
-        const exists = readServerRow(name, key) !== undefined;
-        writeStage(name, key, cleaned);
-        wireOps.push({ table: name, op: exists ? "update" : "insert", key, row: cleaned });
-        if (target) {
-          touchedRuntimes.push({ runtime: target.runtime, key });
-          optimisticApplies.push(() =>
-            exists
-              ? this.txUpdate(item.table, key, () => cleaned, target.runtime)
-              : this.txInsert(item.table, cleaned, target.runtime),
-          );
         }
       } else {
         writeStage(name, item.key, null);
@@ -2436,7 +2323,7 @@ class ClientRuntime implements IvmClient {
       target.runtime.clearRejection(key);
       return attemptTx(() => target.manual.collection.delete(key));
     }
-    return txResultFromPromise(this.sendRaw({ op: "delete", key }, name));
+    return txResultFromPromise(this.sendMutation(undefined, name, { op: "delete", key }));
   }
 
   private findServerRow(meta: TableMeta, key: string): AnyRow | undefined {
@@ -2499,25 +2386,14 @@ class ClientRuntime implements IvmClient {
     });
   }
 
-  private sendRaw(
-    message: { op: "insert" | "update" | "delete"; key: string; row?: AnyRow },
-    table: string,
-  ): Promise<unknown> {
-    return this.sendMutation(undefined, table, message);
-  }
-
   private sendPresence(room: string, op: "join" | "update" | "leave", data?: AnyRow): void {
-    try {
-      this.transport.send({
-        type: "presence",
-        room,
-        peerId: this.clientInstanceId,
-        op,
-        ...(data ? { data } : {}),
-      });
-    } catch {
-      /* ignore */
-    }
+    sendSafe(this.transport, {
+      type: "presence",
+      room,
+      peerId: this.clientInstanceId,
+      op,
+      ...(data ? { data } : {}),
+    });
   }
 
   presence<TData extends Record<string, unknown> = Record<string, unknown>>(
@@ -2642,28 +2518,24 @@ class ClientRuntime implements IvmClient {
   }
 
   inspect(): ClientInspectSnapshot {
-    const activeCuts = [...this.mounts.values()].map((runtime) => ({
-      cutId: runtime.cutId,
-      view: runtime.view.name,
-      params: runtime.params(),
-      watermark: runtime.watermark,
-      plan: runtime.plan,
-      stats: runtime.stats(),
-    }));
-    const pendingMutations = [...this.pendingAcks.entries()].map(([clientSeq, pending]) => ({
-      clientSeq,
-      table: pending.table,
-      op: pending.op,
-      key: pending.key,
-    }));
     const localTables: Record<string, number> = {};
-    for (const [name, collection] of this.localCollections) {
-      localTables[name] = collection.toArray.length;
-    }
+    for (const [name, c] of this.localCollections) localTables[name] = (c as any).size ?? c.toArray.length;
     return {
       lastWatermark: this.lastWatermark,
-      activeCuts,
-      pendingMutations,
+      activeCuts: [...this.mounts.values()].map((r) => ({
+        cutId: r.cutId,
+        view: r.view.name,
+        params: r.params(),
+        watermark: r.watermark,
+        plan: r.plan,
+        stats: r.stats(),
+      })),
+      pendingMutations: [...this.pendingAcks.entries()].map(([clientSeq, p]) => ({
+        clientSeq,
+        table: p.table,
+        op: p.op,
+        key: p.key,
+      })),
       localTables,
       preloadCount: this.preloads.size,
     };
@@ -2677,27 +2549,18 @@ class ClientRuntime implements IvmClient {
       this.preloads.delete(key);
       if (!entry.adopted) entry.runtime.dispose();
     }
-    for (const runtime of [...this.mounts.values()]) {
-      runtime.dispose();
-    }
+    for (const runtime of [...this.mounts.values()]) runtime.dispose();
     for (const [room, state] of [...this.presenceRooms]) {
       if (state.joined) this.sendPresence(room, "leave");
       state.listeners.clear();
     }
     this.presenceRooms.clear();
     this.mounts.clear();
-    try {
-      unsubscribeOf(this.transportUnsub);
-    } catch {
-      /* ignore */
-    }
-    for (const unsub of this.localUnsubs) unsub();
-    this.localUnsubs = [];
+    unsubscribeOf(this.transportUnsub);
+    for (const unsub of this.localUnsubs.splice(0)) unsub();
     this.pendingAcks.clear();
     this.eventListeners.clear();
-    for (const collection of this.localCollections.values()) {
-      safeCleanupCollection(collection as any);
-    }
+    for (const c of this.localCollections.values()) safeCleanupCollection(c as any);
     this.localCollections.clear();
   }
 }

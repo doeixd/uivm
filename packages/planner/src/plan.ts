@@ -1,5 +1,6 @@
-import { BaseQueryBuilder, IR, type Collection } from "@tanstack/db";
-import type { TableKind, TableMeta, ViewDef } from "./query.js";
+import { BaseQueryBuilder, IR, Query, type Collection } from "@tanstack/db";
+import { createLocalCollection, safeCleanupCollection } from "./collections.js";
+import { getTableMeta, type TableKind, type TableMeta, type ViewDef } from "./query.js";
 
 export type Params = Readonly<Record<string, readonly unknown[]>>;
 
@@ -44,12 +45,16 @@ export interface IncludeSpec {
   readonly materialization?: string;
 }
 
+export type WireProjection = "full" | "minimal";
+
 export interface CutPlan {
   readonly root: string;
   readonly rootAlias: string;
   readonly rootKeyColumn: string;
   readonly placement: TableKind;
   readonly overscan: number;
+  readonly wireProjection?: WireProjection;
+  readonly projectedColumns?: Readonly<Record<string, readonly string[]>>;
   readonly params: readonly ParamSpec[];
   readonly server: {
     readonly where: readonly unknown[];
@@ -149,6 +154,7 @@ export function analyzeCutPlan(
   ir: any,
   stubIdToMeta: Map<string, TableMeta<any, any>>,
   overscan: number,
+  wireProjection: WireProjection = "full",
 ): CutPlan {
   const metaByCollectionId = (ref: any): TableMeta<any, any> => {
     const id = ref?.collection?.id;
@@ -190,42 +196,34 @@ export function analyzeCutPlan(
     params.push(spec);
   };
 
-  const extractParams = (expression: unknown) => {
-    if (expression === null || typeof expression !== "object") return;
+  const matchParamEq = (expression: unknown): ParamSpec | undefined => {
+    if (!expression || typeof expression !== "object") return undefined;
     const expr = expression as Record<string, any>;
-    if (expr.type === "func" && expr.name === "and" && Array.isArray(expr.args)) {
-      for (const arg of expr.args) extractParams(arg);
-      return;
+    if (expr.type !== "func" || expr.name !== "eq" || !Array.isArray(expr.args) || expr.args.length !== 2) {
+      return undefined;
     }
-    if (expr.type === "func" && expr.name === "eq" && Array.isArray(expr.args) && expr.args.length === 2) {
-      const left = expr.args[0] as IrRef;
-      const right = expr.args[1] as IrRef;
-      if (left?.type !== "ref" || right?.type !== "ref") return;
-      const leftAlias = aliasOf(left);
-      const rightAlias = aliasOf(right);
-      const leftMeta = leftAlias ? aliasMeta.get(leftAlias) : undefined;
-      const rightMeta = rightAlias ? aliasMeta.get(rightAlias) : undefined;
-      if (!leftMeta || !rightMeta) return;
-      const leftCol = columnOf(left);
-      const rightCol = columnOf(right);
-      if (!leftAlias || !rightAlias || !leftCol || !rightCol) return;
-      if (leftMeta.kind === "server" && rightMeta.kind === "local") {
-        addParam({
-          key: `${rightMeta.name}.${rightCol}`,
-          table: rightMeta.name,
-          column: rightCol,
-          serverAlias: leftAlias,
-          serverColumn: leftCol,
-        });
-      } else if (leftMeta.kind === "local" && rightMeta.kind === "server") {
-        addParam({
-          key: `${leftMeta.name}.${leftCol}`,
-          table: leftMeta.name,
-          column: leftCol,
-          serverAlias: rightAlias,
-          serverColumn: rightCol,
-        });
-      }
+    const [left, right] = expr.args as [IrRef, IrRef];
+    if (left?.type !== "ref" || right?.type !== "ref") return undefined;
+    const la = aliasOf(left);
+    const ra = aliasOf(right);
+    const lm = la ? aliasMeta.get(la) : undefined;
+    const rm = ra ? aliasMeta.get(ra) : undefined;
+    const lc = columnOf(left);
+    const rc = columnOf(right);
+    if (!la || !ra || !lm || !rm || !lc || !rc) return undefined;
+    if (lm.kind === "server" && rm.kind === "local") {
+      return { key: `${rm.name}.${rc}`, table: rm.name, column: rc, serverAlias: la, serverColumn: lc };
+    }
+    if (lm.kind === "local" && rm.kind === "server") {
+      return { key: `${lm.name}.${lc}`, table: lm.name, column: lc, serverAlias: ra, serverColumn: rc };
+    }
+    return undefined;
+  };
+
+  const extractParams = (expression: unknown) => {
+    for (const conjunct of splitAnd(expression)) {
+      const spec = matchParamEq(conjunct);
+      if (spec) addParam(spec);
     }
   };
 
@@ -322,27 +320,29 @@ export function analyzeCutPlan(
     collectRefs(order.expression).every((ref) => aliasOf(ref) === rootAlias),
   );
 
-  const isParamClause = (expression: unknown): boolean => {
-    if (expression === null || typeof expression !== "object") return false;
-    const expr = expression as Record<string, any>;
-    if (expr.type === "func" && expr.name === "eq" && Array.isArray(expr.args) && expr.args.length === 2) {
-      const left = expr.args[0] as IrRef;
-      const right = expr.args[1] as IrRef;
-      if (left?.type !== "ref" || right?.type !== "ref") return false;
-      const lKind = aliasMeta.get(aliasOf(left) ?? "")?.kind;
-      const rKind = aliasMeta.get(aliasOf(right) ?? "")?.kind;
-      return (lKind === "server" && rKind === "local") || (lKind === "local" && rKind === "server");
-    }
-    return false;
-  };
-  const hasUnpushedClientFilter = clientWhere.some((expr) => !isParamClause(expr));
+  const hasUnpushedClientFilter = clientWhere.some((expr) => !matchParamEq(expr));
+  const hasServerJoinFilter =
+    serverJoins.some((j) => j.joinType === "inner") || serverWhere.length > rootWhere.length;
+  const hasUnpushedClientJoin = clientJoins.some(
+    (j) => j.joinType === "inner" && !splitAnd(j.on).every((c) => matchParamEq(c)?.serverAlias === rootAlias),
+  );
+  const hasBlockingClause = Boolean(
+    ir.distinct || ir.groupBy?.length || ir.having?.length || ir.fnWhere?.length,
+  );
 
   let serverOrderBy: OrderBySpec[] = [];
   let serverLimit: { count: number; overscan: number } | undefined;
   if (rootOrderable) {
     serverOrderBy = [...orderBy];
-    if (ir.limit != null && !hasUnpushedClientFilter) {
-      serverLimit = { count: ir.limit, overscan };
+    if (
+      ir.limit != null &&
+      !hasUnpushedClientFilter &&
+      !hasServerJoinFilter &&
+      !hasUnpushedClientJoin &&
+      !hasBlockingClause
+    ) {
+      const offset = typeof ir.offset === "number" && ir.offset > 0 ? ir.offset : 0;
+      serverLimit = { count: ir.limit + offset, overscan };
       if (serverOrderBy.length === 0) {
         serverOrderBy = [
           {
@@ -366,6 +366,7 @@ export function analyzeCutPlan(
     rootKeyColumn: rootMeta.keyColumn,
     placement: rootMeta.kind,
     overscan,
+    ...(wireProjection !== "full" ? { wireProjection } : {}),
     params,
     server: {
       where: serverWhere,
@@ -516,21 +517,178 @@ export function buildServerRootQuery(
   return makeBuilder(ir);
 }
 
+/**
+ * Server-only column-pruning analyzer for views with `wireProjection: "minimal"`.
+ * Kept separate from `analyzeCutPlan` so it tree-shakes completely out of browser bundles.
+ */
+export function computeWireProjectedColumns(
+  view: ViewDef<any, any>,
+): Readonly<Record<string, readonly string[]>> | undefined {
+  if (view.plan.wireProjection !== "minimal") return undefined;
+  const stubs = {} as Record<string, Collection<any, string>>;
+  const idToMeta = new Map<string, TableMeta<any, any>>();
+  const collections: Array<Collection<any, string>> = [];
+  for (const [key, tableDef] of Object.entries(view.tables)) {
+    const meta = getTableMeta(tableDef as any);
+    const id = `__ivm_proj__:${meta.name}`;
+    const stub = createLocalCollection(meta, [], id);
+    stubs[key] = stub;
+    collections.push(stub);
+    idToMeta.set(id, meta);
+  }
+  try {
+    const builder = (view.query as any)(new Query(), stubs);
+    const ir = (builder as { _getQuery?: () => any })._getQuery?.();
+    if (!ir || !ir.select || ir.fnSelect || ir.fnWhere?.length) return undefined;
+    const aliasMeta = new Map<string, TableMeta<any, any>>();
+    const metaOfRef = (ref: any) => (ref?.collection?.id ? idToMeta.get(ref.collection.id) : undefined);
+    if (ir.from?.type === "collectionRef") {
+      const m = metaOfRef(ir.from);
+      if (m) aliasMeta.set(ir.from.alias, m);
+    }
+    for (const j of ir.join ?? []) {
+      if (j?.from?.type === "collectionRef") {
+        const m = metaOfRef(j.from);
+        if (m) aliasMeta.set(j.from.alias, m);
+      }
+    }
+    const byTable = new Map<string, Set<string>>();
+    const opaqueTables = new Set<string>();
+    const addCol = (tableName: string, col: string) => {
+      let set = byTable.get(tableName);
+      if (!set) byTable.set(tableName, (set = new Set()));
+      set.add(col);
+    };
+    const walkRefs = (node: unknown, map: ReadonlyMap<string, TableMeta<any, any>>) => {
+      if (!node || typeof node !== "object") return;
+      const obj = node as Record<string, any>;
+      if (obj.type === "ref") {
+        const alias = aliasOf(obj);
+        const meta = alias ? map.get(alias) : undefined;
+        if (!meta) return;
+        const path: readonly string[] = obj.path ?? [];
+        if (path.length < 2) opaqueTables.add(meta.name);
+        else addCol(meta.name, String(path[path.length - 1]));
+        return;
+      }
+      if (obj.type === "includesSubquery") {
+        const childFrom = obj.query?.from;
+        const childMeta = childFrom?.type === "collectionRef" ? metaOfRef(childFrom) : undefined;
+        const childMap = new Map(map);
+        if (childMeta && childFrom?.alias) {
+          childMap.set(childFrom.alias, childMeta);
+          addCol(childMeta.name, childMeta.keyColumn);
+        }
+        walkRefs(obj.correlationField, map);
+        walkRefs(obj.childCorrelationField, childMap);
+        if (obj.query?.fnSelect || obj.query?.fnWhere?.length || !obj.query?.select) {
+          if (childMeta) opaqueTables.add(childMeta.name);
+        } else {
+          walkRefs(obj.query.select, childMap);
+        }
+        for (const w of obj.query?.where ?? []) walkRefs(unwrapWhere(w), childMap);
+        for (const o of obj.query?.orderBy ?? []) walkRefs(o?.expression, childMap);
+        return;
+      }
+      if (Array.isArray(obj)) {
+        for (const item of obj) walkRefs(item, map);
+        return;
+      }
+      if (obj.type === "func" || obj.type === "agg") {
+        for (const arg of obj.args ?? []) walkRefs(arg, map);
+        return;
+      }
+      for (const val of Object.values(obj)) walkRefs(val, map);
+    };
+    for (const meta of aliasMeta.values()) {
+      if (meta.kind === "server") addCol(meta.name, meta.keyColumn);
+    }
+    walkRefs(ir.select, aliasMeta);
+    for (const w of ir.where ?? []) walkRefs(unwrapWhere(w), aliasMeta);
+    for (const j of ir.join ?? []) walkRefs(j?.on, aliasMeta);
+    for (const o of ir.orderBy ?? []) walkRefs(o?.expression, aliasMeta);
+    for (const g of ir.groupBy ?? []) walkRefs(g, aliasMeta);
+    for (const h of ir.having ?? []) walkRefs(h, aliasMeta);
+    const out: Record<string, readonly string[]> = {};
+    for (const [tableName, cols] of byTable) {
+      if (!opaqueTables.has(tableName)) out[tableName] = [...cols];
+    }
+    return out;
+  } finally {
+    for (const c of collections.reverse()) safeCleanupCollection(c);
+  }
+}
+
+/**
+ * Computes the minimal ordered ancestor chain of `plan.server.joins` required to
+ * resolve every server alias referenced by `initialAliases` (supporting arbitrary
+ * multi-hop chains `A -> B -> C` and diamond joins `(B, C) -> D`).
+ */
+function resolveAncestorJoins(
+  plan: CutPlan,
+  initialAliases: Iterable<string>,
+  excludeAlias?: string,
+): SideJoinSpec[] {
+  const byAlias = new Map<string, SideJoinSpec>();
+  for (const j of plan.server.joins) byAlias.set(j.alias, j);
+
+  const needed = new Set<string>();
+  const queue: string[] = [];
+  const enqueue = (alias: string | undefined) => {
+    if (!alias || alias === plan.rootAlias || alias === excludeAlias) return;
+    if (!byAlias.has(alias) || needed.has(alias)) return;
+    needed.add(alias);
+    queue.push(alias);
+  };
+  for (const a of initialAliases) enqueue(a);
+  while (queue.length > 0) {
+    const spec = byAlias.get(queue.shift()!)!;
+    for (const ref of collectRefs(spec.on)) enqueue(aliasOf(ref));
+  }
+  return plan.server.joins.filter((j) => needed.has(j.alias));
+}
+
 export function buildServerSideJoinQuery(
   plan: CutPlan,
   joinSpec: SideJoinSpec,
   rootLive: Collection<any, string>,
-  serverRightCollection: Collection<any, string>,
+  serverRightCollection:
+    | Collection<any, string>
+    | ((tableName: string) => Collection<any, string> | undefined),
   params: Params = {},
 ): BaseQueryBuilder<any> {
+  const resolveTable =
+    typeof serverRightCollection === "function"
+      ? serverRightCollection
+      : (name: string) => (name === joinSpec.table ? serverRightCollection : undefined);
+
   const rootRef = new IR.CollectionRef(rootLive as never, plan.rootAlias);
-  const rightRef = new IR.CollectionRef(serverRightCollection as never, joinSpec.alias);
-  const bindings = bindingMapFor([
-    { alias: plan.rootAlias, ref: rootRef },
-    { alias: joinSpec.alias, ref: rightRef },
-  ]);
-  const on = cloneExpr(joinSpec.on, bindings);
-  const allowedAliases = new Set([plan.rootAlias, joinSpec.alias]);
+  const ancestorSpecs = resolveAncestorJoins(
+    plan,
+    collectRefs(joinSpec.on).map((r) => aliasOf(r) ?? ""),
+    joinSpec.alias,
+  );
+  const chainSpecs = [...ancestorSpecs, joinSpec];
+
+  const refList: Array<{ alias: string; ref: any }> = [{ alias: plan.rootAlias, ref: rootRef }];
+  const joinClauses: Array<{ from: any; type: JoinType; on: unknown }> = [];
+  const allowedAliases = new Set<string>([plan.rootAlias]);
+
+  for (const spec of chainSpecs) {
+    const coll = resolveTable(spec.table);
+    if (!coll) continue;
+    const rightRef = new IR.CollectionRef(coll as never, spec.alias);
+    refList.push({ alias: spec.alias, ref: rightRef });
+    allowedAliases.add(spec.alias);
+    const bindings = bindingMapFor(refList);
+    joinClauses.push({
+      from: rightRef,
+      type: spec.joinType,
+      on: cloneExpr(spec.on, bindings),
+    });
+  }
+
+  const bindings = bindingMapFor(refList);
   const where: unknown[] = plan.server.where
     .filter((expression) =>
       collectRefs(expression).every((ref) => {
@@ -541,21 +699,21 @@ export function buildServerSideJoinQuery(
     .map((expression) => cloneExpr(expression, bindings));
 
   for (const spec of plan.params) {
-    if (spec.serverAlias !== joinSpec.alias) continue;
+    if (!allowedAliases.has(spec.serverAlias) || spec.serverAlias === plan.rootAlias) continue;
     const values = params[spec.key] ?? [];
     where.push(
       paramWhereClause(
-        joinSpec.alias,
+        spec.serverAlias,
         spec.serverColumn,
         values,
-        bindings.get(joinSpec.alias),
+        bindings.get(spec.serverAlias),
       ),
     );
   }
 
   const ir: Record<string, unknown> = {
     from: rootRef,
-    join: [{ from: rightRef, type: joinSpec.joinType, on }],
+    join: joinClauses,
     fnSelect: (row: Record<string, any>) => ({
       __root: row[plan.rootAlias],
       __right: row[joinSpec.alias],
@@ -569,15 +727,44 @@ export function buildServerIncludeQuery(
   plan: CutPlan,
   includeSpec: IncludeSpec,
   rootLive: Collection<any, string>,
-  serverChildCollection: Collection<any, string>,
+  serverChildCollection:
+    | Collection<any, string>
+    | ((tableName: string) => Collection<any, string> | undefined),
+  params: Params = {},
 ): BaseQueryBuilder<any> {
+  const resolveTable =
+    typeof serverChildCollection === "function"
+      ? serverChildCollection
+      : (name: string) => (name === includeSpec.table ? serverChildCollection : undefined);
+
   const parentAlias = includeSpec.parentAlias || plan.rootAlias;
-  const rootRef = new IR.CollectionRef(rootLive as never, parentAlias);
-  const childRef = new IR.CollectionRef(serverChildCollection as never, includeSpec.childAlias);
-  const bindings = bindingMapFor([
-    { alias: parentAlias, ref: rootRef },
-    { alias: includeSpec.childAlias, ref: childRef },
-  ]);
+  const rootRef = new IR.CollectionRef(rootLive as never, plan.rootAlias);
+  const refList: Array<{ alias: string; ref: any }> = [{ alias: plan.rootAlias, ref: rootRef }];
+  const joinClauses: Array<{ from: any; type: JoinType; on: unknown }> = [];
+  const allowedAliases = new Set<string>([plan.rootAlias]);
+
+  if (parentAlias !== plan.rootAlias) {
+    const ancestors = resolveAncestorJoins(plan, [parentAlias]);
+    for (const spec of ancestors) {
+      const coll = resolveTable(spec.table);
+      if (!coll) continue;
+      const sideRef = new IR.CollectionRef(coll as never, spec.alias);
+      refList.push({ alias: spec.alias, ref: sideRef });
+      allowedAliases.add(spec.alias);
+      joinClauses.push({
+        from: sideRef,
+        type: spec.joinType,
+        on: cloneExpr(spec.on, bindingMapFor(refList)),
+      });
+    }
+  }
+
+  const childColl = resolveTable(includeSpec.table);
+  const childRef = new IR.CollectionRef(childColl as never, includeSpec.childAlias);
+  refList.push({ alias: includeSpec.childAlias, ref: childRef });
+  allowedAliases.add(includeSpec.childAlias);
+
+  const bindings = bindingMapFor(refList);
   const parentProp = new IR.PropRef(
     [parentAlias, includeSpec.parentColumn],
     parentAlias,
@@ -588,8 +775,12 @@ export function buildServerIncludeQuery(
     includeSpec.childAlias,
     bindings.get(includeSpec.childAlias),
   );
-  const correlation = new IR.Func("eq", [parentProp, childProp]);
-  const allowedAliases = new Set([parentAlias, includeSpec.childAlias]);
+  joinClauses.push({
+    from: childRef,
+    type: "inner",
+    on: new IR.Func("eq", [parentProp, childProp]),
+  });
+
   const where = includeSpec.childWhere
     .filter((expression) =>
       collectRefs(expression).every((ref) => {
@@ -598,6 +789,18 @@ export function buildServerIncludeQuery(
       }),
     )
     .map((expression) => cloneExpr(expression, bindings));
+  for (const spec of plan.params) {
+    if (!allowedAliases.has(spec.serverAlias) || spec.serverAlias === plan.rootAlias) continue;
+    const values = params[spec.key] ?? [];
+    where.push(
+      paramWhereClause(
+        spec.serverAlias,
+        spec.serverColumn,
+        values,
+        bindings.get(spec.serverAlias),
+      ),
+    );
+  }
   const orderBy = includeSpec.childOrderBy
     .filter((order) =>
       collectRefs(order.expression).every((ref) => {
@@ -609,9 +812,9 @@ export function buildServerIncludeQuery(
 
   const ir: Record<string, unknown> = {
     from: rootRef,
-    join: [{ from: childRef, type: "inner", on: correlation }],
+    join: joinClauses,
     fnSelect: (row: Record<string, any>) => ({
-      __parent: row[parentAlias],
+      __parent: row[plan.rootAlias],
       __child: row[includeSpec.childAlias],
     }),
   };

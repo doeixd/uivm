@@ -32,6 +32,7 @@ import {
   buildServerIncludeQuery,
   buildServerRootQuery,
   buildServerSideJoinQuery,
+  computeWireProjectedColumns,
   type CutPlan,
   type IncludeSpec,
   type Params,
@@ -229,6 +230,20 @@ const createArrangement = (): Arrangement => ({
   includeChangeToEntry: new Map(),
 });
 
+const pickWireRow = (
+  projectedColumns: Readonly<Record<string, readonly string[]>> | undefined,
+  tableName: string,
+  row: AnyRow,
+): AnyRow => {
+  const cols = projectedColumns?.[tableName];
+  if (!cols || cols.length === 0) return row;
+  const out: AnyRow = {};
+  for (const col of cols) {
+    if (col in row) out[col] = row[col];
+  }
+  return out;
+};
+
 class CutSession {
   private current?: Arrangement;
   private pending: RowDelta[] = [];
@@ -249,6 +264,7 @@ class CutSession {
       readonly getLsn: () => bigint;
       readonly nextLiveId: () => string;
       readonly hasRootScope: boolean;
+      readonly projectedColumns?: Readonly<Record<string, readonly string[]>>;
       readonly isRowVisible: (tableName: string, meta: TableMeta<any, any>, row: AnyRow) => boolean;
     },
   ) {}
@@ -352,6 +368,9 @@ class CutSession {
     arrangement.rootLive = rootLive;
     this.trackRoot(arrangement, rootLive);
 
+    const resolveTable = (name: string): AnyCollection | undefined =>
+      this.ctx.tables.get(name)?.collection as AnyCollection | undefined;
+
     for (const joinSpec of plan.server.joins) {
       const rightTable = this.ctx.tables.get(joinSpec.table);
       if (!rightTable) continue;
@@ -359,7 +378,7 @@ class CutSession {
         plan,
         joinSpec,
         rootLive,
-        rightTable.collection as AnyCollection,
+        resolveTable,
         params,
       );
       const live = this.makeLive(builder, `side:${joinSpec.alias}`);
@@ -374,7 +393,8 @@ class CutSession {
         plan,
         includeSpec,
         rootLive,
-        childTable.collection as AnyCollection,
+        resolveTable,
+        params,
       );
       const live = this.makeLive(builder, `include:${includeSpec.field}`);
       arrangement.includeLives.push({ field: includeSpec.field, live });
@@ -409,8 +429,8 @@ class CutSession {
             }
             continue;
           }
-          const raw = change.value ? cleanRow(change.value as AnyRow) : undefined;
-          if (!raw || !this.ctx.isRowVisible(this.ctx.plan.root, this.ctx.rootMeta, raw)) {
+          const rawFull = change.value ? cleanRow(change.value as AnyRow) : undefined;
+          if (!rawFull || !this.ctx.isRowVisible(this.ctx.plan.root, this.ctx.rootMeta, rawFull)) {
             const old = arrangement.rootRows.get(key);
             if (old !== undefined) {
               arrangement.rootRows.delete(key);
@@ -422,6 +442,7 @@ class CutSession {
             }
             continue;
           }
+          const raw = pickWireRow(this.ctx.projectedColumns, this.ctx.plan.root, rawFull);
           const old = arrangement.rootRows.get(key);
           if (old === undefined) {
             arrangement.rootRows.set(key, raw);
@@ -462,12 +483,12 @@ class CutSession {
           const changeMapKey = `${alias}\u0000${changeKey}`;
           const rawRow = change.value ?? change.previousValue;
           const right = rawRow?.__right;
-          const row = right ? cleanRow(right as AnyRow) : undefined;
+          const rowFull = right ? cleanRow(right as AnyRow) : undefined;
           if (change.type === "delete") {
             let entryKey = arrangement.sideChangeToEntry.get(changeMapKey);
-            if (!entryKey && row) {
+            if (!entryKey && rowFull) {
               try {
-                entryKey = `${alias}\u0000${String(rightMeta.getKey(row))}`;
+                entryKey = `${alias}\u0000${String(rightMeta.getKey(rowFull))}`;
               } catch {
                 /* ignore */
               }
@@ -487,7 +508,7 @@ class CutSession {
             }
             continue;
           }
-          if (!row || !this.ctx.isRowVisible(joinSpec.table, rightMeta, row)) {
+          if (!rowFull || !this.ctx.isRowVisible(joinSpec.table, rightMeta, rowFull)) {
             const entryKey = arrangement.sideChangeToEntry.get(changeMapKey);
             if (entryKey) {
               const entry = arrangement.sideEntries.get(entryKey);
@@ -508,11 +529,12 @@ class CutSession {
           }
           let key: string;
           try {
-            key = String(rightMeta.getKey(row));
+            key = String(rightMeta.getKey(rowFull));
           } catch {
             continue;
           }
           if (key === "undefined") continue;
+          const row = pickWireRow(this.ctx.projectedColumns, joinSpec.table, rowFull);
           const entryKey = `${alias}\u0000${key}`;
           const old = arrangement.sideEntries.get(entryKey);
           if (!old) {
@@ -626,6 +648,7 @@ class CutSession {
             }
             continue;
           }
+          const wireChild = pickWireRow(this.ctx.projectedColumns, includeSpec.table, cleanChild);
           const entryKey = `${field}\u0000${parentKey}\u0000${childKey}`;
           const old = arrangement.includeEntries.get(entryKey);
           if (!old) {
@@ -633,20 +656,20 @@ class CutSession {
               parentKey,
               field,
               key: childKey,
-              row: cleanChild,
+              row: wireChild,
             };
             arrangement.includeEntries.set(entryKey, entry);
             arrangement.includeChangeToEntry.set(changeMapKey, entryKey);
             this.pushDelta(arrangement, {
               path: [parentKey, field, childKey],
-              value: success(cleanChild),
+              value: success(wireChild),
               weight: 1,
             });
           } else {
             arrangement.includeChangeToEntry.set(changeMapKey, entryKey);
-            if (!deepEquals(old.row, cleanChild)) {
+            if (!deepEquals(old.row, wireChild)) {
               const previous = old.row;
-              old.row = cleanChild;
+              old.row = wireChild;
               this.pushDelta(arrangement, {
                 path: [parentKey, field, childKey],
                 value: success(previous),
@@ -654,7 +677,7 @@ class CutSession {
               });
               this.pushDelta(arrangement, {
                 path: [parentKey, field, childKey],
-                value: success(cleanChild),
+                value: success(wireChild),
                 weight: 1,
               });
             }
@@ -1837,6 +1860,17 @@ export function createServer(config: ServerConfig): IvmServer {
     }
   };
 
+  const projectedColumnsCache = new Map<string, Readonly<Record<string, readonly string[]>> | undefined>();
+  const getProjectedColumns = (
+    view: ViewDef<any, any>,
+  ): Readonly<Record<string, readonly string[]>> | undefined => {
+    if (view.plan.wireProjection !== "minimal") return undefined;
+    if (!projectedColumnsCache.has(view.name)) {
+      projectedColumnsCache.set(view.name, computeWireProjectedColumns(view));
+    }
+    return projectedColumnsCache.get(view.name);
+  };
+
   const onMessage = transport.onMessage((msg: ClientMessage) => {
     if (closed) return;
     if (!msg || typeof msg !== "object") return;
@@ -1861,6 +1895,7 @@ export function createServer(config: ServerConfig): IvmServer {
         getLsn: () => lsn,
         nextLiveId: () => `${++liveSeq}`,
         hasRootScope,
+        projectedColumns: getProjectedColumns(view),
         isRowVisible: (tableName, meta, row) => isRowVisible(tableName, meta, row, session),
       });
       cuts.set(msg.cutId, sessionCut);
@@ -1975,13 +2010,16 @@ export function createServer(config: ServerConfig): IvmServer {
               "root",
             )
           : (rootTable.collection as AnyCollection);
+      const viewProj = getProjectedColumns(view);
       const visibleRootKeys = new Set<string>();
       for (const row of rootLive.toArray) {
         const cleaned = cleanRow(row as AnyRow);
         if (!isRowVisible(plan.root, rootTable.meta, cleaned, effectiveSession)) continue;
         visibleRootKeys.add(safeKeyOf(rootTable.meta, cleaned));
-        addRow(plan.root, rootTable.meta, cleaned);
+        addRow(plan.root, rootTable.meta, pickWireRow(viewProj, plan.root, cleaned));
       }
+      const resolveTable = (name: string): AnyCollection | undefined =>
+        tables.get(name)?.collection as AnyCollection | undefined;
       for (const joinSpec of plan.server.joins) {
         const rightTable = tables.get(joinSpec.table);
         if (!rightTable) continue;
@@ -1990,7 +2028,7 @@ export function createServer(config: ServerConfig): IvmServer {
             plan,
             joinSpec,
             rootLive,
-            rightTable.collection as AnyCollection,
+            resolveTable,
             effectiveParams,
           ),
           `side:${joinSpec.alias}`,
@@ -1999,21 +2037,31 @@ export function createServer(config: ServerConfig): IvmServer {
           if (row?.__root && !visibleRootKeys.has(safeKeyOf(rootTable.meta, cleanRow(row.__root as AnyRow)))) {
             continue;
           }
-          if (row?.__right) addRow(joinSpec.table, rightTable.meta, row.__right as AnyRow);
+          if (row?.__right) {
+            const cleanedRight = cleanRow(row.__right as AnyRow);
+            if (isRowVisible(joinSpec.table, rightTable.meta, cleanedRight, effectiveSession)) {
+              addRow(joinSpec.table, rightTable.meta, pickWireRow(viewProj, joinSpec.table, cleanedRight));
+            }
+          }
         }
       }
       for (const incSpec of plan.server.includes) {
         const childTable = tables.get(incSpec.table);
         if (!childTable) continue;
         const live = makeTempLive(
-          buildServerIncludeQuery(plan, incSpec, rootLive, childTable.collection as AnyCollection),
+          buildServerIncludeQuery(plan, incSpec, rootLive, resolveTable, effectiveParams),
           `include:${incSpec.field}`,
         );
         for (const row of live.toArray as AnyRow[]) {
           if (row?.__parent && !visibleRootKeys.has(safeKeyOf(rootTable.meta, cleanRow(row.__parent as AnyRow)))) {
             continue;
           }
-          if (row?.__child) addRow(incSpec.table, childTable.meta, row.__child as AnyRow);
+          if (row?.__child) {
+            const cleanedChild = cleanRow(row.__child as AnyRow);
+            if (isRowVisible(incSpec.table, childTable.meta, cleanedChild, effectiveSession)) {
+              addRow(incSpec.table, childTable.meta, pickWireRow(viewProj, incSpec.table, cleanedChild));
+            }
+          }
         }
       }
     } finally {

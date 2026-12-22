@@ -11,6 +11,7 @@ export {
   type ParamSpec,
   type Params,
   type SideJoinSpec,
+  type WireProjection,
 } from "./plan.js";
 export * from "./collections.js";
 export {
