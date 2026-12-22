@@ -38,6 +38,7 @@ import {
 } from "./types.js";
 
 export * from "./types.js";
+export * from "./ux.js";
 export { flush };
 
 // ---------------------------------------------------------------------------

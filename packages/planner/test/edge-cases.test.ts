@@ -30,8 +30,10 @@ import {
   includeFragment,
   localSingleton,
   localTable,
+  persistLocalTable,
   service,
   table,
+  validateTableRow,
   type ClientMessage,
   type ServerMessage,
   type Transport,
@@ -981,5 +983,128 @@ describe("Planner, protocol & Z-set edge cases", () => {
 
     server.close();
     bridge.dispose();
+  });
+
+  it("supports structured field-level validation issues on client + server and persistLocalTable storage sync", async () => {
+    const todos = table<Todo>("todos", {
+      key: "id",
+      validate: (row) => {
+        const issues = [];
+        if (row.title.trim().length < 3) {
+          issues.push({ path: "title", message: "Title must be at least 3 characters" });
+        }
+        if (row.priority < 1) {
+          issues.push({ path: "priority", message: "Priority must be >= 1" });
+        }
+        return issues;
+      },
+    });
+    const theme = localSingleton("theme", { mode: "dark" as "dark" | "light" });
+    const view = defineView({
+      name: "valTodos",
+      tables: { todos, theme },
+      query: (q, t) => q.from({ todos: t.todos }).select(({ todos: td }) => ({ id: td.id, title: td.title })),
+    });
+
+    // 1. Client pre-validation returns structured fieldErrors
+    const badRow: Todo = { id: "t1", projectId: "p1", assigneeId: "u1", title: "hi", priority: 0, done: false };
+    const pre = validateTableRow(todos, badRow);
+    expect(pre.ok).toBe(false);
+    if (!pre.ok) {
+      expect(pre.fieldErrors.title).toContain("at least 3");
+      expect(pre.fieldErrors.priority).toContain(">= 1");
+    }
+
+    // 2. Server validation returns IvmValidationError with structured issues over the wire
+    const harness = createMemoryHarness({ views: [view], tables: [todos], localTables: [theme] });
+    const tx = harness.client.tx.insert(todos, badRow);
+    let caught: any;
+    try {
+      await tx.settled;
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught?._tag).toBe("IvmValidationError");
+    expect(caught?.issues?.length).toBe(2);
+    expect(caught?.issues?.[0]?.path).toBe("title");
+
+    // 3. persistLocalTable persists and restores localSingleton across client restarts
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    };
+    const p1 = persistLocalTable(harness.client, theme, { storage, key: "test:theme" });
+    harness.client.singleton(theme).set({ mode: "light" });
+    expect(store.get("test:theme")).toContain("light");
+    p1.close();
+
+    // Fresh client hydrates "light" synchronously from storage!
+    const harness2 = createMemoryHarness({ views: [view], tables: [todos], localTables: [theme] });
+    const p2 = persistLocalTable(harness2.client, theme, { storage, key: "test:theme" });
+    expect(harness2.client.singleton(theme).get().mode).toBe("light");
+    p2.close();
+
+    await harness.dispose();
+    await harness2.dispose();
+  });
+
+  it("never routes client.tx mutations or rejection states to an unadopted preload instead of an active mount", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const route = localSingleton("route", { projectId: "p1" });
+
+    const listView = defineView({
+      name: "listTodos",
+      tables: { todos, route },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ route: t.route }, ({ todos: td, route: r }) => eq(td.projectId, r.projectId))
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id),
+    });
+
+    const detailView = defineView({
+      name: "detailTodo",
+      tables: { todos },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title })),
+    });
+
+    const harness = createMemoryHarness({
+      views: [listView, detailView],
+      tables: [todos],
+      localTables: [route],
+      initialData: {
+        todos: [{ id: "t1", projectId: "p1", assigneeId: "u1", title: "Keep me", priority: 1, done: false }],
+      },
+      server: {
+        authorize: ({ op }) => op !== "delete",
+      },
+    });
+
+    // Preload detailView FIRST (unadopted!), THEN mount active listView
+    const cancelPreload = harness.client.preload(detailView, {}, { ttlMs: 10_000 });
+    const mounted = harness.client.mount(listView);
+    await harness.flush();
+
+    // Attempt denied delete -> rejection MUST land on active `mounted` listView, NOT hidden preload!
+    const delTx = harness.client.tx.delete(todos, "t1");
+    await expect(delTx.settled).rejects.toSatisfy((err: unknown) => isIvmAuthError(err));
+    await harness.flush();
+
+    const entry = mounted.rows.get("t1")!;
+    expect(AsyncResult.isFailure(entry)).toBe(true);
+
+    cancelPreload();
+    mounted.dispose();
+    await harness.dispose();
   });
 });

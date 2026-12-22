@@ -19,13 +19,25 @@ const ErrorFields = {
   key: Schema.optionalKey(Schema.String),
 } as const;
 
+export const ValidationIssueSchema = Schema.Struct({
+  path: Schema.optionalKey(Schema.String),
+  message: Schema.String,
+});
+export type ValidationIssue = {
+  readonly path?: string;
+  readonly message: string;
+};
+
 export class IvmAuthError extends Schema.TaggedError<IvmAuthError>()(
   "IvmAuthError",
   ErrorFields,
 ) {}
 export class IvmValidationError extends Schema.TaggedError<IvmValidationError>()(
   "IvmValidationError",
-  ErrorFields,
+  {
+    ...ErrorFields,
+    issues: Schema.optionalKey(Schema.Array(ValidationIssueSchema)),
+  },
 ) {}
 export class IvmNotFoundError extends Schema.TaggedError<IvmNotFoundError>()(
   "IvmNotFoundError",

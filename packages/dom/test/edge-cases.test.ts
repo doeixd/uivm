@@ -4,13 +4,23 @@ import {
   AsyncResult,
   Cause,
   IvmAuthError,
+  IvmValidationError,
   Option,
   clock,
   type Delta,
   type Entry,
   type LiveStream,
 } from "@doeixd/uivm-core";
-import { activeKeyedListCount, flush, h, mount, mountSurface } from "../src/index.js";
+import {
+  activeKeyedListCount,
+  bindHotkeys,
+  createSurfaceOutlet,
+  createTxState,
+  flush,
+  h,
+  mount,
+  mountSurface,
+} from "../src/index.js";
 
 function makeOrderedStream<A>(initial: Array<[string, Entry<A, unknown>]> = []) {
   const entries = new Map<string, Entry<A, unknown>>(initial);
@@ -346,5 +356,116 @@ describe("@doeixd/uivm-dom edge cases", () => {
       _: (e) => `fallback:${e instanceof Error ? e.message : String(e)}`,
     });
     expect(rendered).toBe("fallback:boom");
+  });
+
+  it("supports bindHotkeys single keys, mod combos, 2-key Vim chords, input guard, and cleanup", () => {
+    const fired: string[] = [];
+    const chords: Array<string | null> = [];
+    const dispose = bindHotkeys(
+      {
+        j: () => fired.push("j"),
+        "g i": () => fired.push("go-issues"),
+        "mod+k": { allowInInputs: true, handler: () => fired.push("palette") },
+      },
+      { onChordChange: (p) => chords.push(p) },
+    );
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
+    expect(fired).toEqual(["j"]);
+
+    // 2-key Vim chord "g i"
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "g", bubbles: true }));
+    expect(chords).toEqual(["g"]);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "i", bubbles: true }));
+    expect(chords).toEqual(["g", null]);
+    expect(fired).toEqual(["j", "go-issues"]);
+
+    // Input guard blocks "j" inside an <input>, but allows allowInInputs "mod+k"
+    const inp = document.createElement("input");
+    document.body.appendChild(inp);
+    inp.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
+    expect(fired).toEqual(["j", "go-issues"]);
+    inp.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+    expect(fired).toEqual(["j", "go-issues", "palette"]);
+
+    dispose();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
+    expect(fired).toEqual(["j", "go-issues", "palette"]);
+  });
+
+  it("tracks pending counts, server IvmValidationError fieldErrors, and client issues in createTxState", async () => {
+    const errors: string[] = [];
+    const txState = createTxState({ onError: (_e, msg) => errors.push(msg) });
+
+    let rejectFn!: (err: unknown) => void;
+    const fakeTx = {
+      settled: new Promise<void>((_res, rej) => {
+        rejectFn = rej;
+      }),
+    };
+    fakeTx.settled.catch(() => {});
+
+    txState.track(fakeTx, { label: "create" });
+    expect(txState.pending()).toBe(true);
+    expect(txState.pendingCount()).toBe(1);
+
+    rejectFn(
+      new IvmValidationError({
+        message: "Validation failed",
+        issues: [{ path: "title", message: "Too short" }],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(txState.pending()).toBe(false);
+    expect(txState.status()).toBe("error");
+    expect(txState.fieldError("title")).toBe("Too short");
+    expect(errors).toEqual(["Validation failed"]);
+
+    txState.clear();
+    expect(txState.status()).toBe("idle");
+    expect(txState.fieldError("title")).toBeUndefined();
+  });
+
+  it("swaps surfaces atomically without empty-frame flicker via createSurfaceOutlet", () => {
+    let disposedA = false;
+    let disposedB = false;
+    const surfaceA = {
+      resolve: () => ({ req: {}, dispose: () => { disposedA = true; } }),
+      render: () => h.div([h.Class("page-a")], ["Page A"]),
+    };
+    const surfaceB = {
+      resolve: () => ({ req: {}, dispose: () => { disposedB = true; } }),
+      render: () => h.div([h.Class("page-b")], ["Page B"]),
+    };
+
+    const outletEl = document.createElement("div");
+    root.appendChild(outletEl);
+    let setPage!: (p: "a" | "b") => void;
+
+    const handle = mount(root, () => {
+      const [page, _setPage] = createSignal<"a" | "b">("a");
+      setPage = _setPage;
+      createSurfaceOutlet(
+        outletEl,
+        page,
+        (p) => ({ surface: p === "a" ? surfaceA : surfaceB }),
+        {},
+      );
+      return outletEl;
+    });
+
+    expect(outletEl.querySelector(".page-a")?.textContent).toBe("Page A");
+    expect(disposedA).toBe(false);
+
+    setPage("b");
+    flush();
+    expect(outletEl.querySelector(".page-a")).toBeNull();
+    expect(outletEl.querySelector(".page-b")?.textContent).toBe("Page B");
+    expect(disposedA).toBe(true);
+    expect(disposedB).toBe(false);
+
+    handle.unmount();
+    expect(disposedB).toBe(true);
   });
 });

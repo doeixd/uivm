@@ -681,3 +681,124 @@ export function createBroadcastTabTransport(
 }
 
 export { decodeDeltaFrame };
+
+// ---------------------------------------------------------------------------
+// Local table / localSingleton persistence (`localStorage` / custom StorageLike)
+// ---------------------------------------------------------------------------
+
+export interface PersistLocalTableOptions {
+  /** Backing storage (defaults to `globalThis.localStorage`). */
+  readonly storage?: StorageLike;
+  /** Storage key (defaults to `"uivm:local:<tableName>"`). */
+  readonly key?: string;
+}
+
+/**
+ * Hydrates a `localTable` or `localSingleton` synchronously from storage on
+ * startup and persists subsequent changes automatically (works seamlessly
+ * alongside `attachBroadcastSync` for cross-tab theme/filter persistence).
+ */
+export function persistLocalTable(
+  client: IvmClient,
+  table: Table<any, "local", any> | string,
+  options: PersistLocalTableOptions = {},
+): { close(): void; clear(): void } {
+  const name = typeof table === "string" ? table : getTableMeta(table).name;
+  const meta = typeof table === "string" ? undefined : getTableMeta(table);
+  const storage =
+    options.storage ??
+    (typeof globalThis !== "undefined" && "localStorage" in globalThis
+      ? (globalThis.localStorage as StorageLike)
+      : undefined);
+  const storageKey = options.key ?? `uivm:local:${name}`;
+  const coll = client.localTable(name);
+
+  if (!storage || !coll) {
+    return {
+      close() {},
+      clear() {
+        try {
+          storage?.removeItem?.(storageKey);
+        } catch {
+          /* ignore */
+        }
+      },
+    };
+  }
+
+  let applying = false;
+  let closed = false;
+
+  // Hydrate initial rows from storage
+  try {
+    const raw = storage.getItem(storageKey);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const rows: Record<string, unknown>[] = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object"
+          ? [parsed as Record<string, unknown>]
+          : [];
+      if (rows.length > 0) {
+        applying = true;
+        try {
+          for (const item of rows) {
+            if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+            const cleaned = cleanRow(item);
+            const rowKey = meta
+              ? String(meta.getKey(cleaned))
+              : String(cleaned.id ?? "singleton");
+            if (!rowKey || rowKey === "undefined") continue;
+            if (coll.has(rowKey)) {
+              coll.update(rowKey, (draft: Record<string, unknown>) => {
+                for (const [k, v] of Object.entries(cleaned)) {
+                  if (!k.startsWith("$")) draft[k] = v;
+                }
+              });
+            } else {
+              coll.insert(cleaned as any);
+            }
+          }
+        } finally {
+          applying = false;
+        }
+      }
+    }
+  } catch {
+    /* ignore corrupt storage */
+  }
+
+  const save = () => {
+    if (closed || applying) return;
+    try {
+      const rows = coll.toArray.map((r) => cleanRow(r as Record<string, unknown>));
+      storage.setItem(storageKey, JSON.stringify(rows));
+    } catch {
+      /* ignore quota errors */
+    }
+  };
+
+  const sub = coll.subscribeChanges(() => save());
+  return {
+    close() {
+      if (closed) return;
+      closed = true;
+      try {
+        if (typeof sub === "function") (sub as () => void)();
+        else if (typeof (sub as { unsubscribe?: () => void }).unsubscribe === "function") {
+          (sub as { unsubscribe: () => void }).unsubscribe();
+        }
+      } catch {
+        /* ignore */
+      }
+    },
+    clear() {
+      try {
+        if (storage.removeItem) storage.removeItem(storageKey);
+        else storage.setItem(storageKey, "[]");
+      } catch {
+        /* ignore */
+      }
+    },
+  };
+}

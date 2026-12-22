@@ -1610,6 +1610,7 @@ class ClientRuntime implements IvmClient {
   } {
     const tables: Record<string, Map<string, AnyRow>> = {};
     for (const runtime of this.mounts.values()) {
+      if (this.isUnadoptedPreload(runtime)) continue;
       const snap = runtime.snapshotConfirmedTables();
       for (const [name, rows] of Object.entries(snap)) {
         let map = tables[name];
@@ -1907,6 +1908,7 @@ class ClientRuntime implements IvmClient {
     meta: TableMeta;
   } | undefined {
     for (const runtime of this.mounts.values()) {
+      if (this.isUnadoptedPreload(runtime)) continue;
       if (runtime.rootMeta.name === tableName) {
         return { runtime, manual: runtime.rootMirror, meta: runtime.rootMeta };
       }
@@ -2287,6 +2289,7 @@ class ClientRuntime implements IvmClient {
 
   private findServerRow(meta: TableMeta, key: string): AnyRow | undefined {
     for (const runtime of this.mounts.values()) {
+      if (this.isUnadoptedPreload(runtime)) continue;
       if (runtime.rootMeta.name === meta.name) {
         const row = runtime.rootMirror.collection.get(key);
         if (row) return clean(row as AnyRow);

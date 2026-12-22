@@ -43,7 +43,7 @@ import {
   type QueryResult,
 } from "@tanstack/db";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
-import type { LiveStream } from "@doeixd/uivm-core";
+import type { LiveStream, ValidationIssue } from "@doeixd/uivm-core";
 import { createLocalCollection, safeCleanupCollection } from "./collections.js";
 import { analyzeCutPlan, type CutPlan } from "./plan.js";
 
@@ -90,6 +90,8 @@ export type {
 
 export type TableKind = "server" | "local";
 
+export type TableValidateResult = void | boolean | string | readonly ValidationIssue[];
+
 export interface TableMeta<Row extends object = any, InputRow extends object = Row> {
   readonly kind: TableKind;
   readonly name: string;
@@ -97,8 +99,12 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly getKey: (row: Row) => string;
   /** Optional Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1`, Zod, Valibot, ArkType) forwarded natively to TanStack DB and run on server writes. */
   readonly schema?: StandardSchemaV1<InputRow, Row>;
-  /** Optional lightweight sync predicate (returns `false` or throws -> `IvmValidationError`). */
-  readonly validate?: (row: Row) => void | boolean;
+  /**
+   * Optional lightweight sync validator:
+   * - return `true` / `undefined` / `[]` for valid
+   * - return `false`, a non-empty `string`, or `ValidationIssue[]` (or throw) -> `IvmValidationError` with structured `issues`
+   */
+  readonly validate?: (row: Row) => TableValidateResult;
   /** Optional per-table server write gate; returning `false` short-circuits BEFORE validation/mutation with `IvmAuthError`. */
   readonly authorize?: (ctx: {
     readonly op: "insert" | "update" | "delete";
@@ -114,7 +120,7 @@ export interface TableOptions<Row extends object, InputRow extends object = Row>
   readonly key?: (keyof Row & string) | ((row: Row) => string | number);
   readonly keyColumn?: keyof Row & string;
   readonly schema?: StandardSchemaV1<InputRow, Row>;
-  readonly validate?: (row: Row) => void | boolean;
+  readonly validate?: (row: Row) => TableValidateResult;
   readonly authorize?: TableMeta<Row, InputRow>["authorize"];
   readonly scope?: TableMeta<Row, InputRow>["scope"];
 }
@@ -358,4 +364,117 @@ export function defineView(
     configOrName.query,
     configOrName.overscan ?? 0,
   );
+}
+
+export type TableValidationOutcome<Row extends object> =
+  | {
+      readonly ok: true;
+      readonly value: Row;
+      readonly issues: readonly [];
+      readonly fieldErrors: Readonly<Record<string, never>>;
+    }
+  | {
+      readonly ok: false;
+      readonly issues: readonly ValidationIssue[];
+      readonly fieldErrors: Readonly<Record<string, string>>;
+      readonly message: string;
+    };
+
+function toFieldErrorMap(issues: readonly ValidationIssue[]): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const issue of issues) {
+    const key = issue.path && issue.path.length > 0 ? issue.path : "_form";
+    if (!(key in out)) out[key] = issue.message;
+  }
+  return out;
+}
+
+/**
+ * Runs a table's declared Standard Schema and/or `validate` hook synchronously
+ * on the client so forms can show instant field-level validation using the
+ * exact same rules enforced by `createServer`.
+ */
+export function validateTableRow<Row extends object, InputRow extends object = Row>(
+  tableDef: Table<Row, any, InputRow>,
+  row: InputRow,
+): TableValidationOutcome<Row> {
+  const meta = getTableMeta(tableDef);
+  let working: unknown = row;
+
+  if (meta.schema) {
+    const standard = (meta.schema as unknown as { "~standard"?: { validate(v: unknown): any } })[
+      "~standard"
+    ];
+    if (standard) {
+      let result: any;
+      try {
+        result = standard.validate(working);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const issues: ValidationIssue[] = [{ message: msg }];
+        return { ok: false, issues, fieldErrors: toFieldErrorMap(issues), message: msg };
+      }
+      if (result && "issues" in result && result.issues) {
+        const raw = Array.isArray(result.issues) ? result.issues : [result.issues];
+        const issues: ValidationIssue[] = raw.map((issue: any) => {
+          const msg = issue && typeof issue.message === "string" ? issue.message : String(issue);
+          const path = Array.isArray(issue?.path)
+            ? issue.path
+                .map((seg: any) =>
+                  seg && typeof seg === "object" && "key" in seg ? String(seg.key) : String(seg),
+                )
+                .filter(Boolean)
+                .join(".")
+            : undefined;
+          return path ? { path, message: msg } : { message: msg };
+        });
+        return {
+          ok: false,
+          issues,
+          fieldErrors: toFieldErrorMap(issues),
+          message: issues.map((i) => i.message).join("; "),
+        };
+      }
+      if (result && result.value && typeof result.value === "object") {
+        working = result.value;
+      }
+    }
+  }
+
+  if (meta.validate) {
+    let outcome: TableValidateResult;
+    try {
+      outcome = meta.validate(working as Row);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const issues: ValidationIssue[] = [{ message: msg }];
+      return { ok: false, issues, fieldErrors: toFieldErrorMap(issues), message: msg };
+    }
+    if (outcome === false) {
+      const msg = `Invalid row for table ${meta.name}`;
+      const issues: ValidationIssue[] = [{ message: msg }];
+      return { ok: false, issues, fieldErrors: toFieldErrorMap(issues), message: msg };
+    }
+    if (typeof outcome === "string" && outcome.trim().length > 0) {
+      const issues: ValidationIssue[] = [{ message: outcome }];
+      return { ok: false, issues, fieldErrors: toFieldErrorMap(issues), message: outcome };
+    }
+    if (Array.isArray(outcome) && outcome.length > 0) {
+      const issues: ValidationIssue[] = outcome.map((i) =>
+        typeof i === "string"
+          ? { message: i }
+          : i.path
+            ? { path: String(i.path), message: String(i.message) }
+            : { message: String(i.message) },
+      );
+      return {
+        ok: false,
+        issues,
+        fieldErrors: toFieldErrorMap(issues),
+        message: issues.map((i) => i.message).join("; "),
+      };
+    }
+  }
+
+  return { ok: true, value: working as Row, issues: [], fieldErrors: {} };
 }

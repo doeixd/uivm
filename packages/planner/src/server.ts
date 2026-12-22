@@ -16,6 +16,7 @@ import {
   type DeltaFrame,
   type Entry,
   type KeyPath,
+  type ValidationIssue,
 } from "@doeixd/uivm-core";
 import {
   cleanRow,
@@ -898,11 +899,17 @@ export function createServer(config: ServerConfig): IvmServer {
       key,
     });
 
-  const makeValidationError = (table: string, key: string, message: string) =>
+  const makeValidationError = (
+    table: string,
+    key: string,
+    message: string,
+    issues?: readonly ValidationIssue[],
+  ) =>
     new IvmValidationError({
       message: `Validation failed for table ${table}: ${message}`,
       table,
       key,
+      ...(issues && issues.length > 0 ? { issues } : {}),
     });
 
   const authorizeCtx = (
@@ -1001,16 +1008,23 @@ export function createServer(config: ServerConfig): IvmServer {
         );
       }
       if (result && "issues" in result && result.issues) {
-        const issues = Array.isArray(result.issues) ? result.issues : [result.issues];
-        const message = issues
-          .map((issue: any) =>
-            issue && typeof issue.message === "string" ? issue.message : String(issue),
-          )
-          .join("; ");
+        const rawIssues = Array.isArray(result.issues) ? result.issues : [result.issues];
+        const structured: ValidationIssue[] = rawIssues.map((issue: any) => {
+          const msg =
+            issue && typeof issue.message === "string" ? issue.message : String(issue);
+          const pathArr = Array.isArray(issue?.path) ? issue.path : undefined;
+          const path = pathArr
+            ?.map((seg: any) => (seg && typeof seg === "object" && "key" in seg ? String(seg.key) : String(seg)))
+            .filter(Boolean)
+            .join(".");
+          return path ? { path, message: msg } : { message: msg };
+        });
+        const message = structured.map((i) => i.message).join("; ");
         throw makeValidationError(
           tableName,
           key,
           message || `Invalid row for table ${tableName}`,
+          structured,
         );
       }
       if (result && result.value && typeof result.value === "object") {
@@ -1018,7 +1032,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
     }
     if (meta.validate) {
-      let ok: void | boolean;
+      let ok: ReturnType<NonNullable<TableMeta["validate"]>>;
       try {
         ok = meta.validate(working);
       } catch (error) {
@@ -1030,6 +1044,24 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       if (ok === false) {
         throw makeValidationError(tableName, key, `Rejected row for table ${tableName}`);
+      }
+      if (typeof ok === "string" && ok.trim().length > 0) {
+        throw makeValidationError(tableName, key, ok, [{ message: ok }]);
+      }
+      if (Array.isArray(ok) && ok.length > 0) {
+        const structured: ValidationIssue[] = ok.map((i) =>
+          typeof i === "string"
+            ? { message: i }
+            : i.path
+              ? { path: String(i.path), message: String(i.message) }
+              : { message: String(i.message) },
+        );
+        throw makeValidationError(
+          tableName,
+          key,
+          structured.map((i) => i.message).join("; "),
+          structured,
+        );
       }
     }
     return working;
