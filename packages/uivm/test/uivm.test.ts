@@ -12,6 +12,13 @@ import * as devtoolsPkg from "../src/devtools.js";
 describe("@doeixd/uivm umbrella & subpath exports", () => {
   it("exposes all expected runtime entrypoints with clean server/client separation", () => {
     expect(typeof rootPkg.defineView).toBe("function");
+    expect(typeof rootPkg.fragment).toBe("function");
+    expect(typeof rootPkg.includeFragment).toBe("function");
+    expect(typeof rootPkg.defineSurface).toBe("function");
+    expect(typeof rootPkg.withRequirements).toBe("function");
+    expect(typeof rootPkg.mergeRequirements).toBe("function");
+    expect(typeof rootPkg.service).toBe("function");
+    expect(typeof rootPkg.mountSurface).toBe("function");
     expect(typeof rootPkg.createDb).toBe("function");
     expect(typeof rootPkg.localSingleton).toBe("function");
     expect(typeof rootPkg.createOfflineTransport).toBe("function");

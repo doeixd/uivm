@@ -22,6 +22,14 @@ Two things stay explicit in your types:
 npm install @doeixd/uivm
 ```
 
+### Agent Skill (`agentskills.io`)
+
+Install the bundled `@doeixd/uivm` agent skill and progressive-disclosure reference docs ([skills/uivm/SKILL.md](./skills/uivm/SKILL.md)):
+
+```bash
+npx skills add doeixd/uivm --skill uivm
+```
+
 ---
 
 ## Architecture
@@ -285,6 +293,7 @@ hydrateClient(client, snapshot);
 - `createSseTransport({ url, controlUrl })` + `createSseTransportHandler({ maxQueueSize, heartbeatMs, cors })` — full browser ↔ server Web Standard SSE + control POST transport with automatic exponential backoff reconnect, `Last-Event-ID` / `?lastWatermark=` resume, and bounded backpressure.
 - **`@doeixd/uivm/rpc` (`effect/rpc`):** `IvmRpcGroup` + `createRpcServerBridge()` + `createTransportFromRpcClient(rpcClient)` — stream `DeltaFrame` cuts and `@ack` mutations over WebSockets, HTTP/NDJSON, Web Workers, or binary `SchemaBinary`.
 - **Read-side row-level security (`scope`):** Pass `scope: ({ session }) => (row) => row.tenantId === session.tenantId` on `table(...)` (or `createServer({ scope })`) to enforce multi-tenant isolation on every live cut, nested `include()`, and `dehydrateCut(server, view, params, { session })` SSR snapshot.
+- **Optional co-located fragments & surfaces:** Declare Fate-style co-located data requirements (`fragment`, `includeFragment`, `.extend()`, `.merge()`, `.mask()`) that compile straight into TanStack DB's `.select()` + `include()` under one server cut, and compose upward Effect-style component/screen requirements (`defineSurface` / `withRequirements`, `mergeRequirements`, `service()`, `mountSurface`) for automatic multi-view `preload(client)`, SSR `dehydrate(server)`, and zero-prop-drilling DI.
 - **Ergonomic schema & transaction sugar:** `createDb({ todos, comments, route })` for typed table-bound helpers (`client.db.todos.patch(id, { done: true })`, `.upsert(row)`, `createServer({ tables: db })`), `localSingleton` / `localAtom` for zero-key-boilerplate local state, and `client.tx.batch((tx) => ...)` for atomic multi-table transactions with a single server LSN and all-or-nothing rollback.
 - **Single-row & aggregate views:** `mounted.one` and `mounted.count` live handles plus TanStack DB `groupBy()` / `count()` / `sum()` aggregates and `h.matchOne(mounted, ...)`.
 - **DOM sugar:** `h.bindInput`, `h.bindCheckbox`, `h.list(mounted, { empty, render })`, `h.matchOne`, exhaustive `h.matchError(cause, { IvmAuthError, ... })`, `h.portal(target, child)`, and `h.Ref` / `h.ref` with automatic Solid 2.0 `onCleanup`.
