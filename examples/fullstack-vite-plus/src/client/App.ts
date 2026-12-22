@@ -1,38 +1,29 @@
 import { createSignal, onCleanup } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import type { IvmClient } from "@doeixd/uivm/client";
-import {
-  createSurfaceOutlet,
-  flush,
-  h,
-} from "@doeixd/uivm/dom";
+import { flush, h } from "@doeixd/uivm/dom";
+import { mountRouterOutlet, routerLink } from "@doeixd/uivm/router";
 import { theme, ui } from "../shared/tables.js";
 import { bindHotkeys } from "./hotkeys.js";
-import { activeProjectView, allProjectsView } from "../shared/views.js";
+import { allProjectsView } from "../shared/views.js";
 import {
   type AppControls,
   type FeedbackHandle,
   type PulseRouter,
-} from "./router.js";
+} from "./services.js";
 import {
   AlertCircleIcon,
   CheckCircleIcon,
   CloseIcon,
   CommandIcon,
-  IssuesIcon,
   MoonIcon,
   OverviewGridIcon,
   PulseMarkIcon,
   SearchIcon,
-  SettingsIcon,
   SunIcon,
   WifiIcon,
   WifiOffIcon,
 } from "./icons.js";
-import { OverviewPage } from "./surfaces/OverviewPage.js";
-import { IssuesPage } from "./surfaces/IssuesPage.js";
-import { IssueDetailPage } from "./surfaces/IssueDetailPage.js";
-import { SettingsPage } from "./surfaces/SettingsPage.js";
 
 interface ToastItem {
   readonly id: number;
@@ -61,7 +52,6 @@ export function createPulseApp(
   controls: AppControls,
 ): HTMLElement {
   const sidebarProjects = client.mount(allProjectsView);
-  const headerProject = client.mount(activeProjectView);
   const themeSingleton = client.singleton(theme);
   const uiSingleton = client.singleton(ui);
 
@@ -118,14 +108,6 @@ export function createPulseApp(
     (timer as { unref?: () => void }).unref?.();
   };
 
-  const feedback: FeedbackHandle = {
-    notify,
-    setPendingDelta(delta: number) {
-      setPendingOps((n) => Math.max(0, n + delta));
-      flush();
-    },
-  };
-
   const openPalette = () => {
     setShortcutsOpen(false);
     setPaletteQuery("");
@@ -133,6 +115,22 @@ export function createPulseApp(
     setPaletteOpen(true);
     flush();
     queueMicrotask(() => paletteInputEl?.focus());
+  };
+
+  const toggleShortcuts = () => {
+    setPaletteOpen(false);
+    setShortcutsOpen((v) => !v);
+    flush();
+  };
+
+  const feedback: FeedbackHandle = {
+    notify,
+    setPendingDelta(delta: number) {
+      setPendingOps((n) => Math.max(0, n + delta));
+      flush();
+    },
+    openPalette,
+    toggleShortcuts,
   };
 
   const closeOverlays = () => {
@@ -297,31 +295,15 @@ export function createPulseApp(
     },
   );
 
-  // Zero-flicker atomic surface outlet (mounts next surface off-DOM, swaps in 1 frame!)
+  // Nested zero-flicker router outlet with persistent ProjectLayout + live BFCache
   const outlet = h.div([h.Class("route-outlet")]);
   const services = { router, controls, feedback };
-  const outletHandle = createSurfaceOutlet(
-    outlet,
-    () => router.current(),
-    (current) => {
-      if (current.page === "overview") return { surface: OverviewPage };
-      if (current.page === "issues") return { surface: IssuesPage };
-      if (current.page === "issueDetail") return { surface: IssueDetailPage };
-      if (current.page === "settings") return { surface: SettingsPage };
-      return undefined;
-    },
-    client,
-    {
-      services,
-      key: (r) => r.page,
-    },
-  );
+  const outletHandle = mountRouterOutlet(outlet, router.ivm, { services });
 
   onCleanup(() => {
     unsubTheme();
     outletHandle.dispose();
     sidebarProjects.dispose();
-    headerProject.dispose();
   });
 
   return h.div([h.Class("shell")], [
@@ -340,11 +322,10 @@ export function createPulseApp(
     // Persistent left sidebar
     h.aside([h.Class("sidebar")], [
       h.div([h.Class("sidebar-header")], [
-        h.button(
+        h.a(
           [
-            h.Type("button"),
             h.Class("brand"),
-            h.OnClick(() => router.navigate({ page: "overview", projectId: "p-core", issueId: "" })),
+            ...routerLink(router.ivm, "overview"),
           ],
           [
             h.span([h.Class("brand-mark")], [PulseMarkIcon(13)]),
@@ -357,20 +338,13 @@ export function createPulseApp(
       h.div([h.Class("sidebar-body")], [
         h.div([h.Class("nav-section")], [
           h.div([h.Class("nav-heading")], ["Workspace"]),
-          h.button(
+          h.a(
             [
-              h.Type("button"),
               h.Class(() => ({
                 "nav-item": true,
                 active: router.current().page === "overview",
               })),
-              h.OnClick(() =>
-                router.navigate({
-                  page: "overview",
-                  projectId: router.current().projectId,
-                  issueId: "",
-                }),
-              ),
+              ...routerLink(router.ivm, "overview"),
             ],
             [
               OverviewGridIcon(14),
@@ -386,16 +360,14 @@ export function createPulseApp(
             tag: "div",
             attrs: h.Class("nav-list"),
             render: (entry, id) =>
-              h.button(
+              h.a(
                 [
-                  h.Type("button"),
                   h.Attr("data-nav-project", id),
                   h.Class(() => ({
                     "nav-item": true,
                     active: router.current().page !== "overview" && router.current().projectId === id,
                   })),
-                  h.OnMouseEnter(() => router.preloadProject(id)),
-                  h.OnClick(() => router.navigate({ page: "issues", projectId: id, issueId: "" })),
+                  ...routerLink(router.ivm, "issues", { projectId: id }),
                 ],
                 [
                   h.matchEntry(entry, {
@@ -492,116 +464,8 @@ export function createPulseApp(
       ]),
     ]),
 
-    // Main content column with ALWAYS-PRESENT 48px sticky header aligned to exact page container edges
-    h.main([h.Class("main")], [
-      h.header([h.Class("project-header")], [
-        h.div([h.Class("project-header-inner")], [
-          h.div([h.Class("project-header-title")], [
-            h.button(
-              [
-                h.Type("button"),
-                h.Class("header-crumb-link"),
-                h.OnClick(() =>
-                  router.navigate({
-                    page: "overview",
-                    projectId: router.current().projectId,
-                    issueId: "",
-                  }),
-                ),
-              ],
-              ["Workspace"],
-            ),
-            h.span([h.Class("crumb-sep")], ["/"]),
-            h.when(
-              () => router.current().page === "overview",
-              () => h.span([h.Class("header-project-name")], ["Overview"]),
-              () =>
-                h.matchOne(headerProject, {
-                  onEmpty: () => h.span([h.Class("header-project-name")], ["Project"]),
-                  onSuccess: (p) => [
-                    h.span([h.Class("dot"), h.Style(() => ({ background: p().color }))]),
-                    h.span([h.Class("header-project-name")], [h.text(() => p().name)]),
-                  ],
-                }),
-            ),
-          ]),
-          h.div([h.Class("header-actions")], [
-            h.when(
-              () => router.current().page !== "overview",
-              () =>
-                h.nav([h.Class("tabs")], [
-                  h.button(
-                    [
-                      h.Type("button"),
-                      h.Class(() => ({
-                        tab: true,
-                        active:
-                          router.current().page === "issues" ||
-                          router.current().page === "issueDetail",
-                      })),
-                      h.OnClick(() =>
-                        router.navigate({
-                          page: "issues",
-                          projectId: router.current().projectId,
-                          issueId: "",
-                        }),
-                      ),
-                    ],
-                    [IssuesIcon(13), h.span([], ["Issues"])],
-                  ),
-                  h.button(
-                    [
-                      h.Type("button"),
-                      h.Class(() => ({
-                        tab: true,
-                        active: router.current().page === "settings",
-                      })),
-                      h.Attr("data-nav-settings", "true"),
-                      h.OnClick(() =>
-                        router.navigate({
-                          page: "settings",
-                          projectId: router.current().projectId,
-                          issueId: "",
-                        }),
-                      ),
-                    ],
-                    [SettingsIcon(13), h.span([], ["Settings"])],
-                  ),
-                ]),
-            ),
-            h.when(
-              () => router.current().page !== "overview",
-              () => h.span([h.Class("header-divider"), h.Attr("aria-hidden", "true")]),
-            ),
-            h.button(
-              [
-                h.Type("button"),
-                h.Class("header-cmd-btn"),
-                h.Attr("data-open-palette", "true"),
-                h.Title("Command Palette (Ctrl/Cmd + K)"),
-                h.OnClick(() => openPalette()),
-              ],
-              [SearchIcon(12), h.span([h.Class("header-cmd-key")], ["⌘K"])],
-            ),
-            h.button(
-              [
-                h.Type("button"),
-                h.Class("header-help-btn"),
-                h.Attr("data-open-shortcuts", "true"),
-                h.Attr("aria-label", "Keyboard & Vim Shortcuts"),
-                h.Title("Keyboard & Vim Shortcuts (?)"),
-                h.OnClick(() => {
-                  setShortcutsOpen((v) => !v);
-                  flush();
-                }),
-              ],
-              ["?"],
-            ),
-          ]),
-        ]),
-      ]),
-      outlet,
-    ]),
+    // Main content column hosting nested router outlet (OverviewPage | ProjectLayout -> Issues/Detail/Settings)
+    h.main([h.Class("main")], [outlet]),
 
     // Command Palette Modal (Cmd/Ctrl + K) via h.portal
     h.when(
@@ -761,7 +625,7 @@ export function createPulseApp(
                   h.div([h.Class("shortcuts-col")], [
                     h.div([h.Class("shortcuts-heading")], ["Issues & Detail (Vim)"]),
                     ...[
-                      ["Next / Prev issue", ["j", "k"]],
+                      ["Next / Prev issue (holdable)", ["j", "k"]],
                       ["Top / Bottom", ["g g", "G"]],
                       ["Open focused issue", ["o", "↵"]],
                       ["Toggle done", ["x"]],

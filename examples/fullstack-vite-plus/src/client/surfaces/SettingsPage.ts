@@ -3,7 +3,7 @@ import { createTxState, h } from "@doeixd/uivm/dom";
 import { projects, theme } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
 import { AlertCircleIcon, WifiIcon, WifiOffIcon } from "../icons.js";
-import { AppControlsService, FeedbackService, RouterService } from "../router.js";
+import { AppControlsService, FeedbackService, RouterService } from "../services.js";
 
 export const SettingsPage = defineSurface(
   {

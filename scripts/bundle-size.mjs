@@ -42,6 +42,12 @@ const targets = [
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
     maxGzipKb: 10,
   },
+  {
+    name: "@doeixd/uivm/router (own code)",
+    entry: fromRoot("packages/planner/dist/router.js"),
+    external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
+    maxGzipKb: 10,
+  },
 ];
 
 let failed = false;

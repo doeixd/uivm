@@ -1,10 +1,11 @@
-import { createSignal, untrack } from "solid-js";
+import { createSignal, onCleanup, untrack } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
 import { createTxState, flush, h } from "@doeixd/uivm/dom";
-import { comments, issues } from "../../shared/tables.js";
+import { routerLink } from "@doeixd/uivm/router";
+import { comments, filters, issues, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
-import { issueDetailView } from "../../shared/views.js";
+import { issueDetailView, projectIssuesView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
   ChevronLeftIcon,
@@ -15,7 +16,7 @@ import {
   TrashIcon,
 } from "../icons.js";
 import { EmptyState } from "../EmptyState.js";
-import { FeedbackService, RouterService } from "../router.js";
+import { FeedbackService, RouterService } from "../services.js";
 
 const NEXT_STATUS = {
   backlog: "in_progress",
@@ -32,8 +33,12 @@ function initialsOf(name: string): string {
 
 export const IssueDetailPage = defineSurface(
   {
-    views: { detail: issueDetailView },
+    views: {
+      detail: issueDetailView,
+      siblings: projectIssuesView,
+    },
     writes: { issues, comments },
+    state: { filters, ui },
     services: {
       router: RouterService,
       feedback: FeedbackService,
@@ -42,8 +47,96 @@ export const IssueDetailPage = defineSurface(
   (req) => {
     const [commentBody, setCommentBody] = createSignal("");
     const [commentAuthor, setCommentAuthor] = createSignal("Ada");
+    const [siblingVersion, setSiblingVersion] = createSignal(0);
     let commentInputEl: HTMLInputElement | undefined;
     let authorInputEl: HTMLInputElement | undefined;
+
+    const getOrderedSiblingIds = (): string[] => {
+      siblingVersion();
+      const allIds = [...req.views.siblings.rows.keys()];
+      const f = req.state.filters.get();
+      const filtered = allIds.filter((id) => {
+        const entry = req.views.siblings.rows.get(id);
+        if (!entry || !AsyncResult.isSuccess(entry)) return true;
+        const row = entry.value;
+        if (f.status !== "all" && row.status !== f.status) return false;
+        if (f.priority !== "all" && row.priority !== f.priority) return false;
+        if (f.search.trim()) {
+          const q = f.search.trim().toLowerCase();
+          if (!row.title.toLowerCase().includes(q) && !row.key.toLowerCase().includes(q)) {
+            return false;
+          }
+        }
+        return true;
+      });
+      const currentId = req.services.router.current().issueId;
+      return currentId && filtered.includes(currentId) ? filtered : allIds;
+    };
+
+    const getSiblingPosition = () => {
+      const ids = getOrderedSiblingIds();
+      const currentId = req.services.router.current().issueId;
+      const index = ids.indexOf(currentId);
+      const projectId = req.services.router.current().projectId;
+      return {
+        ids,
+        index,
+        total: ids.length,
+        projectId,
+        prevId: index > 0 ? ids[index - 1] : undefined,
+        nextId: index >= 0 && index < ids.length - 1 ? ids[index + 1] : undefined,
+      };
+    };
+
+    // Prefetch immediate prev & next neighbor issues in parallel (microtask-deferred so
+    // rapid history skips never fire throwaway prefetches, and wrapped in untrack for Solid 2.0!)
+    let disposed = false;
+    let prefetchQueued = false;
+    const scheduleNeighborPrefetch = () => {
+      if (disposed || prefetchQueued) return;
+      prefetchQueued = true;
+      queueMicrotask(() => {
+        prefetchQueued = false;
+        if (disposed) return;
+        const { ids, index, projectId } = untrack(() => getSiblingPosition());
+        if (index < 0 || !projectId) return;
+        const targets: string[] = [];
+        for (const offset of [-1, 1]) {
+          const neighborId = ids[index + offset];
+          if (neighborId) {
+            targets.push(
+              req.services.router.ivm.href("issueDetail", { projectId, issueId: neighborId }),
+            );
+          }
+        }
+        if (targets.length > 0) req.services.router.ivm.prefetchAll(targets);
+      });
+    };
+
+    onCleanup(() => {
+      disposed = true;
+    });
+    onCleanup(
+      req.views.siblings.rows.subscribe(() => {
+        setSiblingVersion((v) => v + 1);
+        scheduleNeighborPrefetch();
+        flush();
+      }),
+    );
+    scheduleNeighborPrefetch();
+
+    const stepSibling = (delta: -1 | 1) => {
+      const { ids, index, projectId } = untrack(() => getSiblingPosition());
+      if (index < 0) return;
+      const targetId = ids[index + delta];
+      if (!targetId) return;
+      req.state.ui.set({ focusedIssueId: targetId });
+      req.services.router.navigate({
+        page: "issueDetail",
+        projectId,
+        issueId: targetId,
+      });
+    };
 
     const commentTx = createTxState({
       onSuccess: () => req.services.feedback.setPendingDelta(-1),
@@ -74,6 +167,10 @@ export const IssueDetailPage = defineSurface(
     };
 
     bindHotkeys({
+      j: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
+      ArrowDown: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
+      k: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(-1) },
+      ArrowUp: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(-1) },
       u: () => goBack(),
       h: () => goBack(),
       c: () => commentInputEl?.focus(),
@@ -122,16 +219,53 @@ export const IssueDetailPage = defineSurface(
           }),
         onSuccess: (issue, res) => [
           h.div([h.Class("breadcrumb")], [
-            h.button(
+            h.a(
               [
-                h.Type("button"),
                 h.Class("link-btn"),
-                h.OnClick(() => goBack()),
+                ...routerLink(req.services.router.ivm, "issues", {
+                  projectId: untrack(() => issue().projectId),
+                }),
               ],
               [ChevronLeftIcon(14), h.span([], ["Issues"]), h.span([h.Class("kbd")], ["u"])],
             ),
             h.span([h.Class("crumb-sep")], ["/"]),
             h.span([h.Class("issue-key")], [h.text(() => issue().key)]),
+            h.when(
+              () => getSiblingPosition().total > 1,
+              () =>
+                h.div([h.Class("detail-stepper"), h.Attr("data-issue-stepper", "true")], [
+                  h.button(
+                    [
+                      h.Type("button"),
+                      h.Class("stepper-btn"),
+                      h.Attr("data-prev-issue", "true"),
+                      h.Attr("aria-label", "Previous issue"),
+                      h.Title("Previous issue (k — hold to scan)"),
+                      h.Disabled(() => !getSiblingPosition().prevId),
+                      h.OnClick(() => stepSibling(-1)),
+                    ],
+                    ["‹"],
+                  ),
+                  h.span([h.Class("stepper-pos")], [
+                    h.text(() => {
+                      const { index, total } = getSiblingPosition();
+                      return index >= 0 ? `${index + 1} / ${total}` : `– / ${total}`;
+                    }),
+                  ]),
+                  h.button(
+                    [
+                      h.Type("button"),
+                      h.Class("stepper-btn"),
+                      h.Attr("data-next-issue", "true"),
+                      h.Attr("aria-label", "Next issue"),
+                      h.Title("Next issue (j — hold to scan)"),
+                      h.Disabled(() => !getSiblingPosition().nextId),
+                      h.OnClick(() => stepSibling(1)),
+                    ],
+                    ["›"],
+                  ),
+                ]),
+            ),
             h.span([h.Class("sync-tag breadcrumb-sync")], [
               h.span([
                 h.Class(() => ({

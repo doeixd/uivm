@@ -2,6 +2,7 @@ import { createSignal, onCleanup } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
 import { createTxState, flush, h } from "@doeixd/uivm/dom";
+import { routerLink } from "@doeixd/uivm/router";
 import { projects } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
 import { allProjectsView, projectStatsView } from "../../shared/views.js";
@@ -11,10 +12,11 @@ import {
   CloseIcon,
   OverviewGridIcon,
   PlusIcon,
+  SearchIcon,
   SpinnerIcon,
 } from "../icons.js";
 import { EmptyState } from "../EmptyState.js";
-import { FeedbackService, RouterService } from "../router.js";
+import { FeedbackService, RouterService } from "../services.js";
 
 const COLORS = ["#38bdf8", "#a78bfa", "#22c55e", "#eab308", "#f43f5e"] as const;
 
@@ -136,7 +138,46 @@ export const OverviewPage = defineSurface(
       req.services.router.navigate({ page: "issues", projectId: id, issueId: "" });
     };
 
-    return h.div([h.Class("page")], [
+    return h.div([h.Class("overview-shell")], [
+      h.header([h.Class("project-header")], [
+        h.div([h.Class("project-header-inner")], [
+          h.div([h.Class("project-header-title")], [
+            h.a(
+              [
+                h.Class("header-crumb-link"),
+                ...routerLink(req.services.router.ivm, "overview"),
+              ],
+              ["Workspace"],
+            ),
+            h.span([h.Class("crumb-sep")], ["/"]),
+            h.span([h.Class("header-project-name")], ["Overview"]),
+          ]),
+          h.div([h.Class("header-actions")], [
+            h.button(
+              [
+                h.Type("button"),
+                h.Class("header-cmd-btn"),
+                h.Attr("data-open-palette", "true"),
+                h.Title("Command Palette (Ctrl/Cmd + K)"),
+                h.OnClick(() => req.services.feedback.openPalette()),
+              ],
+              [SearchIcon(12), h.span([h.Class("header-cmd-key")], ["⌘K"])],
+            ),
+            h.button(
+              [
+                h.Type("button"),
+                h.Class("header-help-btn"),
+                h.Attr("data-open-shortcuts", "true"),
+                h.Attr("aria-label", "Keyboard & Vim Shortcuts"),
+                h.Title("Keyboard & Vim Shortcuts (?)"),
+                h.OnClick(() => req.services.feedback.toggleShortcuts()),
+              ],
+              ["?"],
+            ),
+          ]),
+        ]),
+      ]),
+      h.div([h.Class("page")], [
       h.div([h.Class("page-header")], [
         h.div([h.Class("page-header-copy")], [
           h.h1([], ["Workspace Overview"]),
@@ -201,14 +242,11 @@ export const OverviewPage = defineSurface(
             ),
           }),
         render: (entry, key) =>
-          h.div(
+          h.a(
             [
               h.Class("project-card"),
               h.Attr("data-project-card", key),
-              h.OnMouseEnter(() => req.services.router.preloadProject(key)),
-              h.OnClick(() =>
-                req.services.router.navigate({ page: "issues", projectId: key, issueId: "" }),
-              ),
+              ...routerLink(req.services.router.ivm, "issues", { projectId: key }),
             ],
             [
               h.matchEntry(entry, {
@@ -367,6 +405,7 @@ export const OverviewPage = defineSurface(
             ),
           ),
       ),
+      ]),
     ]);
   },
 );

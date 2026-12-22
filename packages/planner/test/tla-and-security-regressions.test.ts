@@ -184,7 +184,10 @@ describe("TLA+ model-checked protocol regressions", () => {
       ops: [{ table: "todos", op: "insert", key: "dup", row: { ...dupRow, title: "Second" } }],
     });
 
-    await new Promise((r) => setTimeout(r, 60));
+    const deadline = Date.now() + 1_000;
+    while (acks.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     await wire.idle();
 
     expect(acks).toHaveLength(2);

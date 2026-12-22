@@ -223,6 +223,13 @@ export interface IvmClient {
     params?: Params,
     options?: { ttlMs?: number },
   ): () => void;
+  /**
+   * Parks an active mounted view in the client's warm BFCache (Back/Forward cache)
+   * for `ttlMs` (default 30s, bounded LRU `maxParked` default 12). While parked,
+   * the server cut stays live and up-to-date without hijacking mutations; re-mounting
+   * the same `(view, params)` adopts it instantaneously with zero server subscribe!
+   */
+  park(mounted: MountedView<any>, options?: { readonly ttlMs?: number; readonly maxParked?: number }): void;
   localTable<Row extends object = Record<string, any>>(
     table: Table<Row, "local"> | string,
   ): Collection<Row, string> | undefined;
@@ -1830,19 +1837,58 @@ class ClientRuntime implements IvmClient {
     const existing = this.preloads.get(key);
     if (existing && !existing.adopted) {
       clearTimeout(existing.timer);
-      existing.timer = setTimeout(() => this.expirePreload(key), options?.ttlMs ?? 5_000);
+      const timer = setTimeout(() => this.expirePreload(key), options?.ttlMs ?? 5_000);
+      (timer as { unref?: () => void }).unref?.();
+      existing.timer = timer;
       return () => this.cancelPreload(key);
     }
     const cutId = `${this.cutIdPrefix}:preload:${view.name}:${++this.cutCounter}`;
     const runtime = new MountRuntime(this, view, cutId, effectiveParams);
     this.mounts.set(cutId, runtime);
+    const timer = setTimeout(() => this.expirePreload(key), options?.ttlMs ?? 5_000);
+    (timer as { unref?: () => void }).unref?.();
     const entry: PreloadEntry = {
       runtime,
-      timer: setTimeout(() => this.expirePreload(key), options?.ttlMs ?? 5_000),
+      timer,
       adopted: false,
     };
     this.preloads.set(key, entry);
     return () => this.cancelPreload(key);
+  }
+
+  park(
+    mounted: MountedView<any>,
+    options?: { readonly ttlMs?: number; readonly maxParked?: number },
+  ): void {
+    const ttlMs = options?.ttlMs ?? 30_000;
+    const maxParked = Math.max(1, options?.maxParked ?? 12);
+    const runtime = mounted as MountRuntime;
+    if (this.disposed || ttlMs <= 0 || !this.mounts.has(runtime.cutId)) {
+      mounted.dispose();
+      return;
+    }
+    const key = this.preloadKey(runtime.view.name, runtime.params());
+    const existing = this.preloads.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      this.preloads.delete(key);
+      if (existing.runtime !== runtime && !existing.adopted) {
+        existing.runtime.dispose();
+      }
+    }
+    // Enforce bounded LRU cache size (evict oldest unadopted parked/preloaded cut)
+    while (this.preloads.size >= maxParked) {
+      const oldestKey = this.preloads.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.expirePreload(oldestKey);
+    }
+    const timer = setTimeout(() => this.expirePreload(key), ttlMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.preloads.set(key, {
+      runtime,
+      timer,
+      adopted: false,
+    });
   }
 
   private expirePreload(key: string): void {

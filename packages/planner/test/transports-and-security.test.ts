@@ -325,19 +325,30 @@ describe("Effect RPC transport adapter (#5, @doeixd/uivm/rpc)", () => {
           });
           const mounted = client.mount(view);
 
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)));
+          const waitUntil = (pred: () => boolean, ms = 1_500) =>
+            Effect.promise(async () => {
+              const deadline = Date.now() + ms;
+              while (!pred() && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 15));
+              }
+            });
+
+          yield* waitUntil(() => mounted.rows.keys().includes("t1"));
           expect(mounted.rows.keys()).toEqual(["t1"]);
 
           // Optimistic mutation + @ack over Effect RPC
           const tx = client.tx.update(todos, "t1", (r) => ({ ...r, done: true }));
           yield* Effect.promise(() => tx.when("settled"));
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 30)));
+          yield* waitUntil(() => {
+            const cur = mounted.rows.get("t1");
+            return Boolean(cur && AsyncResult.isSuccess(cur) && cur.value.done && !cur.waiting);
+          });
           const t1 = mounted.rows.get("t1")!;
           expect(AsyncResult.isSuccess(t1) && t1.value.done && !t1.waiting).toBe(true);
 
           // Route param transition over Effect RPC
           client.tx.update(route, "r", (r) => ({ ...r, projectId: "p2" }));
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)));
+          yield* waitUntil(() => mounted.rows.keys().includes("t2"));
           expect(mounted.rows.keys()).toEqual(["t2"]);
 
           mounted.dispose();

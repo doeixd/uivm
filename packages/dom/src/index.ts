@@ -1329,19 +1329,25 @@ export const activeKeyedListCount = (): number => activeLists.size;
 // Surface mount helper (connects `defineSurface` / `withRequirements` to DOM)
 // ---------------------------------------------------------------------------
 
+export interface SurfaceDisposeOptionsLike {
+  readonly parkMs?: number;
+  readonly maxParked?: number;
+}
+
 export interface SurfaceLike<Req = any, Props = any> {
-  resolve(client: any, options?: any): { readonly req: Req; dispose(): void };
+  resolve(client: any, options?: any): { readonly req: Req; dispose(options?: SurfaceDisposeOptionsLike): void };
   render(req: Req, props: Props): Node;
 }
 
 export interface SurfaceMountHandle<Req = any> extends MountHandle {
   readonly req: Req;
+  unmount(options?: SurfaceDisposeOptionsLike): void;
 }
 
 /**
  * Resolves a `Surface`'s declared requirements (`views`, `writes`, `state`,
- * `services`), mounts its rendered DOM into `container`, and disposes BOTH
- * DOM owners and all mounted views cleanly on `unmount()`.
+ * `services`), mounts its rendered DOM into `container`, and disposes (or parks
+ * in BFCache when `parkMs > 0`) all mounted views cleanly on `unmount()`.
  */
 export function mountSurface<Req, Props = void>(
   container: Element | string,
@@ -1368,13 +1374,13 @@ export function mountSurface<Req, Props = void>(
     },
     req: resolved.req,
     stats: () => handle.stats(),
-    unmount() {
+    unmount(disposeOptions?: SurfaceDisposeOptionsLike) {
       if (unmounted) return;
       unmounted = true;
       try {
         handle.unmount();
       } finally {
-        resolved.dispose();
+        resolved.dispose(disposeOptions);
       }
     },
   };

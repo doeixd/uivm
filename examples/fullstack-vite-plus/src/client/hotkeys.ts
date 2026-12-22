@@ -9,6 +9,10 @@ export interface HotkeyBindingOptions {
   readonly handler: (event: KeyboardEvent) => void;
   readonly allowInInputs?: boolean;
   readonly preventDefault?: boolean;
+  /** Allow holding the key down (`event.repeat === true`). Defaults to `false`. */
+  readonly allowRepeat?: boolean;
+  /** Optional minimum interval in ms between repeated firings when held down. */
+  readonly repeatIntervalMs?: number;
 }
 
 export type HotkeyBinding = ((event: KeyboardEvent) => void) | HotkeyBindingOptions;
@@ -49,6 +53,8 @@ function eventToCombo(event: KeyboardEvent): string {
   mods.sort();
   return mods.length > 0 ? `${mods.join("+")}+${key}` : key;
 }
+
+const globalLastFiredAt = new Map<string, number>();
 
 export function bindHotkeys(
   bindings: Readonly<Record<string, HotkeyBinding>>,
@@ -129,6 +135,20 @@ export function bindHotkeys(
       singleMap.get(combo) ??
       (exact !== combo ? singleMap.get(exact.toLowerCase()) : undefined);
     if (!match || (editable && !match.allowInInputs)) return;
+    if (event.repeat) {
+      if (!match.allowRepeat) return;
+      if (match.repeatIntervalMs && match.repeatIntervalMs > 0) {
+        const now = Date.now();
+        const prev = globalLastFiredAt.get(combo) ?? 0;
+        if (now - prev < match.repeatIntervalMs) {
+          if (match.preventDefault !== false) event.preventDefault();
+          return;
+        }
+        globalLastFiredAt.set(combo, now);
+      }
+    } else {
+      globalLastFiredAt.set(combo, Date.now());
+    }
     if (match.preventDefault !== false) event.preventDefault();
     match.handler(event);
   };

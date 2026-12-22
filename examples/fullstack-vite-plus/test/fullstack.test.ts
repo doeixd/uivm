@@ -222,9 +222,15 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 8, comments: 4 });
 
     // 5. Navigate into nested Issue Detail page (/projects/p-core/issues/i-102) & add a comment
-    (container.querySelector('[data-open-issue="i-102"]') as HTMLButtonElement).click();
+    const layoutElBefore = container.querySelector('[data-project-layout="p-core"]');
+    expect(layoutElBefore).toBeTruthy();
+    const issueLink = container.querySelector('[data-open-issue="i-102"]') as HTMLAnchorElement;
+    expect(issueLink.getAttribute("href")).toBe("/projects/p-core/issues/i-102");
+    issueLink.click();
     flush();
     await wait(90);
+    // Persistent nested ProjectLayout stayed mounted (identical DOM node!)
+    expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
     const titleInput = container.querySelector("[data-detail-title]") as HTMLInputElement;
     expect(titleInput.value).toContain("paramEpoch");
     expect(container.querySelectorAll("[data-comment-id]").length).toBe(2);
@@ -239,8 +245,35 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(container.querySelectorAll("[data-comment-id]").length).toBe(3);
     expect(runtime1.repo.counts().comments).toBe(5);
 
+    // 5a. Stepping next/previous issue with `j`/`k` (including held key `repeat: true`!) on IssueDetailPage
+    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("2 / 5");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
+    flush();
+    await wait(95);
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues/i-103");
+    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("3 / 5");
+    // Holding `k` down (`repeat: true`) steps smoothly back to i-102!
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", repeat: true, bubbles: true }));
+    flush();
+    await wait(95);
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues/i-102");
+    expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
+
+    // 5b. Browser Back from IssueDetail -> Issues adopts warm BFCache cut with 0 extra server subscribes!
+    const subsBeforeBack = runtime1.server.stats().subscribeCount;
+    // Step back across the 2 j/k history entries + initial detail entry to return to `/projects/p-core/issues`
+    router.back();
+    router.back();
+    router.back();
+    flush();
+    await wait(60);
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues");
+    expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
+    expect(runtime1.server.stats().subscribeCount).toBe(subsBeforeBack);
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(5);
+
     // 6. Navigate to nested Project Settings page -> test offline mode & RBAC role toggle
-    (container.querySelector("[data-nav-settings]") as HTMLButtonElement).click();
+    (container.querySelector("[data-nav-settings]") as HTMLElement).click();
     flush();
     await wait(80);
     const settingsName = container.querySelector("[data-settings-name]") as HTMLInputElement;

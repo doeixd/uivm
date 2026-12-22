@@ -16,14 +16,8 @@ import {
 import type { CommentRow, IssueRow, ProjectRow } from "../db/schema.js";
 import { openPulseSqlite, type PulseSqliteRepo } from "../db/sqlite.js";
 import { pulseDb } from "../shared/tables.js";
-import { routeUrl } from "../shared/url.js";
-import {
-  activeProjectView,
-  allProjectsView,
-  allPulseViews,
-  issueDetailView,
-  projectIssuesView,
-} from "../shared/views.js";
+import { pulseRouterDef, toPulseRouteState } from "../shared/routes.js";
+import { allPulseViews } from "../shared/views.js";
 
 export type DemoRole = "admin" | "member";
 
@@ -43,7 +37,7 @@ export interface PulseServerRuntime {
 }
 
 export function parseRoutePath(pathname: string) {
-  return routeUrl.parse(pathname);
+  return toPulseRouteState(pulseRouterDef.match(pathname));
 }
 
 export function createPulseRuntime(options?: {
@@ -95,42 +89,8 @@ export function createPulseRuntime(options?: {
     },
   });
 
-  const mergeSnapshots = (snaps: readonly ConfirmedSnapshot[]): ConfirmedSnapshot => {
-    let maxWm = 0n;
-    const byTable: Record<string, Map<string, Record<string, unknown>>> = {};
-    for (const snap of snaps) {
-      const wm = BigInt(snap.watermark);
-      if (wm > maxWm) maxWm = wm;
-      for (const [tbl, rows] of Object.entries(snap.tables)) {
-        let map = byTable[tbl];
-        if (!map) byTable[tbl] = map = new Map();
-        for (const r of rows) map.set(String(r.id ?? JSON.stringify(r)), r);
-      }
-    }
-    const tables: Record<string, ReadonlyArray<Record<string, unknown>>> = {};
-    for (const [tbl, map] of Object.entries(byTable)) tables[tbl] = [...map.values()];
-    return { watermark: maxWm.toString(), tables };
-  };
-
-  const ssrSnapshotForPath = (pathname: string): ConfirmedSnapshot => {
-    const parsed = parseRoutePath(pathname);
-    const snaps: ConfirmedSnapshot[] = [dehydrateCut(server, allProjectsView)];
-    if (parsed.page === "overview") {
-      snaps.push(dehydrateCut(server));
-    } else if (parsed.page === "issues" || parsed.page === "settings") {
-      snaps.push(
-        dehydrateCut(server, activeProjectView, { "route.projectId": [parsed.projectId] }),
-        dehydrateCut(server, projectIssuesView, { "route.projectId": [parsed.projectId] }),
-      );
-    } else if (parsed.page === "issueDetail") {
-      snaps.push(
-        dehydrateCut(server, activeProjectView, { "route.projectId": [parsed.projectId] }),
-        dehydrateCut(server, projectIssuesView, { "route.projectId": [parsed.projectId] }),
-        dehydrateCut(server, issueDetailView, { "route.issueId": [parsed.issueId] }),
-      );
-    }
-    return mergeSnapshots(snaps);
-  };
+  const ssrSnapshotForPath = (pathname: string): ConfirmedSnapshot =>
+    pulseRouterDef.dehydrate(server, pathname);
 
   const apiCorsHeaders = {
     "access-control-allow-origin": "*",

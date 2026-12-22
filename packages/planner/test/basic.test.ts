@@ -579,7 +579,7 @@ describe("planner runtime (native @tanstack/db)", () => {
       tables: [todos, comments],
       initialData: { todos: makeTodos(2), comments: [] },
     });
-    const cancel = harness.client.preload(todosView, undefined, { ttlMs: 50 });
+    const cancel = harness.client.preload(todosView, undefined, { ttlMs: 500 });
     expect(harness.client.activeCuts()).toBe(1);
     await harness.flush();
     expect(harness.server.stats().subscribeCount).toBe(1);

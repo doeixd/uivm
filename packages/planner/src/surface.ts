@@ -126,9 +126,16 @@ export function mergeRequirements(
   return { views, writes, state, services };
 }
 
+export interface SurfaceDisposeOptions {
+  /** Park mounted views into `client.park()` BFCache for this many ms instead of unsubscribing immediately. */
+  readonly parkMs?: number;
+  /** Maximum warm parked cuts to retain in LRU cache. */
+  readonly maxParked?: number;
+}
+
 export interface ResolvedSurfaceHandle<Spec extends RequirementsSpec<any, any, any, any>> {
   readonly req: ResolvedRequirements<Spec>;
-  dispose(): void;
+  dispose(options?: SurfaceDisposeOptions): void;
 }
 
 export interface Surface<
@@ -196,7 +203,9 @@ export function defineSurface<
       const mountedViews: Record<string, MountedView<any>> = {};
       const mountedList: MountedView<any>[] = [];
 
-      // Deduplicate identical ViewDef references if two keys share the same view name
+      // Deduplicate identical ViewDef references if two keys share the same view name.
+      // Wrap `rows` with a no-op `dispose` so `h.list(req.views.x)` unsubscribes on DOM unmount
+      // without prematurely killing the `Surface`-owned MountedView (enabling BFCache parking!).
       const byViewName = new Map<string, MountedView<any>>();
       try {
         for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
@@ -208,7 +217,25 @@ export function defineSurface<
             byViewName.set(viewDef.name, mounted);
             mountedList.push(mounted);
           }
-          mountedViews[alias] = mounted;
+          const ownedMounted = mounted;
+          const surfaceOwnedRows = {
+            keys: () => ownedMounted.rows.keys(),
+            get: (k: string) => ownedMounted.rows.get(k),
+            entries: () => ownedMounted.rows.entries(),
+            subscribe: (l: any) => ownedMounted.rows.subscribe(l),
+            dispose() {},
+          };
+          mountedViews[alias] = {
+            ...ownedMounted,
+            get watermark() {
+              return ownedMounted.watermark;
+            },
+            rows: surfaceOwnedRows,
+            params: () => ownedMounted.params(),
+            updateParams: (p) => ownedMounted.updateParams(p),
+            stats: () => ownedMounted.stats(),
+            dispose: () => ownedMounted.dispose(),
+          };
         }
       } catch (error) {
         for (const mounted of mountedList) mounted.dispose();
@@ -246,10 +273,20 @@ export function defineSurface<
       let disposed = false;
       return {
         req,
-        dispose() {
+        dispose(disposeOpts) {
           if (disposed) return;
           disposed = true;
-          for (const mounted of mountedList) mounted.dispose();
+          const parkMs = disposeOpts?.parkMs ?? 0;
+          for (const mounted of mountedList) {
+            if (parkMs > 0 && typeof client.park === "function") {
+              client.park(mounted, {
+                ttlMs: parkMs,
+                ...(disposeOpts?.maxParked !== undefined ? { maxParked: disposeOpts.maxParked } : {}),
+              });
+            } else {
+              mounted.dispose();
+            }
+          }
         },
       };
     },

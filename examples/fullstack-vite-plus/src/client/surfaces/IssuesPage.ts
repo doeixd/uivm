@@ -2,6 +2,7 @@ import { createSignal, onCleanup, untrack } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
 import { createTxState, flush, h } from "@doeixd/uivm/dom";
+import { routerLink } from "@doeixd/uivm/router";
 import { comments, filters, issues, route, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
 import { activeProjectView, projectIssuesView } from "../../shared/views.js";
@@ -18,7 +19,7 @@ import {
   TrashIcon,
 } from "../icons.js";
 import { EmptyState } from "../EmptyState.js";
-import { FeedbackService, RouterService } from "../router.js";
+import { FeedbackService, RouterService } from "../services.js";
 
 const NEXT_STATUS = {
   backlog: "in_progress",
@@ -164,10 +165,10 @@ export const IssuesPage = defineSurface(
 
     // Page-scoped Vim & keyboard navigation (auto-disposed on route exit via Solid 2.0 onCleanup!)
     bindHotkeys({
-      j: () => moveFocus(1),
-      ArrowDown: () => moveFocus(1),
-      k: () => moveFocus(-1),
-      ArrowUp: () => moveFocus(-1),
+      j: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
+      ArrowDown: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
+      k: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
+      ArrowUp: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
       "g g": () => {
         const ids = visibleIssueIds();
         if (ids[0]) focusRowById(ids[0]);
@@ -590,19 +591,14 @@ export const IssuesPage = defineSurface(
                       ],
                       [StatusIcon(() => issue().status, 14)],
                     ),
-                    h.button(
+                    h.a(
                       [
-                        h.Type("button"),
                         h.Class("issue-title-link"),
                         h.Attr("data-open-issue", id),
-                        h.OnMouseEnter(() => req.services.router.preloadIssue(id)),
-                        h.OnClick(() =>
-                          req.services.router.navigate({
-                            page: "issueDetail",
-                            projectId: issue().projectId,
-                            issueId: id,
-                          }),
-                        ),
+                        ...routerLink(req.services.router.ivm, "issueDetail", {
+                          projectId: untrack(() => issue().projectId),
+                          issueId: id,
+                        }),
                       ],
                       [h.text(() => issue().title)],
                     ),
