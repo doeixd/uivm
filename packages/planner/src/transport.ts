@@ -26,6 +26,7 @@ export type ClientMessage =
   | {
       readonly type: "mutate";
       readonly clientSeq: number;
+      readonly clientId?: string;
       readonly table: string;
       readonly op: "insert" | "update" | "delete";
       readonly key: string;
@@ -34,6 +35,7 @@ export type ClientMessage =
   | {
       readonly type: "mutateBatch";
       readonly clientSeq: number;
+      readonly clientId?: string;
       readonly ops: readonly BatchMutationOp[];
     };
 

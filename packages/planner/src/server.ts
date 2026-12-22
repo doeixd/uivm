@@ -1044,8 +1044,11 @@ export function createServer(config: ServerConfig): IvmServer {
   };
 
   const MAX_ACK_CACHE = 512;
-  const recentAcks = new Map<number, DeltaFrame>();
+  const recentAcks = new Map<string, DeltaFrame>();
   let mutationChain: Promise<void> = Promise.resolve();
+
+  const ackCacheKey = (clientSeq: number, clientId?: string): string =>
+    `${clientId ?? ""}:${clientSeq}`;
 
   const enqueueMutation = (fn: () => Promise<void>): void => {
     const run = async () => {
@@ -1055,12 +1058,12 @@ export function createServer(config: ServerConfig): IvmServer {
     mutationChain = mutationChain.then(run, run);
   };
 
-  const rememberAck = (clientSeq: number, frame: DeltaFrame) => {
+  const rememberAck = (cacheKey: string, frame: DeltaFrame) => {
     if (recentAcks.size >= MAX_ACK_CACHE) {
       const oldest = recentAcks.keys().next().value;
       if (oldest !== undefined) recentAcks.delete(oldest);
     }
-    recentAcks.set(clientSeq, frame);
+    recentAcks.set(cacheKey, frame);
   };
 
   const sanitizeParams = (raw: unknown): Params => {
@@ -1079,6 +1082,7 @@ export function createServer(config: ServerConfig): IvmServer {
     key: string,
     ok: boolean,
     value: unknown,
+    clientId?: string,
   ) => {
     const frame: DeltaFrame = {
       cutId: "@ack",
@@ -1093,7 +1097,7 @@ export function createServer(config: ServerConfig): IvmServer {
         },
       ],
     };
-    rememberAck(clientSeq, frame);
+    rememberAck(ackCacheKey(clientSeq, clientId), frame);
     send({ type: "frame", frame });
   };
 
@@ -1203,6 +1207,7 @@ export function createServer(config: ServerConfig): IvmServer {
     keyInput: string,
     rowInput: unknown,
     clientSeq?: number,
+    clientId?: string,
   ): Promise<{ key: string; row?: AnyRow }> => {
     const meta = table.meta;
     const authRow = resolveAuthRow(table, op, keyInput, rowInput);
@@ -1218,23 +1223,30 @@ export function createServer(config: ServerConfig): IvmServer {
     const result = applyAuthorizedMutation(tableName, table, op, keyInput, rowInput, authKey);
     recordAndBroadcast();
     if (clientSeq !== undefined) {
-      sendAck(clientSeq, tableName, result.key, true, result.row);
+      sendAck(clientSeq, tableName, result.key, true, result.row, clientId);
     }
     return result;
   };
 
   const handleMutateBatch = async (msg: Extract<ClientMessage, { type: "mutateBatch" }>) => {
-    const cached = recentAcks.get(msg.clientSeq);
+    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId));
     if (cached) {
       send({ type: "frame", frame: cached });
       return;
     }
     if (!Array.isArray(msg.ops)) {
-      sendAck(msg.clientSeq, "@batch", "", false, makeValidationError("@batch", "", "ops must be an array"));
+      sendAck(
+        msg.clientSeq,
+        "@batch",
+        "",
+        false,
+        makeValidationError("@batch", "", "ops must be an array"),
+        msg.clientId,
+      );
       return;
     }
     if (msg.ops.length === 0) {
-      sendAck(msg.clientSeq, "@batch", "", true, []);
+      sendAck(msg.clientSeq, "@batch", "", true, [], msg.clientId);
       return;
     }
 
@@ -1382,7 +1394,7 @@ export function createServer(config: ServerConfig): IvmServer {
           clientSeq: msg.clientSeq,
         });
       }
-      sendAck(msg.clientSeq, "@batch", "", true, results);
+      sendAck(msg.clientSeq, "@batch", "", true, results, msg.clientId);
     } catch (error) {
       if (closed) return;
       const first = msg.ops[0];
@@ -1395,18 +1407,25 @@ export function createServer(config: ServerConfig): IvmServer {
         ok: false,
         clientSeq: msg.clientSeq,
       });
-      sendAck(msg.clientSeq, "@batch", "", false, error);
+      sendAck(msg.clientSeq, "@batch", "", false, error, msg.clientId);
     }
   };
 
   const handleMutate = async (msg: Extract<ClientMessage, { type: "mutate" }>) => {
-    const cached = recentAcks.get(msg.clientSeq);
+    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId));
     if (cached) {
       send({ type: "frame", frame: cached });
       return;
     }
     if (typeof msg.table !== "string" || typeof msg.key !== "string") {
-      sendAck(msg.clientSeq, String(msg.table ?? ""), String(msg.key ?? ""), false, makeValidationError(String(msg.table ?? ""), String(msg.key ?? ""), "Malformed mutation payload"));
+      sendAck(
+        msg.clientSeq,
+        String(msg.table ?? ""),
+        String(msg.key ?? ""),
+        false,
+        makeValidationError(String(msg.table ?? ""), String(msg.key ?? ""), "Malformed mutation payload"),
+        msg.clientId,
+      );
       return;
     }
     const table = tables.get(msg.table);
@@ -1416,11 +1435,11 @@ export function createServer(config: ServerConfig): IvmServer {
         table: msg.table,
         key: msg.key,
       });
-      sendAck(msg.clientSeq, msg.table, msg.key, false, error);
+      sendAck(msg.clientSeq, msg.table, msg.key, false, error, msg.clientId);
       return;
     }
     try {
-      await performMutation(msg.table, table, msg.op, msg.key, msg.row, msg.clientSeq);
+      await performMutation(msg.table, table, msg.op, msg.key, msg.row, msg.clientSeq, msg.clientId);
       if (closed) return;
       emitEvent({
         type: "mutation",
@@ -1442,7 +1461,7 @@ export function createServer(config: ServerConfig): IvmServer {
         ok: false,
         clientSeq: msg.clientSeq,
       });
-      sendAck(msg.clientSeq, msg.table, msg.key, false, error);
+      sendAck(msg.clientSeq, msg.table, msg.key, false, error, msg.clientId);
     }
   };
 

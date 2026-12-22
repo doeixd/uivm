@@ -160,10 +160,19 @@ export function createPulseRuntime(options?: {
     return mergeSnapshots(snaps);
   };
 
+  const apiCorsHeaders = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-headers": "content-type, last-event-id",
+  };
+
   const handleApiRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url, "http://localhost");
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: apiCorsHeaders });
+    }
     if (url.pathname === "/api/uivm/events") {
-      return sse.GET(request);
+      return sse.handle(request);
     }
     if (url.pathname === "/api/uivm/control") {
       return sse.handle(request);
@@ -173,7 +182,7 @@ export function createPulseRuntime(options?: {
       const snap = ssrSnapshotForPath(targetPath);
       return new Response(JSON.stringify({ snapshot: snap, role: currentRole, sqlite: repo.counts() }), {
         status: 200,
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...apiCorsHeaders },
       });
     }
     if (url.pathname === "/api/uivm/role") {
@@ -184,15 +193,18 @@ export function createPulseRuntime(options?: {
             currentRole = body.role;
           }
         } catch {
-          return new Response(JSON.stringify({ ok: false }), { status: 400 });
+          return new Response(JSON.stringify({ ok: false }), {
+            status: 400,
+            headers: { "content-type": "application/json", ...apiCorsHeaders },
+          });
         }
       }
       return new Response(JSON.stringify({ role: currentRole, sqlite: repo.counts() }), {
         status: 200,
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...apiCorsHeaders },
       });
     }
-    return new Response("Not found", { status: 404 });
+    return new Response("Not found", { status: 404, headers: apiCorsHeaders });
   };
 
   const handleNodeRequest = async (
@@ -229,6 +241,9 @@ export function createPulseRuntime(options?: {
     const webRes = await handleApiRequest(webReq);
     res.statusCode = webRes.status;
     webRes.headers.forEach((value, key) => res.setHeader(key, value));
+    if (webRes.headers.get("content-type")?.includes("text/event-stream")) {
+      res.flushHeaders();
+    }
 
     if (!webRes.body) {
       res.end();

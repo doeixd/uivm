@@ -1432,6 +1432,7 @@ class ClientRuntime implements IvmClient {
   private readonly pendingAcks = new Map<number, PendingAck>();
   private clientSeq = 0;
   private cutCounter = 0;
+  private readonly clientInstanceId: string;
   private readonly cutIdPrefix: string;
   private readonly eventListeners = new Set<(event: ClientDevEvent) => void>();
   private readonly transportUnsub: () => void;
@@ -1445,6 +1446,7 @@ class ClientRuntime implements IvmClient {
     this.cutIdPrefix = config.cutIdPrefix ?? "cut";
     if (config.onEvent) this.eventListeners.add(config.onEvent);
     const clientId = ++clientCounter;
+    this.clientInstanceId = `c${clientId}-${Math.random().toString(36).slice(2, 7)}`;
 
     const viewList = Array.isArray(config.views)
       ? config.views
@@ -2195,6 +2197,7 @@ class ClientRuntime implements IvmClient {
         this.transport.send({
           type: "mutateBatch",
           clientSeq,
+          clientId: this.clientInstanceId,
           ops: wireOps,
         });
       } catch (error) {
@@ -2308,6 +2311,7 @@ class ClientRuntime implements IvmClient {
         this.transport.send({
           type: "mutate",
           clientSeq,
+          clientId: this.clientInstanceId,
           table: meta.name,
           op: message.op,
           key: message.key,
@@ -2344,6 +2348,7 @@ class ClientRuntime implements IvmClient {
         this.transport.send({
           type: "mutate",
           clientSeq,
+          clientId: this.clientInstanceId,
           table,
           op: message.op as "insert" | "update" | "delete",
           key: message.key,

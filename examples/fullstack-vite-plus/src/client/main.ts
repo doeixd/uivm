@@ -38,6 +38,7 @@ const offlineTransport = createOfflineTransport(sseTransport, {
 const client = pulseDb.createClient({
   transport: offlineTransport,
   views: allPulseViews,
+  cutIdPrefix: `cut-${Math.random().toString(36).slice(2, 8)}`,
 });
 
 // Zero-flash SSR hydration from server-injected confirmed snapshot
