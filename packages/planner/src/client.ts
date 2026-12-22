@@ -33,13 +33,16 @@ import {
 } from "./collections.js";
 import type { CutPlan, IncludeSpec, Params, SideJoinSpec } from "./plan.js";
 import {
+  getSingletonMeta,
   getTableMeta,
+  isLocalSingleton,
   type InitialQueryBuilder,
+  type LocalSingleton,
   type Table,
   type TableMeta,
   type ViewDef,
 } from "./query.js";
-import type { ServerMessage, Transport } from "./transport.js";
+import type { BatchMutationOp, ServerMessage, Transport } from "./transport.js";
 
 type AnyRow = Record<string, any>;
 
@@ -56,6 +59,26 @@ export interface TxResult {
   ): Promise<void | TResult>;
 }
 
+export interface BatchTxBuilder {
+  insert<Row extends object>(table: Table<Row, any>, row: Row): void;
+  insert(table: string, row: Record<string, unknown>): void;
+  update<Row extends object>(
+    table: Table<Row, any>,
+    key: string,
+    fn: (row: Readonly<Row>) => Row,
+  ): void;
+  update(
+    table: string,
+    key: string,
+    fn: (row: Record<string, any>) => Record<string, any>,
+  ): void;
+  patch<Row extends object>(table: Table<Row, any>, key: string, partial: Partial<Row>): void;
+  patch(table: string, key: string, partial: Record<string, unknown>): void;
+  upsert<Row extends object>(table: Table<Row, any>, row: Row): void;
+  upsert(table: string, row: Record<string, unknown>): void;
+  delete(table: Table<any, any> | string, key: string): void;
+}
+
 export interface ClientTx {
   insert<Row extends object>(table: Table<Row, any>, row: Row): TxResult;
   insert(table: string, row: Record<string, unknown>): TxResult;
@@ -69,7 +92,31 @@ export interface ClientTx {
     key: string,
     fn: (row: Record<string, any>) => Record<string, any>,
   ): TxResult;
+  /** Partial shallow merge helper: `tx.patch(todos, id, { done: true })`. */
+  patch<Row extends object>(table: Table<Row, any>, key: string, partial: Partial<Row>): TxResult;
+  patch(table: string, key: string, partial: Record<string, unknown>): TxResult;
+  /** Insert if absent, otherwise replace the existing row by key. */
+  upsert<Row extends object>(table: Table<Row, any>, row: Row): TxResult;
+  upsert(table: string, row: Record<string, unknown>): TxResult;
   delete(table: Table<any, any> | string, key: string): TxResult;
+  /**
+   * Multi-table atomic transaction: groups writes into one `mutateBatch` wire
+   * message with a single server LSN and atomic optimistic rollback if any op fails.
+   */
+  batch(fn: (tx: BatchTxBuilder) => void): TxResult;
+}
+
+export interface SingletonHandle<State extends object> {
+  get(): Readonly<State>;
+  set(partial: Partial<State>): TxResult;
+  replace(next: State): TxResult;
+  update(fn: (prev: Readonly<State>) => State): TxResult;
+  subscribe(listener: (state: Readonly<State>) => void): () => void;
+}
+
+export interface LiveValue<T> {
+  get(): T;
+  subscribe(listener: (value: T) => void): () => void;
 }
 
 export interface MountStats {
@@ -86,6 +133,10 @@ export interface MountedView<RowType = unknown> {
   readonly cutId: string;
   readonly view: ViewDef<any, any>;
   readonly rows: LiveStream<RowType> & { dispose(): void };
+  /** Live single-row handle tracking the first visible entry (ideal for detail/aggregate views). */
+  readonly one: LiveValue<Entry<RowType, unknown> | undefined>;
+  /** Live count of visible rows in this mounted view. */
+  readonly count: LiveValue<number>;
   readonly result: Collection<any, string>;
   readonly tx: ClientTx;
   readonly watermark: bigint;
@@ -175,8 +226,12 @@ export interface IvmClient {
   localTable<Row extends object = Record<string, any>>(
     table: Table<Row, "local"> | string,
   ): Collection<Row, string> | undefined;
+  /** Typed ergonomic handle for a `localSingleton` / `localAtom` table. */
+  singleton<State extends object>(table: LocalSingleton<State>): SingletonHandle<State>;
   activeCuts(): number;
   pendingMutations(): number;
+  /** Subscribe to live client DevEvents (used by `@doeixd/uivm/devtools` and telemetry). */
+  subscribeEvents(listener: (event: ClientDevEvent) => void): () => void;
   /** Snapshot active cuts, CutPlans, watermarks, pending mutations, and local tables for DevTools. */
   inspect(): ClientInspectSnapshot;
   dispose(): void;
@@ -500,6 +555,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   readonly extraMirrors = new Map<string, ManualCollection>();
   readonly result: Collection<any, string>;
   readonly rows: LiveStream<RowType> & { dispose(): void };
+  readonly one: LiveValue<Entry<RowType, unknown> | undefined>;
+  readonly count: LiveValue<number>;
   readonly tx: ClientTx;
 
   private readonly client: ClientRuntime;
@@ -511,6 +568,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private readonly exposed = new Map<string, Entry<RowType, unknown>>();
   private readonly exposedOrder: string[] = [];
   private readonly listeners = new Set<(deltas: readonly Delta<RowType, unknown>[]) => void>();
+  private readonly oneListeners = new Set<(entry: Entry<RowType, unknown> | undefined) => void>();
+  private readonly countListeners = new Set<(count: number) => void>();
+  private lastOneEntry: Entry<RowType, unknown> | undefined;
+  private lastCountValue = 0;
   private readonly rejections = new Map<string, Cause.Cause<unknown>>();
   private readonly nested = new Map<string, Map<string, CollectionLiveStream>>();
   private nestedCount = 0;
@@ -666,6 +727,26 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       dispose: () => this.dispose(),
     };
 
+    this.one = {
+      get: () => {
+        if (this.disposed) return undefined;
+        const firstKey = this.exposedOrder[0];
+        return firstKey !== undefined ? this.exposed.get(firstKey) : undefined;
+      },
+      subscribe: (listener) => {
+        this.oneListeners.add(listener);
+        return () => this.oneListeners.delete(listener);
+      },
+    };
+
+    this.count = {
+      get: () => (this.disposed ? 0 : this.exposedOrder.length),
+      subscribe: (listener) => {
+        this.countListeners.add(listener);
+        return () => this.countListeners.delete(listener);
+      },
+    };
+
     this.tx = client.txFor(this);
     this.currentParams = initialParams ?? client.computeParamsFor(view);
 
@@ -726,6 +807,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }: {
       transaction: { mutations: Array<any> };
     }) => {
+      if (this.client.activeBatchPromise) {
+        await this.client.activeBatchPromise;
+        return;
+      }
       const mutations = transaction.mutations ?? [];
       await Promise.all(
         mutations.map((mutation: any) => {
@@ -916,6 +1001,26 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (deltas.length) {
       for (const listener of [...this.listeners]) listener(deltas);
     }
+    this.notifyDerivedLiveValues();
+  }
+
+  private notifyDerivedLiveValues(): void {
+    const nextCount = this.exposedOrder.length;
+    if (nextCount !== this.lastCountValue) {
+      this.lastCountValue = nextCount;
+      for (const listener of [...this.countListeners]) listener(nextCount);
+    }
+    const firstKey = this.exposedOrder[0];
+    const nextOne = firstKey !== undefined ? this.exposed.get(firstKey) : undefined;
+    const sameOne =
+      nextOne === this.lastOneEntry ||
+      (nextOne !== undefined &&
+        this.lastOneEntry !== undefined &&
+        entryEqual(nextOne, this.lastOneEntry));
+    if (!sameOne) {
+      this.lastOneEntry = nextOne;
+      for (const listener of [...this.oneListeners]) listener(nextOne);
+    }
   }
 
   // ---- params & FR-6 waiting ----------------------------------------------
@@ -946,6 +1051,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     if (deltas.length) {
       for (const listener of [...this.listeners]) listener(deltas);
+      this.notifyDerivedLiveValues();
     }
   }
 
@@ -1247,6 +1353,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     this.disposeAllNested();
     this.listeners.clear();
+    this.oneListeners.clear();
+    this.countListeners.clear();
     this.exposed.clear();
     this.exposedOrder.length = 0;
     this.rejections.clear();
@@ -1316,16 +1424,17 @@ class ClientRuntime implements IvmClient {
   private clientSeq = 0;
   private cutCounter = 0;
   private readonly cutIdPrefix: string;
-  private readonly onEventHandler?: (event: ClientDevEvent) => void;
+  private readonly eventListeners = new Set<(event: ClientDevEvent) => void>();
   private readonly transportUnsub: () => void;
   private localUnsubs: Array<() => void> = [];
   private disposed = false;
+  activeBatchPromise: Promise<unknown> | undefined;
   readonly tx: ClientTx;
 
   constructor(config: ClientConfig) {
     this.transport = config.transport;
     this.cutIdPrefix = config.cutIdPrefix ?? "cut";
-    this.onEventHandler = config.onEvent;
+    if (config.onEvent) this.eventListeners.add(config.onEvent);
     const clientId = ++clientCounter;
 
     const viewList = Array.isArray(config.views)
@@ -1341,19 +1450,29 @@ class ClientRuntime implements IvmClient {
     }
 
     const localMetas = new Map<string, TableMeta>();
+    const singletonSeeds = new Map<string, AnyRow>();
+    const registerLocal = (tableDef: unknown) => {
+      const meta = getTableMeta(tableDef as Table<any, any, any>);
+      if (meta.kind !== "local") return;
+      localMetas.set(meta.name, meta);
+      if (isLocalSingleton(tableDef)) {
+        const s = getSingletonMeta(tableDef);
+        singletonSeeds.set(meta.name, { ...s.initial, [meta.keyColumn]: s.key });
+      }
+    };
     for (const v of this.views.values()) {
       for (const tableDef of Object.values(v.tables) as unknown[]) {
-        const meta = getTableMeta(tableDef as Table<any, any, any>);
-        if (meta.kind === "local") localMetas.set(meta.name, meta);
+        registerLocal(tableDef);
       }
     }
     for (const tableDef of config.localTables ?? []) {
-      const meta = getTableMeta(tableDef);
-      if (meta.kind === "local") localMetas.set(meta.name, meta);
+      registerLocal(tableDef);
     }
     for (const [name, meta] of localMetas) {
       this.localMetas.set(name, meta);
-      const seed = config.localData?.[name] ?? [];
+      const explicitSeed = config.localData?.[name];
+      const singletonSeed = singletonSeeds.get(name);
+      const seed = explicitSeed ?? (singletonSeed ? [singletonSeed] : []);
       const collection = createLocalCollection(
         meta,
         seed,
@@ -1368,17 +1487,7 @@ class ClientRuntime implements IvmClient {
       this.onServerMessage(message);
     });
 
-    this.tx = {
-      insert: ((table: Table<any, any> | string, row: AnyRow) =>
-        this.txInsert(table, row)) as ClientTx["insert"],
-      update: ((
-        table: Table<any, any> | string,
-        key: string,
-        fn: (row: AnyRow) => AnyRow,
-      ) => this.txUpdate(table, key, fn)) as ClientTx["update"],
-      delete: ((table: Table<any, any> | string, key: string) =>
-        this.txDelete(table, key)) as ClientTx["delete"],
-    };
+    this.tx = this.makeTx();
 
     const access: ClientHydrationAccess = {
       knownServerTables: this.knownServerTables,
@@ -1508,6 +1617,64 @@ class ClientRuntime implements IvmClient {
     return this.localCollections.get(name) as Collection<Row, string> | undefined;
   }
 
+  singleton<State extends object>(tableDef: LocalSingleton<State>): SingletonHandle<State> {
+    const meta = getTableMeta(tableDef);
+    const { key, initial } = getSingletonMeta(tableDef);
+    const ensureCollection = (): Collection<any, string> => {
+      let coll = this.localCollections.get(meta.name);
+      if (!coll) {
+        this.localMetas.set(meta.name, meta);
+        coll = createLocalCollection(
+          meta,
+          [{ ...initial, [meta.keyColumn]: key }],
+          `ivm:local:dyn:${meta.name}`,
+        );
+        this.localCollections.set(meta.name, coll);
+        const sub = coll.subscribeChanges(() => this.onLocalChange(meta.name));
+        this.localUnsubs.push(() => unsubscribeOf(sub));
+      }
+      return coll;
+    };
+    const stripKey = (row: AnyRow | undefined): Readonly<State> => {
+      if (!row) return { ...initial };
+      const cleaned = clean(row);
+      const out: AnyRow = {};
+      for (const [k, v] of Object.entries(cleaned)) {
+        if (k !== meta.keyColumn) out[k] = v;
+      }
+      return out as Readonly<State>;
+    };
+    const readCurrent = (): Readonly<State> => {
+      const coll = ensureCollection();
+      return stripKey(coll.get(key) as AnyRow | undefined);
+    };
+    return {
+      get: readCurrent,
+      set: (partial) => {
+        ensureCollection();
+        return this.txUpsert(tableDef, {
+          ...readCurrent(),
+          ...partial,
+          [meta.keyColumn]: key,
+        } as AnyRow);
+      },
+      replace: (next) => {
+        ensureCollection();
+        return this.txUpsert(tableDef, { ...next, [meta.keyColumn]: key } as AnyRow);
+      },
+      update: (fn) => {
+        ensureCollection();
+        const next = fn(readCurrent());
+        return this.txUpsert(tableDef, { ...next, [meta.keyColumn]: key } as AnyRow);
+      },
+      subscribe: (listener) => {
+        const coll = ensureCollection();
+        const sub = coll.subscribeChanges(() => listener(readCurrent()));
+        return () => unsubscribeOf(sub);
+      },
+    };
+  }
+
   computeParamsFor(view: ViewDef<any, any>): Params {
     const params: Record<string, readonly unknown[]> = {};
     for (const spec of view.plan.params) {
@@ -1551,12 +1718,19 @@ class ClientRuntime implements IvmClient {
     return view;
   }
 
+  subscribeEvents(listener: (event: ClientDevEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
   emitEvent(event: ClientDevEvent): void {
-    if (!this.onEventHandler) return;
-    try {
-      this.onEventHandler(event);
-    } catch {
-      /* ignore observer errors */
+    if (this.eventListeners.size === 0) return;
+    for (const listener of [...this.eventListeners]) {
+      try {
+        listener(event);
+      } catch {
+        /* ignore observer errors */
+      }
     }
   }
 
@@ -1661,18 +1835,30 @@ class ClientRuntime implements IvmClient {
 
   // ---- mutations ----------------------------------------------------------
 
-  txFor(runtime: MountRuntime): ClientTx {
+  private makeTx(preferredRuntime?: MountRuntime): ClientTx {
     return {
       insert: ((table: Table<any, any> | string, row: AnyRow) =>
-        this.txInsert(table, row, runtime)) as ClientTx["insert"],
+        this.txInsert(table, row, preferredRuntime)) as ClientTx["insert"],
       update: ((
         table: Table<any, any> | string,
         key: string,
         fn: (row: AnyRow) => AnyRow,
-      ) => this.txUpdate(table, key, fn, runtime)) as ClientTx["update"],
+      ) => this.txUpdate(table, key, fn, preferredRuntime)) as ClientTx["update"],
+      patch: ((
+        table: Table<any, any> | string,
+        key: string,
+        partial: Record<string, unknown>,
+      ) => this.txPatch(table, key, partial, preferredRuntime)) as ClientTx["patch"],
+      upsert: ((table: Table<any, any> | string, row: AnyRow) =>
+        this.txUpsert(table, row, preferredRuntime)) as ClientTx["upsert"],
       delete: ((table: Table<any, any> | string, key: string) =>
-        this.txDelete(table, key, runtime)) as ClientTx["delete"],
+        this.txDelete(table, key, preferredRuntime)) as ClientTx["delete"],
+      batch: (fn: (tx: BatchTxBuilder) => void) => this.txBatch(fn, preferredRuntime),
     };
+  }
+
+  txFor(runtime: MountRuntime): ClientTx {
+    return this.makeTx(runtime);
   }
 
   private findServerTarget(tableName: string): {
@@ -1813,6 +1999,226 @@ class ClientRuntime implements IvmClient {
     const prev = existing ?? {};
     const next = clean(fn(prev));
     return txResultFromPromise(this.sendRaw({ op: "update", key, row: next }, name));
+  }
+
+  private txPatch(
+    table: Table<any, any> | string,
+    key: string,
+    partial: Record<string, unknown>,
+    preferredRuntime?: MountRuntime,
+  ): TxResult {
+    return this.txUpdate(
+      table,
+      key,
+      (row) => ({ ...row, ...partial }),
+      preferredRuntime,
+    );
+  }
+
+  private txUpsert(
+    table: Table<any, any> | string,
+    row: AnyRow,
+    preferredRuntime?: MountRuntime,
+  ): TxResult {
+    const name = tableNameOf(table);
+    const cleaned = clean(row);
+    const meta = this.resolveServerMeta(table) ?? this.localMetas.get(name);
+    const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
+    if (this.isLocalTable(table)) {
+      const local = this.localCollections.get(name);
+      if (!local) throw new Error(`Unknown local table "${name}"`);
+      if (local.has(key)) return this.txUpdate(table, key, () => cleaned, preferredRuntime);
+      return this.txInsert(table, cleaned, preferredRuntime);
+    }
+    const native = this.nativeCollections.get(name);
+    if (native) {
+      if (native.has(key)) return this.txUpdate(table, key, () => cleaned, preferredRuntime);
+      return this.txInsert(table, cleaned, preferredRuntime);
+    }
+    const target = this.findTargetFor(table, preferredRuntime);
+    if (target) {
+      if (target.manual.collection.has(key)) {
+        return this.txUpdate(table, key, () => cleaned, preferredRuntime);
+      }
+      return this.txInsert(table, cleaned, preferredRuntime);
+    }
+    return this.txInsert(table, cleaned, preferredRuntime);
+  }
+
+  private txBatch(
+    fn: (tx: BatchTxBuilder) => void,
+    preferredRuntime?: MountRuntime,
+  ): TxResult {
+    type Queued =
+      | { kind: "insert"; table: Table<any, any> | string; row: AnyRow }
+      | { kind: "update"; table: Table<any, any> | string; key: string; fn: (r: AnyRow) => AnyRow }
+      | { kind: "patch"; table: Table<any, any> | string; key: string; partial: Record<string, unknown> }
+      | { kind: "upsert"; table: Table<any, any> | string; row: AnyRow }
+      | { kind: "delete"; table: Table<any, any> | string; key: string };
+
+    const queued: Queued[] = [];
+    const builder: BatchTxBuilder = {
+      insert: ((table: Table<any, any> | string, row: AnyRow) => {
+        queued.push({ kind: "insert", table, row });
+      }) as BatchTxBuilder["insert"],
+      update: ((table: Table<any, any> | string, key: string, updater: (r: AnyRow) => AnyRow) => {
+        queued.push({ kind: "update", table, key, fn: updater });
+      }) as BatchTxBuilder["update"],
+      patch: ((table: Table<any, any> | string, key: string, partial: Record<string, unknown>) => {
+        queued.push({ kind: "patch", table, key, partial });
+      }) as BatchTxBuilder["patch"],
+      upsert: ((table: Table<any, any> | string, row: AnyRow) => {
+        queued.push({ kind: "upsert", table, row });
+      }) as BatchTxBuilder["upsert"],
+      delete: (table: Table<any, any> | string, key: string) => {
+        queued.push({ kind: "delete", table, key });
+      },
+    };
+    fn(builder);
+    if (queued.length === 0) return txResultFromPromise(Promise.resolve());
+
+    const wireOps: BatchMutationOp[] = [];
+    const optimisticApplies: Array<() => TxResult> = [];
+    const touchedRuntimes: Array<{ runtime: MountRuntime; key: string }> = [];
+    const localOps: Array<() => TxResult> = [];
+
+    const stagedServer = new Map<string, Map<string, AnyRow | null>>();
+    const readServerRow = (tableName: string, key: string): AnyRow | undefined => {
+      const stage = stagedServer.get(tableName);
+      if (stage && stage.has(key)) return stage.get(key) ?? undefined;
+      const meta = this.tableMetas.get(tableName);
+      return meta ? this.findServerRow(meta, key) : undefined;
+    };
+    const writeStage = (tableName: string, key: string, row: AnyRow | null) => {
+      let stage = stagedServer.get(tableName);
+      if (!stage) stagedServer.set(tableName, (stage = new Map()));
+      stage.set(key, row);
+    };
+
+    for (const item of queued) {
+      const name = tableNameOf(item.table);
+      if (this.isLocalTable(item.table) || this.nativeCollections.has(name)) {
+        localOps.push(() => {
+          if (item.kind === "insert") return this.txInsert(item.table, item.row, preferredRuntime);
+          if (item.kind === "update") return this.txUpdate(item.table, item.key, item.fn, preferredRuntime);
+          if (item.kind === "patch") return this.txPatch(item.table, item.key, item.partial, preferredRuntime);
+          if (item.kind === "upsert") return this.txUpsert(item.table, item.row, preferredRuntime);
+          return this.txDelete(item.table, item.key, preferredRuntime);
+        });
+        continue;
+      }
+
+      const target = this.findTargetFor(item.table, preferredRuntime);
+      const meta = target?.meta ?? this.resolveServerMeta(item.table);
+
+      if (item.kind === "insert") {
+        const cleaned = clean(item.row);
+        const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
+        writeStage(name, key, cleaned);
+        wireOps.push({ table: name, op: "insert", key, row: cleaned });
+        if (target) {
+          touchedRuntimes.push({ runtime: target.runtime, key });
+          optimisticApplies.push(() => this.txInsert(item.table, cleaned, target.runtime));
+        }
+      } else if (item.kind === "update" || item.kind === "patch") {
+        const prev = readServerRow(name, item.key) ?? {};
+        const next = clean(
+          item.kind === "patch" ? { ...prev, ...item.partial } : item.fn(prev),
+        );
+        writeStage(name, item.key, next);
+        wireOps.push({ table: name, op: "update", key: item.key, row: next });
+        if (target) {
+          touchedRuntimes.push({ runtime: target.runtime, key: item.key });
+          optimisticApplies.push(() => this.txUpdate(item.table, item.key, () => next, target.runtime));
+        }
+      } else if (item.kind === "upsert") {
+        const cleaned = clean(item.row);
+        const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
+        const exists = readServerRow(name, key) !== undefined;
+        writeStage(name, key, cleaned);
+        wireOps.push({ table: name, op: exists ? "update" : "insert", key, row: cleaned });
+        if (target) {
+          touchedRuntimes.push({ runtime: target.runtime, key });
+          optimisticApplies.push(() =>
+            exists
+              ? this.txUpdate(item.table, key, () => cleaned, target.runtime)
+              : this.txInsert(item.table, cleaned, target.runtime),
+          );
+        }
+      } else {
+        writeStage(name, item.key, null);
+        wireOps.push({ table: name, op: "delete", key: item.key });
+        if (target) {
+          touchedRuntimes.push({ runtime: target.runtime, key: item.key });
+          optimisticApplies.push(() => this.txDelete(item.table, item.key, target.runtime));
+        }
+      }
+    }
+
+    const localResults = localOps.map((run) => run());
+    if (wireOps.length === 0) {
+      return txResultFromPromise(Promise.all(localResults.map((r) => r.settled)));
+    }
+
+    const clientSeq = ++this.clientSeq;
+    const batchPromise = new Promise<unknown>((resolve, reject) => {
+      this.pendingAcks.set(clientSeq, {
+        resolve,
+        reject,
+        onReject: (cause) => {
+          for (const { runtime, key } of touchedRuntimes) runtime.markRejected(key, cause);
+        },
+        onSuccess: () => {
+          for (const { runtime, key } of touchedRuntimes) runtime.clearRejection(key);
+        },
+        table: "@batch",
+        key: wireOps.map((o) => `${o.table}:${o.key}`).join(","),
+        op: "batch",
+      });
+      this.emitEvent({
+        type: "mutation:send",
+        clientSeq,
+        table: "@batch",
+        op: "update",
+        key: wireOps.map((o) => `${o.table}:${o.key}`).join(","),
+      });
+      try {
+        this.transport.send({
+          type: "mutateBatch",
+          clientSeq,
+          ops: wireOps,
+        });
+      } catch (error) {
+        this.pendingAcks.delete(clientSeq);
+        reject(error);
+      }
+    });
+    batchPromise.catch(() => {});
+
+    const mirrorResults: TxResult[] = [];
+    const prevBatch = this.activeBatchPromise;
+    this.activeBatchPromise = batchPromise;
+    try {
+      for (const apply of optimisticApplies) {
+        mirrorResults.push(apply());
+      }
+    } finally {
+      this.activeBatchPromise = prevBatch;
+    }
+
+    const settled = Promise.all([
+      batchPromise,
+      ...localResults.map((r) => r.settled),
+      ...mirrorResults.map((r) => r.settled),
+    ]).then(() => undefined);
+    settled.catch(() => {});
+    return {
+      tx: mirrorResults,
+      settled,
+      when: () => settled,
+      then: (onfulfilled, onrejected) => settled.then(onfulfilled, onrejected),
+      catch: (onrejected) => settled.catch(onrejected),
+    };
   }
 
   private txDelete(
@@ -2038,6 +2444,7 @@ class ClientRuntime implements IvmClient {
     for (const unsub of this.localUnsubs) unsub();
     this.localUnsubs = [];
     this.pendingAcks.clear();
+    this.eventListeners.clear();
     for (const collection of this.localCollections.values()) {
       safeCleanupCollection(collection as any);
     }

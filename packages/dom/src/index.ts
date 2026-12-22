@@ -19,7 +19,7 @@ import {
   type Owner,
   type Setter,
 } from "solid-js";
-import type { Delta, Entry, LiveStream } from "@doeixd/uivm-core";
+import { Cause, Option, type Delta, type Entry, type LiveStream } from "@doeixd/uivm-core";
 import {
   ATTR_BRAND,
   type AttrDescriptor,
@@ -29,6 +29,10 @@ import {
   type Html,
   type KeyedListOptions,
   type MatchEntryOptions,
+  type MatchErrorHandlers,
+  type MatchOneOptions,
+  type MaybeAccessor,
+  type StreamOrView,
   type StyleObject,
   type TagBuilder,
 } from "./types.js";
@@ -115,6 +119,7 @@ function helperDescriptor(name: string, args: ReadonlyArray<unknown>): AttrDescr
   }
   if (name === "Style") return descriptor("style", args[0]);
   if (name === "Key") return descriptor("key", args[0]);
+  if (name === "Ref") return descriptor("ref", args[0]);
   if (name === "Attr") return descriptor("attr", args[1], String(args[0] ?? ""));
   if (name.startsWith("On") && name.length > 2) {
     const rest = name.slice(2);
@@ -387,6 +392,16 @@ function applyAttrs(el: Element, attrs: AttrsInput | undefined): void {
       case "event":
         applyEvent(el, d.name!, d.value);
         break;
+      case "ref": {
+        if (typeof d.value === "function") {
+          const cleanup = (d.value as (node: Element) => void | (() => void))(el);
+          if (typeof cleanup === "function") {
+            if (getOwner()) onCleanup(cleanup);
+            else registerUnownedDisposer(el, cleanup);
+          }
+        }
+        break;
+      }
     }
   }
 
@@ -570,9 +585,7 @@ const isAttrsArg = (value: unknown): boolean => {
   if (value === null || value === undefined || value === false) return true;
   if (isAttrDescriptor(value)) return true;
   if (Array.isArray(value)) {
-    return value.every(
-      (item) => item === null || item === undefined || item === false || isAttrDescriptor(item),
-    );
+    return value.every((item) => isAttrsArg(item));
   }
   return false;
 };
@@ -627,6 +640,7 @@ class KeyedListMount<A, E> {
   private disposed = false;
   private owned = false;
   private lastOrder: string[] = [];
+  private emptyCleanup: (() => void) | undefined;
 
   constructor(
     el: HTMLElement,
@@ -649,6 +663,7 @@ class KeyedListMount<A, E> {
       if (entry !== undefined) this.createSlot(key, entry);
     }
     this.syncOrder(this.desiredKeys());
+    this.syncEmpty();
   }
 
   attachOwner(): void {
@@ -737,7 +752,42 @@ class KeyedListMount<A, E> {
     } else {
       this.lastOrder = nextKeys;
     }
+    this.syncEmpty();
     flush();
+  }
+
+  private syncEmpty(): void {
+    if (this.disposed || !this.options.empty) return;
+    if (this.slots.size === 0) {
+      if (this.emptyCleanup) return;
+      let nodes: Node[] = [];
+      const disposeEmpty = runWithOwner(this.owner, () =>
+        createRoot((disposeRoot) => {
+          nodes = materializeNodes(this.options.empty!());
+          return disposeRoot;
+        }),
+      );
+      for (const node of nodes) this.el.appendChild(node);
+      this.emptyCleanup = () => {
+        try {
+          disposeEmpty();
+        } catch {
+          /* ignore */
+        }
+        for (const node of nodes) {
+          try {
+            node.parentNode?.removeChild(node);
+          } catch {
+            /* ignore */
+          }
+        }
+        nodes = [];
+      };
+    } else if (this.emptyCleanup) {
+      const cleanup = this.emptyCleanup;
+      this.emptyCleanup = undefined;
+      cleanup();
+    }
   }
 
   private desiredKeys(): string[] {
@@ -780,6 +830,11 @@ class KeyedListMount<A, E> {
       /* ignore */
     }
     this.unsubscribe = undefined;
+    if (this.emptyCleanup) {
+      const cleanup = this.emptyCleanup;
+      this.emptyCleanup = undefined;
+      cleanup();
+    }
     const slots = [...this.slots.values()];
     this.slots.clear();
     for (const slot of slots) {
@@ -804,6 +859,13 @@ class KeyedListMount<A, E> {
   }
 }
 
+function resolveStream<A, E>(source: StreamOrView<A, E>): LiveStream<A, E> {
+  if ("rows" in source && source.rows && typeof source.rows.subscribe === "function") {
+    return source.rows;
+  }
+  return source as LiveStream<A, E>;
+}
+
 function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">(
   stream: LiveStream<A, E>,
   options: KeyedListOptions<A, E, TTag>,
@@ -813,6 +875,13 @@ function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">
   applyAttrs(el, options.attrs);
   new KeyedListMount(el, stream, options as KeyedListOptions<A, E, any>);
   return el;
+}
+
+function createList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">(
+  source: StreamOrView<A, E>,
+  options: KeyedListOptions<A, E, TTag>,
+): HTMLElementTagNameMap[TTag] {
+  return createKeyedList(resolveStream(source), options);
 }
 
 // ---------------------------------------------------------------------------
@@ -953,9 +1022,153 @@ function createText(value: unknown): Text {
 // h proxy
 // ---------------------------------------------------------------------------
 
+function matchOne<A, E = unknown>(
+  source: StreamOrView<A, E>,
+  options: MatchOneOptions<A, E>,
+): Node {
+  const stream = resolveStream(source);
+  const readFirst = (): Entry<A, E> | undefined => {
+    const firstKey = stream.keys()[0];
+    return firstKey !== undefined ? stream.get(firstKey) : undefined;
+  };
+  const anchor = document.createComment("");
+  const owner = getOwner();
+  let setCurrent!: Setter<Entry<A, E> | undefined>;
+  let current!: Accessor<Entry<A, E> | undefined>;
+
+  const attach = () => {
+    const [sig, setter] = createSignal<Entry<A, E> | undefined>(readFirst(), { equals: false });
+    current = sig;
+    setCurrent = setter;
+    const unsub = stream.subscribe(() => {
+      const next = readFirst();
+      runWithOwner(null, () => {
+        setCurrent(() => next);
+      });
+      flush();
+    });
+    onCleanup(unsub);
+    const hasEntry = createMemo(() => current() !== undefined);
+    createBranchEffect(
+      anchor,
+      () => hasEntry(),
+      (present: boolean) => {
+        if (!present) return options.onEmpty ? options.onEmpty() : undefined;
+        const presentEntry: Accessor<Entry<A, E>> = () => current() as Entry<A, E>;
+        return matchEntry(presentEntry, options);
+      },
+    );
+  };
+
+  if (owner) {
+    attach();
+  } else {
+    const dispose = createRoot((disposeRoot) => {
+      attach();
+      return disposeRoot;
+    });
+    registerUnownedDisposer(anchor, dispose);
+  }
+  return anchor;
+}
+
+function dispatchMatchError(causeValue: Cause.Cause<any>, handlers: MatchErrorHandlers): DomChild {
+  const opt = Cause.findErrorOption(causeValue);
+  const err = Option.isSome(opt) ? opt.value : causeValue;
+  if (err && typeof err === "object" && "_tag" in err) {
+    const tag = (err as { _tag?: unknown })._tag;
+    if (typeof tag === "string" && tag in handlers) {
+      const fn = (handlers as Record<string, ((e: any) => DomChild) | undefined>)[tag];
+      if (fn) return fn(err);
+    }
+  }
+  if (handlers._) return handlers._(err);
+  return err instanceof Error ? err.message : String(err);
+}
+
+function matchError<E = unknown>(
+  cause: Cause.Cause<E> | Accessor<Cause.Cause<E>>,
+  handlers: MatchErrorHandlers,
+): DomChild {
+  if (typeof cause === "function") {
+    return () => dispatchMatchError((cause as Accessor<Cause.Cause<E>>)(), handlers);
+  }
+  return dispatchMatchError(cause, handlers);
+}
+
+function createPortal(target: Element | string, child: () => DomChild): Node {
+  const anchor = document.createComment("");
+  const targetEl =
+    typeof target === "string" ? (document.querySelector(target) as Element | null) : target;
+  if (!targetEl) {
+    throw new Error(`Portal target not found: ${String(target)}`);
+  }
+  const owner = getOwner();
+  let nodes: Node[] = [];
+  const disposePortal = runWithOwner(owner, () =>
+    createRoot((disposeRoot) => {
+      nodes = materializeNodes(child());
+      return disposeRoot;
+    }),
+  );
+  for (const node of nodes) targetEl.appendChild(node);
+  const cleanup = () => {
+    try {
+      disposePortal();
+    } catch {
+      /* ignore */
+    }
+    for (const node of nodes) {
+      try {
+        node.parentNode?.removeChild(node);
+      } catch {
+        /* ignore */
+      }
+    }
+    nodes = [];
+  };
+  if (owner) {
+    onCleanup(cleanup);
+  } else {
+    registerUnownedDisposer(anchor, cleanup);
+  }
+  return anchor;
+}
+
+function createRef<El extends Element = Element>(
+  callback: (el: El) => void | (() => void),
+): AttrDescriptor {
+  return descriptor("ref", callback);
+}
+
+function bindInput(
+  value: MaybeAccessor<string | number | null | undefined>,
+  onInput: (value: string, event: Event) => void,
+): readonly AttrDescriptor[] {
+  return [descriptor("prop", value, "value"), descriptor("event", onInput, "input")];
+}
+
+function bindCheckbox(
+  checked: MaybeAccessor<boolean>,
+  onChange: (checked: boolean, event: Event) => void,
+): readonly AttrDescriptor[] {
+  return [
+    descriptor("attr", "checkbox", "type"),
+    descriptor("prop", checked, "checked"),
+    descriptor("event", onChange, "change"),
+  ];
+}
+
 const hTarget: Record<string, unknown> = {
   keyedList: createKeyedList,
+  list: createList,
   matchEntry,
+  matchOne,
+  matchError,
+  portal: createPortal,
+  ref: createRef,
+  bindInput,
+  bindCheckbox,
   when,
   text: createText,
 };

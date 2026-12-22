@@ -88,7 +88,9 @@ export interface ServerInspectSnapshot {
 export interface ServerConfig {
   readonly transport: Transport;
   readonly views: readonly ViewDef<any, any>[];
-  readonly tables: readonly Table<any, any, any>[];
+  readonly tables:
+    | readonly Table<any, any, any>[]
+    | { readonly tableList: readonly Table<any, any, any>[] };
   readonly initialData?: Record<string, readonly any[]>;
   readonly session?: unknown;
   readonly authorize?: (ctx: {
@@ -770,7 +772,10 @@ export function serverTablesSnapshot(
 }
 
 export function createServer(config: ServerConfig): IvmServer {
-  const { transport, views, tables: tableDefs } = config;
+  const { transport, views } = config;
+  const tableDefs = Array.isArray(config.tables)
+    ? config.tables
+    : (config.tables as { readonly tableList: readonly Table<any, any, any>[] }).tableList;
   const tables = new Map<string, ManualCollection<any>>();
   const viewsByName = new Map<string, ViewDef<any, any>>();
   for (const view of views) viewsByName.set(view.name, view);
@@ -1149,6 +1154,144 @@ export function createServer(config: ServerConfig): IvmServer {
     return result;
   };
 
+  const handleMutateBatch = async (msg: Extract<ClientMessage, { type: "mutateBatch" }>) => {
+    if (msg.ops.length === 0) {
+      sendAck(msg.clientSeq, "@batch", "", true, []);
+      return;
+    }
+    // Pre-flight every op (table lookup, authorization, schema/validate, conflict/notFound)
+    // against a staged overlay BEFORE mutating any real server table -> all-or-nothing atomicity.
+    const stagedRows = new Map<string, Map<string, AnyRow | null>>();
+    const stagedChanges = new Map<string, CollectionChange<AnyRow>[]>();
+    const results: Array<{ table: string; op: "insert" | "update" | "delete"; key: string; row?: AnyRow }> = [];
+
+    const hasInStage = (tableName: string, tbl: ManualCollection<any>, key: string): boolean => {
+      const stage = stagedRows.get(tableName);
+      if (stage && stage.has(key)) return stage.get(key) !== null;
+      return tbl.collection.has(key);
+    };
+    const getInStage = (tableName: string, tbl: ManualCollection<any>, key: string): AnyRow | undefined => {
+      const stage = stagedRows.get(tableName);
+      if (stage && stage.has(key)) return stage.get(key) ?? undefined;
+      const existing = tbl.collection.get(key);
+      return existing ? cleanRow(existing as AnyRow) : undefined;
+    };
+    const setStage = (tableName: string, key: string, value: AnyRow | null) => {
+      let stage = stagedRows.get(tableName);
+      if (!stage) stagedRows.set(tableName, (stage = new Map()));
+      stage.set(key, value);
+    };
+    const pushChange = (tableName: string, change: CollectionChange<AnyRow>) => {
+      let list = stagedChanges.get(tableName);
+      if (!list) stagedChanges.set(tableName, (list = []));
+      list.push(change);
+    };
+
+    try {
+      for (const op of msg.ops) {
+        const tbl = tables.get(op.table);
+        if (!tbl) {
+          throw new IvmNotFoundError({
+            message: `Unknown table ${op.table}`,
+            table: op.table,
+            key: op.key,
+          });
+        }
+        const meta = tbl.meta;
+        const authRow =
+          op.row !== undefined
+            ? op.row
+            : op.op === "delete"
+              ? getInStage(op.table, tbl, op.key)
+              : undefined;
+        const authKey =
+          op.op === "insert" && op.row && typeof op.row === "object"
+            ? safeKeyOf(meta, op.row as AnyRow)
+            : op.key;
+        const allowed = await checkAuthorize(op.table, meta, op.op, authKey, authRow);
+        if (!allowed) throw makeAuthError(op.table, authKey);
+
+        if (op.op === "insert") {
+          if (!op.row || typeof op.row !== "object") {
+            throw makeValidationError(op.table, op.key, "insert requires a row object");
+          }
+          const incoming = op.row as AnyRow;
+          const validated = validateRow(op.table, meta, safeKeyOf(meta, incoming), incoming);
+          const key = String(meta.getKey(validated));
+          if (hasInStage(op.table, tbl, key)) {
+            throw new IvmConflictError({
+              message: `Duplicate key ${key} in table ${op.table}`,
+              table: op.table,
+              key,
+            });
+          }
+          const clean = cleanRow(validated);
+          setStage(op.table, key, clean);
+          pushChange(op.table, { type: "insert", key, value: clean });
+          results.push({ table: op.table, op: "insert", key, row: clean });
+        } else if (op.op === "update") {
+          if (!op.row || typeof op.row !== "object") {
+            throw makeValidationError(op.table, op.key, "update requires a row object");
+          }
+          const incoming = op.row as AnyRow;
+          const validated = validateRow(op.table, meta, op.key, incoming);
+          if (!hasInStage(op.table, tbl, op.key)) {
+            throw new IvmNotFoundError({
+              message: `Missing row ${op.key} in table ${op.table}`,
+              table: op.table,
+              key: op.key,
+            });
+          }
+          const clean = cleanRow(validated);
+          setStage(op.table, op.key, clean);
+          pushChange(op.table, { type: "update", key: op.key, value: clean });
+          results.push({ table: op.table, op: "update", key: op.key, row: clean });
+        } else {
+          if (!hasInStage(op.table, tbl, op.key)) {
+            throw new IvmNotFoundError({
+              message: `Missing row ${op.key} in table ${op.table}`,
+              table: op.table,
+              key: op.key,
+            });
+          }
+          setStage(op.table, op.key, null);
+          pushChange(op.table, { type: "delete", key: op.key });
+          results.push({ table: op.table, op: "delete", key: op.key });
+        }
+      }
+
+      // All ops validated & authorized — commit atomically under a single LSN!
+      for (const [tableName, changes] of stagedChanges) {
+        tables.get(tableName)!.apply(changes);
+      }
+      recordAndBroadcast();
+      for (const r of results) {
+        emitEvent({
+          type: "mutation",
+          source: "client",
+          table: r.table,
+          op: r.op,
+          key: r.key,
+          ok: true,
+          clientSeq: msg.clientSeq,
+        });
+      }
+      sendAck(msg.clientSeq, "@batch", "", true, results);
+    } catch (error) {
+      const first = msg.ops[0];
+      emitEvent({
+        type: "mutation",
+        source: "client",
+        table: first?.table ?? "@batch",
+        op: first?.op ?? "update",
+        key: first?.key ?? "",
+        ok: false,
+        clientSeq: msg.clientSeq,
+      });
+      sendAck(msg.clientSeq, "@batch", "", false, error);
+    }
+  };
+
   const handleMutate = async (msg: Extract<ClientMessage, { type: "mutate" }>) => {
     const table = tables.get(msg.table);
     if (!table) {
@@ -1239,6 +1382,8 @@ export function createServer(config: ServerConfig): IvmServer {
       }
     } else if (msg.type === "mutate") {
       void handleMutate(msg);
+    } else if (msg.type === "mutateBatch") {
+      void handleMutateBatch(msg);
     }
   });
 

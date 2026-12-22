@@ -51,12 +51,28 @@ export const MutateRpc = Rpc.make("uivm.mutate", {
   success: DeltaFrameSchema,
 });
 
+const BatchOpSchema = Schema.Struct({
+  table: Schema.String,
+  op: Schema.Literals(["insert", "update", "delete"]),
+  key: Schema.String,
+  row: Schema.optionalKey(Schema.Unknown),
+});
+
+export const MutateBatchRpc = Rpc.make("uivm.mutateBatch", {
+  payload: {
+    clientSeq: Schema.Number,
+    ops: Schema.Array(BatchOpSchema),
+  },
+  success: DeltaFrameSchema,
+});
+
 /** Shared typed Effect `RpcGroup` for `@doeixd/uivm` cut streams & mutations. */
 export const IvmRpcGroup = RpcGroup.make(
   SubscribeRpc,
   UpdateParamsRpc,
   UnsubscribeRpc,
   MutateRpc,
+  MutateBatchRpc,
 );
 
 export type IvmRpcs = RpcGroup.Rpcs<typeof IvmRpcGroup>;
@@ -192,6 +208,27 @@ export function createRpcServerBridge(): RpcServerBridge {
             });
           }),
       ) as any,
+    "uivm.mutateBatch": (payload) =>
+      Effect.promise(
+        () =>
+          new Promise<DeltaFrame>((resolve, reject) => {
+            if (disposed) {
+              reject(new Error("RPC server bridge is disposed"));
+              return;
+            }
+            pendingAcks.set(payload.clientSeq, { resolve, reject });
+            dispatchInbound({
+              type: "mutateBatch",
+              clientSeq: payload.clientSeq,
+              ops: payload.ops.map((op) => ({
+                table: op.table,
+                op: op.op,
+                key: op.key,
+                ...(op.row !== undefined ? { row: op.row } : {}),
+              })),
+            });
+          }),
+      ) as any,
   });
 
   return {
@@ -303,6 +340,24 @@ export function createTransportFromRpcClient(
             op: msg.op,
             key: msg.key,
             ...(msg.row !== undefined ? { row: msg.row } : {}),
+          }) as unknown as Effect.Effect<DeltaFrame, unknown>,
+        )
+          .then((ackFrame) => emitFrame(ackFrame))
+          .catch((error) => {
+            if (!closed) options?.onError?.(error);
+          });
+        return;
+      }
+      if (msg.type === "mutateBatch") {
+        void Effect.runPromise(
+          rpcClient["uivm.mutateBatch"]({
+            clientSeq: msg.clientSeq,
+            ops: msg.ops.map((op) => ({
+              table: op.table,
+              op: op.op,
+              key: op.key,
+              ...(op.row !== undefined ? { row: op.row } : {}),
+            })),
           }) as unknown as Effect.Effect<DeltaFrame, unknown>,
         )
           .then((ackFrame) => emitFrame(ackFrame))

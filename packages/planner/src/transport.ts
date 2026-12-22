@@ -1,5 +1,12 @@
 import { decodeDeltaFrame, parseDeltaFrame, stringifyDeltaFrame, type DeltaFrame } from "@doeixd/uivm-core";
 
+export interface BatchMutationOp {
+  readonly table: string;
+  readonly op: "insert" | "update" | "delete";
+  readonly key: string;
+  readonly row?: unknown;
+}
+
 /** Client -> server wire messages. */
 export type ClientMessage =
   | {
@@ -21,6 +28,11 @@ export type ClientMessage =
       readonly op: "insert" | "update" | "delete";
       readonly key: string;
       readonly row?: unknown;
+    }
+  | {
+      readonly type: "mutateBatch";
+      readonly clientSeq: number;
+      readonly ops: readonly BatchMutationOp[];
     };
 
 /** Server -> client wire messages. Cut frames and @ack frames share DeltaFrame. */

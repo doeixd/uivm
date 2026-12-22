@@ -4,7 +4,11 @@
 
 `@doeixd/uivm` is a unified Incremental View Maintenance (IVM) frontend/server runtime where the server and browser execute the same live relational query, split automatically by a cut-line planner, and a fine-grained **SolidJS 2.0** DOM graph acts as the terminal view operator.
 
-No component state. No reducers or action boilerplate. No REST endpoints. No VDOM diffing. No N+1 subscriptions.
+1. **<u>No component state.</u>**
+2. **<u>No reducers or action boilerplate.</u>**
+3. **<u>No REST endpoints.</u>**
+4. **<u>No VDOM diffing.</u>**
+5. **<u>No N+1 subscriptions.</u>**
 
 Two things stay explicit in your types:
 1. **Table ownership** — `table` (server-owned) vs. `localTable` (browser-owned).
@@ -70,6 +74,7 @@ All packages are ESM-only and marked `"sideEffects": false`:
 | **`@doeixd/uivm/testing`** | Zero-production-cost test helpers (`createMemoryHarness`, `fixture`). |
 | **`@doeixd/uivm/drizzle`** | Structural Drizzle ORM helpers (`tableFromDrizzle`, `drizzleWhereAst`, `drizzleOrderBy`, `drizzleLoadSubset`) with zero runtime dependency on `drizzle-orm`. |
 | **`@doeixd/uivm/rpc`** | Optional Effect RPC (`effect/rpc`) transport adapter (`IvmRpcGroup`, `createRpcServerBridge`, `createTransportFromRpcClient`) supporting WebSocket, HTTP/NDJSON, Web Workers, and binary `SchemaBinary`. |
+| **`@doeixd/uivm/devtools`** | Zero-dependency floating DevTools overlay (`mountDevtools(client)`) powered by `client.inspect()` and `client.subscribeEvents()`, built with `h` itself and tree-shaken out of production unless imported. |
 
 Modular underlying packages are also available individually: `@doeixd/uivm-core`, `@doeixd/uivm-planner`, and `@doeixd/uivm-dom`.
 
@@ -280,7 +285,11 @@ hydrateClient(client, snapshot);
 - `createSseTransport({ url, controlUrl })` + `createSseTransportHandler({ maxQueueSize, heartbeatMs, cors })` — full browser ↔ server Web Standard SSE + control POST transport with automatic exponential backoff reconnect, `Last-Event-ID` / `?lastWatermark=` resume, and bounded backpressure.
 - **`@doeixd/uivm/rpc` (`effect/rpc`):** `IvmRpcGroup` + `createRpcServerBridge()` + `createTransportFromRpcClient(rpcClient)` — stream `DeltaFrame` cuts and `@ack` mutations over WebSockets, HTTP/NDJSON, Web Workers, or binary `SchemaBinary`.
 - **Read-side row-level security (`scope`):** Pass `scope: ({ session }) => (row) => row.tenantId === session.tenantId` on `table(...)` (or `createServer({ scope })`) to enforce multi-tenant isolation on every live cut, nested `include()`, and `dehydrateCut(server, view, params, { session })` SSR snapshot.
-- **Observability & DevTools hooks:** Pass `onEvent` to `createClient` / `createServer` for zero-overhead lifecycle telemetry (`cut:mount`, `cut:frame`, `cut:params`, `mutation:send`, `mutation:ack`, …), and call `client.inspect()` / `server.inspect()` for live `CutPlan`, watermark, pending mutation, and table snapshots.
+- **Ergonomic schema & transaction sugar:** `createDb({ todos, comments, route })` for typed table-bound helpers (`client.db.todos.patch(id, { done: true })`, `.upsert(row)`, `createServer({ tables: db })`), `localSingleton` / `localAtom` for zero-key-boilerplate local state, and `client.tx.batch((tx) => ...)` for atomic multi-table transactions with a single server LSN and all-or-nothing rollback.
+- **Single-row & aggregate views:** `mounted.one` and `mounted.count` live handles plus TanStack DB `groupBy()` / `count()` / `sum()` aggregates and `h.matchOne(mounted, ...)`.
+- **DOM sugar:** `h.bindInput`, `h.bindCheckbox`, `h.list(mounted, { empty, render })`, `h.matchOne`, exhaustive `h.matchError(cause, { IvmAuthError, ... })`, `h.portal(target, child)`, and `h.Ref` / `h.ref` with automatic Solid 2.0 `onCleanup`.
+- **Offline queue & multi-tab sync:** `createOfflineTransport(transport, { storage })` buffers mutations while offline and replays them in FIFO order on reconnect; `attachBroadcastSync(client)` mirrors local tables across tabs; `createBroadcastTabTransport({ role: "leader" | "follower" })` shares one upstream connection across browser tabs.
+- **Observability & DevTools overlay:** Pass `onEvent` to `createClient` / `createServer`, call `client.inspect()` / `server.inspect()`, or mount `@doeixd/uivm/devtools` (`mountDevtools(client)`) for a live Cuts / CutPlan / Event Waterfall / Local State drawer.
 - **Escape hatches:** `mounted.result` (raw TanStack DB live query `Collection`), `client.localTable(t)`, and `createClient({ nativeCollections })` let you plug in Electric, PowerSync, or Query collections without fighting the framework.
 
 ### Optional Drizzle ORM Seam (`@doeixd/uivm/drizzle`)

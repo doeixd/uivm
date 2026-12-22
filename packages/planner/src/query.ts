@@ -172,6 +172,61 @@ export const localTable = <Row extends object, InputRow extends object = Row>(
   options?: TableOptions<Row, InputRow>,
 ): Table<Row, "local", InputRow> => makeTable("local", name, options);
 
+export interface SingletonMeta<State extends object = Record<string, any>> {
+  readonly key: string;
+  readonly initial: Readonly<State>;
+}
+
+export type SingletonRow<State extends object> = State & { readonly id: string };
+
+export interface LocalSingleton<State extends object = Record<string, any>>
+  extends Table<SingletonRow<State>, "local", SingletonRow<State>> {
+  readonly __ivmSingleton: SingletonMeta<State>;
+}
+
+/**
+ * Declares a browser-owned singleton local table (e.g. route, active filter,
+ * form draft) without manual dummy `{ id: "active" }` key boilerplate.
+ *
+ * Under the hood this is a genuine `localTable`, so it participates directly in
+ * `defineView` joins and parameterized server cuts.
+ */
+export function localSingleton<State extends object>(
+  name: string,
+  initial: State,
+  options?: { readonly key?: string },
+): LocalSingleton<State> {
+  const singletonKey = options?.key ?? "singleton";
+  const base = makeTable<SingletonRow<State>, SingletonRow<State>, "local">("local", name, {
+    key: "id",
+  });
+  return {
+    ...base,
+    __ivmSingleton: {
+      key: singletonKey,
+      initial: { ...initial },
+    },
+  } as LocalSingleton<State>;
+}
+
+/** Ergonomic alias for `localSingleton`. */
+export const localAtom = localSingleton;
+
+export function isLocalSingleton(value: unknown): value is LocalSingleton<any> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "__ivmSingleton" in value &&
+    "__ivmTable" in value
+  );
+}
+
+export function getSingletonMeta<State extends object>(
+  singleton: LocalSingleton<State>,
+): SingletonMeta<State> {
+  return singleton.__ivmSingleton;
+}
+
 export function getTableMeta(
   tableDef: Table<any, any, any> | TableMeta<any, any>,
 ): TableMeta<any, any> {

@@ -7,17 +7,31 @@ import * as domPkg from "../src/dom.js";
 import * as testingPkg from "../src/testing.js";
 import * as drizzlePkg from "../src/drizzle.js";
 import * as rpcPkg from "../src/rpc.js";
+import * as devtoolsPkg from "../src/devtools.js";
 
 describe("@doeixd/uivm umbrella & subpath exports", () => {
   it("exposes all expected runtime entrypoints with clean server/client separation", () => {
     expect(typeof rootPkg.defineView).toBe("function");
+    expect(typeof rootPkg.createDb).toBe("function");
+    expect(typeof rootPkg.localSingleton).toBe("function");
+    expect(typeof rootPkg.createOfflineTransport).toBe("function");
+    expect(typeof rootPkg.attachBroadcastSync).toBe("function");
+    expect(typeof rootPkg.createBroadcastTabTransport).toBe("function");
     expect(typeof rootPkg.h.keyedList).toBe("function");
+    expect(typeof rootPkg.h.list).toBe("function");
+    expect(typeof rootPkg.h.matchOne).toBe("function");
+    expect(typeof rootPkg.h.matchError).toBe("function");
+    expect(typeof rootPkg.h.portal).toBe("function");
     expect(typeof corePkg.parseDeltaFrame).toBe("function");
     expect(typeof clientPkg.createClient).toBe("function");
+    expect(typeof clientPkg.createDb).toBe("function");
+    expect(typeof clientPkg.createOfflineTransport).toBe("function");
     expect("createServer" in clientPkg).toBe(false);
     expect(typeof serverPkg.createServer).toBe("function");
     expect("createClient" in serverPkg).toBe(false);
     expect(typeof domPkg.mount).toBe("function");
+    expect(typeof devtoolsPkg.mountDevtools).toBe("function");
+    expect("mountDevtools" in domPkg).toBe(false);
     expect(typeof testingPkg.createMemoryHarness).toBe("function");
     expect(typeof drizzlePkg.tableFromDrizzle).toBe("function");
     expect(typeof rpcPkg.createRpcServerBridge).toBe("function");

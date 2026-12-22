@@ -1,5 +1,15 @@
 import type { Accessor } from "solid-js";
-import type { Cause, Entry, LiveStream } from "@doeixd/uivm-core";
+import type {
+  Cause,
+  Entry,
+  IvmAuthError,
+  IvmConflictError,
+  IvmHydrationError,
+  IvmNotFoundError,
+  IvmOfflineError,
+  IvmValidationError,
+  LiveStream,
+} from "@doeixd/uivm-core";
 
 export const ATTR_BRAND: unique symbol = Symbol("ivm.attr") as never;
 
@@ -30,12 +40,12 @@ export type StyleObject = Partial<
 
 export interface AttrDescriptor {
   readonly [ATTR_BRAND]: true;
-  readonly kind: "class" | "attr" | "prop" | "event" | "key" | "style";
+  readonly kind: "class" | "attr" | "prop" | "event" | "key" | "style" | "ref";
   readonly name?: string;
   readonly value: unknown;
 }
 
-export type AttrInput = AttrDescriptor | false | null | undefined;
+export type AttrInput = AttrDescriptor | false | null | undefined | ReadonlyArray<AttrInput>;
 export type AttrsInput = AttrInput | ReadonlyArray<AttrInput>;
 
 export type DomPrimitive = Node | string | number | boolean | null | undefined;
@@ -89,6 +99,8 @@ export interface KnownAttrHelpers {
   Class(...values: ReadonlyArray<MaybeAccessor<ClassValue>>): AttrDescriptor;
   Style(value: MaybeAccessor<StyleObject | null | undefined>): AttrDescriptor;
   Key(value: string | number): AttrDescriptor;
+  /** Imperative DOM ref callback; any returned function is automatically run on owner cleanup. */
+  Ref<El extends Element = Element>(callback: (el: El) => void | (() => void)): AttrDescriptor;
 
   // DOM properties (checked against current value before writing to preserve input selection!)
   Value(value: MaybeAccessor<string | number | null | undefined>): AttrDescriptor;
@@ -187,7 +199,13 @@ export interface KeyedListOptions<
   readonly attrs?: AttrsInput;
   /** Called ONCE per mounted key. Read `entry()` inside reactive closures or `h.matchEntry`. */
   readonly render: (entry: Accessor<Entry<A, E>>, key: string) => DomChild;
+  /** Optional fallback rendered while the stream has 0 keys; auto-disposed when rows arrive. */
+  readonly empty?: () => DomChild;
 }
+
+export type StreamOrView<A, E = unknown> =
+  | LiveStream<A, E>
+  | { readonly rows: LiveStream<A, E> };
 
 export interface MatchEntryOptions<A, E> {
   /** Called ONCE when entry enters `Success`; `value` updates reactively without remounting! */
@@ -199,6 +217,21 @@ export interface MatchEntryOptions<A, E> {
   ) => DomChild;
 }
 
+export interface MatchOneOptions<A, E> extends MatchEntryOptions<A, E> {
+  /** Rendered when the single-row view currently has 0 rows. */
+  readonly onEmpty?: () => DomChild;
+}
+
+export interface MatchErrorHandlers {
+  readonly IvmAuthError?: (error: IvmAuthError) => DomChild;
+  readonly IvmValidationError?: (error: IvmValidationError) => DomChild;
+  readonly IvmNotFoundError?: (error: IvmNotFoundError) => DomChild;
+  readonly IvmConflictError?: (error: IvmConflictError) => DomChild;
+  readonly IvmOfflineError?: (error: IvmOfflineError) => DomChild;
+  readonly IvmHydrationError?: (error: IvmHydrationError) => DomChild;
+  readonly _?: (error: unknown) => DomChild;
+}
+
 export type Html = HtmlTagBuilders &
   SvgTagBuilders &
   KnownAttrHelpers &
@@ -207,10 +240,39 @@ export type Html = HtmlTagBuilders &
       stream: LiveStream<A, E>,
       options: KeyedListOptions<A, E, TTag>,
     ): HTMLElementTagNameMap[TTag];
+    /** Shorthand accepting either a `MountedView` or a `LiveStream` directly (with optional `empty` fallback). */
+    list<A, E = unknown, TTag extends keyof HTMLElementTagNameMap = "div">(
+      source: StreamOrView<A, E>,
+      options: KeyedListOptions<A, E, TTag>,
+    ): HTMLElementTagNameMap[TTag];
     matchEntry<A, E>(
       entry: Accessor<Entry<A, E>>,
       options: MatchEntryOptions<A, E>,
     ): Node;
+    /** Renders a single-row view (`MountedView` or `LiveStream`) reactively without wrapping a list. */
+    matchOne<A, E = unknown>(
+      source: StreamOrView<A, E>,
+      options: MatchOneOptions<A, E>,
+    ): Node;
+    /** Exhaustive typed matcher over `@doeixd/uivm/core` tagged domain errors. */
+    matchError<E = unknown>(
+      cause: Cause.Cause<E> | Accessor<Cause.Cause<E>>,
+      handlers: MatchErrorHandlers,
+    ): DomChild;
+    /** Mounts `child()` into `target` (Element or CSS selector) and cleans it up on owner disposal. */
+    portal(target: Element | string, child: () => DomChild): Node;
+    /** Imperative DOM ref helper (alias for `h.Ref`). */
+    ref<El extends Element = Element>(callback: (el: El) => void | (() => void)): AttrDescriptor;
+    /** One-liner controlled text/textarea binding (`[h.Value(value), h.OnInput(onInput)]`). */
+    bindInput(
+      value: MaybeAccessor<string | number | null | undefined>,
+      onInput: (value: string, event: Event) => void,
+    ): readonly AttrDescriptor[];
+    /** One-liner controlled checkbox binding (`[h.Type("checkbox"), h.Checked(checked), h.OnChange(onChange)]`). */
+    bindCheckbox(
+      checked: MaybeAccessor<boolean>,
+      onChange: (checked: boolean, event: Event) => void,
+    ): readonly AttrDescriptor[];
     when<T>(
       condition: Accessor<T | false | null | undefined>,
       render: (value: Accessor<T>) => DomChild,

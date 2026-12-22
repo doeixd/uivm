@@ -1,0 +1,446 @@
+/**
+ * Zero-dependency mountable DevTools overlay (`@doeixd/uivm/devtools`), built
+ * directly with `@doeixd/uivm-dom`'s `h` proxy and SolidJS 2.0 signals.
+ *
+ * Powered by `client.inspect()` and `client.subscribeEvents()` — tree-shaken
+ * completely out of production bundles unless explicitly imported.
+ */
+import { createSignal } from "solid-js";
+import { flush, h, mount, type MountHandle } from "./index.js";
+
+export interface DevtoolsClientEvent {
+  readonly type: string;
+  readonly cutId?: string;
+  readonly view?: string;
+  readonly watermark?: bigint;
+  readonly deltaCount?: number;
+  readonly clientSeq?: number;
+  readonly table?: string;
+  readonly op?: string;
+  readonly key?: string;
+  readonly ok?: boolean;
+  readonly fromPreload?: boolean;
+}
+
+export interface DevtoolsCutSnapshot {
+  readonly cutId: string;
+  readonly view: string;
+  readonly params: Record<string, readonly unknown[]>;
+  readonly watermark: bigint;
+  readonly plan: {
+    readonly root: string;
+    readonly placement: string;
+    readonly params: readonly { readonly key: string; readonly table: string; readonly column: string }[];
+    readonly server: {
+      readonly joins: readonly unknown[];
+      readonly includes: readonly unknown[];
+      readonly limit?: { readonly count: number; readonly overscan: number };
+    };
+    readonly client: {
+      readonly joins: readonly unknown[];
+      readonly includes: readonly unknown[];
+    };
+  };
+  readonly stats: {
+    readonly active: boolean;
+    readonly visible: number;
+    readonly nestedStreams: number;
+    readonly nestedEntries: number;
+    readonly mirrorRows: number;
+  };
+}
+
+export interface DevtoolsInspectSnapshot {
+  readonly lastWatermark: bigint;
+  readonly activeCuts: readonly DevtoolsCutSnapshot[];
+  readonly pendingMutations: readonly {
+    readonly clientSeq: number;
+    readonly table: string;
+    readonly op: string;
+    readonly key: string;
+  }[];
+  readonly localTables: Readonly<Record<string, number>>;
+  readonly preloadCount: number;
+}
+
+export interface DevtoolsClientLike {
+  inspect(): DevtoolsInspectSnapshot;
+  subscribeEvents?(listener: (event: DevtoolsClientEvent) => void): () => void;
+}
+
+export interface MountDevtoolsOptions {
+  /** DOM target to append the overlay into (defaults to `document.body`). */
+  readonly target?: Element | string;
+  /** Open the drawer initially. Defaults to `false` (floating pill). */
+  readonly initiallyOpen?: boolean;
+  /** Maximum rolling event waterfall entries. Defaults to `100`. */
+  readonly maxEvents?: number;
+  /** Corner position of the floating pill/drawer. Defaults to `"bottom-right"`. */
+  readonly position?: "bottom-right" | "bottom-left";
+}
+
+export interface DevtoolsHandle {
+  /** Force a snapshot refresh from `client.inspect()`. */
+  refresh(): void;
+  /** Toggle drawer open/closed state. */
+  setOpen(open: boolean): void;
+  /** Current open state. */
+  isOpen(): boolean;
+  /** Remove the overlay and detach all listeners. */
+  unmount(): void;
+}
+
+interface RecordedEvent {
+  readonly id: number;
+  readonly time: string;
+  readonly event: DevtoolsClientEvent;
+}
+
+function summarizeEvent(event: DevtoolsClientEvent): string {
+  switch (event.type) {
+    case "cut:mount":
+      return `${event.view ?? ""} (${event.cutId ?? ""})${event.fromPreload ? " [preloaded]" : ""}`;
+    case "cut:frame":
+      return `${event.view ?? event.cutId ?? ""} Δ${event.deltaCount ?? 0} @wm ${String(event.watermark ?? 0n)}`;
+    case "cut:params":
+      return `${event.view ?? event.cutId ?? ""}`;
+    case "cut:dispose":
+      return `${event.view ?? event.cutId ?? ""}`;
+    case "mutation:send":
+      return `#${event.clientSeq ?? "?"} ${event.op ?? ""} ${event.table ?? ""}:${event.key ?? ""}`;
+    case "mutation:ack":
+      return `#${event.clientSeq ?? "?"} ${event.ok ? "OK" : "REJECT"} ${event.table ?? ""}:${event.key ?? ""} @wm ${String(event.watermark ?? 0n)}`;
+    default:
+      return JSON.stringify(event);
+  }
+}
+
+export function mountDevtools(
+  client: DevtoolsClientLike,
+  options: MountDevtoolsOptions = {},
+): DevtoolsHandle {
+  const target = options.target ?? document.body;
+  const maxEvents = Math.max(10, options.maxEvents ?? 100);
+  const pos = options.position ?? "bottom-right";
+
+  let eventSeq = 0;
+  let setSnapshot!: (next: DevtoolsInspectSnapshot) => void;
+  let setEvents!: (updater: (prev: readonly RecordedEvent[]) => readonly RecordedEvent[]) => void;
+  let setOpenState!: (open: boolean) => void;
+  let getOpenState!: () => boolean;
+  let setTab!: (tab: "cuts" | "events" | "state") => void;
+
+  const refresh = () => {
+    setSnapshot(client.inspect());
+    flush();
+  };
+
+  let unsubEvents: (() => void) | undefined;
+  const mountHandle: MountHandle = mount(target, () => {
+    const [open, _setOpen] = createSignal(Boolean(options.initiallyOpen));
+    const [tab, _setTab] = createSignal<"cuts" | "events" | "state">("cuts");
+    const [snapshot, _setSnapshot] = createSignal<DevtoolsInspectSnapshot>(client.inspect(), {
+      equals: false,
+    });
+    const [events, _setEvents] = createSignal<readonly RecordedEvent[]>([], { equals: false });
+
+    setOpenState = _setOpen;
+    getOpenState = open;
+    setTab = _setTab;
+    setSnapshot = _setSnapshot;
+    setEvents = _setEvents;
+
+    const sideStyle = pos === "bottom-left" ? { left: "14px" } : { right: "14px" };
+
+    return h.div(
+      [
+        h.Attr("data-uivm-devtools", "true"),
+        h.Style({
+          position: "fixed",
+          bottom: "14px",
+          ...sideStyle,
+          zIndex: "999999",
+          fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+          fontSize: "12px",
+          color: "#e2e8f0",
+        }),
+      ],
+      [
+        h.when(
+          () => !open(),
+          () =>
+            h.button(
+              [
+                h.Type("button"),
+                h.Attr("data-uivm-devtools-toggle", "true"),
+                h.OnClick(() => {
+                  _setSnapshot(client.inspect());
+                  _setOpen(true);
+                  flush();
+                }),
+                h.Style({
+                  background: "#0f172a",
+                  color: "#38bdf8",
+                  border: "1px solid #334155",
+                  borderRadius: "999px",
+                  padding: "6px 12px",
+                  cursor: "pointer",
+                  fontFamily: "inherit",
+                  fontSize: "12px",
+                  boxShadow: "0 6px 20px rgba(0,0,0,0.35)",
+                }),
+              ],
+              [
+                h.text(() => {
+                  const s = snapshot();
+                  return `uivm • wm:${s.lastWatermark.toString()} • ${s.activeCuts.length} cuts • ${s.pendingMutations.length} pending`;
+                }),
+              ],
+            ),
+          () =>
+            h.div(
+              [
+                h.Attr("data-uivm-devtools-panel", "true"),
+                h.Style({
+                  width: "420px",
+                  maxWidth: "92vw",
+                  maxHeight: "65vh",
+                  display: "flex",
+                  flexDirection: "column",
+                  background: "#0f172a",
+                  border: "1px solid #334155",
+                  borderRadius: "10px",
+                  boxShadow: "0 12px 32px rgba(0,0,0,0.45)",
+                  overflow: "hidden",
+                }),
+              ],
+              [
+                // Header
+                h.div(
+                  [
+                    h.Style({
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "8px 10px",
+                      background: "#1e293b",
+                      borderBottom: "1px solid #334155",
+                    }),
+                  ],
+                  [
+                    h.span([h.Style({ fontWeight: "700", color: "#38bdf8" })], [
+                      h.text(() => `uivm devtools • wm:${snapshot().lastWatermark.toString()}`),
+                    ]),
+                    h.div([h.Style({ display: "flex", gap: "6px" })], [
+                      h.button(
+                        [
+                          h.Type("button"),
+                          h.Attr("data-uivm-devtools-refresh", "true"),
+                          h.OnClick(() => refresh()),
+                          h.Style({
+                            background: "#334155",
+                            color: "#e2e8f0",
+                            border: "none",
+                            borderRadius: "4px",
+                            padding: "2px 8px",
+                            cursor: "pointer",
+                            fontFamily: "inherit",
+                            fontSize: "11px",
+                          }),
+                        ],
+                        ["Refresh"],
+                      ),
+                      h.button(
+                        [
+                          h.Type("button"),
+                          h.Attr("data-uivm-devtools-close", "true"),
+                          h.OnClick(() => {
+                            _setOpen(false);
+                            flush();
+                          }),
+                          h.Style({
+                            background: "transparent",
+                            color: "#94a3b8",
+                            border: "none",
+                            cursor: "pointer",
+                            fontFamily: "inherit",
+                            fontSize: "13px",
+                          }),
+                        ],
+                        ["✕"],
+                      ),
+                    ]),
+                  ],
+                ),
+                // Tabs
+                h.div(
+                  [
+                    h.Style({
+                      display: "flex",
+                      gap: "4px",
+                      padding: "6px 10px",
+                      borderBottom: "1px solid #1e293b",
+                    }),
+                  ],
+                  (["cuts", "events", "state"] as const).map((tabKey) =>
+                    h.button(
+                      [
+                        h.Type("button"),
+                        h.Attr("data-uivm-devtools-tab", tabKey),
+                        h.OnClick(() => {
+                          setTab(tabKey);
+                          flush();
+                        }),
+                        h.Style(() => ({
+                          background: tab() === tabKey ? "#0284c7" : "#1e293b",
+                          color: tab() === tabKey ? "#ffffff" : "#94a3b8",
+                          border: "none",
+                          borderRadius: "4px",
+                          padding: "3px 8px",
+                          cursor: "pointer",
+                          fontFamily: "inherit",
+                          fontSize: "11px",
+                        })),
+                      ],
+                      [
+                        h.text(() => {
+                          if (tabKey === "cuts") return `Cuts (${snapshot().activeCuts.length})`;
+                          if (tabKey === "events") return `Events (${events().length})`;
+                          return `State (${snapshot().pendingMutations.length} pending)`;
+                        }),
+                      ],
+                    ),
+                  ),
+                ),
+                // Body
+                h.div(
+                  [
+                    h.Style({
+                      padding: "8px 10px",
+                      overflowY: "auto",
+                      maxHeight: "340px",
+                      lineHeight: "1.45",
+                    }),
+                  ],
+                  [
+                    () => {
+                      const activeTab = tab();
+                      const snap = snapshot();
+                      if (activeTab === "cuts") {
+                        if (snap.activeCuts.length === 0) {
+                          return h.div([h.Style({ color: "#94a3b8" })], ["No active cuts."]);
+                        }
+                        return snap.activeCuts.map((cut) =>
+                          h.div(
+                            [
+                              h.Attr("data-uivm-cut", cut.cutId),
+                              h.Style({
+                                padding: "6px 8px",
+                                marginBottom: "6px",
+                                background: "#1e293b",
+                                borderRadius: "6px",
+                                border: "1px solid #334155",
+                              }),
+                            ],
+                            [
+                              h.div([h.Style({ fontWeight: "700", color: "#f8fafc" })], [
+                                `${cut.view} (${cut.cutId})`,
+                              ]),
+                              h.div([h.Style({ color: "#94a3b8", fontSize: "11px" })], [
+                                `root=${cut.plan.root} • placement=${cut.plan.placement} • wm=${cut.watermark.toString()} • rows=${cut.stats.visible} • nested=${cut.stats.nestedStreams}`,
+                              ]),
+                              h.div([h.Style({ color: "#7dd3fc", fontSize: "11px" })], [
+                                `server[joins:${cut.plan.server.joins.length}, inc:${cut.plan.server.includes.length}${cut.plan.server.limit ? `, limit:${cut.plan.server.limit.count}+${cut.plan.server.limit.overscan}` : ""}] | client[joins:${cut.plan.client.joins.length}, inc:${cut.plan.client.includes.length}]`,
+                              ]),
+                            ],
+                          ),
+                        );
+                      }
+                      if (activeTab === "events") {
+                        const list = events();
+                        if (list.length === 0) {
+                          return h.div([h.Style({ color: "#94a3b8" })], ["No events yet."]);
+                        }
+                        return list.map((item) =>
+                          h.div(
+                            [
+                              h.Attr("data-uivm-event", item.event.type),
+                              h.Style({
+                                display: "flex",
+                                gap: "6px",
+                                padding: "2px 0",
+                                borderBottom: "1px solid #1e293b",
+                                fontSize: "11px",
+                              }),
+                            ],
+                            [
+                              h.span([h.Style({ color: "#64748b" })], [item.time]),
+                              h.span([h.Style({ color: "#38bdf8", fontWeight: "600" })], [item.event.type]),
+                              h.span([h.Style({ color: "#cbd5e1" })], [summarizeEvent(item.event)]),
+                            ],
+                          ),
+                        );
+                      }
+                      return h.div([], [
+                        h.div([h.Style({ fontWeight: "700", marginBottom: "4px" })], [
+                          `Pending mutations (${snap.pendingMutations.length})`,
+                        ]),
+                        snap.pendingMutations.length === 0
+                          ? h.div([h.Style({ color: "#94a3b8", marginBottom: "8px" })], ["None"])
+                          : snap.pendingMutations.map((m) =>
+                              h.div([h.Style({ fontSize: "11px", color: "#fbbf24" })], [
+                                `#${m.clientSeq} ${m.op} ${m.table}:${m.key}`,
+                              ]),
+                            ),
+                        h.div([h.Style({ fontWeight: "700", marginTop: "8px", marginBottom: "4px" })], [
+                          "Local tables",
+                        ]),
+                        ...Object.entries(snap.localTables).map(([name, count]) =>
+                          h.div([h.Style({ fontSize: "11px", color: "#a7f3d0" })], [
+                            `${name}: ${count} row(s)`,
+                          ]),
+                        ),
+                      ]);
+                    },
+                  ],
+                ),
+              ],
+            ),
+        ),
+      ],
+    );
+  });
+
+  if (client.subscribeEvents) {
+    unsubEvents = client.subscribeEvents((event) => {
+      const now = new Date();
+      const time = now.toISOString().slice(11, 23);
+      const record: RecordedEvent = { id: ++eventSeq, time, event };
+      setEvents((prev) => {
+        const next = [record, ...prev];
+        return next.length > maxEvents ? next.slice(0, maxEvents) : next;
+      });
+      setSnapshot(client.inspect());
+      flush();
+    });
+  }
+
+  return {
+    refresh,
+    setOpen(next: boolean) {
+      if (next) setSnapshot(client.inspect());
+      setOpenState(next);
+      flush();
+    },
+    isOpen: () => getOpenState(),
+    unmount() {
+      try {
+        unsubEvents?.();
+      } catch {
+        /* ignore */
+      }
+      unsubEvents = undefined;
+      mountHandle.unmount();
+    },
+  };
+}

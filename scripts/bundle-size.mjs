@@ -36,6 +36,12 @@ const targets = [
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
     maxGzipKb: 10,
   },
+  {
+    name: "@doeixd/uivm/devtools (own code)",
+    entry: fromRoot("packages/dom/dist/devtools.js"),
+    external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
+    maxGzipKb: 10,
+  },
 ];
 
 let failed = false;

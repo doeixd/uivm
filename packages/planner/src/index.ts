@@ -4,6 +4,8 @@ export * from "./collections.js";
 export * from "./transport.js";
 export * from "./server.js";
 export * from "./client.js";
+export * from "./db.js";
+export * from "./sync.js";
 export * from "./hydrate.js";
 export * from "./testing.js";
 export * from "./drizzle.js";

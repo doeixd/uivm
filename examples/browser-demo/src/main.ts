@@ -12,6 +12,7 @@ import {
 } from "@doeixd/uivm/client";
 import { createServer } from "@doeixd/uivm/server";
 import { activeKeyedListCount, flush, h, mount } from "@doeixd/uivm/dom";
+import { mountDevtools } from "@doeixd/uivm/devtools";
 
 interface Todo {
   id: string;
@@ -335,3 +336,5 @@ mount("#app", () => {
     }),
   ]);
 });
+
+mountDevtools(client);
