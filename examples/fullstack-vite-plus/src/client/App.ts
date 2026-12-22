@@ -3,6 +3,12 @@ import type { IvmClient } from "@doeixd/uivm/client";
 import { h, mountSurface, type SurfaceMountHandle } from "@doeixd/uivm/dom";
 import { activeProjectView, allProjectsView } from "../shared/views.js";
 import { type AppControls, type PulseRouter } from "./router.js";
+import {
+  IssuesIcon,
+  OverviewGridIcon,
+  PulseMarkIcon,
+  SettingsIcon,
+} from "./icons.js";
 import { OverviewPage } from "./surfaces/OverviewPage.js";
 import { IssuesPage } from "./surfaces/IssuesPage.js";
 import { IssueDetailPage } from "./surfaces/IssueDetailPage.js";
@@ -72,13 +78,14 @@ export function createPulseApp(
           h.OnClick(() => router.navigate({ page: "overview", projectId: "p-core", issueId: "" })),
         ],
         [
-          h.span([h.Class("brand-mark")], ["⚡"]),
+          h.span([h.Class("brand-mark")], [PulseMarkIcon(13)]),
           h.span([], ["Pulse"]),
           h.span([h.Class("brand-tag")], ["uivm"]),
         ],
       ),
 
       h.div([h.Class("nav-section")], [
+        h.div([h.Class("nav-heading")], ["Workspace"]),
         h.button(
           [
             h.Type("button"),
@@ -87,10 +94,14 @@ export function createPulseApp(
               active: router.current().page === "overview",
             })),
             h.OnClick(() =>
-              router.navigate({ page: "overview", projectId: router.current().projectId, issueId: "" }),
+              router.navigate({
+                page: "overview",
+                projectId: router.current().projectId,
+                issueId: "",
+              }),
             ),
           ],
-          ["Overview"],
+          [OverviewGridIcon(14), h.span([h.Class("nav-item-label")], ["Overview"])],
         ),
       ]),
 
@@ -118,7 +129,7 @@ export function createPulseApp(
                       h.Class("dot"),
                       h.Style(() => ({ background: p().color })),
                     ]),
-                    h.span([], [h.text(() => p().name)]),
+                    h.span([h.Class("nav-item-label")], [h.text(() => p().name)]),
                   ],
                 }),
               ],
@@ -128,50 +139,80 @@ export function createPulseApp(
 
       h.div([h.Class("sidebar-footer")], [
         h.div([h.Class("status-row")], [
-          h.span([
-            h.Class(() => ({
-              "status-dot": true,
-              online: controls.online(),
-              offline: !controls.online(),
-            })),
-          ]),
-          h.span([], [
-            h.text(() =>
-              controls.online()
-                ? "Connected (SSE + SQLite)"
-                : `Offline (${controls.queuedCount()} queued)`,
-            ),
+          h.div([h.Class("status-indicator")], [
+            h.span([
+              h.Class(() => ({
+                "status-dot": true,
+                online: controls.online(),
+                offline: !controls.online(),
+              })),
+            ]),
+            h.span([h.Class("status-indicator-text")], [
+              h.text(() =>
+                controls.online()
+                  ? "Connected · SSE"
+                  : `Offline · ${controls.queuedCount()} queued`,
+              ),
+            ]),
           ]),
         ]),
         h.div([h.Class("status-row")], [
-          h.span([h.Class("muted")], [h.text(() => `Role: ${controls.role()}`)]),
-          h.button(
-            [
-              h.Type("button"),
-              h.Class("mini-btn"),
-              h.OnClick(() =>
-                void controls.setRole(controls.role() === "admin" ? "member" : "admin"),
-              ),
-            ],
-            ["Switch"],
-          ),
+          h.span([h.Class("subtle")], ["Role"]),
+          h.div([h.Class("role-segmented"), h.Role("group"), h.Attr("aria-label", "RBAC role")], [
+            h.button(
+              [
+                h.Type("button"),
+                h.Class(() => ({
+                  "role-seg-btn": true,
+                  active: controls.role() === "admin",
+                })),
+                h.OnClick(() => void controls.setRole("admin")),
+              ],
+              ["Admin"],
+            ),
+            h.button(
+              [
+                h.Type("button"),
+                h.Class(() => ({
+                  "role-seg-btn": true,
+                  active: controls.role() === "member",
+                })),
+                h.OnClick(() => void controls.setRole("member")),
+              ],
+              ["Member"],
+            ),
+          ]),
         ]),
       ]),
     ]),
 
-    // Main content column with nested Project header tabs when inside /projects/:id/*
+    // Main content column with sticky 48px Project header when inside /projects/:id/*
     h.main([h.Class("main")], [
       h.when(
         () => router.current().page !== "overview",
         () =>
           h.header([h.Class("project-header")], [
             h.div([h.Class("project-header-title")], [
+              h.button(
+                [
+                  h.Type("button"),
+                  h.Class("header-crumb-link"),
+                  h.OnClick(() =>
+                    router.navigate({
+                      page: "overview",
+                      projectId: router.current().projectId,
+                      issueId: "",
+                    }),
+                  ),
+                ],
+                ["Workspace"],
+              ),
+              h.span([h.Class("crumb-sep")], ["/"]),
               h.matchOne(headerProject, {
-                onEmpty: () => h.strong([], ["Project"]),
+                onEmpty: () => h.span([h.Class("header-project-name")], ["Project"]),
                 onSuccess: (p) => [
                   h.span([h.Class("dot"), h.Style(() => ({ background: p().color }))]),
-                  h.strong([], [h.text(() => p().name)]),
-                  h.span([h.Class("muted")], [h.text(() => p().description)]),
+                  h.span([h.Class("header-project-name")], [h.text(() => p().name)]),
                 ],
               }),
             ]),
@@ -193,7 +234,7 @@ export function createPulseApp(
                     }),
                   ),
                 ],
-                ["Issues"],
+                [IssuesIcon(13), h.span([], ["Issues"])],
               ),
               h.button(
                 [
@@ -211,7 +252,7 @@ export function createPulseApp(
                     }),
                   ),
                 ],
-                ["Settings"],
+                [SettingsIcon(13), h.span([], ["Settings"])],
               ),
             ]),
           ]),

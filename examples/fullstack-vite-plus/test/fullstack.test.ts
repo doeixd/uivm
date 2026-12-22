@@ -160,16 +160,26 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     await wait(80);
     expect(container.querySelectorAll("[data-issue-row]").length).toBe(3);
 
-    // 4. Atomic tx.batch: create issue + welcome comment under 1 LSN
+    // 4a. Instant submit via "Add Issue" button (even without awaiting flush after input, and while a filter is active!)
+    client.db.filters.set({ status: "done" });
     const input = container.querySelector("[data-new-issue-input]") as HTMLInputElement;
+    input.value = "Instant Add Issue test";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    (container.querySelector("[data-create-issue]") as HTMLButtonElement).click();
+    await wait(90);
+    expect(container.querySelectorAll("[data-issue-row]:not(.hidden)").length).toBe(4);
+    expect(client.db.filters.get().status).toBe("all");
+    expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 7, comments: 3 });
+
+    // 4b. Atomic tx.batch: create issue + welcome comment under 1 LSN
     input.value = "Ship full-stack Vite+ template";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     flush();
     (container.querySelector("[data-create-batch]") as HTMLButtonElement).click();
     flush();
     await wait(90);
-    expect(container.querySelectorAll("[data-issue-row]").length).toBe(4);
-    expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 7, comments: 4 });
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(5);
+    expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 8, comments: 4 });
 
     // 5. Navigate into nested Issue Detail page (/projects/p-core/issues/i-102) & add a comment
     (container.querySelector('[data-open-issue="i-102"]') as HTMLButtonElement).click();
@@ -218,7 +228,7 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     flush();
     await wait(90);
     expect(container.textContent).toContain("RBAC Denied");
-    expect(runtime1.repo.counts().issues).toBe(7); // Not deleted!
+    expect(runtime1.repo.counts().issues).toBe(8); // Not deleted!
 
     // Clean teardown -> zero leaks!
     handle.unmount();

@@ -1,0 +1,222 @@
+import { h, type AttrDescriptor } from "@doeixd/uivm/dom";
+
+function svgBase(
+  size: number,
+  extra?: ReadonlyArray<AttrDescriptor | false | undefined>,
+) {
+  return [
+    h.Attr("viewBox", "0 0 16 16"),
+    h.Attr("width", size),
+    h.Attr("height", size),
+    h.Attr("fill", "none"),
+    h.Attr("stroke", "currentColor"),
+    h.Attr("stroke-width", "1.5"),
+    h.Attr("stroke-linecap", "round"),
+    h.Attr("stroke-linejoin", "round"),
+    h.Attr("aria-hidden", "true"),
+    h.Class("icon"),
+    ...(extra ?? []),
+  ];
+}
+
+/** Minimal geometric pulse / bolt brand glyph */
+export function PulseMarkIcon(size = 14) {
+  return h.svg(svgBase(size, [h.Attr("stroke-width", "1.6")]), [
+    h.path([h.Attr("d", "M1.75 8.5h2.75l1.75-4.5 2.5 8 1.75-3.5h3.75")]),
+  ]);
+}
+
+/** 2x2 rounded overview grid icon */
+export function OverviewGridIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.rect([h.Attr("x", "2"), h.Attr("y", "2"), h.Attr("width", "4.75"), h.Attr("height", "4.75"), h.Attr("rx", "1.25")]),
+    h.rect([h.Attr("x", "9.25"), h.Attr("y", "2"), h.Attr("width", "4.75"), h.Attr("height", "4.75"), h.Attr("rx", "1.25")]),
+    h.rect([h.Attr("x", "2"), h.Attr("y", "9.25"), h.Attr("width", "4.75"), h.Attr("height", "4.75"), h.Attr("rx", "1.25")]),
+    h.rect([h.Attr("x", "9.25"), h.Attr("y", "9.25"), h.Attr("width", "4.75"), h.Attr("height", "4.75"), h.Attr("rx", "1.25")]),
+  ]);
+}
+
+/** Inbox / issues tray icon */
+export function IssuesIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.rect([h.Attr("x", "2"), h.Attr("y", "2.5"), h.Attr("width", "12"), h.Attr("height", "11"), h.Attr("rx", "2")]),
+    h.path([h.Attr("d", "M2 9.5h3.25l1.25 1.75h3l1.25-1.75H14")]),
+  ]);
+}
+
+/** Minimal horizontal sliders icon for Settings */
+export function SettingsIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.line([h.Attr("x1", "2"), h.Attr("y1", "4.5"), h.Attr("x2", "14"), h.Attr("y2", "4.5")]),
+    h.circle([h.Attr("cx", "6"), h.Attr("cy", "4.5"), h.Attr("r", "1.5"), h.Attr("fill", "var(--bg-canvas)")]),
+    h.line([h.Attr("x1", "2"), h.Attr("y1", "11.5"), h.Attr("x2", "14"), h.Attr("y2", "11.5")]),
+    h.circle([h.Attr("cx", "10.5"), h.Attr("cy", "11.5"), h.Attr("r", "1.5"), h.Attr("fill", "var(--bg-canvas)")]),
+  ]);
+}
+
+/** Search magnifier icon */
+export function SearchIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.circle([h.Attr("cx", "7"), h.Attr("cy", "7"), h.Attr("r", "4.5")]),
+    h.path([h.Attr("d", "M10.5 10.5L13.75 13.75")]),
+  ]);
+}
+
+/** Minimal plus icon */
+export function PlusIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M8 3.25v9.5M3.25 8h9.5")]),
+  ]);
+}
+
+/** Back chevron icon */
+export function ChevronLeftIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M9.75 3.5L5.25 8l4.5 4.5")]),
+  ]);
+}
+
+/** Subtle forward arrow-up-right cue for project cards */
+export function ArrowUpRightIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M4.75 11.25L11.25 4.75")]),
+    h.path([h.Attr("d", "M5.5 4.75h5.75v5.75")]),
+  ]);
+}
+
+/** Minimal comment speech bubble icon */
+export function CommentIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.path([
+      h.Attr(
+        "d",
+        "M3.25 3.25h9.5A1.25 1.25 0 0 1 14 4.5v5.75a1.25 1.25 0 0 1-1.25 1.25H6.5L3.5 13.75V11.5h-.25A1.25 1.25 0 0 1 2 10.25V4.5a1.25 1.25 0 0 1 1.25-1.25Z",
+      ),
+    ]),
+  ]);
+}
+
+/** Minimal X close icon */
+export function CloseIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M4 4l8 8M12 4l-8 8")]),
+  ]);
+}
+
+/** Minimal trash / delete icon */
+export function TrashIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M3 4.5h10")]),
+    h.path([h.Attr("d", "M6 4.5V3.25A1 1 0 0 1 7 2.25h2a1 1 0 0 1 1 1V4.5")]),
+    h.path([h.Attr("d", "M4.25 4.5l.6 8.25a1 1 0 0 0 1 .95h4.3a1 1 0 0 0 1-.95l.6-8.25")]),
+  ]);
+}
+
+/** Minimal shield alert icon for RBAC error banners */
+export function ShieldAlertIcon(size = 14) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M8 2L3 4.25v3.5c0 3.1 2.15 5.45 5 6.25 2.85-.8 5-3.15 5-6.25v-3.5L8 2Z")]),
+    h.path([h.Attr("d", "M8 5.75v2.75")]),
+    h.circle([h.Attr("cx", "8"), h.Attr("cy", "10.75"), h.Attr("r", "0.5"), h.Attr("fill", "currentColor"), h.Attr("stroke", "none")]),
+  ]);
+}
+
+export type IssueStatus = "backlog" | "in_progress" | "done";
+export type IssuePriority = "low" | "medium" | "high";
+
+function renderStatusSvg(status: IssueStatus, size: number) {
+  if (status === "done") {
+    return h.svg(svgBase(size, [h.Attr("stroke", "none")]), [
+      h.circle([h.Attr("cx", "8"), h.Attr("cy", "8"), h.Attr("r", "6"), h.Attr("fill", "#22c55e")]),
+      h.path([
+        h.Attr("d", "M5.4 8.15l1.75 1.75 3.45-3.65"),
+        h.Attr("fill", "none"),
+        h.Attr("stroke", "#09090b"),
+        h.Attr("stroke-width", "1.7"),
+        h.Attr("stroke-linecap", "round"),
+        h.Attr("stroke-linejoin", "round"),
+      ]),
+    ]);
+  }
+  if (status === "in_progress") {
+    return h.svg(svgBase(size), [
+      h.circle([
+        h.Attr("cx", "8"),
+        h.Attr("cy", "8"),
+        h.Attr("r", "5.5"),
+        h.Attr("stroke", "#eab308"),
+        h.Attr("stroke-width", "1.5"),
+      ]),
+      h.path([
+        h.Attr("d", "M8 4.25a3.75 3.75 0 0 1 0 7.5Z"),
+        h.Attr("fill", "#eab308"),
+        h.Attr("stroke", "none"),
+      ]),
+    ]);
+  }
+  return h.svg(svgBase(size), [
+    h.circle([
+      h.Attr("cx", "8"),
+      h.Attr("cy", "8"),
+      h.Attr("r", "5.5"),
+      h.Attr("stroke", "#71717a"),
+      h.Attr("stroke-width", "1.5"),
+      h.Attr("stroke-dasharray", "2.1 2.1"),
+    ]),
+  ]);
+}
+
+/** Reactive Linear-style status glyph (backlog dotted, in_progress half-amber, done emerald check) */
+export function StatusIcon(status: () => IssueStatus, size = 14) {
+  return h.span([h.Class(() => `status-glyph status-glyph-${status()}`)], [
+    () => renderStatusSvg(status(), size),
+  ]);
+}
+
+/** Reactive Linear-style 3-bar signal priority icon */
+export function PriorityIcon(priority: () => IssuePriority, size = 14) {
+  const activeColor = () => {
+    const p = priority();
+    if (p === "high") return "#ef4444";
+    if (p === "medium") return "#eab308";
+    return "#a1a1aa";
+  };
+  const dim = "rgba(255, 255, 255, 0.16)";
+
+  return h.svg(
+    [
+      h.Attr("viewBox", "0 0 16 16"),
+      h.Attr("width", size),
+      h.Attr("height", size),
+      h.Attr("fill", "none"),
+      h.Attr("aria-hidden", "true"),
+      h.Class(() => `icon prio-icon prio-icon-${priority()}`),
+    ],
+    [
+      h.rect([
+        h.Attr("x", "2.25"),
+        h.Attr("y", "9.5"),
+        h.Attr("width", "2.5"),
+        h.Attr("height", "4"),
+        h.Attr("rx", "0.75"),
+        h.Attr("fill", () => activeColor()),
+      ]),
+      h.rect([
+        h.Attr("x", "6.75"),
+        h.Attr("y", "6.25"),
+        h.Attr("width", "2.5"),
+        h.Attr("height", "7.25"),
+        h.Attr("rx", "0.75"),
+        h.Attr("fill", () => (priority() === "low" ? dim : activeColor())),
+      ]),
+      h.rect([
+        h.Attr("x", "11.25"),
+        h.Attr("y", "2.75"),
+        h.Attr("width", "2.5"),
+        h.Attr("height", "10.75"),
+        h.Attr("rx", "0.75"),
+        h.Attr("fill", () => (priority() === "high" ? activeColor() : dim)),
+      ]),
+    ],
+  );
+}

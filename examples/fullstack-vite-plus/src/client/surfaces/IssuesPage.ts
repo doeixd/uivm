@@ -4,12 +4,27 @@ import { defineSurface } from "@doeixd/uivm/client";
 import { flush, h } from "@doeixd/uivm/dom";
 import { comments, filters, issues, route } from "../../shared/tables.js";
 import { activeProjectView, projectIssuesView } from "../../shared/views.js";
+import {
+  CommentIcon,
+  PlusIcon,
+  PriorityIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  StatusIcon,
+  TrashIcon,
+} from "../icons.js";
 import { RouterService } from "../router.js";
 
 const NEXT_STATUS = {
   backlog: "in_progress",
   in_progress: "done",
   done: "backlog",
+} as const;
+
+const STATUS_LABEL = {
+  backlog: "Backlog",
+  in_progress: "In Progress",
+  done: "Done",
 } as const;
 
 export const IssuesPage = defineSurface(
@@ -26,6 +41,8 @@ export const IssuesPage = defineSurface(
     const [draftTitle, setDraftTitle] = createSignal("");
     const [draftPriority, setDraftPriority] = createSignal<"low" | "medium" | "high">("medium");
     const [filterState, setFilterState] = createSignal(req.state.filters.get());
+    let titleInputEl: HTMLInputElement | undefined;
+    let formEl: HTMLFormElement | undefined;
 
     onCleanup(
       req.state.filters.subscribe((next) => {
@@ -66,8 +83,28 @@ export const IssuesPage = defineSurface(
     };
 
     const handleCreate = (withWelcomeComment: boolean) => {
-      const title = draftTitle().trim();
-      if (!title) return;
+      // Read live input value directly so instant submit/Enter never sees a stale Solid 2.0 microtask signal.
+      const title = (titleInputEl?.value ?? draftTitle()).trim();
+      if (!title) {
+        titleInputEl?.focus();
+        if (formEl) {
+          formEl.classList.remove("attention");
+          void formEl.offsetWidth;
+          formEl.classList.add("attention");
+          setTimeout(() => formEl?.classList.remove("attention"), 420);
+        }
+        return;
+      }
+      // If active filters would immediately hide the newly created "backlog" issue, reset them so it appears right away.
+      const currentFilters = req.state.filters.get();
+      if (
+        (currentFilters.status !== "all" && currentFilters.status !== "backlog") ||
+        (currentFilters.priority !== "all" && currentFilters.priority !== draftPriority()) ||
+        (currentFilters.search.trim() !== "" &&
+          !title.toLowerCase().includes(currentFilters.search.trim().toLowerCase()))
+      ) {
+        req.state.filters.set({ status: "all", priority: "all", search: "" });
+      }
       const newIssue = makeIssuePayload(title);
       if (withWelcomeComment) {
         // Multi-table atomic tx.batch: inserts issue + welcome comment under 1 server LSN!
@@ -84,31 +121,41 @@ export const IssuesPage = defineSurface(
       } else {
         req.writes.issues.insert(newIssue);
       }
+      if (titleInputEl) titleInputEl.value = "";
       setDraftTitle("");
       flush();
     };
 
     return h.div([h.Class("page")], [
-      // Inline create bar
+      // Unified command / create bar
       h.form(
         [
           h.Class("create-bar"),
+          h.ref((el) => {
+            formEl = el as HTMLFormElement;
+          }),
           h.OnSubmit((e) => {
             e.preventDefault();
             handleCreate(false);
           }),
         ],
         [
+          h.span([h.Class("create-bar-icon")], [PlusIcon(14)]),
           h.input([
             h.Type("text"),
-            h.Class("input grow"),
+            h.Class("create-bar-input"),
             h.Attr("data-new-issue-input", "true"),
-            h.Placeholder("Add an issue to this project…"),
+            h.Placeholder("New issue title…"),
+            h.ref((el) => {
+              titleInputEl = el as HTMLInputElement;
+            }),
             h.bindInput(() => draftTitle(), (v) => setDraftTitle(v)),
           ]),
+          h.span([h.Class("create-bar-divider")]),
           h.select(
             [
-              h.Class("select"),
+              h.Class("select create-bar-select"),
+              h.Attr("aria-label", "Priority"),
               h.Value(() => draftPriority()),
               h.OnChange((v) => {
                 setDraftPriority(String(v) as "low" | "medium" | "high");
@@ -122,48 +169,55 @@ export const IssuesPage = defineSurface(
             ],
           ),
           h.button(
-            [h.Type("submit"), h.Class("btn btn-primary"), h.Attr("data-create-issue", "true")],
-            ["Add Issue"],
-          ),
-          h.button(
             [
               h.Type("button"),
-              h.Class("btn"),
+              h.Class("btn btn-sm"),
               h.Attr("data-create-batch", "true"),
               h.Title("Atomically insert issue + initial comment under 1 LSN"),
               h.OnClick(() => handleCreate(true)),
             ],
-            ["+ Batch w/ Note"],
+            ["Batch w/ Note"],
+          ),
+          h.button(
+            [
+              h.Type("submit"),
+              h.Class("btn btn-primary btn-sm"),
+              h.Attr("data-create-issue", "true"),
+            ],
+            ["Add Issue"],
           ),
         ],
       ),
 
-      // Reactive localSingleton filter bar
+      // Minimal segmented status filter bar + inline search
       h.div([h.Class("filter-bar")], [
-        h.div([h.Class("pill-group")], [
+        h.div([h.Class("segmented"), h.Role("tablist")], [
           ...(["all", "backlog", "in_progress", "done"] as const).map((status) =>
             h.button(
               [
                 h.Type("button"),
-                h.Class(() => ({ pill: true, active: filterState().status === status })),
+                h.Class(() => ({ "seg-btn": true, active: filterState().status === status })),
                 h.OnClick(() => req.state.filters.set({ status })),
               ],
               [status === "in_progress" ? "In Progress" : status[0]!.toUpperCase() + status.slice(1)],
             ),
           ),
         ]),
-        h.input([
-          h.Type("search"),
-          h.Class("input search-input"),
-          h.Placeholder("Filter by key or title…"),
-          h.bindInput(
-            () => filterState().search,
-            (search) => req.state.filters.set({ search }),
-          ),
+        h.div([h.Class("search-wrap")], [
+          h.span([h.Class("search-icon")], [SearchIcon(13)]),
+          h.input([
+            h.Type("search"),
+            h.Class("input search-input"),
+            h.Placeholder("Filter issues…"),
+            h.bindInput(
+              () => filterState().search,
+              (search) => req.state.filters.set({ search }),
+            ),
+          ]),
         ]),
       ]),
 
-      // Issues list (column-granular Solid 2.0 projection store per row)
+      // Linear-style continuous hairline issues list
       h.list(req.views.issues, {
         tag: "ul",
         attrs: h.Class("issue-list"),
@@ -185,9 +239,10 @@ export const IssuesPage = defineSurface(
             ],
             [
               h.matchEntry(entry, {
-                onInitial: () => h.span([h.Class("muted")], ["Loading issue…"]),
+                onInitial: () => h.span([h.Class("subtle")], ["Loading issue…"]),
                 onFailure: (cause, res) =>
                   h.div([h.Class("issue-error")], [
+                    ShieldAlertIcon(14),
                     h.matchError(cause, {
                       IvmAuthError: (e) =>
                         h.span([h.Class("err-badge")], [`RBAC Denied: ${e.message} (rolled back)`]),
@@ -216,6 +271,8 @@ export const IssuesPage = defineSurface(
 
                   return [
                     h.input([
+                      h.Class("issue-checkbox"),
+                      h.Attr("aria-label", "Toggle done"),
                       h.bindCheckbox(
                         () => issue().done,
                         (done) =>
@@ -225,7 +282,29 @@ export const IssuesPage = defineSurface(
                           }),
                       ),
                     ]),
+                    h.span(
+                      [
+                        h.Class("prio-cell"),
+                        h.Title(() => `Priority: ${issue().priority}`),
+                      ],
+                      [PriorityIcon(() => issue().priority, 13)],
+                    ),
                     h.span([h.Class("issue-key")], [h.text(() => issue().key)]),
+                    h.button(
+                      [
+                        h.Type("button"),
+                        h.Class("status-btn"),
+                        h.Title(() => `Status: ${STATUS_LABEL[issue().status]} (click to cycle)`),
+                        h.OnClick(() => {
+                          const next = NEXT_STATUS[issue().status];
+                          req.writes.issues.patch(id, {
+                            status: next,
+                            done: next === "done",
+                          });
+                        }),
+                      ],
+                      [StatusIcon(() => issue().status, 14)],
+                    ),
                     h.button(
                       [
                         h.Type("button"),
@@ -242,40 +321,37 @@ export const IssuesPage = defineSurface(
                       ],
                       [h.text(() => issue().title)],
                     ),
-                    h.button(
-                      [
-                        h.Type("button"),
-                        h.Class(() => `status-chip status-${issue().status}`),
-                        h.OnClick(() => {
-                          const next = NEXT_STATUS[issue().status];
-                          req.writes.issues.patch(id, {
-                            status: next,
-                            done: next === "done",
-                          });
-                        }),
-                      ],
-                      [h.text(() => issue().status.replace("_", " "))],
-                    ),
-                    h.span(
-                      [h.Class(() => `prio-chip prio-${issue().priority}`)],
-                      [h.text(() => issue().priority)],
-                    ),
-                    h.span([h.Class("comment-pill")], [
-                      h.text(() => `💬 ${commentCount()}`),
+                    h.div([h.Class("issue-meta-right")], [
+                      h.span(
+                        [h.Class("comment-pill"), h.Title("Comments")],
+                        [
+                          CommentIcon(12),
+                          h.span([h.Attr("data-comment-count", "true")], [
+                            h.text(() => commentCount()),
+                          ]),
+                        ],
+                      ),
+                      h.span([h.Class("sync-tag")], [
+                        h.span([
+                          h.Class(() => ({
+                            "sync-dot": true,
+                            waiting: res().waiting,
+                          })),
+                        ]),
+                        h.text(() => (res().waiting ? "saving…" : "synced")),
+                      ]),
+                      h.button(
+                        [
+                          h.Type("button"),
+                          h.Class("btn-icon danger issue-delete-btn"),
+                          h.Attr("data-delete-issue", id),
+                          h.Attr("aria-label", "Delete issue"),
+                          h.Title("Delete issue (denied when role=member)"),
+                          h.OnClick(() => req.writes.issues.delete(id)),
+                        ],
+                        [TrashIcon(13)],
+                      ),
                     ]),
-                    h.span([h.Class("sync-tag")], [
-                      h.text(() => (res().waiting ? "saving…" : "synced")),
-                    ]),
-                    h.button(
-                      [
-                        h.Type("button"),
-                        h.Class("btn-icon danger"),
-                        h.Attr("data-delete-issue", id),
-                        h.Title("Delete issue (denied when role=member)"),
-                        h.OnClick(() => req.writes.issues.delete(id)),
-                      ],
-                      ["✕"],
-                    ),
                   ];
                 },
               }),

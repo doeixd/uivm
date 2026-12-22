@@ -1,4 +1,5 @@
-import { createServer as createHttpServer, type AddressInfo } from "node:http";
+import { createServer as createHttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +20,14 @@ import { createPulseApp } from "../src/client/App.js";
 import { createPulseRouter, type AppControls } from "../src/client/router.js";
 
 const wait = (ms = 80) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000, intervalMs = 20): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await wait(intervalMs);
+  }
+}
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -289,11 +298,15 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     flush();
     (tabB.rootEl.querySelector("[data-add-comment]") as HTMLButtonElement).click();
     flush();
-    await wait(160);
+    await waitFor(
+      () =>
+        tabB.rootEl.querySelectorAll("[data-comment-id]").length === 3 &&
+        (tabA.rootEl.querySelector('[data-issue-row="i-102"] .comment-pill')?.textContent?.includes("3") ?? false),
+    );
 
     expect(tabB.rootEl.querySelectorAll("[data-comment-id]").length).toBe(3);
     const tabARow102 = tabA.rootEl.querySelector('[data-issue-row="i-102"]')!;
-    expect(tabARow102.textContent).toContain("💬 3");
+    expect(tabARow102.querySelector(".comment-pill")!.textContent).toContain("3");
 
     // 2. Local filter sync across tabs via BroadcastChannel (zero server round-trip)
     tabA.client.db.filters.set({ search: "paramEpoch" });
@@ -317,7 +330,13 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     expect(tabA.offline.queuedCount()).toBe(2);
 
     tabA.controls.setOnline(true);
-    await wait(180);
+    await waitFor(
+      () =>
+        tabA.offline.queuedCount() === 0 &&
+        tabB.rootEl.querySelectorAll("[data-comment-id]").length === 4 &&
+        (tabB.rootEl.querySelector("[data-detail-title]") as HTMLInputElement | null)?.value ===
+          "Updated while offline",
+    );
     expect(tabA.offline.queuedCount()).toBe(0);
     expect((tabB.rootEl.querySelector("[data-detail-title]") as HTMLInputElement).value).toBe(
       "Updated while offline",
@@ -390,6 +409,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     expect(runtime.repo.counts().projects).toBe(4);
     expect(rootEl.querySelectorAll("[data-nav-project]").length).toBe(4);
 
+    sse.close();
     handle.unmount();
     expect(activeKeyedListCount()).toBe(0);
   });
