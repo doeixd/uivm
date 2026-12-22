@@ -16,6 +16,7 @@ import {
 import type { CommentRow, IssueRow, ProjectRow } from "../db/schema.js";
 import { openPulseSqlite, type PulseSqliteRepo } from "../db/sqlite.js";
 import { pulseDb } from "../shared/tables.js";
+import { routeUrl } from "../shared/url.js";
 import {
   activeProjectView,
   allProjectsView,
@@ -41,37 +42,8 @@ export interface PulseServerRuntime {
   close(): void;
 }
 
-export function parseRoutePath(pathname: string): {
-  page: "overview" | "issues" | "issueDetail" | "settings";
-  projectId: string;
-  issueId: string;
-} {
-  const clean = pathname.replace(/\/+$/, "") || "/";
-  const detailMatch = /^\/projects\/([^/]+)\/issues\/([^/]+)$/.exec(clean);
-  if (detailMatch) {
-    return {
-      page: "issueDetail",
-      projectId: decodeURIComponent(detailMatch[1]!),
-      issueId: decodeURIComponent(detailMatch[2]!),
-    };
-  }
-  const settingsMatch = /^\/projects\/([^/]+)\/settings$/.exec(clean);
-  if (settingsMatch) {
-    return {
-      page: "settings",
-      projectId: decodeURIComponent(settingsMatch[1]!),
-      issueId: "",
-    };
-  }
-  const issuesMatch = /^\/projects\/([^/]+)(?:\/issues)?$/.exec(clean);
-  if (issuesMatch) {
-    return {
-      page: "issues",
-      projectId: decodeURIComponent(issuesMatch[1]!),
-      issueId: "",
-    };
-  }
-  return { page: "overview", projectId: "p-core", issueId: "" };
+export function parseRoutePath(pathname: string) {
+  return routeUrl.parse(pathname);
 }
 
 export function createPulseRuntime(options?: {

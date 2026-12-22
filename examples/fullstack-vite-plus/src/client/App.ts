@@ -2,12 +2,12 @@ import { createSignal, onCleanup } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import type { IvmClient } from "@doeixd/uivm/client";
 import {
-  bindHotkeys,
   createSurfaceOutlet,
   flush,
   h,
 } from "@doeixd/uivm/dom";
-import { theme } from "../shared/tables.js";
+import { theme, ui } from "../shared/tables.js";
+import { bindHotkeys } from "./hotkeys.js";
 import { activeProjectView, allProjectsView } from "../shared/views.js";
 import {
   type AppControls,
@@ -64,6 +64,7 @@ export function createPulseApp(
   const sidebarProjects = client.mount(allProjectsView);
   const headerProject = client.mount(activeProjectView);
   const themeSingleton = client.singleton(theme);
+  const uiSingleton = client.singleton(ui);
 
   const initialTheme: "dark" | "light" =
     themeSingleton.get().mode === "light" ||
@@ -291,6 +292,7 @@ export function createPulseApp(
     {
       onChordChange: (prefix) => {
         setChordPrefix(prefix);
+        uiSingleton.set({ chord: prefix ?? "" });
         flush();
       },
     },

@@ -121,6 +121,17 @@ export const theme = localSingleton<ThemeState>("theme", {
   mode: "dark",
 });
 
+/** Local application UI state (keyboard focus cursor, pending Vim chord, etc.) stored as a genuine TanStack DB table. */
+export interface UiState {
+  focusedIssueId: string;
+  chord: string;
+}
+
+export const ui = localSingleton<UiState>("ui", {
+  focusedIssueId: "",
+  chord: "",
+});
+
 export const pulseDb = createDb({
   projects,
   issues,
@@ -128,4 +139,5 @@ export const pulseDb = createDb({
   route,
   filters,
   theme,
+  ui,
 });

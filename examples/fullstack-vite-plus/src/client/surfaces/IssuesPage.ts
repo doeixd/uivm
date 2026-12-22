@@ -1,8 +1,9 @@
 import { createSignal, onCleanup, untrack } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { bindHotkeys, createTxState, flush, h } from "@doeixd/uivm/dom";
-import { comments, filters, issues, route } from "../../shared/tables.js";
+import { createTxState, flush, h } from "@doeixd/uivm/dom";
+import { comments, filters, issues, route, ui } from "../../shared/tables.js";
+import { bindHotkeys } from "../hotkeys.js";
 import { activeProjectView, projectIssuesView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -38,7 +39,7 @@ export const IssuesPage = defineSurface(
       issues: projectIssuesView,
     },
     writes: { issues, comments },
-    state: { filters, route },
+    state: { filters, route, ui },
     services: {
       router: RouterService,
       feedback: FeedbackService,
@@ -48,7 +49,9 @@ export const IssuesPage = defineSurface(
     const [draftTitle, setDraftTitle] = createSignal("");
     const [draftPriority, setDraftPriority] = createSignal<"low" | "medium" | "high">("medium");
     const [filterState, setFilterState] = createSignal(req.state.filters.get());
-    const [focusedId, setFocusedId] = createSignal<string | null>(null);
+    const [focusedId, setFocusedId] = createSignal<string | null>(
+      req.state.ui.get().focusedIssueId || null,
+    );
     const [listVersion, setListVersion] = createSignal(0);
     let titleInputEl: HTMLInputElement | undefined;
     let searchInputEl: HTMLInputElement | undefined;
@@ -115,6 +118,7 @@ export const IssuesPage = defineSurface(
 
     const focusRowById = (id: string | null) => {
       setFocusedId(id);
+      req.state.ui.set({ focusedIssueId: id ?? "" });
       flush();
       if (id) {
         req.services.router.preloadIssue(id);

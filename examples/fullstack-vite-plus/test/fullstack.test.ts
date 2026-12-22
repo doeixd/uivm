@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  createMemoryUrlAdapter,
   createOfflineTransport,
   createSseTransport,
   hydrateClient,
@@ -120,7 +121,8 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     const ssrSnap = runtime1.ssrSnapshotForPath("/");
     hydrateClient(client, ssrSnap);
 
-    const router = createPulseRouter(client, "/");
+    const urlAdapter = createMemoryUrlAdapter("/");
+    const router = createPulseRouter(client, undefined, urlAdapter);
     const [online, setOnlineSig] = createSignal(true);
     const [queuedCount, setQueuedSig] = createSignal(0);
     const [role, setRoleSig] = createSignal<"admin" | "member">("admin");
@@ -180,7 +182,13 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(client.db.filters.get().status).toBe("all");
     expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 7, comments: 3 });
 
-    // 4c. Keyboard / Vim navigation & Theme toggle (`t`, `j`, `x`, `?`, `mod+k`, `g o`, `g i`)
+    // 4c. Keyboard / Vim navigation, URL query-param sync, & Theme toggle
+    client.db.filters.set({ status: "in_progress", search: "paramEpoch" });
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues?status=in_progress&q=paramEpoch");
+    expect(container.querySelectorAll("[data-issue-row]:not(.hidden)").length).toBe(1);
+    client.db.filters.set({ status: "all", search: "" });
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues");
+
     expect(document.documentElement.dataset.theme).toBe("dark");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "t", bubbles: true }));
     expect(document.documentElement.dataset.theme).toBe("light");

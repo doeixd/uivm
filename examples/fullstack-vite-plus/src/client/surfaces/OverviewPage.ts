@@ -1,8 +1,9 @@
 import { createSignal, onCleanup } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { bindHotkeys, createTxState, flush, h } from "@doeixd/uivm/dom";
+import { createTxState, flush, h } from "@doeixd/uivm/dom";
 import { projects } from "../../shared/tables.js";
+import { bindHotkeys } from "../hotkeys.js";
 import { allProjectsView, projectStatsView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
