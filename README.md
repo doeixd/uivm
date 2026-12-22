@@ -83,6 +83,8 @@ All packages are ESM-only and marked `"sideEffects": false`:
 | **`@doeixd/uivm/drizzle`** | Structural Drizzle ORM helpers (`tableFromDrizzle`, `drizzleWhereAst`, `drizzleOrderBy`, `drizzleLoadSubset`) with zero runtime dependency on `drizzle-orm`. |
 | **`@doeixd/uivm/rpc`** | Optional Effect RPC (`effect/rpc`) transport adapter (`IvmRpcGroup`, `createRpcServerBridge`, `createTransportFromRpcClient`) supporting WebSocket, HTTP/NDJSON, Web Workers, and binary `SchemaBinary`. |
 | **`@doeixd/uivm/devtools`** | Zero-dependency floating DevTools overlay (`mountDevtools(client)`) powered by `client.inspect()` and `client.subscribeEvents()`, built with `h` itself and tree-shaken out of production unless imported. |
+| **`@doeixd/uivm/router`** | Zero-dependency type-safe nested router (`defineRoute`, `defineRouter`, `mountRouterOutlet`, `routerLink`) with persistent layouts, parallel async `loader()`s, hover/intent prefetching, live BFCache (`client.park()`), scroll restoration, and one-line SSR `dehydrate()`. |
+| **`@doeixd/uivm/solid-router`** | Zero-dependency `@solidjs/router` 2.x adapter (`createSolidRouterBridge`, `withUivmRoute`, `createSolidRoutePreload`, `syncSolidRouterState`, `useIvmView`, `useIvmSurface`, `dehydrateSolidRouter`) preserving `Router.paths` literal types, `intentPreload()`, live BFCache on unmount, and SSR dehydration. |
 
 Modular underlying packages are also available individually: `@doeixd/uivm-core`, `@doeixd/uivm-planner`, and `@doeixd/uivm-dom`.
 

@@ -55,6 +55,10 @@
     "./router": {
       "types": "./dist/router.d.ts",
       "import": "./dist/router.js"
+    },
+    "./solid-router": {
+      "types": "./dist/solid-router.d.ts",
+      "import": "./dist/solid-router.js"
     }
   },
   "dependencies": {
