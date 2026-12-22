@@ -110,15 +110,27 @@ export function createUndoHistory(
     notify();
   };
 
+  const step = (from: UndoEntry[], to: UndoEntry[], invert: boolean): TxResult | undefined => {
+    const entry = from.pop();
+    if (!entry) return undefined;
+    to.push(entry);
+    notify();
+    return applySnapshot(
+      client,
+      entry.table,
+      entry.key,
+      invert ? entry.after : entry.before,
+      invert ? entry.before : entry.after,
+    );
+  };
+
   return {
     insert(table, row, label) {
-      const key = String((row as Record<string, unknown>).id ?? "");
-      pushEntry({ table, key, before: undefined, after: { ...row }, ...(label ? { label } : {}) });
+      pushEntry({ table, key: String(row.id ?? ""), before: undefined, after: { ...row }, ...(label ? { label } : {}) });
       return client.tx.insert(table, row);
     },
     patch(table, key, before, partial, label) {
-      const after = { ...before, ...partial };
-      pushEntry({ table, key, before: { ...before }, after, ...(label ? { label } : {}) });
+      pushEntry({ table, key, before: { ...before }, after: { ...before, ...partial }, ...(label ? { label } : {}) });
       return client.tx.patch(table, key, partial);
     },
     delete(table, key, before, label) {
@@ -126,20 +138,8 @@ export function createUndoHistory(
       return client.tx.delete(table, key);
     },
     record: pushEntry,
-    undo() {
-      const entry = undoItems.pop();
-      if (!entry) return undefined;
-      redoItems.push(entry);
-      notify();
-      return applySnapshot(client, entry.table, entry.key, entry.after, entry.before);
-    },
-    redo() {
-      const entry = redoItems.pop();
-      if (!entry) return undefined;
-      undoItems.push(entry);
-      notify();
-      return applySnapshot(client, entry.table, entry.key, entry.before, entry.after);
-    },
+    undo: () => step(undoItems, redoItems, true),
+    redo: () => step(redoItems, undoItems, false),
     canUndo: () => undoItems.length > 0,
     canRedo: () => redoItems.length > 0,
     undoStack: () => [...undoItems],

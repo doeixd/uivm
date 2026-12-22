@@ -1,5 +1,7 @@
 import {
+  BaseQueryBuilder,
   BasicIndex,
+  IR,
   createLiveQueryCollection,
   deepEquals,
   type Collection,
@@ -29,13 +31,18 @@ import {
   type ManualCollection,
 } from "./collections.js";
 import {
+  buildServerAggregateQuery,
   buildServerIncludeQuery,
   buildServerRootQuery,
   buildServerSideJoinQuery,
   computeWireProjectedColumns,
+  createReactiveParamRelation,
+  paramValueKey,
+  syncReactiveParamRelation,
   type CutPlan,
   type IncludeSpec,
   type Params,
+  type ReactiveParamRelation,
   type SideJoinSpec,
 } from "./plan.js";
 import { getTableMeta, type Table, type TableMeta, type ViewDef } from "./query.js";
@@ -110,6 +117,12 @@ export interface ServerConfig {
     readonly table: string;
     readonly session: unknown;
   }) => ((row: Readonly<Record<string, unknown>>) => boolean) | undefined;
+  /**
+   * Optional cache-partition key for sharing live server query arrangements
+   * across users with the same authorization scope (e.g. `(s) => s?.tenantId ?? "public"`).
+   * When omitted: unscoped views are shared globally; scoped views stay isolated per cut.
+   */
+  readonly scopeKey?: (session: unknown) => string;
   /** Optional transactional persistence adapter (e.g. `createDrizzlePersistence`). */
   readonly persistence?: ServerPersistenceAdapter;
   /** Optional lazy subset loader invoked on cut subscribe (falls back to `persistence.loadSubset`). */
@@ -136,6 +149,10 @@ export interface IvmServer {
     activeCuts: number;
     lsn: bigint;
     frameCount: number;
+    /** Number of currently active shared query arrangements in the server registry. */
+    sharedArrangements: number;
+    /** Total TanStack DB query graphs constructed (stays flat on incremental param updates & shared subscribers). */
+    arrangementBuilds: number;
   };
   /** Snapshot active cuts, CutPlans, LSN, and table sizes for DevTools / telemetry. */
   inspect(): ServerInspectSnapshot;
@@ -203,33 +220,6 @@ interface IncludeEntry {
   row: AnyRow;
 }
 
-interface Arrangement {
-  emit: boolean;
-  active: boolean;
-  rootLive?: AnyCollection;
-  readonly sideLives: Array<{ alias: string; live: AnyCollection }>;
-  readonly includeLives: Array<{ field: string; live: AnyCollection }>;
-  readonly subs: Array<() => void>;
-  readonly rootRows: Map<string, AnyRow>;
-  readonly sideEntries: Map<string, SideEntry>;
-  readonly sideChangeToEntry: Map<string, string>;
-  readonly includeEntries: Map<string, IncludeEntry>;
-  readonly includeChangeToEntry: Map<string, string>;
-}
-
-const createArrangement = (): Arrangement => ({
-  emit: false,
-  active: true,
-  sideLives: [],
-  includeLives: [],
-  subs: [],
-  rootRows: new Map(),
-  sideEntries: new Map(),
-  sideChangeToEntry: new Map(),
-  includeEntries: new Map(),
-  includeChangeToEntry: new Map(),
-});
-
 const pickWireRow = (
   projectedColumns: Readonly<Record<string, readonly string[]>> | undefined,
   tableName: string,
@@ -244,89 +234,134 @@ const pickWireRow = (
   return out;
 };
 
-class CutSession {
-  private current?: Arrangement;
-  private pending: RowDelta[] = [];
-  private disposed = false;
+const safeKey = (meta: TableMeta<any, any>, row: AnyRow): string => {
+  try {
+    return String(meta.getKey(row));
+  } catch {
+    return "";
+  }
+};
+
+interface SharedArrangementCtx {
+  readonly view: ViewDef<any, any>;
+  readonly plan: CutPlan;
+  readonly rootMeta: TableMeta<any, any>;
+  readonly tables: ReadonlyMap<string, ManualCollection<any>>;
+  readonly nextLiveId: () => string;
+  readonly hasRootScope: boolean;
+  readonly projectedColumns?: Readonly<Record<string, readonly string[]>>;
+  readonly isRowVisible: (tableName: string, meta: TableMeta<any, any>, row: AnyRow) => boolean;
+}
+
+function canonicalParamsKey(params: Params): string {
+  const keys = Object.keys(params).sort();
+  const out: Record<string, readonly unknown[]> = {};
+  for (const k of keys) {
+    const vals = params[k];
+    out[k] = Array.isArray(vals)
+      ? [...vals].sort((a, b) => {
+          const sa = paramValueKey(a);
+          const sb = paramValueKey(b);
+          return sa < sb ? -1 : sa > sb ? 1 : 0;
+        })
+      : [];
+  }
+  return JSON.stringify(out);
+}
+
+function buildAggLocalRows(
+  tableName: string,
+  specs: readonly { readonly key: string; readonly column: string }[],
+  params: Params,
+): Array<Record<string, unknown>> {
+  const relevant = specs.filter((s) => s.key.startsWith(`${tableName}.`));
+  if (relevant.length === 0) return [];
+  let combos: Array<Record<string, unknown>> = [{}];
+  for (const spec of relevant) {
+    const rawVals = params[spec.key];
+    const unique: unknown[] = [];
+    const seen = new Set<string>();
+    if (Array.isArray(rawVals)) {
+      for (const v of rawVals) {
+        if (v === undefined || v === null) continue;
+        const k = paramValueKey(v);
+        if (!seen.has(k)) {
+          seen.add(k);
+          unique.push(v);
+        }
+      }
+    }
+    if (unique.length === 0) return [];
+    const next: Array<Record<string, unknown>> = [];
+    for (const base of combos) {
+      for (const v of unique) next.push({ ...base, [spec.column]: v });
+    }
+    combos = next;
+  }
+  return combos.map((row) => ({
+    ...row,
+    id: JSON.stringify(Object.keys(row).sort().map((k) => [k, row[k]])),
+  }));
+}
+
+function syncLocalAggCollection(
+  manual: ManualCollection<any>,
+  prevKeys: Set<string>,
+  rows: readonly Record<string, unknown>[],
+): void {
+  const desired = new Map<string, Record<string, unknown>>();
+  for (const row of rows) desired.set(String(row.id), row);
+  const changes: CollectionChange<any>[] = [];
+  for (const oldKey of [...prevKeys]) {
+    if (!desired.has(oldKey)) {
+      prevKeys.delete(oldKey);
+      changes.push({ type: "delete", key: oldKey });
+    }
+  }
+  for (const [key, row] of desired) {
+    if (!prevKeys.has(key)) {
+      prevKeys.add(key);
+      changes.push({ type: "insert", key, value: row });
+    }
+  }
+  if (changes.length > 0) manual.apply(changes);
+}
+
+class SharedArrangement {
+  registryKey: string;
+  emit = false;
+  active = true;
+  rootLive?: AnyCollection;
+  readonly scopedLives: AnyCollection[] = [];
+  readonly sideLives: Array<{ alias: string; live: AnyCollection }> = [];
+  readonly includeLives: Array<{ field: string; live: AnyCollection }> = [];
+  readonly paramRelations = new Map<string, ReactiveParamRelation>();
+  readonly aggLocalRelations = new Map<string, { manual: ManualCollection<any>; keys: Set<string> }>();
+  readonly subs: Array<() => void> = [];
+  readonly rootRows = new Map<string, AnyRow>();
+  readonly rootChangeToKey = new Map<string, string>();
+  readonly rootKeyRefs = new Map<string, Set<string>>();
+  readonly sideEntries = new Map<string, SideEntry>();
+  readonly sideChangeToEntry = new Map<string, string>();
+  readonly includeEntries = new Map<string, IncludeEntry>();
+  readonly includeChangeToEntry = new Map<string, string>();
+  readonly subscribers = new Set<CutSession>();
+
   private liveCounter = 0;
-  private paramEpoch = 0;
-  private currentParams: Params = {};
-  private limitOverride?: number;
 
   constructor(
-    private readonly ctx: {
-      readonly cutId: string;
-      readonly view: ViewDef<any, any>;
-      readonly plan: CutPlan;
-      readonly rootMeta: TableMeta<any, any>;
-      readonly tables: ReadonlyMap<string, ManualCollection<any>>;
-      readonly send: (message: ServerMessage) => void;
-      readonly getLsn: () => bigint;
-      readonly nextLiveId: () => string;
-      readonly hasRootScope: boolean;
-      readonly projectedColumns?: Readonly<Record<string, readonly string[]>>;
-      readonly isRowVisible: (tableName: string, meta: TableMeta<any, any>, row: AnyRow) => boolean;
-    },
-  ) {}
-
-  start(params: Params = {}, paramEpoch = 0): void {
-    this.paramEpoch = paramEpoch;
-    this.currentParams = params;
-    const arrangement = createArrangement();
-    arrangement.emit = true;
-    this.current = arrangement;
-    this.build(arrangement, params);
-    this.flush(true);
-  }
-
-  updateParams(params: Params, paramEpoch?: number): void {
-    if (this.disposed) return;
-    this.currentParams = params;
-    if (paramEpoch !== undefined && paramEpoch >= this.paramEpoch) {
-      this.paramEpoch = paramEpoch;
-    }
-    const oldArrangement = this.current;
-    const next = createArrangement();
-    next.emit = false;
-    this.build(next, params);
-
-    const diffs = oldArrangement ? this.diffArrangements(oldArrangement, next) : [];
-    if (oldArrangement) {
-      oldArrangement.emit = false;
-      oldArrangement.active = false;
-      this.cleanupArrangement(oldArrangement);
-    }
-    this.current = next;
-    next.emit = true;
-    this.pending = diffs;
-    this.flush(true);
-  }
-
-  /** Incrementally expand or resize a top-K window without resetting already-mounted rows. */
-  setLimit(nextLimit: number): void {
-    if (this.disposed || !Number.isFinite(nextLimit)) return;
-    const clamped = Math.max(1, Math.floor(nextLimit));
-    if (this.limitOverride === clamped) return;
-    this.limitOverride = clamped;
-    const oldArrangement = this.current;
-    const next = createArrangement();
-    next.emit = false;
-    this.build(next, this.currentParams);
-
-    const diffs = oldArrangement ? this.diffArrangements(oldArrangement, next) : [];
-    if (oldArrangement) {
-      oldArrangement.emit = false;
-      oldArrangement.active = false;
-      this.cleanupArrangement(oldArrangement);
-    }
-    this.current = next;
-    next.emit = true;
-    this.pending = diffs;
-    this.flush(true);
+    registryKey: string,
+    private readonly ctx: SharedArrangementCtx,
+    params: Params,
+    private readonly limitOverride?: number,
+  ) {
+    this.registryKey = registryKey;
+    this.build(params);
+    this.emit = true;
   }
 
   private makeLive(builder: unknown, tag: string): AnyCollection {
-    const id = `${this.ctx.cutId}:${tag}:${++this.liveCounter}:${this.ctx.nextLiveId()}`;
+    const id = `sh:${this.ctx.view.name}:${tag}:${++this.liveCounter}:${this.ctx.nextLiveId()}`;
     const live = createLiveQueryCollection({
       id,
       query: builder as any,
@@ -337,36 +372,58 @@ class CutSession {
     return live;
   }
 
-  private build(arrangement: Arrangement, params: Params): void {
+  private build(params: Params): void {
+    const basePlan = this.ctx.plan;
     const plan: CutPlan =
       this.limitOverride !== undefined
         ? {
-            ...this.ctx.plan,
+            ...basePlan,
             server: {
-              ...this.ctx.plan.server,
+              ...basePlan.server,
               limit: {
                 count: this.limitOverride,
-                overscan: this.ctx.plan.server.limit?.overscan ?? 0,
+                overscan: basePlan.server.limit?.overscan ?? 0,
               },
             },
           }
-        : this.ctx.plan;
+        : basePlan;
+
+    if (plan.serverAggregate) {
+      this.buildAggregate(plan, params);
+      return;
+    }
+
     const rootTable = this.ctx.tables.get(plan.root);
     if (!rootTable) return;
+
+    const paramCollections = new Map<string, AnyCollection>();
+    for (const spec of plan.params) {
+      if (this.paramRelations.has(spec.key)) continue;
+      const rel = createReactiveParamRelation(
+        `param:${this.ctx.view.name}:${spec.key}:${this.ctx.nextLiveId()}`,
+        params[spec.key] ?? [],
+      );
+      this.paramRelations.set(spec.key, rel);
+      paramCollections.set(spec.key, rel.manual.collection as unknown as AnyCollection);
+    }
+
     const rootBuilder = buildServerRootQuery(
       plan,
       rootTable.collection as AnyCollection,
       params,
-      this.ctx.hasRootScope
-        ? {
-            rootFilter: (row) =>
-              this.ctx.isRowVisible(plan.root, this.ctx.rootMeta, cleanRow(row)),
-          }
-        : undefined,
+      {
+        ...(this.ctx.hasRootScope
+          ? {
+              rootFilter: (row) =>
+                this.ctx.isRowVisible(plan.root, this.ctx.rootMeta, cleanRow(row)),
+            }
+          : {}),
+        ...(paramCollections.size > 0 ? { paramCollections } : {}),
+      },
     );
     const rootLive = this.makeLive(rootBuilder, "root");
-    arrangement.rootLive = rootLive;
-    this.trackRoot(arrangement, rootLive);
+    this.rootLive = rootLive;
+    this.trackRoot(rootLive);
 
     const resolveTable = (name: string): AnyCollection | undefined =>
       this.ctx.tables.get(name)?.collection as AnyCollection | undefined;
@@ -380,10 +437,11 @@ class CutSession {
         rootLive,
         resolveTable,
         params,
+        paramCollections.size > 0 ? { paramCollections } : undefined,
       );
       const live = this.makeLive(builder, `side:${joinSpec.alias}`);
-      arrangement.sideLives.push({ alias: joinSpec.alias, live });
-      this.trackSide(arrangement, joinSpec, live);
+      this.sideLives.push({ alias: joinSpec.alias, live });
+      this.trackSide(joinSpec, live);
     }
 
     for (const includeSpec of plan.server.includes) {
@@ -395,89 +453,204 @@ class CutSession {
         rootLive,
         resolveTable,
         params,
+        paramCollections.size > 0 ? { paramCollections } : undefined,
       );
       const live = this.makeLive(builder, `include:${includeSpec.field}`);
-      arrangement.includeLives.push({ field: includeSpec.field, live });
-      this.trackInclude(arrangement, includeSpec, live);
+      this.includeLives.push({ field: includeSpec.field, live });
+      this.trackInclude(includeSpec, live);
     }
   }
 
-  private canEmit(arrangement: Arrangement): boolean {
-    return arrangement.emit && arrangement.active && arrangement === this.current && !this.disposed;
+  private buildAggregate(plan: CutPlan, params: Params): void {
+    const localColls = new Map<string, AnyCollection>();
+    for (const tableDef of Object.values(this.ctx.view.tables)) {
+      const meta = getTableMeta(tableDef as any);
+      if (meta.kind !== "local" || this.aggLocalRelations.has(meta.name)) continue;
+      const rows = buildAggLocalRows(meta.name, plan.params, params);
+      const keys = new Set<string>(rows.map((r) => String(r.id)));
+      const manual = createManualCollection(
+        { kind: "local", name: meta.name, keyColumn: "id", getKey: (r: AnyRow) => String(r.id) },
+        { id: `aggparam:${this.ctx.view.name}:${meta.name}:${this.ctx.nextLiveId()}`, initialRows: rows, withSchema: false },
+      );
+      this.aggLocalRelations.set(meta.name, { manual, keys });
+      localColls.set(meta.name, manual.collection as AnyCollection);
+    }
+
+    const resolveScopedServer = (tableName: string): AnyCollection | undefined => {
+      const tbl = this.ctx.tables.get(tableName);
+      if (!tbl) return undefined;
+      if (!this.ctx.hasRootScope && !tbl.meta.scope) return tbl.collection as AnyCollection;
+      const ref = new IR.CollectionRef(tbl.collection as never, tableName);
+      const scoped = this.makeLive(
+        new BaseQueryBuilder({
+          from: ref,
+          fnWhere: [
+            (ns: Record<string, unknown>) => {
+              const row = ns[tableName];
+              return row !== null && typeof row === "object"
+                ? this.ctx.isRowVisible(tableName, tbl.meta, cleanRow(row as AnyRow))
+                : false;
+            },
+          ],
+        } as never),
+        `scope:${tableName}`,
+      );
+      this.scopedLives.push(scoped);
+      return scoped;
+    };
+
+    const aggBuilder = buildServerAggregateQuery(
+      this.ctx.view,
+      resolveScopedServer,
+      localColls,
+      this.limitOverride,
+    );
+    const aggLive = this.makeLive(aggBuilder, "agg");
+    this.rootLive = aggLive;
+    this.trackAggregate(aggLive);
   }
 
-  private pushDelta(arrangement: Arrangement, delta: RowDelta): void {
-    if (!this.canEmit(arrangement)) return;
-    this.pending.push(delta);
+  updateParamsInPlace(nextParams: Params): void {
+    if (!this.active) return;
+    if (this.ctx.plan.serverAggregate) {
+      for (const [tableName, entry] of this.aggLocalRelations) {
+        const rows = buildAggLocalRows(tableName, this.ctx.plan.params, nextParams);
+        syncLocalAggCollection(entry.manual, entry.keys, rows);
+      }
+      return;
+    }
+    for (const [key, rel] of this.paramRelations) {
+      syncReactiveParamRelation(rel, nextParams[key] ?? []);
+    }
   }
 
-  private trackRoot(arrangement: Arrangement, live: AnyCollection): void {
+  private emitDelta(delta: RowDelta): void {
+    if (!this.emit || !this.active) return;
+    for (const sub of this.subscribers) sub.pushDelta(delta);
+  }
+
+  snapshotDeltas(): RowDelta[] {
+    const out: RowDelta[] = [];
+    for (const [key, row] of this.rootRows) {
+      out.push({ path: [key], value: success(row), weight: 1 });
+    }
+    for (const entry of this.sideEntries.values()) {
+      out.push({ path: ["__tables", entry.alias, entry.key], value: success(entry.row), weight: 1 });
+    }
+    for (const entry of this.includeEntries.values()) {
+      out.push({ path: [entry.parentKey, entry.field, entry.key], value: success(entry.row), weight: 1 });
+    }
+    return out;
+  }
+
+  private trackAggregate(live: AnyCollection): void {
     const sub = live.subscribeChanges(
       (changes: any[]) => {
-        if (!arrangement.active || this.disposed) return;
+        if (!this.active) return;
         for (const change of changes) {
-          const key = String(change.key);
+          const aggKey =
+            typeof change.key === "string" || typeof change.key === "number"
+              ? String(change.key)
+              : JSON.stringify(change.key);
           if (change.type === "delete") {
-            const old = arrangement.rootRows.get(key);
+            const old = this.rootRows.get(aggKey);
             if (old !== undefined) {
-              arrangement.rootRows.delete(key);
-              this.pushDelta(arrangement, {
-                path: [key],
-                value: success(old),
-                weight: -1,
-              });
+              this.rootRows.delete(aggKey);
+              this.emitDelta({ path: [aggKey], value: success(old), weight: -1 });
             }
             continue;
           }
-          const rawFull = change.value ? cleanRow(change.value as AnyRow) : undefined;
-          if (!rawFull || !this.ctx.isRowVisible(this.ctx.plan.root, this.ctx.rootMeta, rawFull)) {
-            const old = arrangement.rootRows.get(key);
-            if (old !== undefined) {
-              arrangement.rootRows.delete(key);
-              this.pushDelta(arrangement, {
-                path: [key],
-                value: success(old),
-                weight: -1,
-              });
-            }
-            continue;
-          }
-          const raw = pickWireRow(this.ctx.projectedColumns, this.ctx.plan.root, rawFull);
-          const old = arrangement.rootRows.get(key);
+          const raw = change.value ? { ...cleanRow(change.value as AnyRow), __ivmAggKey: aggKey } : undefined;
+          if (!raw) continue;
+          const old = this.rootRows.get(aggKey);
           if (old === undefined) {
-            arrangement.rootRows.set(key, raw);
-            this.pushDelta(arrangement, {
-              path: [key],
-              value: success(raw),
-              weight: 1,
-            });
+            this.rootRows.set(aggKey, raw);
+            this.emitDelta({ path: [aggKey], value: success(raw), weight: 1 });
           } else if (!deepEquals(old, raw)) {
-            arrangement.rootRows.set(key, raw);
-            this.pushDelta(arrangement, {
-              path: [key],
-              value: success(old),
-              weight: -1,
-            });
-            this.pushDelta(arrangement, {
-              path: [key],
-              value: success(raw),
-              weight: 1,
-            });
+            this.rootRows.set(aggKey, raw);
+            this.emitDelta({ path: [aggKey], value: success(old), weight: -1 });
+            this.emitDelta({ path: [aggKey], value: success(raw), weight: 1 });
           }
         }
       },
       { includeInitialState: true },
     );
-    arrangement.subs.push(() => unsubscribeOf(sub));
+    this.subs.push(() => unsubscribeOf(sub));
   }
 
-  private trackSide(arrangement: Arrangement, joinSpec: SideJoinSpec, live: AnyCollection): void {
+  private trackRoot(live: AnyCollection): void {
+    const sub = live.subscribeChanges(
+      (changes: any[]) => {
+        if (!this.active) return;
+        for (const change of changes) {
+          const changeKey = String(change.key);
+          if (change.type === "delete") {
+            const key =
+              this.rootChangeToKey.get(changeKey) ??
+              (change.previousValue
+                ? safeKey(this.ctx.rootMeta, cleanRow(change.previousValue as AnyRow))
+                : changeKey);
+            this.rootChangeToKey.delete(changeKey);
+            const refs = this.rootKeyRefs.get(key);
+            if (refs) {
+              refs.delete(changeKey);
+              if (refs.size > 0) continue;
+              this.rootKeyRefs.delete(key);
+            }
+            const old = this.rootRows.get(key);
+            if (old !== undefined) {
+              this.rootRows.delete(key);
+              this.emitDelta({ path: [key], value: success(old), weight: -1 });
+            }
+            continue;
+          }
+          const rawFull = change.value ? cleanRow(change.value as AnyRow) : undefined;
+          if (!rawFull || !this.ctx.isRowVisible(this.ctx.plan.root, this.ctx.rootMeta, rawFull)) {
+            const key = this.rootChangeToKey.get(changeKey) ?? changeKey;
+            this.rootChangeToKey.delete(changeKey);
+            const refs = this.rootKeyRefs.get(key);
+            if (refs) {
+              refs.delete(changeKey);
+              if (refs.size > 0) continue;
+              this.rootKeyRefs.delete(key);
+            }
+            const old = this.rootRows.get(key);
+            if (old !== undefined) {
+              this.rootRows.delete(key);
+              this.emitDelta({ path: [key], value: success(old), weight: -1 });
+            }
+            continue;
+          }
+          const key = safeKey(this.ctx.rootMeta, rawFull) || changeKey;
+          this.rootChangeToKey.set(changeKey, key);
+          let refs = this.rootKeyRefs.get(key);
+          if (!refs) this.rootKeyRefs.set(key, (refs = new Set()));
+          refs.add(changeKey);
+
+          const raw = pickWireRow(this.ctx.projectedColumns, this.ctx.plan.root, rawFull);
+          const old = this.rootRows.get(key);
+          if (old === undefined) {
+            this.rootRows.set(key, raw);
+            this.emitDelta({ path: [key], value: success(raw), weight: 1 });
+          } else if (!deepEquals(old, raw)) {
+            this.rootRows.set(key, raw);
+            this.emitDelta({ path: [key], value: success(old), weight: -1 });
+            this.emitDelta({ path: [key], value: success(raw), weight: 1 });
+          }
+        }
+      },
+      { includeInitialState: true },
+    );
+    this.subs.push(() => unsubscribeOf(sub));
+  }
+
+  private trackSide(joinSpec: SideJoinSpec, live: AnyCollection): void {
     const rightMeta = this.ctx.tables.get(joinSpec.table)?.meta;
     if (!rightMeta) return;
     const alias = joinSpec.alias;
     const sub = live.subscribeChanges(
       (changes: any[]) => {
-        if (!arrangement.active || this.disposed) return;
+        if (!this.active) return;
         for (const change of changes) {
           const changeKey = String(change.key);
           const changeMapKey = `${alias}\u0000${changeKey}`;
@@ -485,7 +658,7 @@ class CutSession {
           const right = rawRow?.__right;
           const rowFull = right ? cleanRow(right as AnyRow) : undefined;
           if (change.type === "delete") {
-            let entryKey = arrangement.sideChangeToEntry.get(changeMapKey);
+            let entryKey = this.sideChangeToEntry.get(changeMapKey);
             if (!entryKey && rowFull) {
               try {
                 entryKey = `${alias}\u0000${String(rightMeta.getKey(rowFull))}`;
@@ -494,34 +667,26 @@ class CutSession {
               }
             }
             if (!entryKey) continue;
-            const entry = arrangement.sideEntries.get(entryKey);
+            const entry = this.sideEntries.get(entryKey);
             if (!entry) continue;
             entry.refs.delete(changeKey);
-            arrangement.sideChangeToEntry.delete(changeMapKey);
+            this.sideChangeToEntry.delete(changeMapKey);
             if (entry.refs.size === 0) {
-              arrangement.sideEntries.delete(entryKey);
-              this.pushDelta(arrangement, {
-                path: ["__tables", alias, entry.key],
-                value: success(entry.row),
-                weight: -1,
-              });
+              this.sideEntries.delete(entryKey);
+              this.emitDelta({ path: ["__tables", alias, entry.key], value: success(entry.row), weight: -1 });
             }
             continue;
           }
           if (!rowFull || !this.ctx.isRowVisible(joinSpec.table, rightMeta, rowFull)) {
-            const entryKey = arrangement.sideChangeToEntry.get(changeMapKey);
+            const entryKey = this.sideChangeToEntry.get(changeMapKey);
             if (entryKey) {
-              const entry = arrangement.sideEntries.get(entryKey);
+              const entry = this.sideEntries.get(entryKey);
               if (entry) {
                 entry.refs.delete(changeKey);
-                arrangement.sideChangeToEntry.delete(changeMapKey);
+                this.sideChangeToEntry.delete(changeMapKey);
                 if (entry.refs.size === 0) {
-                  arrangement.sideEntries.delete(entryKey);
-                  this.pushDelta(arrangement, {
-                    path: ["__tables", alias, entry.key],
-                    value: success(entry.row),
-                    weight: -1,
-                  });
+                  this.sideEntries.delete(entryKey);
+                  this.emitDelta({ path: ["__tables", alias, entry.key], value: success(entry.row), weight: -1 });
                 }
               }
             }
@@ -536,54 +701,36 @@ class CutSession {
           if (key === "undefined") continue;
           const row = pickWireRow(this.ctx.projectedColumns, joinSpec.table, rowFull);
           const entryKey = `${alias}\u0000${key}`;
-          const old = arrangement.sideEntries.get(entryKey);
+          const old = this.sideEntries.get(entryKey);
           if (!old) {
-            const entry: SideEntry = {
-              alias,
-              key,
-              row,
-              refs: new Set([changeKey]),
-            };
-            arrangement.sideEntries.set(entryKey, entry);
-            arrangement.sideChangeToEntry.set(changeMapKey, entryKey);
-            this.pushDelta(arrangement, {
-              path: ["__tables", alias, key],
-              value: success(row),
-              weight: 1,
-            });
+            this.sideEntries.set(entryKey, { alias, key, row, refs: new Set([changeKey]) });
+            this.sideChangeToEntry.set(changeMapKey, entryKey);
+            this.emitDelta({ path: ["__tables", alias, key], value: success(row), weight: 1 });
           } else {
             old.refs.add(changeKey);
-            arrangement.sideChangeToEntry.set(changeMapKey, entryKey);
+            this.sideChangeToEntry.set(changeMapKey, entryKey);
             if (!deepEquals(old.row, row)) {
               const previous = old.row;
               old.row = row;
-              this.pushDelta(arrangement, {
-                path: ["__tables", alias, key],
-                value: success(previous),
-                weight: -1,
-              });
-              this.pushDelta(arrangement, {
-                path: ["__tables", alias, key],
-                value: success(row),
-                weight: 1,
-              });
+              this.emitDelta({ path: ["__tables", alias, key], value: success(previous), weight: -1 });
+              this.emitDelta({ path: ["__tables", alias, key], value: success(row), weight: 1 });
             }
           }
         }
       },
       { includeInitialState: true },
     );
-    arrangement.subs.push(() => unsubscribeOf(sub));
+    this.subs.push(() => unsubscribeOf(sub));
   }
 
-  private trackInclude(arrangement: Arrangement, includeSpec: IncludeSpec, live: AnyCollection): void {
+  private trackInclude(includeSpec: IncludeSpec, live: AnyCollection): void {
     const childMeta = this.ctx.tables.get(includeSpec.table)?.meta;
     if (!childMeta) return;
     const rootMeta = this.ctx.rootMeta;
     const field = includeSpec.field;
     const sub = live.subscribeChanges(
       (changes: any[]) => {
-        if (!arrangement.active || this.disposed) return;
+        if (!this.active) return;
         for (const change of changes) {
           const changeKey = String(change.key);
           const changeMapKey = `${field}\u0000${changeKey}`;
@@ -609,20 +756,16 @@ class CutSession {
             }
           }
           if (change.type === "delete") {
-            let entryKey = arrangement.includeChangeToEntry.get(changeMapKey);
+            let entryKey = this.includeChangeToEntry.get(changeMapKey);
             if (!entryKey && parentKey !== undefined && childKey !== undefined) {
               entryKey = `${field}\u0000${parentKey}\u0000${childKey}`;
             }
             if (!entryKey) continue;
-            const entry = arrangement.includeEntries.get(entryKey);
+            const entry = this.includeEntries.get(entryKey);
             if (!entry) continue;
-            arrangement.includeEntries.delete(entryKey);
-            arrangement.includeChangeToEntry.delete(changeMapKey);
-            this.pushDelta(arrangement, {
-              path: [entry.parentKey, field, entry.key],
-              value: success(entry.row),
-              weight: -1,
-            });
+            this.includeEntries.delete(entryKey);
+            this.includeChangeToEntry.delete(changeMapKey);
+            this.emitDelta({ path: [entry.parentKey, field, entry.key], value: success(entry.row), weight: -1 });
             continue;
           }
           if (
@@ -633,158 +776,224 @@ class CutSession {
             !this.ctx.isRowVisible(this.ctx.plan.root, rootMeta, cleanParent) ||
             !this.ctx.isRowVisible(includeSpec.table, childMeta, cleanChild)
           ) {
-            const entryKey = arrangement.includeChangeToEntry.get(changeMapKey);
+            const entryKey = this.includeChangeToEntry.get(changeMapKey);
             if (entryKey) {
-              const entry = arrangement.includeEntries.get(entryKey);
+              const entry = this.includeEntries.get(entryKey);
               if (entry) {
-                arrangement.includeEntries.delete(entryKey);
-                arrangement.includeChangeToEntry.delete(changeMapKey);
-                this.pushDelta(arrangement, {
-                  path: [entry.parentKey, field, entry.key],
-                  value: success(entry.row),
-                  weight: -1,
-                });
+                this.includeEntries.delete(entryKey);
+                this.includeChangeToEntry.delete(changeMapKey);
+                this.emitDelta({ path: [entry.parentKey, field, entry.key], value: success(entry.row), weight: -1 });
               }
             }
             continue;
           }
           const wireChild = pickWireRow(this.ctx.projectedColumns, includeSpec.table, cleanChild);
           const entryKey = `${field}\u0000${parentKey}\u0000${childKey}`;
-          const old = arrangement.includeEntries.get(entryKey);
+          const old = this.includeEntries.get(entryKey);
           if (!old) {
-            const entry: IncludeEntry = {
-              parentKey,
-              field,
-              key: childKey,
-              row: wireChild,
-            };
-            arrangement.includeEntries.set(entryKey, entry);
-            arrangement.includeChangeToEntry.set(changeMapKey, entryKey);
-            this.pushDelta(arrangement, {
-              path: [parentKey, field, childKey],
-              value: success(wireChild),
-              weight: 1,
-            });
+            this.includeEntries.set(entryKey, { parentKey, field, key: childKey, row: wireChild });
+            this.includeChangeToEntry.set(changeMapKey, entryKey);
+            this.emitDelta({ path: [parentKey, field, childKey], value: success(wireChild), weight: 1 });
           } else {
-            arrangement.includeChangeToEntry.set(changeMapKey, entryKey);
+            this.includeChangeToEntry.set(changeMapKey, entryKey);
             if (!deepEquals(old.row, wireChild)) {
               const previous = old.row;
               old.row = wireChild;
-              this.pushDelta(arrangement, {
-                path: [parentKey, field, childKey],
-                value: success(previous),
-                weight: -1,
-              });
-              this.pushDelta(arrangement, {
-                path: [parentKey, field, childKey],
-                value: success(wireChild),
-                weight: 1,
-              });
+              this.emitDelta({ path: [parentKey, field, childKey], value: success(previous), weight: -1 });
+              this.emitDelta({ path: [parentKey, field, childKey], value: success(wireChild), weight: 1 });
             }
           }
         }
       },
       { includeInitialState: true },
     );
-    arrangement.subs.push(() => unsubscribeOf(sub));
+    this.subs.push(() => unsubscribeOf(sub));
   }
 
-  private diffArrangements(oldArr: Arrangement, newArr: Arrangement): RowDelta[] {
-    const out: RowDelta[] = [];
+  cleanup(): void {
+    this.emit = false;
+    this.active = false;
+    for (const unsub of this.subs.splice(0)) unsub();
+    for (const include of this.includeLives.splice(0).reverse()) cleanupLive(include.live);
+    for (const side of this.sideLives.splice(0).reverse()) cleanupLive(side.live);
+    if (this.rootLive) cleanupLive(this.rootLive);
+    this.rootLive = undefined;
+    for (const scoped of this.scopedLives.splice(0).reverse()) cleanupLive(scoped);
+    for (const rel of this.paramRelations.values()) rel.manual.cleanup();
+    this.paramRelations.clear();
+    for (const entry of this.aggLocalRelations.values()) entry.manual.cleanup();
+    this.aggLocalRelations.clear();
+    this.rootRows.clear();
+    this.rootChangeToKey.clear();
+    this.rootKeyRefs.clear();
+    this.sideEntries.clear();
+    this.sideChangeToEntry.clear();
+    this.includeEntries.clear();
+    this.includeChangeToEntry.clear();
+    this.subscribers.clear();
+  }
+}
 
-    for (const [key, oldRow] of oldArr.rootRows) {
-      const newRow = newArr.rootRows.get(key);
-      if (newRow === undefined) {
-        out.push({ path: [key], value: success(oldRow), weight: -1 });
-      } else if (!deepEquals(oldRow, newRow)) {
-        out.push({ path: [key], value: success(oldRow), weight: -1 });
-        out.push({ path: [key], value: success(newRow), weight: 1 });
-      }
-    }
-    for (const [key, newRow] of newArr.rootRows) {
-      if (!oldArr.rootRows.has(key)) {
-        out.push({ path: [key], value: success(newRow), weight: 1 });
-      }
-    }
+function diffSharedArrangements(oldArr: SharedArrangement, newArr: SharedArrangement): RowDelta[] {
+  const out: RowDelta[] = [];
 
-    const oldSide = new Map<string, SideEntry>();
-    for (const entry of oldArr.sideEntries.values()) {
-      oldSide.set(`${entry.alias}\u0000${entry.key}`, entry);
+  for (const [key, oldRow] of oldArr.rootRows) {
+    const newRow = newArr.rootRows.get(key);
+    if (newRow === undefined) {
+      out.push({ path: [key], value: success(oldRow), weight: -1 });
+    } else if (!deepEquals(oldRow, newRow)) {
+      out.push({ path: [key], value: success(oldRow), weight: -1 });
+      out.push({ path: [key], value: success(newRow), weight: 1 });
     }
-    const newSide = new Map<string, SideEntry>();
-    for (const entry of newArr.sideEntries.values()) {
-      newSide.set(`${entry.alias}\u0000${entry.key}`, entry);
+  }
+  for (const [key, newRow] of newArr.rootRows) {
+    if (!oldArr.rootRows.has(key)) {
+      out.push({ path: [key], value: success(newRow), weight: 1 });
     }
-    for (const [id, oldEntry] of oldSide) {
-      const newEntry = newSide.get(id);
-      if (!newEntry) {
-        out.push({
-          path: ["__tables", oldEntry.alias, oldEntry.key],
-          value: success(oldEntry.row),
-          weight: -1,
-        });
-      } else if (!deepEquals(oldEntry.row, newEntry.row)) {
-        out.push({
-          path: ["__tables", oldEntry.alias, oldEntry.key],
-          value: success(oldEntry.row),
-          weight: -1,
-        });
-        out.push({
-          path: ["__tables", newEntry.alias, newEntry.key],
-          value: success(newEntry.row),
-          weight: 1,
-        });
-      }
-    }
-    for (const [id, newEntry] of newSide) {
-      if (!oldSide.has(id)) {
-        out.push({
-          path: ["__tables", newEntry.alias, newEntry.key],
-          value: success(newEntry.row),
-          weight: 1,
-        });
-      }
-    }
+  }
 
-    const oldInclude = new Map<string, IncludeEntry>();
-    for (const entry of oldArr.includeEntries.values()) {
-      oldInclude.set(`${entry.field}\u0000${entry.parentKey}\u0000${entry.key}`, entry);
+  const oldSide = new Map<string, SideEntry>();
+  for (const entry of oldArr.sideEntries.values()) oldSide.set(`${entry.alias}\u0000${entry.key}`, entry);
+  const newSide = new Map<string, SideEntry>();
+  for (const entry of newArr.sideEntries.values()) newSide.set(`${entry.alias}\u0000${entry.key}`, entry);
+  for (const [id, oldEntry] of oldSide) {
+    const newEntry = newSide.get(id);
+    if (!newEntry) {
+      out.push({ path: ["__tables", oldEntry.alias, oldEntry.key], value: success(oldEntry.row), weight: -1 });
+    } else if (!deepEquals(oldEntry.row, newEntry.row)) {
+      out.push({ path: ["__tables", oldEntry.alias, oldEntry.key], value: success(oldEntry.row), weight: -1 });
+      out.push({ path: ["__tables", newEntry.alias, newEntry.key], value: success(newEntry.row), weight: 1 });
     }
-    const newInclude = new Map<string, IncludeEntry>();
-    for (const entry of newArr.includeEntries.values()) {
-      newInclude.set(`${entry.field}\u0000${entry.parentKey}\u0000${entry.key}`, entry);
+  }
+  for (const [id, newEntry] of newSide) {
+    if (!oldSide.has(id)) {
+      out.push({ path: ["__tables", newEntry.alias, newEntry.key], value: success(newEntry.row), weight: 1 });
     }
-    for (const [id, oldEntry] of oldInclude) {
-      const newEntry = newInclude.get(id);
-      if (!newEntry) {
-        out.push({
-          path: [oldEntry.parentKey, oldEntry.field, oldEntry.key],
-          value: success(oldEntry.row),
-          weight: -1,
-        });
-      } else if (!deepEquals(oldEntry.row, newEntry.row)) {
-        out.push({
-          path: [oldEntry.parentKey, oldEntry.field, oldEntry.key],
-          value: success(oldEntry.row),
-          weight: -1,
-        });
-        out.push({
-          path: [newEntry.parentKey, newEntry.field, newEntry.key],
-          value: success(newEntry.row),
-          weight: 1,
-        });
-      }
+  }
+
+  const oldInclude = new Map<string, IncludeEntry>();
+  for (const entry of oldArr.includeEntries.values()) {
+    oldInclude.set(`${entry.field}\u0000${entry.parentKey}\u0000${entry.key}`, entry);
+  }
+  const newInclude = new Map<string, IncludeEntry>();
+  for (const entry of newArr.includeEntries.values()) {
+    newInclude.set(`${entry.field}\u0000${entry.parentKey}\u0000${entry.key}`, entry);
+  }
+  for (const [id, oldEntry] of oldInclude) {
+    const newEntry = newInclude.get(id);
+    if (!newEntry) {
+      out.push({ path: [oldEntry.parentKey, oldEntry.field, oldEntry.key], value: success(oldEntry.row), weight: -1 });
+    } else if (!deepEquals(oldEntry.row, newEntry.row)) {
+      out.push({ path: [oldEntry.parentKey, oldEntry.field, oldEntry.key], value: success(oldEntry.row), weight: -1 });
+      out.push({ path: [newEntry.parentKey, newEntry.field, newEntry.key], value: success(newEntry.row), weight: 1 });
     }
-    for (const [id, newEntry] of newInclude) {
-      if (!oldInclude.has(id)) {
-        out.push({
-          path: [newEntry.parentKey, newEntry.field, newEntry.key],
-          value: success(newEntry.row),
-          weight: 1,
-        });
-      }
+  }
+  for (const [id, newEntry] of newInclude) {
+    if (!oldInclude.has(id)) {
+      out.push({ path: [newEntry.parentKey, newEntry.field, newEntry.key], value: success(newEntry.row), weight: 1 });
     }
-    return out;
+  }
+  return out;
+}
+
+interface ArrangementRegistry {
+  acquire(
+    cut: CutSession,
+    ctx: SharedArrangementCtx,
+    scopeId: string,
+    params: Params,
+    limitOverride?: number,
+  ): SharedArrangement;
+  transition(
+    cut: CutSession,
+    current: SharedArrangement,
+    ctx: SharedArrangementCtx,
+    scopeId: string,
+    nextParams: Params,
+    nextLimit?: number,
+    allowInPlaceParams?: boolean,
+  ): { readonly next: SharedArrangement; readonly diffs?: RowDelta[] };
+  release(cut: CutSession, shared: SharedArrangement): void;
+}
+
+class CutSession {
+  private current?: SharedArrangement;
+  private pending: RowDelta[] = [];
+  private disposed = false;
+  private paramEpoch = 0;
+  private currentParams: Params = {};
+  private limitOverride?: number;
+
+  constructor(
+    private readonly ctx: SharedArrangementCtx & {
+      readonly cutId: string;
+      readonly scopeId: string;
+      readonly registry: ArrangementRegistry;
+      readonly send: (message: ServerMessage) => void;
+      readonly getLsn: () => bigint;
+    },
+  ) {}
+
+  start(params: Params = {}, paramEpoch = 0): void {
+    this.paramEpoch = paramEpoch;
+    this.currentParams = params;
+    const shared = this.ctx.registry.acquire(
+      this,
+      this.ctx,
+      this.ctx.scopeId,
+      params,
+      this.limitOverride,
+    );
+    this.current = shared;
+    this.pending = shared.snapshotDeltas();
+    this.flush(true);
+  }
+
+  updateParams(params: Params, paramEpoch?: number): void {
+    if (this.disposed) return;
+    this.currentParams = params;
+    if (paramEpoch !== undefined && paramEpoch >= this.paramEpoch) {
+      this.paramEpoch = paramEpoch;
+    }
+    if (!this.current) return;
+    const { next, diffs } = this.ctx.registry.transition(
+      this,
+      this.current,
+      this.ctx,
+      this.ctx.scopeId,
+      params,
+      this.limitOverride,
+      true,
+    );
+    this.current = next;
+    if (diffs !== undefined) this.pending = diffs;
+    this.flush(true);
+  }
+
+  /** Incrementally expand or resize a top-K window without resetting already-mounted rows. */
+  setLimit(nextLimit: number): void {
+    if (this.disposed || !Number.isFinite(nextLimit)) return;
+    const clamped = Math.max(1, Math.floor(nextLimit));
+    if (this.limitOverride === clamped) return;
+    this.limitOverride = clamped;
+    if (!this.current) return;
+    const { next, diffs } = this.ctx.registry.transition(
+      this,
+      this.current,
+      this.ctx,
+      this.ctx.scopeId,
+      this.currentParams,
+      clamped,
+      false,
+    );
+    this.current = next;
+    if (diffs !== undefined) this.pending = diffs;
+    this.flush(true);
+  }
+
+  pushDelta(delta: RowDelta): void {
+    if (this.disposed) return;
+    this.pending.push(delta);
   }
 
   flush(force = false): void {
@@ -800,19 +1009,6 @@ class CutSession {
       ...(this.paramEpoch > 0 ? { paramEpoch: this.paramEpoch } : {}),
     };
     this.ctx.send({ type: "frame", frame });
-  }
-
-  private cleanupArrangement(arrangement: Arrangement): void {
-    for (const unsub of arrangement.subs.splice(0)) unsub();
-    for (const include of arrangement.includeLives.splice(0).reverse()) cleanupLive(include.live);
-    for (const side of arrangement.sideLives.splice(0).reverse()) cleanupLive(side.live);
-    if (arrangement.rootLive) cleanupLive(arrangement.rootLive);
-    arrangement.rootLive = undefined;
-    arrangement.rootRows.clear();
-    arrangement.sideEntries.clear();
-    arrangement.sideChangeToEntry.clear();
-    arrangement.includeEntries.clear();
-    arrangement.includeChangeToEntry.clear();
   }
 
   get viewName(): string {
@@ -834,13 +1030,9 @@ class CutSession {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    const arrangement = this.current;
+    const shared = this.current;
     this.current = undefined;
-    if (arrangement) {
-      arrangement.emit = false;
-      arrangement.active = false;
-      this.cleanupArrangement(arrangement);
-    }
+    if (shared) this.ctx.registry.release(this, shared);
     this.pending = [];
   }
 }
@@ -1871,6 +2063,75 @@ export function createServer(config: ServerConfig): IvmServer {
     return projectedColumnsCache.get(view.name);
   };
 
+  const sharedArrangements = new Map<string, SharedArrangement>();
+  let arrangementBuilds = 0;
+
+  const makeArrangementKey = (
+    viewName: string,
+    scopeId: string,
+    params: Params,
+    limitOverride?: number,
+  ): string => `${viewName}\u0000${scopeId}\u0000${limitOverride ?? ""}\u0000${canonicalParamsKey(params)}`;
+
+  const viewHasAnyScope = (view: ViewDef<any, any>): boolean => {
+    if (config.scope) return true;
+    for (const tableDef of Object.values(view.tables)) {
+      const meta = getTableMeta(tableDef as any);
+      if (meta.kind === "server" && (meta.scope || tables.get(meta.name)?.meta.scope)) return true;
+    }
+    return false;
+  };
+
+  const registry: ArrangementRegistry = {
+    acquire(cut, ctx, scopeId, params, limitOverride) {
+      const key = makeArrangementKey(ctx.view.name, scopeId, params, limitOverride);
+      let shared = sharedArrangements.get(key);
+      if (!shared) {
+        arrangementBuilds++;
+        shared = new SharedArrangement(key, ctx, params, limitOverride);
+        sharedArrangements.set(key, shared);
+      }
+      shared.subscribers.add(cut);
+      return shared;
+    },
+    transition(cut, current, ctx, scopeId, nextParams, nextLimit, allowInPlaceParams) {
+      const nextKey = makeArrangementKey(ctx.view.name, scopeId, nextParams, nextLimit);
+      if (nextKey === current.registryKey) {
+        return { next: current, diffs: [] };
+      }
+      const existing = sharedArrangements.get(nextKey);
+      if (existing) {
+        const diffs = diffSharedArrangements(current, existing);
+        this.release(cut, current);
+        existing.subscribers.add(cut);
+        return { next: existing, diffs };
+      }
+      if (allowInPlaceParams && current.subscribers.size === 1) {
+        sharedArrangements.delete(current.registryKey);
+        current.registryKey = nextKey;
+        sharedArrangements.set(nextKey, current);
+        current.updateParamsInPlace(nextParams);
+        return { next: current };
+      }
+      arrangementBuilds++;
+      const next = new SharedArrangement(nextKey, ctx, nextParams, nextLimit);
+      sharedArrangements.set(nextKey, next);
+      const diffs = diffSharedArrangements(current, next);
+      this.release(cut, current);
+      next.subscribers.add(cut);
+      return { next, diffs };
+    },
+    release(cut, shared) {
+      shared.subscribers.delete(cut);
+      if (shared.subscribers.size === 0) {
+        if (sharedArrangements.get(shared.registryKey) === shared) {
+          sharedArrangements.delete(shared.registryKey);
+        }
+        shared.cleanup();
+      }
+    },
+  };
+
   const onMessage = transport.onMessage((msg: ClientMessage) => {
     if (closed) return;
     if (!msg || typeof msg !== "object") return;
@@ -1885,8 +2146,16 @@ export function createServer(config: ServerConfig): IvmServer {
       if (!rootTable) return;
       const cleanParams = sanitizeParams(msg.params);
       const hasRootScope = Boolean(rootTable.meta.scope || config.scope);
+      const hasScope = viewHasAnyScope(view);
+      const scopeId = !hasScope
+        ? "public"
+        : config.scopeKey
+          ? `scope:${config.scopeKey(session)}`
+          : `cut:${msg.cutId}`;
       const sessionCut = new CutSession({
         cutId: msg.cutId,
+        scopeId,
+        registry,
         view,
         plan,
         rootMeta: rootTable.meta,
@@ -1976,6 +2245,7 @@ export function createServer(config: ServerConfig): IvmServer {
       bucket.set(key, cleaned);
     };
     const tempLives: AnyCollection[] = [];
+    const tempManuals: ManualCollection<any>[] = [];
     const makeTempLive = (builder: unknown, tag: string): AnyCollection => {
       const live = createLiveQueryCollection({
         id: `ivm:dehydrate:${view.name}:${tag}:${++liveSeq}`,
@@ -1990,6 +2260,50 @@ export function createServer(config: ServerConfig): IvmServer {
     try {
       const effectiveParams = params ?? {};
       const hasRootScope = Boolean(rootTable.meta.scope || config.scope);
+      if (plan.serverAggregate) {
+        const localColls = new Map<string, AnyCollection>();
+        for (const tableDef of Object.values(view.tables)) {
+          const meta = getTableMeta(tableDef as any);
+          if (meta.kind !== "local" || localColls.has(meta.name)) continue;
+          const rows = buildAggLocalRows(meta.name, plan.params, effectiveParams);
+          const manual = createManualCollection(
+            { kind: "local", name: meta.name, keyColumn: "id", getKey: (r: AnyRow) => String(r.id) },
+            { id: `snap:aggparam:${view.name}:${meta.name}:${++liveSeq}`, initialRows: rows, withSchema: false },
+          );
+          tempManuals.push(manual);
+          localColls.set(meta.name, manual.collection as AnyCollection);
+        }
+        const resolveScopedServer = (tableName: string): AnyCollection | undefined => {
+          const tbl = tables.get(tableName);
+          if (!tbl) return undefined;
+          if (!hasRootScope && !tbl.meta.scope) return tbl.collection as AnyCollection;
+          const ref = new IR.CollectionRef(tbl.collection as never, tableName);
+          return makeTempLive(
+            new BaseQueryBuilder({
+              from: ref,
+              fnWhere: [
+                (ns: Record<string, unknown>) => {
+                  const row = ns[tableName];
+                  return row !== null && typeof row === "object"
+                    ? isRowVisible(tableName, tbl.meta, cleanRow(row as AnyRow), effectiveSession)
+                    : false;
+                },
+              ],
+            } as never),
+            `scope:${tableName}`,
+          );
+        };
+        const aggLive = makeTempLive(
+          buildServerAggregateQuery(view, resolveScopedServer, localColls),
+          "agg",
+        );
+        const aggRows: Record<string, unknown>[] = [];
+        for (const [k, row] of aggLive.entries()) {
+          const aggKey = typeof k === "string" || typeof k === "number" ? String(k) : JSON.stringify(k);
+          aggRows.push({ ...cleanRow(row as AnyRow), __ivmAggKey: aggKey });
+        }
+        return { [`__agg:${view.name}`]: aggRows };
+      }
       const rootLive =
         params !== undefined ||
         plan.server.rootWhere.length > 0 ||
@@ -2066,6 +2380,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
     } finally {
       for (const live of tempLives.reverse()) cleanupLive(live);
+      for (const manual of tempManuals.reverse()) manual.cleanup();
     }
     const result: Record<string, ReadonlyArray<Record<string, unknown>>> = {};
     for (const [name, map] of Object.entries(out)) {
@@ -2147,6 +2462,8 @@ export function createServer(config: ServerConfig): IvmServer {
       activeCuts: cuts.size,
       lsn,
       frameCount,
+      sharedArrangements: sharedArrangements.size,
+      arrangementBuilds,
     }),
     inspect: (): ServerInspectSnapshot => {
       const tableCounts: Record<string, number> = {};
@@ -2180,6 +2497,8 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       for (const cut of cuts.values()) cut.dispose();
       cuts.clear();
+      for (const shared of sharedArrangements.values()) shared.cleanup();
+      sharedArrangements.clear();
       recentAcks.clear();
       for (const table of tables.values()) table.cleanup();
     },

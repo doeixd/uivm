@@ -104,27 +104,20 @@ function createEndpoint(): Transport & {
     }
   };
 
+  const enqueue = (message: any) => {
+    inbox.push(message);
+    if (!scheduled) {
+      scheduled = true;
+      queueMicrotask(flush);
+    }
+  };
+
   return {
-    send(message) {
-      // Messages cross the wire asynchronously, so optimistic writes are
-      // observable before server confirmation arrives.
-      inbox.push(message);
-      if (!scheduled) {
-        scheduled = true;
-        queueMicrotask(flush);
-      }
-    },
+    send: enqueue,
+    deliver: enqueue,
     onMessage(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
-    },
-    deliver(message) {
-      // Used by the in-memory pair: deliver asynchronously via the mailbox.
-      inbox.push(message);
-      if (!scheduled) {
-        scheduled = true;
-        queueMicrotask(flush);
-      }
     },
     pendingCount: () => inbox.length + (scheduled ? 1 : 0),
   };
@@ -133,53 +126,25 @@ function createEndpoint(): Transport & {
 export function createInMemoryTransport(): InMemoryTransport {
   const clientEnd = createEndpoint();
   const serverEnd = createEndpoint();
-  let clientWatermark: bigint | undefined;
-  let serverWatermark: bigint | undefined;
-
-  const noteWatermark = (message: unknown, set: (value: bigint) => void) => {
-    if (isFrameMessage(message)) set(message.frame.watermark);
+  const makeSide = (rx: ReturnType<typeof createEndpoint>, tx: ReturnType<typeof createEndpoint>): Transport => {
+    let wm: bigint | undefined;
+    return {
+      send: (m) => tx.deliver(m),
+      onMessage: (listener) =>
+        rx.onMessage((m) => {
+          if (isFrameMessage(m)) wm = m.frame.watermark;
+          listener(m);
+        }),
+      get status(): TransportStatus {
+        return "open";
+      },
+      get lastWatermark() {
+        return wm;
+      },
+    };
   };
-
-  const client: Transport = {
-    send(message) {
-      serverEnd.deliver(message);
-    },
-    onMessage(listener) {
-      const unsub = clientEnd.onMessage((message) => {
-        noteWatermark(message, (value) => {
-          clientWatermark = value;
-        });
-        listener(message);
-      });
-      return unsub;
-    },
-    get status(): TransportStatus {
-      return "open";
-    },
-    get lastWatermark() {
-      return clientWatermark;
-    },
-  };
-  const server: Transport = {
-    send(message) {
-      clientEnd.deliver(message);
-    },
-    onMessage(listener) {
-      const unsub = serverEnd.onMessage((message) => {
-        noteWatermark(message, (value) => {
-          serverWatermark = value;
-        });
-        listener(message);
-      });
-      return unsub;
-    },
-    get status(): TransportStatus {
-      return "open";
-    },
-    get lastWatermark() {
-      return serverWatermark;
-    },
-  };
+  const client = makeSide(clientEnd, serverEnd);
+  const server = makeSide(serverEnd, clientEnd);
 
   return {
     client,
@@ -280,32 +245,21 @@ export function createTransportFromSocket(
     }
     for (const listener of [...listeners]) listener(decoded);
   };
-  const onOpen = () => {
-    status = "open";
-  };
-  const onClose = () => {
-    status = "closed";
-  };
-  const onError = () => {
-    status = "error";
-  };
-
-  const attachMessageListener = () => {
-    if (messageAttached) return;
-    messageAttached = true;
-    socket.addEventListener("message", onMessage);
-  };
-  const detachMessageListener = () => {
-    if (!messageAttached) return;
-    messageAttached = false;
+  const onOpen = () => { status = "open"; };
+  const onClose = () => { status = "closed"; };
+  const onError = () => { status = "error"; };
+  const setMessageListener = (attach: boolean) => {
+    if (messageAttached === attach) return;
+    messageAttached = attach;
     try {
-      socket.removeEventListener("message", onMessage);
+      if (attach) socket.addEventListener("message", onMessage);
+      else socket.removeEventListener("message", onMessage);
     } catch {
       /* ignore */
     }
   };
 
-  attachMessageListener();
+  setMessageListener(true);
   try {
     socket.addEventListener("open", onOpen);
     socket.addEventListener("close", onClose);
@@ -325,10 +279,10 @@ export function createTransportFromSocket(
     },
     onMessage(listener) {
       listeners.add(listener);
-      attachMessageListener();
+      setMessageListener(true);
       return () => {
         listeners.delete(listener);
-        if (listeners.size === 0) detachMessageListener();
+        if (listeners.size === 0) setMessageListener(false);
       };
     },
     get status() {

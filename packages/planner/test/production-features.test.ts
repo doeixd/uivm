@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { AsyncResult } from "@doeixd/uivm-core";
 import {
+  count,
   createClient,
   createDrizzlePersistence,
   createInMemoryTransport,
@@ -12,8 +13,10 @@ import {
   createSseTransport,
   createSseTransportHandler,
   createUndoHistory,
+  dehydrateCut,
   defineView,
   eq,
+  include,
   localSingleton,
   table,
   type EventSourceLike,
@@ -590,5 +593,384 @@ describe("Production scalability, persistence, loadMore, presence, resync, auth 
     unsub();
     mounted.dispose();
     await harness.dispose();
+  });
+
+  it("updates parameterized server cuts incrementally via reactive param relations with 0 query-graph rebuilds", async () => {
+    interface Issue {
+      id: string;
+      projectId: string;
+      title: string;
+      rank: number;
+    }
+    interface Project {
+      id: string;
+      name: string;
+    }
+    interface Comment {
+      id: string;
+      issueId: string;
+      body: string;
+    }
+
+    const issues = table<Issue>("issues", { key: "id" });
+    const projects = table<Project>("projects", { key: "id" });
+    const comments = table<Comment>("comments", { key: "id" });
+    const route = localSingleton("route", { projectId: "p0" });
+
+    const projectBoard = defineView({
+      name: "incrementalParamBoard",
+      tables: { issues, projects, comments, route },
+      query: (q, t) =>
+        q
+          .from({ issues: t.issues })
+          .innerJoin({ route: t.route }, ({ issues: i, route: r }) => eq(i.projectId, r.projectId))
+          .leftJoin({ projects: t.projects }, ({ issues: i, projects: p }) => eq(i.projectId, p.id))
+          .select(({ issues: i, projects: p }) => ({
+            id: i.id,
+            title: i.title,
+            rank: i.rank,
+            projectName: p?.name ?? null,
+            comments: include(
+              q
+                .from({ comments: t.comments })
+                .where(({ comments: c }) => eq(c.issueId, i.id))
+                .select(({ comments: c }) => ({ id: c.id, body: c.body }))
+                .orderBy(({ comments: c }) => c.id),
+            ),
+          }))
+          .orderBy(({ issues: i }) => i.rank)
+          .limit(5),
+    });
+
+    const projectList: Project[] = Array.from({ length: 10 }, (_, i) => ({
+      id: `p${i}`,
+      name: `Project ${i}`,
+    }));
+    const issueList: Issue[] = Array.from({ length: 1_000 }, (_, i) => ({
+      id: `i-${String(i).padStart(4, "0")}`,
+      projectId: `p${i % 10}`,
+      title: `Issue #${i}`,
+      rank: i,
+    }));
+    const commentList: Comment[] = issueList.slice(0, 100).map((issue) => ({
+      id: `c-${issue.id}`,
+      issueId: issue.id,
+      body: `Note on ${issue.id}`,
+    }));
+
+    const harness = createMemoryHarness({
+      views: [projectBoard],
+      tables: [issues, projects, comments],
+      localTables: [route],
+      initialData: { issues: issueList, projects: projectList, comments: commentList },
+    });
+
+    const mounted = harness.client.mount(projectBoard);
+    await harness.flush();
+
+    expect(harness.server.stats().arrangementBuilds).toBe(1);
+    expect(harness.server.stats().sharedArrangements).toBe(1);
+    expect(mounted.rows.keys()).toEqual(["i-0000", "i-0010", "i-0020", "i-0030", "i-0040"]);
+
+    const nav = harness.client.singleton(route);
+    // 15 route switches across projects + empty project + back: ZERO query rebuilds!
+    for (let step = 1; step <= 12; step++) {
+      const pid = `p${step % 10}`;
+      nav.set({ projectId: pid });
+      await harness.flush();
+      const first = mounted.one.get()!;
+      expect(AsyncResult.isSuccess(first) && first.value.projectName).toBe(`Project ${step % 10}`);
+      expect(mounted.count.get()).toBe(5);
+    }
+
+    // Empty project match cleanly drops to 0 rows, then recovers — still 0 rebuilds!
+    nav.set({ projectId: "p-missing" });
+    await harness.flush();
+    expect(mounted.count.get()).toBe(0);
+
+    nav.set({ projectId: "p3" });
+    await harness.flush();
+    expect(mounted.rows.keys()).toEqual(["i-0003", "i-0013", "i-0023", "i-0033", "i-0043"]);
+    const i3 = mounted.rows.get("i-0003")!;
+    expect(AsyncResult.isSuccess(i3) && i3.value.comments.keys()).toEqual(["c-i-0003"]);
+
+    // Key invariant: ONLY 1 TanStack DB query graph was ever constructed!
+    expect(harness.server.stats().arrangementBuilds).toBe(1);
+    expect(harness.server.stats().sharedArrangements).toBe(1);
+
+    mounted.dispose();
+    await harness.flush();
+    expect(harness.server.stats().sharedArrangements).toBe(0);
+    await harness.dispose();
+  });
+
+  it("shares 1 server query arrangement across 30 subscribers and isolates RLS tenants by scopeKey", async () => {
+    const tasks = table<Task>("tasks", { key: "id" });
+    const route = localSingleton("route", { projectId: "p1" });
+    const byProject = defineView({
+      name: "sharedByProject",
+      tables: { tasks, route },
+      query: (q, t) =>
+        q
+          .from({ tasks: t.tasks })
+          .innerJoin({ route: t.route }, ({ tasks: x, route: r }) => eq(x.projectId, r.projectId))
+          .select(({ tasks: x }) => ({ id: x.id, title: x.title, done: x.done }))
+          .orderBy(({ tasks: x }) => x.id),
+    });
+
+    // Hub transport multiplexing 30 independent clients onto 1 shared server
+    const clientListeners = new Set<(msg: any) => void>();
+    const serverListeners = new Set<(msg: any) => void>();
+    const serverTransport = {
+      send: (msg: any) => {
+        queueMicrotask(() => {
+          for (const l of [...clientListeners]) l(msg);
+        });
+      },
+      onMessage: (l: (msg: any) => void) => {
+        serverListeners.add(l);
+        return () => serverListeners.delete(l);
+      },
+    };
+    const makeClientTransport = () => ({
+      send: (msg: any) => {
+        queueMicrotask(() => {
+          for (const l of [...serverListeners]) l(msg);
+        });
+      },
+      onMessage: (l: (msg: any) => void) => {
+        clientListeners.add(l);
+        return () => clientListeners.delete(l);
+      },
+    });
+    const flushAll = async () => {
+      for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 4));
+    };
+
+    const server = createServer({
+      transport: serverTransport,
+      views: [byProject],
+      tables: [tasks],
+      initialData: {
+        tasks: [
+          { id: "t1", projectId: "p1", title: "Alpha", done: false },
+          { id: "t2", projectId: "p2", title: "Beta", done: false },
+        ],
+      },
+    });
+
+    const clients = Array.from({ length: 30 }, (_, i) =>
+      createClient({
+        transport: makeClientTransport(),
+        views: [byProject],
+        localTables: [route],
+        cutIdPrefix: `u${i}`,
+      }),
+    );
+    const mounts = clients.map((c) => c.mount(byProject));
+    await flushAll();
+
+    // 30 live cuts share EXACTLY 1 TanStack DB arrangement!
+    expect(server.stats().activeCuts).toBe(30);
+    expect(server.stats().sharedArrangements).toBe(1);
+    expect(server.stats().arrangementBuilds).toBe(1);
+    expect(mounts.every((m) => m.rows.keys().join(",") === "t1")).toBe(true);
+
+    // 1 server mutation fans out to all 30 clients from the 1 shared arrangement
+    server.update(tasks, "t1", { id: "t1", projectId: "p1", title: "Updated Live", done: true });
+    await flushAll();
+    expect(
+      mounts.every((m) => {
+        const e = m.rows.get("t1");
+        return Boolean(e && AsyncResult.isSuccess(e) && e.value.title === "Updated Live");
+      }),
+    ).toBe(true);
+
+    // Client 0 navigates to p2: creates 1 new shared arrangement for p2 while clients 1..29 stay on p1
+    clients[0]!.singleton(route).set({ projectId: "p2" });
+    await flushAll();
+    expect(server.stats().sharedArrangements).toBe(2);
+    expect(server.stats().arrangementBuilds).toBe(2);
+    expect(mounts[0]!.rows.keys()).toEqual(["t2"]);
+    expect(mounts[1]!.rows.keys()).toEqual(["t1"]);
+
+    // Client 1 ALSO navigates to p2: adopts warm p2 arrangement with ZERO new builds!
+    clients[1]!.singleton(route).set({ projectId: "p2" });
+    await flushAll();
+    expect(server.stats().sharedArrangements).toBe(2);
+    expect(server.stats().arrangementBuilds).toBe(2);
+    expect(mounts[1]!.rows.keys()).toEqual(["t2"]);
+
+    // Disposing all 30 clients cleans up every shared arrangement (0 leaks)
+    for (const m of mounts) m.dispose();
+    for (const c of clients) c.dispose();
+    await flushAll();
+    expect(server.stats().activeCuts).toBe(0);
+    expect(server.stats().sharedArrangements).toBe(0);
+    server.close();
+
+    // Verify RLS `scope` safety: without `scopeKey`, cuts NEVER share; with `scopeKey`, same-tenant cuts DO share!
+    const scopedTasks = table<Task>("tasks", {
+      key: "id",
+      scope: ({ session }) => (row) => row.projectId === (session as { tenant?: string })?.tenant,
+    });
+    const allScoped = defineView({
+      name: "allScoped",
+      tables: { tasks: scopedTasks },
+      query: (q, t) => q.from({ tasks: t.tasks }).select(({ tasks: x }) => ({ id: x.id, title: x.title })),
+    });
+    const tSafe = createInMemoryTransport();
+    const sSafe = createServer({
+      transport: tSafe.server,
+      views: [allScoped],
+      tables: [scopedTasks],
+      session: { tenant: "p1" },
+      initialData: { tasks: [{ id: "t1", projectId: "p1", title: "T1", done: false }] },
+    });
+    const cSafe = createClient({ transport: tSafe.client, views: [allScoped] });
+    const mA = cSafe.mount(allScoped, { cutId: "cutA" });
+    const mB = cSafe.mount(allScoped, { cutId: "cutB" });
+    await tSafe.idle();
+    // No scopeKey -> conservative isolation (2 arrangements)
+    expect(sSafe.stats().sharedArrangements).toBe(2);
+    mA.dispose();
+    mB.dispose();
+    cSafe.dispose();
+    sSafe.close();
+
+    const tKeyed = createInMemoryTransport();
+    const sKeyed = createServer({
+      transport: tKeyed.server,
+      views: [allScoped],
+      tables: [scopedTasks],
+      session: { tenant: "p1" },
+      scopeKey: (s) => String((s as { tenant?: string })?.tenant ?? "anon"),
+      initialData: { tasks: [{ id: "t1", projectId: "p1", title: "T1", done: false }] },
+    });
+    const cKeyed = createClient({ transport: tKeyed.client, views: [allScoped] });
+    const mC = cKeyed.mount(allScoped, { cutId: "cutC" });
+    const mD = cKeyed.mount(allScoped, { cutId: "cutD" });
+    await tKeyed.idle();
+    // Explicit scopeKey -> same tenant shares 1 arrangement!
+    expect(sKeyed.stats().sharedArrangements).toBe(1);
+    expect(sKeyed.stats().arrangementBuilds).toBe(1);
+    mC.dispose();
+    mD.dispose();
+    cKeyed.dispose();
+    sKeyed.close();
+  });
+
+  it("pushes pure-server groupBy aggregates remotely so 5,000 rows transmit only 10 group counts over the wire", async () => {
+    interface EmpIssue {
+      id: string;
+      projectId: string;
+      assigneeId: string;
+      done: boolean;
+    }
+
+    const empIssues = table<EmpIssue>("empIssues", { key: "id" });
+    const route = localSingleton("route", { projectId: "p0" });
+
+    const countsByEmployee = defineView({
+      name: "openCountsByEmp",
+      tables: { empIssues },
+      query: (q, t) =>
+        q
+          .from({ empIssues: t.empIssues })
+          .where(({ empIssues: x }) => eq(x.done, false))
+          .groupBy(({ empIssues: x }) => x.assigneeId)
+          .select(({ empIssues: x }) => ({
+            assigneeId: x.assigneeId,
+            openCount: count(x.id),
+          }))
+          .orderBy(({ empIssues: x }) => x.assigneeId),
+    });
+
+    const countsByProjectAndEmp = defineView({
+      name: "openCountsByProjEmp",
+      tables: { empIssues, route },
+      query: (q, t) =>
+        q
+          .from({ empIssues: t.empIssues })
+          .innerJoin({ route: t.route }, ({ empIssues: x, route: r }) => eq(x.projectId, r.projectId))
+          .where(({ empIssues: x }) => eq(x.done, false))
+          .groupBy(({ empIssues: x }) => x.assigneeId)
+          .select(({ empIssues: x }) => ({
+            assigneeId: x.assigneeId,
+            openCount: count(x.id),
+          }))
+          .orderBy(({ empIssues: x }) => x.assigneeId),
+    });
+
+    expect(countsByEmployee.plan.serverAggregate).toBe(true);
+    expect(countsByProjectAndEmp.plan.serverAggregate).toBe(true);
+
+    // 5,000 issues across 10 employees and 2 projects (half open = 2,500 open -> 250 per employee)
+    const rows: EmpIssue[] = Array.from({ length: 5_000 }, (_, i) => ({
+      id: `e-${i}`,
+      projectId: i % 2 === 0 ? "p0" : "p1",
+      assigneeId: `emp-${String(i % 10).padStart(2, "0")}`,
+      done: i % 4 >= 2,
+    }));
+
+    const transport = createInMemoryTransport();
+    const wireDeltaCounts: number[] = [];
+    const origSend = transport.server.send.bind(transport.server);
+    transport.server.send = (msg: any) => {
+      if (msg?.type === "frame" && msg.frame.cutId !== "@ack") {
+        wireDeltaCounts.push(msg.frame.deltas.length);
+      }
+      return origSend(msg);
+    };
+
+    const server = createServer({
+      transport: transport.server,
+      views: [countsByEmployee, countsByProjectAndEmp],
+      tables: [empIssues],
+      initialData: { empIssues: rows },
+    });
+
+    // SSR dehydrateCut transfers ONLY 10 aggregated rows (NOT 5,000 raw rows!)
+    const snap = dehydrateCut(server, countsByEmployee);
+    expect(snap.tables[`__agg:${countsByEmployee.name}`]?.length).toBe(10);
+    expect(snap.tables["empIssues"]).toBeUndefined();
+
+    const client = createClient({
+      transport: transport.client,
+      views: [countsByEmployee, countsByProjectAndEmp],
+      localTables: [route],
+    });
+    const mounted = client.mount(countsByEmployee);
+    await transport.idle();
+
+    // Only 10 group deltas crossed the wire — 500x reduction vs 5,000 raw records!
+    expect(wireDeltaCounts[0]).toBe(10);
+    expect(mounted.count.get()).toBe(10);
+    const readCounts = () =>
+      mounted.rows.keys().map((k) => (mounted.rows.get(k) as any).value);
+    expect(readCounts()[0]).toEqual({ assigneeId: "emp-00", openCount: 250 });
+
+    // Closing 1 open issue emits ONLY 1 group update ([-1, +1] for emp-00)!
+    wireDeltaCounts.length = 0;
+    server.update(empIssues, "e-0", { id: "e-0", projectId: "p0", assigneeId: "emp-00", done: true });
+    await transport.idle();
+    expect(wireDeltaCounts[0]).toBe(2); // -old, +new for the single affected employee group
+    expect(readCounts()[0]).toEqual({ assigneeId: "emp-00", openCount: 249 });
+
+    // Parameterized aggregate view switches projects incrementally with 0 rebuilds!
+    const projAgg = client.mount(countsByProjectAndEmp);
+    await transport.idle();
+    const buildsBefore = server.stats().arrangementBuilds;
+    expect(projAgg.count.get()).toBe(5); // even indices -> emp-00,02,04,06,08
+    client.singleton(route).set({ projectId: "p1" });
+    await transport.idle();
+    expect(server.stats().arrangementBuilds).toBe(buildsBefore); // 0 rebuilds!
+    expect(projAgg.count.get()).toBe(5); // odd indices -> emp-01,03,05,07,09
+    expect((projAgg.one.get() as any).value).toEqual({ assigneeId: "emp-01", openCount: 250 });
+
+    projAgg.dispose();
+    mounted.dispose();
+    client.dispose();
+    server.close();
   });
 });

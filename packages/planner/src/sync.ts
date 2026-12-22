@@ -60,6 +60,38 @@ type StatusObservableTransport = Transport & {
   onStatusChange?: (listener: (status: TransportStatus) => void) => () => void;
 };
 
+const unsubSafe = (sub: any): void => {
+  try {
+    if (typeof sub === "function") sub();
+    else if (typeof sub?.unsubscribe === "function") sub.unsubscribe();
+  } catch {
+    /* ignore */
+  }
+};
+
+const clearStorageKey = (storage: StorageLike | undefined, key: string): void => {
+  if (!storage) return;
+  try {
+    if (storage.removeItem) storage.removeItem(key);
+    else storage.setItem(key, "[]");
+  } catch {
+    /* ignore */
+  }
+};
+
+const upsertLocal = (coll: any, key: string, cleaned: Record<string, unknown>): void => {
+  const existing = coll.get(key);
+  if (existing) {
+    if (deepEquals(cleanRow(existing as Record<string, unknown>), cleaned)) return;
+    coll.update(key, (draft: Record<string, unknown>) => {
+      for (const k of Object.keys(draft)) if (!k.startsWith("$") && !(k in cleaned)) delete draft[k];
+      Object.assign(draft, cleaned);
+    });
+  } else {
+    coll.insert(cleaned);
+  }
+};
+
 const isMutationMessage = (msg: ClientMessage): msg is QueuedMutationMessage =>
   msg.type === "mutate" || msg.type === "mutateBatch";
 
@@ -103,15 +135,14 @@ export function createOfflineTransport(
 
   const persistQueue = () => {
     if (!storage) return;
+    if (queue.length === 0) {
+      clearStorageKey(storage, storageKey);
+      return;
+    }
     try {
-      if (queue.length === 0) {
-        if (storage.removeItem) storage.removeItem(storageKey);
-        else storage.setItem(storageKey, "[]");
-      } else {
-        storage.setItem(storageKey, JSON.stringify(queue));
-      }
+      storage.setItem(storageKey, JSON.stringify(queue));
     } catch {
-      /* ignore quota/storage errors */
+      /* ignore */
     }
   };
 
@@ -373,16 +404,7 @@ export function attachBroadcastSync(
       };
       channel.postMessage(packet);
     });
-    unsubs.push(() => {
-      try {
-        if (typeof sub === "function") (sub as () => void)();
-        else if (typeof (sub as { unsubscribe?: () => void }).unsubscribe === "function") {
-          (sub as { unsubscribe: () => void }).unsubscribe();
-        }
-      } catch {
-        /* ignore */
-      }
-    });
+    unsubs.push(() => unsubSafe(sub));
   }
 
   const onMessage = (event: { data: unknown }) => {
@@ -397,21 +419,7 @@ export function attachBroadcastSync(
         if (change.type === "delete") {
           if (coll.has(change.key)) coll.delete(change.key);
         } else {
-          const cleaned = cleanRow(change.value);
-          const existing = coll.get(change.key);
-          if (existing) {
-            if (deepEquals(cleanRow(existing as Record<string, unknown>), cleaned)) continue;
-            coll.update(change.key, (draft: Record<string, unknown>) => {
-              for (const k of Object.keys(draft)) {
-                if (!k.startsWith("$") && !(k in cleaned)) delete draft[k];
-              }
-              for (const [k, v] of Object.entries(cleaned)) {
-                draft[k] = v;
-              }
-            });
-          } else {
-            coll.insert(cleaned as any);
-          }
+          upsertLocal(coll, change.key, cleanRow(change.value));
         }
       }
     } finally {
@@ -486,57 +494,63 @@ export function createBroadcastTabTransport(
   let lastWatermark: bigint | undefined;
   let closed = false;
 
+  const makeBase = (
+    role: "leader" | "follower",
+    send: Transport["send"],
+    getStatus: () => TransportStatus,
+    getWatermark: () => bigint | undefined,
+    onClose: () => void,
+  ): BroadcastTabTransport => ({
+    role,
+    tabId,
+    send,
+    onMessage(listener) {
+      listeners.add(listener as (message: ServerMessage) => void);
+      return () => listeners.delete(listener as (message: ServerMessage) => void);
+    },
+    get status() {
+      return closed ? "closed" : getStatus();
+    },
+    get lastWatermark() {
+      return getWatermark();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      listeners.clear();
+      onClose();
+    },
+  });
+
   if (options.role === "follower") {
     const onChannel = (event: { data: unknown }) => {
       if (closed) return;
       const packet = event.data as TabRelayPacket | undefined;
-      if (!packet || packet.__uivmRelay !== true || packet.kind !== "frame") return;
-      if (packet.targetTabId !== tabId) return;
+      if (!packet || packet.__uivmRelay !== true || packet.kind !== "frame" || packet.targetTabId !== tabId) return;
       const frame = parseDeltaFrame(packet.frameJson);
-      if (lastWatermark === undefined || frame.watermark > lastWatermark) {
-        lastWatermark = frame.watermark;
-      }
+      if (lastWatermark === undefined || frame.watermark > lastWatermark) lastWatermark = frame.watermark;
       const msg: ServerMessage = { type: "frame", frame };
       for (const listener of [...listeners]) listener(msg);
     };
     channel.addEventListener("message", onChannel);
 
-    return {
-      role: "follower",
-      tabId,
-      send(message) {
-        if (closed) return;
-        const packet: TabRelayPacket = {
-          __uivmRelay: true,
-          kind: "client",
-          tabId,
-          message: message as ClientMessage,
-        };
-        channel.postMessage(packet);
+    return makeBase(
+      "follower",
+      (message) => {
+        if (!closed) channel.postMessage({ __uivmRelay: true, kind: "client", tabId, message: message as ClientMessage });
       },
-      onMessage(listener) {
-        listeners.add(listener as (message: ServerMessage) => void);
-        return () => listeners.delete(listener as (message: ServerMessage) => void);
-      },
-      get status(): TransportStatus {
-        return closed ? "closed" : "open";
-      },
-      get lastWatermark() {
-        return lastWatermark;
-      },
-      close() {
-        if (closed) return;
-        closed = true;
-        listeners.clear();
+      () => "open",
+      () => lastWatermark,
+      () => {
         try {
-          channel.postMessage({ __uivmRelay: true, kind: "bye", tabId } satisfies TabRelayPacket);
+          channel.postMessage({ __uivmRelay: true, kind: "bye", tabId });
           channel.removeEventListener("message", onChannel);
           channel.close();
         } catch {
           /* ignore */
         }
       },
-    };
+    );
   }
 
   // Leader mode: owns `upstream` and namespaces follower cutIds + clientSeqs cleanly.
@@ -545,40 +559,26 @@ export function createBroadcastTabTransport(
   const followerCuts = new Map<string, Set<string>>();
   let leaderSeqOffset = 1_000_000;
 
-  const prefixCut = (followerTabId: string, cutId: string) =>
-    `__tab:${followerTabId}::${cutId}`;
-
+  const prefixCut = (followerTabId: string, cutId: string) => `__tab:${followerTabId}::${cutId}`;
   const parsePrefixedCut = (cutId: string): { tabId: string; localCutId: string } | undefined => {
     if (!cutId.startsWith("__tab:")) return undefined;
     const sep = cutId.indexOf("::");
-    if (sep === -1) return undefined;
-    return { tabId: cutId.slice(6, sep), localCutId: cutId.slice(sep + 2) };
+    return sep === -1 ? undefined : { tabId: cutId.slice(6, sep), localCutId: cutId.slice(sep + 2) };
   };
-
   const forwardFollowerFrame = (targetTabId: string, frame: DeltaFrame) => {
-    const packet: TabRelayPacket = {
-      __uivmRelay: true,
-      kind: "frame",
-      targetTabId,
-      frameJson: stringifyDeltaFrame(frame),
-    };
-    channel.postMessage(packet);
+    channel.postMessage({ __uivmRelay: true, kind: "frame", targetTabId, frameJson: stringifyDeltaFrame(frame) });
   };
 
   const unsubUpstream = upstream.onMessage((message: ServerMessage) => {
     if (closed || !message || message.type !== "frame") return;
     const frame = message.frame;
-    if (lastWatermark === undefined || frame.watermark > lastWatermark) {
-      lastWatermark = frame.watermark;
-    }
+    if (lastWatermark === undefined || frame.watermark > lastWatermark) lastWatermark = frame.watermark;
 
     if (frame.cutId === "@ack") {
-      // Split ack deltas between leader and followers by clientSeq ownership
       const leaderDeltas = [];
-      const followerBuckets = new Map<string, typeof frame.deltas[number][]>();
+      const followerBuckets = new Map<string, (typeof frame.deltas)[number][]>();
       for (const delta of frame.deltas) {
-        const mapped =
-          delta.ackClientSeq !== undefined ? followerSeqMap.get(delta.ackClientSeq) : undefined;
+        const mapped = delta.ackClientSeq !== undefined ? followerSeqMap.get(delta.ackClientSeq) : undefined;
         if (mapped) {
           followerSeqMap.delete(delta.ackClientSeq!);
           let bucket = followerBuckets.get(mapped.tabId);
@@ -588,9 +588,7 @@ export function createBroadcastTabTransport(
           leaderDeltas.push(delta);
         }
       }
-      for (const [targetTabId, deltas] of followerBuckets) {
-        forwardFollowerFrame(targetTabId, { ...frame, deltas });
-      }
+      for (const [targetTabId, deltas] of followerBuckets) forwardFollowerFrame(targetTabId, { ...frame, deltas });
       if (leaderDeltas.length > 0) {
         const msg: ServerMessage = { type: "frame", frame: { ...frame, deltas: leaderDeltas } };
         for (const listener of [...listeners]) listener(msg);
@@ -603,7 +601,6 @@ export function createBroadcastTabTransport(
       forwardFollowerFrame(parsed.tabId, { ...frame, cutId: parsed.localCutId });
       return;
     }
-
     for (const listener of [...listeners]) listener(message);
   });
 
@@ -615,9 +612,7 @@ export function createBroadcastTabTransport(
       const cuts = followerCuts.get(packet.tabId);
       if (cuts) {
         followerCuts.delete(packet.tabId);
-        for (const upstreamCutId of cuts) {
-          upstream.send({ type: "unsubscribe", cutId: upstreamCutId });
-        }
+        for (const upstreamCutId of cuts) upstream.send({ type: "unsubscribe", cutId: upstreamCutId });
       }
       for (const [seq, info] of [...followerSeqMap]) {
         if (info.tabId === packet.tabId) followerSeqMap.delete(seq);
@@ -646,30 +641,17 @@ export function createBroadcastTabTransport(
   };
   channel.addEventListener("message", onChannel);
 
-  return {
-    role: "leader",
-    tabId,
-    send(message) {
-      if (closed) return;
-      upstream.send(message);
+  return makeBase(
+    "leader",
+    (message) => {
+      if (!closed) upstream.send(message);
     },
-    onMessage(listener) {
-      listeners.add(listener as (message: ServerMessage) => void);
-      return () => listeners.delete(listener as (message: ServerMessage) => void);
-    },
-    get status(): TransportStatus {
-      return closed ? "closed" : (upstream.status ?? "open");
-    },
-    get lastWatermark() {
-      return lastWatermark ?? upstream.lastWatermark;
-    },
-    close() {
-      if (closed) return;
-      closed = true;
+    () => upstream.status ?? "open",
+    () => lastWatermark ?? upstream.lastWatermark,
+    () => {
       unsubUpstream();
       followerSeqMap.clear();
       followerCuts.clear();
-      listeners.clear();
       try {
         channel.removeEventListener("message", onChannel);
         channel.close();
@@ -677,7 +659,7 @@ export function createBroadcastTabTransport(
         /* ignore */
       }
     },
-  };
+  );
 }
 
 export { decodeDeltaFrame };
@@ -716,20 +698,13 @@ export function persistLocalTable(
   if (!storage || !coll) {
     return {
       close() {},
-      clear() {
-        try {
-          storage?.removeItem?.(storageKey);
-        } catch {
-          /* ignore */
-        }
-      },
+      clear: () => clearStorageKey(storage, storageKey),
     };
   }
 
   let applying = false;
   let closed = false;
 
-  // Hydrate initial rows from storage
   try {
     const raw = storage.getItem(storageKey);
     if (raw) {
@@ -745,19 +720,8 @@ export function persistLocalTable(
           for (const item of rows) {
             if (!item || typeof item !== "object" || Array.isArray(item)) continue;
             const cleaned = cleanRow(item);
-            const rowKey = meta
-              ? String(meta.getKey(cleaned))
-              : String(cleaned.id ?? "singleton");
-            if (!rowKey || rowKey === "undefined") continue;
-            if (coll.has(rowKey)) {
-              coll.update(rowKey, (draft: Record<string, unknown>) => {
-                for (const [k, v] of Object.entries(cleaned)) {
-                  if (!k.startsWith("$")) draft[k] = v;
-                }
-              });
-            } else {
-              coll.insert(cleaned as any);
-            }
+            const rowKey = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "singleton");
+            if (rowKey && rowKey !== "undefined") upsertLocal(coll, rowKey, cleaned);
           }
         } finally {
           applying = false;
@@ -771,34 +735,19 @@ export function persistLocalTable(
   const save = () => {
     if (closed || applying) return;
     try {
-      const rows = coll.toArray.map((r) => cleanRow(r as Record<string, unknown>));
-      storage.setItem(storageKey, JSON.stringify(rows));
+      storage.setItem(storageKey, JSON.stringify(coll.toArray.map((r) => cleanRow(r as Record<string, unknown>))));
     } catch {
       /* ignore quota errors */
     }
   };
 
-  const sub = coll.subscribeChanges(() => save());
+  const sub = coll.subscribeChanges(save);
   return {
     close() {
       if (closed) return;
       closed = true;
-      try {
-        if (typeof sub === "function") (sub as () => void)();
-        else if (typeof (sub as { unsubscribe?: () => void }).unsubscribe === "function") {
-          (sub as { unsubscribe: () => void }).unsubscribe();
-        }
-      } catch {
-        /* ignore */
-      }
+      unsubSafe(sub);
     },
-    clear() {
-      try {
-        if (storage.removeItem) storage.removeItem(storageKey);
-        else storage.setItem(storageKey, "[]");
-      } catch {
-        /* ignore */
-      }
-    },
+    clear: () => clearStorageKey(storage, storageKey),
   };
 }

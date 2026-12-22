@@ -8,7 +8,7 @@
  * `dehydrate(server)` — while staying 100% opt-in and server-free for browsers.
  */
 import type { IvmClient, MountedView, SingletonHandle, ClientTx } from "./client.js";
-import type { BoundTableHandle } from "./db.js";
+import { bindTableHandle, type BoundTableHandle } from "./db.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
 import type { Params } from "./plan.js";
 import { getTableMeta, type LocalSingleton, type Table, type TableMeta, type TableOutput, type ViewDef } from "./query.js";
@@ -217,27 +217,12 @@ export function defineSurface<
             byViewName.set(viewDef.name, mounted);
             mountedList.push(mounted);
           }
-          const ownedMounted = mounted;
-          const surfaceOwnedRows = {
-            keys: () => ownedMounted.rows.keys(),
-            get: (k: string) => ownedMounted.rows.get(k),
-            entries: () => ownedMounted.rows.entries(),
-            subscribe: (l: any) => ownedMounted.rows.subscribe(l),
-            dispose() {},
-          };
-          mountedViews[alias] = {
-            ...ownedMounted,
-            get watermark() {
-              return ownedMounted.watermark;
+          mountedViews[alias] = Object.create(mounted, {
+            rows: {
+              enumerable: true,
+              value: Object.create(mounted.rows, { dispose: { value() {} } }),
             },
-            rows: surfaceOwnedRows,
-            params: () => ownedMounted.params(),
-            updateParams: (p) => ownedMounted.updateParams(p),
-            loadMore: (delta) => ownedMounted.loadMore(delta),
-            windowLimit: () => ownedMounted.windowLimit(),
-            stats: () => ownedMounted.stats(),
-            dispose: () => ownedMounted.dispose(),
-          };
+          });
         }
       } catch (error) {
         for (const mounted of mountedList) mounted.dispose();
@@ -248,13 +233,7 @@ export function defineSurface<
       for (const [alias, tbl] of Object.entries(requires.writes ?? {}) as Array<
         [string, Table<any, any, any>]
       >) {
-        writes[alias] = {
-          insert: (row: any) => client.tx.insert(tbl, row),
-          update: (key: string, fn: any) => client.tx.update(tbl, key, fn),
-          patch: (key: string, partial: any) => client.tx.patch(tbl, key, partial),
-          upsert: (row: any) => client.tx.upsert(tbl, row),
-          delete: (key: string) => client.tx.delete(tbl, key),
-        };
+        writes[alias] = bindTableHandle(client, tbl);
       }
 
       const state: Record<string, SingletonHandle<any>> = {};
@@ -341,9 +320,9 @@ export function defineSurface<
           for (const row of rows) {
             let key: string;
             try {
-              key = meta ? String(meta.getKey(row)) : String(row.id ?? JSON.stringify(row));
+              key = meta ? String(meta.getKey(row)) : String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
             } catch {
-              key = String(row.id ?? JSON.stringify(row));
+              key = String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
             }
             map.set(key, row);
           }

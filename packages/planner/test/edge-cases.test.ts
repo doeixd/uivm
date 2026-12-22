@@ -945,7 +945,13 @@ describe("Planner, protocol & Z-set edge cases", () => {
 
           const mountA = clientA.mount(view);
           const mountB = clientB.mount(view);
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)));
+          yield* Effect.promise(async () => {
+            const deadline = Date.now() + 1500;
+            while (Date.now() < deadline) {
+              if (mountA.rows.get("t1") && mountB.rows.get("t1")) break;
+              await new Promise((r) => setTimeout(r, 15));
+            }
+          });
 
           // Fragment include with direction: "desc" + limit: 1 returns ONLY "c2" ("Latest")
           const rowA = mountA.rows.get("t1")!;

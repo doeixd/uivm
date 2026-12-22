@@ -5,7 +5,10 @@
 import { performance } from "node:perf_hooks";
 import { stringifyDeltaFrame } from "../packages/core/dist/index.js";
 import {
+  count,
+  createClient,
   createMemoryHarness,
+  createServer,
   defineView,
   eq,
   localSingleton,
@@ -168,8 +171,100 @@ async function runBenchmarks() {
   mounted10k.dispose();
   await harness10k.dispose();
 
+  // 5. Incremental reactive parameter transitions (0 query-graph rebuilds!)
+  const paramRows = Array.from({ length: 2_000 }, (_, i) => ({
+    id: `pr-${String(i).padStart(4, "0")}`,
+    projectId: `p${i % 10}`,
+    title: `Row #${i}`,
+    priority: "medium",
+    done: false,
+  }));
+  const paramRoute = localSingleton("paramRoute", { projectId: "p0" });
+  const paramView = defineView({
+    name: "benchParam",
+    tables: { todos, paramRoute },
+    query: (q, t) =>
+      q
+        .from({ todos: t.todos })
+        .innerJoin({ paramRoute: t.paramRoute }, ({ todos: x, paramRoute: r }) =>
+          eq(x.projectId, r.projectId),
+        )
+        .select(({ todos: x }) => ({ id: x.id, title: x.title, done: x.done }))
+        .orderBy(({ todos: x }) => x.id)
+        .limit(25),
+  });
+  const paramHarness = createMemoryHarness({
+    views: [paramView],
+    tables: [todos],
+    localTables: [paramRoute],
+    initialData: { todos: paramRows },
+  });
+  const paramMounted = paramHarness.client.mount(paramView);
+  await paramHarness.flush();
+  const paramNav = paramHarness.client.singleton(paramRoute);
+  const PARAM_ITERS = 20;
+  const waitParamSettled = () =>
+    new Promise((resolve) => {
+      const unsub = paramMounted.rows.subscribe((deltas) => {
+        if (deltas.some((d) => d.weight === 1 && !d.value.waiting)) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+  const tParam0 = performance.now();
+  for (let i = 1; i <= PARAM_ITERS; i++) {
+    const settled = waitParamSettled();
+    paramNav.set({ projectId: `p${i % 10}` });
+    await settled;
+  }
+  const avgParamMs = (performance.now() - tParam0) / PARAM_ITERS;
+  const paramBuilds = paramHarness.server.stats().arrangementBuilds;
+  paramMounted.dispose();
+  await paramHarness.dispose();
+
+  // 6. Server-side aggregate pushdown (10,000 rows -> 10 group counts over wire!)
+  const aggRows = Array.from({ length: 10_000 }, (_, i) => ({
+    id: `a-${i}`,
+    projectId: `emp-${String(i % 10).padStart(2, "0")}`,
+    title: `Issue #${i}`,
+    priority: "medium",
+    done: i % 2 === 0,
+  }));
+  const aggView = defineView({
+    name: "benchAgg10k",
+    tables: { todos },
+    query: (q, t) =>
+      q
+        .from({ todos: t.todos })
+        .where(({ todos: x }) => eq(x.done, false))
+        .groupBy(({ todos: x }) => x.projectId)
+        .select(({ todos: x }) => ({ projectId: x.projectId, openCount: count(x.id) }))
+        .orderBy(({ todos: x }) => x.projectId),
+  });
+  let aggWireBytes = 0;
+  const aggHarness = createMemoryHarness({
+    views: [aggView],
+    tables: [todos],
+    initialData: { todos: aggRows },
+  });
+  const origAggSend = aggHarness.transport.server.send.bind(aggHarness.transport.server);
+  aggHarness.transport.server.send = (msg) => {
+    if (msg?.type === "frame" && msg.frame.cutId !== "@ack") {
+      aggWireBytes = Buffer.byteLength(stringifyDeltaFrame(msg.frame), "utf8");
+    }
+    return origAggSend(msg);
+  };
+  const aggMounted = aggHarness.client.mount(aggView);
+  await aggHarness.flush();
+  const aggRowCount = aggMounted.count.get();
+  aggMounted.dispose();
+  await aggHarness.dispose();
+
   const wireReduction = ((1 - lastFrameBytes / fullPayloadBytes) * 100).toFixed(1);
   const wire10kReduction = ((1 - lastFrameBytes / full10kBytes) * 100).toFixed(2);
+  const aggRawBytes = Buffer.byteLength(JSON.stringify(aggRows), "utf8");
+  const aggReduction = ((1 - aggWireBytes / aggRawBytes) * 100).toFixed(2);
 
   console.log("\n@doeixd/uivm Benchmark Results (Node.js " + process.version + "):\n");
   console.log("| Metric | Result |");
@@ -178,6 +273,8 @@ async function runBenchmarks() {
   console.log(`| 1-row mutation E2E on 1,000-row live view (avg of ${ITERS}) | ${fmtMs(avgMutMs)} (0 full scans) |`);
   console.log(`| 1-row mutation E2E on 10,000-row live view (avg of ${ITERS}) | ${fmtMs(avgMut10kMs)} (${fullScans10k} full scans) |`);
   console.log(`| Wire delta size (1-row update vs 1,000-row / 10,000-row refetch) | ${lastFrameBytes} B vs ${(fullPayloadBytes / 1024).toFixed(1)} KB (${wireReduction}%) / ${(full10kBytes / 1024).toFixed(0)} KB (${wire10kReduction}%) |`);
+  console.log(`| Incremental \`updateParams\` on 2,000-row top-25 cut (avg of ${PARAM_ITERS}) | ${fmtMs(avgParamMs)} (${paramBuilds - 1} query rebuilds) |`);
+  console.log(`| Server-side \`groupBy\` pushdown (10,000 rows → ${aggRowCount} group counts) | ${aggWireBytes} B vs ${(aggRawBytes / 1024).toFixed(0)} KB (${aggReduction}% smaller) |`);
   console.log(`| Live \`loadMore(25)\` incremental expansion (25 → ${pagedCount} rows) | ${fmtMs(loadMoreMs)} |`);
   console.log(`| BFCache \`client.park()\` Back adoption latency | ${fmtMs(bfcacheMs)} (${extraSubs} extra server subscribes) |`);
   console.log("");

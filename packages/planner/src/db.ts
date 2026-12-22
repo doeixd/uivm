@@ -52,6 +52,19 @@ export interface DbSchema<TTables extends Record<string, Table<any, any, any>>> 
   ): IvmClient & { readonly db: BoundDb<TTables> };
 }
 
+export function bindTableHandle<Row extends object>(
+  client: IvmClient,
+  tbl: Table<Row, any, any>,
+): BoundTableHandle<Row> {
+  return {
+    insert: (row) => client.tx.insert(tbl, row),
+    update: (key, fn) => client.tx.update(tbl, key, fn),
+    patch: (key, partial) => client.tx.patch(tbl, key, partial),
+    upsert: (row) => client.tx.upsert(tbl, row),
+    delete: (key) => client.tx.delete(tbl, key),
+  };
+}
+
 export function createDb<TTables extends Record<string, Table<any, any, any>>>(
   tables: TTables,
 ): DbSchema<TTables> {
@@ -76,17 +89,7 @@ export function createDb<TTables extends Record<string, Table<any, any, any>>>(
   const bind = (client: IvmClient): BoundDb<TTables> => {
     const out: Record<string, unknown> = {};
     for (const [alias, tbl] of Object.entries(tables)) {
-      if (isLocalSingleton(tbl)) {
-        out[alias] = client.singleton(tbl);
-      } else {
-        out[alias] = {
-          insert: (row: any) => client.tx.insert(tbl, row),
-          update: (key: string, fn: any) => client.tx.update(tbl, key, fn),
-          patch: (key: string, partial: any) => client.tx.patch(tbl, key, partial),
-          upsert: (row: any) => client.tx.upsert(tbl, row),
-          delete: (key: string) => client.tx.delete(tbl, key),
-        };
-      }
+      out[alias] = isLocalSingleton(tbl) ? client.singleton(tbl) : bindTableHandle(client, tbl);
     }
     return out as BoundDb<TTables>;
   };

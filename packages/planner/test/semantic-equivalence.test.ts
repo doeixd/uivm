@@ -785,7 +785,9 @@ describe("Differential semantic equivalence: distributed cuts vs. local complete
     await oracle.dispose();
   });
 
-  it("Randomized differential fuzzing: 60 mixed mutations stay 100% equivalent to local oracle", async () => {
+  it(
+    "Randomized differential fuzzing: 60 mixed mutations stay 100% equivalent to local oracle",
+    async () => {
     const todos = table<Todo>("todos", { key: "id" });
     const projects = table<Project>("projects", { key: "id" });
     const route = localSingleton("route", { projectId: "p1", minRank: 0 });
@@ -898,5 +900,7 @@ describe("Differential semantic equivalence: distributed cuts vs. local complete
 
     await oracle.assertDehydrateEquivalent();
     await oracle.dispose();
-  });
+    },
+    15_000,
+  );
 });

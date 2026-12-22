@@ -214,7 +214,7 @@ The core (`table`, `defineView`, `createClient`, `createServer`, `mount`) is all
 - **Nested relations without N+1:** Use TanStack DB's `include()` inside `defineView` (or co-locate fields with `fragment` / `defineSurface`)—parent and child rows stream together over **1 multiplexed cut**.
 - **True HTML SSR & zero-flash hydration:** Render `h` trees and router outlets directly to HTML or a Web `ReadableStream` on Node/Workers via `@doeixd/uivm/ssr`, seed confirmed snapshots via `dehydrateCut` + `hydrateClient`, and hydrate atomically with `hydrate()`.
 - **Routing, BFCache & URL state:** Use `@doeixd/uivm/router` (persistent nested layouts, parallel `loader()`s, hover prefetch, `client.park()` live BFCache) or `@doeixd/uivm/solid-router` for `@solidjs/router` 2.x, plus `defineUrlState` / `urlParam` to bind query params straight to `localSingleton` tables.
-- **Production persistence & sync:** Plug in Drizzle ORM (`createDrizzlePersistence`, `tableFromDrizzle`), lazy `loadSubset` + idle eviction, multi-node `pubsub` (Postgres `LISTEN/NOTIFY` / Redis), incremental `mounted.loadMore(delta)`, ephemeral `client.presence(room)`, offline mutation replay, multi-tab sync, row-level security (`scope`), and `wireProjection: "minimal"` for wide tables.
+- **Production persistence & scale:** Plug in Drizzle ORM (`createDrizzlePersistence`, `tableFromDrizzle`), lazy `loadSubset` + idle eviction, multi-node `pubsub` (Postgres `LISTEN/NOTIFY` / Redis), **shared server query arrangements** (1 live graph fanned out across all users with the same view, params, and `scopeKey`), **incremental reactive parameter relations** (`0` query rebuilds on `updateParams`), **server-side `groupBy` aggregate pushdown**, incremental `mounted.loadMore(delta)`, ephemeral `client.presence(room)`, offline replay, multi-tab sync, row-level security (`scope`), and `wireProjection: "minimal"`.
 - **Built-in DevTools:** Drop in `mountDevtools(client)` from `@doeixd/uivm/devtools` during development to inspect active cuts, server/client cut plans, watermarks, and live delta frames.
 
 <details>
@@ -256,11 +256,12 @@ Measured with `npm run bench` (Node.js v26.5.0):
 
 | Metric | Result |
 |---|---|
-| 1-row mutation E2E on **1,000-row** live view (avg of 50) | **1.54 ms** (`0` full scans) |
-| 1-row mutation E2E on **10,000-row** live view (avg of 50) | **1.29 ms** (`0` full scans) |
+| 1-row mutation E2E on **1,000-row** live view (avg of 50) | **1.86 ms** (`0` full scans) |
+| 1-row mutation E2E on **10,000-row** live view (avg of 50) | **0.79 ms** (`0` full scans) |
 | Wire delta vs. full refetch (1k / 10k rows) | **625 B** vs. 129 KB (**99.5%**) / 1.3 MB (**99.95%**) |
-| Live `loadMore(25)` incremental expansion | **14.59 ms** |
-| BFCache `client.park()` Back adoption | **0.44 ms** (`0` extra server subscribes) |
+| Incremental `updateParams` on 2,000-row top-25 cut (avg of 20) | **13.24 ms** (**0** query rebuilds) |
+| Server-side `groupBy` pushdown (10,000 rows → group counts) | **1.1 KB** vs. 891 KB (**99.88% smaller**) |
+| BFCache `client.park()` Back adoption | **0.25 ms** (`0` extra server subscribes) |
 
 - **True end-to-end `O(Δ)`:** Every stage—TanStack DB IVM, server wire frames, client `subscribeChanges` reconciliation, DOM `orderVersion` fast path, and SolidJS 2.0 `createProjection` leaf updates—scales with the size of the change (`Δ`), not the size of the view.
 - **Formally checked & differentially tested:** Critical wire protocols (`paramEpoch`, atomic `tx.batch`, offline queue replay, SSE `@resync`, persistence visibility) are model-checked with TLA+ (`tla-ts`), and the cut-line planner is verified by a differential semantic-equivalence oracle (including a 60-step randomized fuzzer) against complete-data local TanStack DB execution.
@@ -281,7 +282,7 @@ Measured with `npm run bench` (Node.js v26.5.0):
 
 ```bash
 npm install
-npm run check   # Build all workspaces (tsc -b) and run full Vitest suite (109 tests)
+npm run check   # Build all workspaces (tsc -b) and run full Vitest suite (112 tests)
 npm run size    # Verify gzipped bundle size budgets across all 8 browser entrypoints
 npm run bench   # Run reproducible 1k/10k-row E2E, wire-size, loadMore & BFCache benchmarks
 ```

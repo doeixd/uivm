@@ -25,39 +25,27 @@ interface HydrationAccessLike {
 const malformed = (message: string): IvmHydrationError =>
   new IvmHydrationError({ message: `Invalid hydration snapshot: ${message}` });
 
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+
 function validateSnapshot(snapshot: unknown): {
   watermark: bigint;
   tables: Record<string, ReadonlyArray<Record<string, unknown>>>;
 } {
-  if (snapshot === null || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    throw malformed("snapshot must be an object");
-  }
-  const candidate = snapshot as Record<string, unknown>;
-  const watermarkText = candidate.watermark;
-  if (typeof watermarkText !== "string" || !/^\d+$/.test(watermarkText)) {
+  if (!isObj(snapshot)) throw malformed("snapshot must be an object");
+  const wm = snapshot.watermark;
+  if (typeof wm !== "string" || !/^\d+$/.test(wm)) {
     throw malformed("watermark must be a non-negative decimal string");
   }
-  let watermark: bigint;
-  try {
-    watermark = BigInt(watermarkText);
-  } catch {
-    throw malformed("watermark is not a valid bigint");
-  }
-  const tablesRaw = candidate.tables;
-  if (tablesRaw === null || typeof tablesRaw !== "object" || Array.isArray(tablesRaw)) {
-    throw malformed("tables must be an object");
-  }
+  const tablesRaw = snapshot.tables;
+  if (!isObj(tablesRaw)) throw malformed("tables must be an object");
   const tables: Record<string, ReadonlyArray<Record<string, unknown>>> = {};
-  for (const [name, rows] of Object.entries(tablesRaw as Record<string, unknown>)) {
+  for (const [name, rows] of Object.entries(tablesRaw)) {
     if (!Array.isArray(rows)) throw malformed(`table "${name}" must be an array of rows`);
-    for (const row of rows) {
-      if (row === null || typeof row !== "object" || Array.isArray(row)) {
-        throw malformed(`table "${name}" contains a non-object row`);
-      }
-    }
+    if (rows.some((row) => !isObj(row))) throw malformed(`table "${name}" contains a non-object row`);
     tables[name] = rows as ReadonlyArray<Record<string, unknown>>;
   }
-  return { watermark, tables };
+  return { watermark: BigInt(wm), tables };
 }
 
 export function dehydrateCut(

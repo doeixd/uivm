@@ -2,6 +2,13 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Incremental Reactive Parameter Relations (`packages/planner/src/plan.ts`, `server.ts`):** `updateParams()` now mutates reactive TanStack DB parameter relations in place (`0` query-graph rebuilds) instead of rebuilding and diffing replacement query graphs.
+- **Shared Query Arrangement Registry (`packages/planner/src/server.ts`):** Identical live cuts (`view`, `params`, `limit`, `scopeKey`) share a single ref-counted server query graph and fan out deltas to all attached subscribers, with conservative RLS isolation by default and optional `ServerConfig.scopeKey` tenant-level sharing. Exposed `sharedArrangements` and `arrangementBuilds` on `server.stats()`.
+- **Server-Side Aggregate Pushdown (`plan.serverAggregate`):** Pure-server `groupBy` / aggregate queries (`count`, `sum`, `avg`, `min`, `max`) execute incrementally on the server and transmit only aggregated group rows over the wire and in `dehydrateCut` SSR snapshots (99.88% wire reduction on 10,000-row dashboards).
+
 ## [0.1.0] - 2026-12-22
 
 Initial public release of **@doeixd/uivm** (UI View Maintenance) and its modular packages (`@doeixd/uivm-core`, `@doeixd/uivm-planner`, `@doeixd/uivm-dom`).

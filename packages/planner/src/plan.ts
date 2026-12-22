@@ -1,5 +1,10 @@
 import { BaseQueryBuilder, IR, Query, type Collection } from "@tanstack/db";
-import { createLocalCollection, safeCleanupCollection } from "./collections.js";
+import {
+  createLocalCollection,
+  createManualCollection,
+  safeCleanupCollection,
+  type ManualCollection,
+} from "./collections.js";
 import { getTableMeta, type TableKind, type TableMeta, type ViewDef } from "./query.js";
 
 export type Params = Readonly<Record<string, readonly unknown[]>>;
@@ -54,6 +59,8 @@ export interface CutPlan {
   readonly placement: TableKind;
   readonly overscan: number;
   readonly wireProjection?: WireProjection;
+  /** True when pure-server `groupBy`/aggregates execute remotely and only group rows cross the wire. */
+  readonly serverAggregate?: boolean;
   readonly projectedColumns?: Readonly<Record<string, readonly string[]>>;
   readonly params: readonly ParamSpec[];
   readonly server: {
@@ -129,6 +136,14 @@ const splitAnd = (expression: unknown): unknown[] => {
     return args.flatMap((arg) => splitAnd(arg));
   }
   return [expression];
+};
+
+const hasAggNode = (node: unknown): boolean => {
+  if (!node || typeof node !== "object") return false;
+  const o = node as Record<string, unknown>;
+  if (o.type === "agg") return true;
+  if (o.type === "ref" || o.type === "val" || o.type === "includesSubquery") return false;
+  return (Array.isArray(o) ? o : o.type === "func" && Array.isArray(o.args) ? o.args : Object.values(o)).some(hasAggNode);
 };
 
 const joinTypeOf = (raw: unknown): JoinType =>
@@ -329,6 +344,23 @@ export function analyzeCutPlan(
   const hasBlockingClause = Boolean(
     ir.distinct || ir.groupBy?.length || ir.having?.length || ir.fnWhere?.length,
   );
+  const aggOrderable = orderBy.every((o) => {
+    const expr = o.expression as Record<string, any> | undefined;
+    const col = expr?.type === "ref" ? columnOf(expr) : undefined;
+    return Boolean(col && ir.select && typeof ir.select === "object" && col in ir.select);
+  });
+  const serverAggregate = Boolean(
+    rootMeta.kind === "server" &&
+      (ir.groupBy?.length || hasAggNode(ir.select)) &&
+      aggOrderable &&
+      !hasUnpushedClientFilter &&
+      !hasUnpushedClientJoin &&
+      clientJoins.every((j) => j.joinType === "inner") &&
+      serverIncludes.length === 0 &&
+      clientIncludes.length === 0 &&
+      !ir.fnSelect &&
+      !ir.fnWhere?.length,
+  );
 
   let serverOrderBy: OrderBySpec[] = [];
   let serverLimit: { count: number; overscan: number } | undefined;
@@ -367,6 +399,7 @@ export function analyzeCutPlan(
     placement: rootMeta.kind,
     overscan,
     ...(wireProjection !== "full" ? { wireProjection } : {}),
+    ...(serverAggregate ? { serverAggregate: true } : {}),
     params,
     server: {
       where: serverWhere,
@@ -465,40 +498,135 @@ const paramWhereClause = (
   ]);
 };
 
+export interface ReactiveParamRelation {
+  readonly manual: ManualCollection<{ readonly id: string; readonly value: unknown }>;
+  readonly keys: Set<string>;
+}
+
+const PARAM_META: TableMeta<{ readonly id: string; readonly value: unknown }> = {
+  kind: "local",
+  name: "__ivm_param",
+  keyColumn: "id",
+  getKey: (row) => String(row.id),
+};
+
+export function paramValueKey(value: unknown): string {
+  return `${typeof value}:${JSON.stringify(value)}`;
+}
+
+export function createReactiveParamRelation(
+  id: string,
+  initialValues: readonly unknown[] = [],
+): ReactiveParamRelation {
+  const keys = new Set<string>();
+  const initialRows: Array<{ readonly id: string; readonly value: unknown }> = [];
+  for (const value of initialValues) {
+    if (value === undefined || value === null) continue;
+    const key = paramValueKey(value);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    initialRows.push({ id: key, value });
+  }
+  const manual = createManualCollection(PARAM_META, {
+    id,
+    initialRows,
+    withSchema: false,
+  });
+  return { manual, keys };
+}
+
+export function syncReactiveParamRelation(
+  rel: ReactiveParamRelation,
+  nextValues: readonly unknown[],
+): boolean {
+  const desired = new Map<string, unknown>();
+  for (const value of nextValues) {
+    if (value === undefined || value === null) continue;
+    const key = paramValueKey(value);
+    if (!desired.has(key)) desired.set(key, value);
+  }
+  const changes: Array<
+    | { readonly type: "insert"; readonly key: string; readonly value: { readonly id: string; readonly value: unknown } }
+    | { readonly type: "delete"; readonly key: string }
+  > = [];
+  for (const oldKey of [...rel.keys]) {
+    if (!desired.has(oldKey)) {
+      rel.keys.delete(oldKey);
+      changes.push({ type: "delete", key: oldKey });
+    }
+  }
+  for (const [key, value] of desired) {
+    if (!rel.keys.has(key)) {
+      rel.keys.add(key);
+      changes.push({ type: "insert", key, value: { id: key, value } });
+    }
+  }
+  if (changes.length === 0) return false;
+  rel.manual.apply(changes);
+  return true;
+}
+
 export function buildServerRootQuery(
   plan: CutPlan,
   serverRootCollection: Collection<any, string>,
   params: Params = {},
-  options?: { readonly rootFilter?: (row: Record<string, unknown>) => boolean },
+  options?: {
+    readonly rootFilter?: (row: Record<string, unknown>) => boolean;
+    readonly paramCollections?: ReadonlyMap<string, Collection<any, string>>;
+  },
 ): BaseQueryBuilder<any> {
   const rootRef = new IR.CollectionRef(serverRootCollection as never, plan.rootAlias);
-  const bindings = bindingMapFor([{ alias: plan.rootAlias, ref: rootRef }]);
+  const refList: Array<{ alias: string; ref: any }> = [{ alias: plan.rootAlias, ref: rootRef }];
+  const joinClauses: Array<{ from: any; type: JoinType; on: unknown }> = [];
   const where: unknown[] = [];
+  const rootBindings = bindingMapFor(refList);
 
   for (const expression of plan.server.rootWhere) {
-    where.push(cloneExpr(expression, bindings));
+    where.push(cloneExpr(expression, rootBindings));
   }
 
+  let paramIdx = 0;
   for (const spec of plan.params) {
     if (spec.serverAlias !== plan.rootAlias) continue;
-    const rawValues = params[spec.key];
-    const values = Array.isArray(rawValues) ? rawValues : [];
-    where.push(
-      paramWhereClause(
-        plan.rootAlias,
-        spec.serverColumn,
-        values,
-        bindings.get(plan.rootAlias),
-      ),
-    );
+    const paramColl = options?.paramCollections?.get(spec.key);
+    if (paramColl) {
+      const pAlias = `__p${paramIdx++}`;
+      const pRef = new IR.CollectionRef(paramColl as never, pAlias);
+      refList.push({ alias: pAlias, ref: pRef });
+      joinClauses.push({
+        from: pRef,
+        type: "inner",
+        on: new IR.Func("eq", [
+          new IR.PropRef([plan.rootAlias, spec.serverColumn], plan.rootAlias, rootRef.bindingId),
+          new IR.PropRef([pAlias, "value"], pAlias, pRef.bindingId),
+        ]),
+      });
+    } else {
+      const rawValues = params[spec.key];
+      const values = Array.isArray(rawValues) ? rawValues : [];
+      where.push(
+        paramWhereClause(
+          plan.rootAlias,
+          spec.serverColumn,
+          values,
+          rootRef.bindingId,
+        ),
+      );
+    }
   }
 
+  const bindings = bindingMapFor(refList);
   const orderBy = plan.server.orderBy.map((order) => cloneOrderBy(order, bindings));
   const limit = plan.server.limit
     ? plan.server.limit.count + plan.server.limit.overscan
     : undefined;
 
   const ir: Record<string, unknown> = { from: rootRef };
+  if (joinClauses.length > 0) {
+    ir.join = joinClauses;
+    const alias = plan.rootAlias;
+    ir.fnSelect = (row: Record<string, unknown>) => row[alias];
+  }
   if (where.length) ir.where = where;
   if (options?.rootFilter) {
     const filter = options.rootFilter;
@@ -656,6 +784,7 @@ export function buildServerSideJoinQuery(
     | Collection<any, string>
     | ((tableName: string) => Collection<any, string> | undefined),
   params: Params = {},
+  options?: { readonly paramCollections?: ReadonlyMap<string, Collection<any, string>> },
 ): BaseQueryBuilder<any> {
   const resolveTable =
     typeof serverRightCollection === "function"
@@ -688,27 +817,51 @@ export function buildServerSideJoinQuery(
     });
   }
 
+  let paramIdx = 0;
+  const where: unknown[] = [];
+  for (const spec of plan.params) {
+    if (!allowedAliases.has(spec.serverAlias) || spec.serverAlias === plan.rootAlias) continue;
+    const paramColl = options?.paramCollections?.get(spec.key);
+    const curBindings = bindingMapFor(refList);
+    if (paramColl) {
+      const pAlias = `__sp${paramIdx++}`;
+      const pRef = new IR.CollectionRef(paramColl as never, pAlias);
+      refList.push({ alias: pAlias, ref: pRef });
+      joinClauses.push({
+        from: pRef,
+        type: "inner",
+        on: new IR.Func("eq", [
+          new IR.PropRef(
+            [spec.serverAlias, spec.serverColumn],
+            spec.serverAlias,
+            curBindings.get(spec.serverAlias),
+          ),
+          new IR.PropRef([pAlias, "value"], pAlias, pRef.bindingId),
+        ]),
+      });
+    } else {
+      const values = params[spec.key] ?? [];
+      where.push(
+        paramWhereClause(
+          spec.serverAlias,
+          spec.serverColumn,
+          values,
+          curBindings.get(spec.serverAlias),
+        ),
+      );
+    }
+  }
+
   const bindings = bindingMapFor(refList);
-  const where: unknown[] = plan.server.where
-    .filter((expression) =>
+  for (const expression of plan.server.where) {
+    if (
       collectRefs(expression).every((ref) => {
         const alias = aliasOf(ref);
         return alias === undefined || allowedAliases.has(alias);
-      }),
-    )
-    .map((expression) => cloneExpr(expression, bindings));
-
-  for (const spec of plan.params) {
-    if (!allowedAliases.has(spec.serverAlias) || spec.serverAlias === plan.rootAlias) continue;
-    const values = params[spec.key] ?? [];
-    where.push(
-      paramWhereClause(
-        spec.serverAlias,
-        spec.serverColumn,
-        values,
-        bindings.get(spec.serverAlias),
-      ),
-    );
+      })
+    ) {
+      where.push(cloneExpr(expression, bindings));
+    }
   }
 
   const ir: Record<string, unknown> = {
@@ -731,6 +884,7 @@ export function buildServerIncludeQuery(
     | Collection<any, string>
     | ((tableName: string) => Collection<any, string> | undefined),
   params: Params = {},
+  options?: { readonly paramCollections?: ReadonlyMap<string, Collection<any, string>> },
 ): BaseQueryBuilder<any> {
   const resolveTable =
     typeof serverChildCollection === "function"
@@ -789,17 +943,33 @@ export function buildServerIncludeQuery(
       }),
     )
     .map((expression) => cloneExpr(expression, bindings));
+  let paramIdx = 0;
   for (const spec of plan.params) {
     if (!allowedAliases.has(spec.serverAlias) || spec.serverAlias === plan.rootAlias) continue;
-    const values = params[spec.key] ?? [];
-    where.push(
-      paramWhereClause(
-        spec.serverAlias,
-        spec.serverColumn,
-        values,
-        bindings.get(spec.serverAlias),
-      ),
-    );
+    const paramColl = options?.paramCollections?.get(spec.key);
+    if (paramColl) {
+      const pAlias = `__ip${paramIdx++}`;
+      const pRef = new IR.CollectionRef(paramColl as never, pAlias);
+      refList.push({ alias: pAlias, ref: pRef });
+      joinClauses.push({
+        from: pRef,
+        type: "inner",
+        on: new IR.Func("eq", [
+          new IR.PropRef([spec.serverAlias, spec.serverColumn], spec.serverAlias, bindings.get(spec.serverAlias)),
+          new IR.PropRef([pAlias, "value"], pAlias, pRef.bindingId),
+        ]),
+      });
+    } else {
+      const values = params[spec.key] ?? [];
+      where.push(
+        paramWhereClause(
+          spec.serverAlias,
+          spec.serverColumn,
+          values,
+          bindings.get(spec.serverAlias),
+        ),
+      );
+    }
   }
   const orderBy = includeSpec.childOrderBy
     .filter((order) =>
@@ -821,4 +991,38 @@ export function buildServerIncludeQuery(
   if (where.length) ir.where = where;
   if (orderBy.length) ir.orderBy = orderBy;
   return makeBuilder(ir);
+}
+
+/**
+ * Server-side aggregate pushdown builder: runs pure-server `groupBy`/aggregates
+ * directly on the server's TanStack DB tables (with optional reactive local-param
+ * collections) so only aggregated group rows cross the wire.
+ */
+export function buildServerAggregateQuery(
+  view: ViewDef<any, any>,
+  resolveServerCollection: (tableName: string) => Collection<any, string> | undefined,
+  localParamCollections: ReadonlyMap<string, Collection<any, string>>,
+  limitOverride?: number,
+): BaseQueryBuilder<any> {
+  const bound: Record<string, Collection<any, string>> = {};
+  for (const [aliasKey, tableDef] of Object.entries(view.tables)) {
+    const meta = getTableMeta(tableDef as any);
+    if (meta.kind === "local") {
+      const coll = localParamCollections.get(meta.name);
+      if (coll) bound[aliasKey] = coll;
+    } else {
+      const coll = resolveServerCollection(meta.name);
+      if (coll) bound[aliasKey] = coll;
+    }
+  }
+  const builder = (view.query as any)(new Query(), bound) as BaseQueryBuilder<any>;
+  if (limitOverride !== undefined) {
+    try {
+      const ir = (builder as unknown as { _getQuery?: () => any })._getQuery?.();
+      if (ir) return makeBuilder({ ...ir, limit: limitOverride });
+    } catch {
+      /* ignore */
+    }
+  }
+  return builder;
 }
