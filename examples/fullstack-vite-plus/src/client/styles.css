@@ -1146,6 +1146,7 @@ a.link-btn {
   border-radius: 0;
   border-bottom: 1px solid var(--border-subtle);
   background: transparent;
+  cursor: pointer;
   transition: background-color 100ms ease;
 }
 

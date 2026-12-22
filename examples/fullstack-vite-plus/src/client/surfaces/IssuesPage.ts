@@ -507,6 +507,27 @@ export const IssuesPage = defineSurface(
                 }
                 req.services.router.preloadIssue(id);
               }),
+              h.OnClick((e) => {
+                const me = e as MouseEvent;
+                if (me.defaultPrevented || me.button !== 0) return;
+                const target = me.target as Element | null;
+                if (target?.closest("a, button, input, select, textarea, label")) return;
+                if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
+                const cur = untrack(() => entry());
+                if (!AsyncResult.isSuccess(cur)) return;
+                const projectId = cur.value.projectId;
+                if (me.metaKey || me.ctrlKey) {
+                  const url = req.services.router.ivm.href("issueDetail", { projectId, issueId: id });
+                  window.open(url, "_blank", "noopener");
+                  return;
+                }
+                req.state.ui.set({ focusedIssueId: id });
+                req.services.router.navigate({
+                  page: "issueDetail",
+                  projectId,
+                  issueId: id,
+                });
+              }),
               h.Class(() => {
                 const e = entry();
                 const visible = !AsyncResult.isSuccess(e) || matchesFilters(e.value);

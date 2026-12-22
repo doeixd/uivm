@@ -221,12 +221,13 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(container.querySelectorAll("[data-issue-row]").length).toBe(5);
     expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 8, comments: 4 });
 
-    // 5. Navigate into nested Issue Detail page (/projects/p-core/issues/i-102) & add a comment
+    // 5. Navigate into nested Issue Detail page (/projects/p-core/issues/i-102) by clicking anywhere on the row!
     const layoutElBefore = container.querySelector('[data-project-layout="p-core"]');
     expect(layoutElBefore).toBeTruthy();
     const issueLink = container.querySelector('[data-open-issue="i-102"]') as HTMLAnchorElement;
     expect(issueLink.getAttribute("href")).toBe("/projects/p-core/issues/i-102");
-    issueLink.click();
+    const issueRow102 = container.querySelector('[data-issue-row="i-102"] .issue-key') as HTMLElement;
+    issueRow102.click();
     flush();
     await wait(90);
     // Persistent nested ProjectLayout stayed mounted (identical DOM node!)
