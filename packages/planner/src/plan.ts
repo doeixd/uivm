@@ -438,7 +438,7 @@ const paramWhereClause = (
   values: readonly unknown[],
   bindingId: string | undefined,
 ): unknown => {
-  if (values.length === 0) return new IR.Value(false);
+  if (!Array.isArray(values) || values.length === 0) return new IR.Value(false);
   return new IR.Func("in", [
     new IR.PropRef([alias, column], alias, bindingId),
     new IR.Value([...values]),
@@ -449,6 +449,7 @@ export function buildServerRootQuery(
   plan: CutPlan,
   serverRootCollection: Collection<any, string>,
   params: Params = {},
+  options?: { readonly rootFilter?: (row: Record<string, unknown>) => boolean },
 ): BaseQueryBuilder<any> {
   const rootRef = new IR.CollectionRef(serverRootCollection as never, plan.rootAlias);
   const bindings = bindingMapFor([{ alias: plan.rootAlias, ref: rootRef }]);
@@ -460,7 +461,8 @@ export function buildServerRootQuery(
 
   for (const spec of plan.params) {
     if (spec.serverAlias !== plan.rootAlias) continue;
-    const values = params[spec.key] ?? [];
+    const rawValues = params[spec.key];
+    const values = Array.isArray(rawValues) ? rawValues : [];
     where.push(
       paramWhereClause(
         plan.rootAlias,
@@ -478,6 +480,18 @@ export function buildServerRootQuery(
 
   const ir: Record<string, unknown> = { from: rootRef };
   if (where.length) ir.where = where;
+  if (options?.rootFilter) {
+    const filter = options.rootFilter;
+    const alias = plan.rootAlias;
+    ir.fnWhere = [
+      (ns: Record<string, unknown>) => {
+        const row = ns[alias];
+        return row !== null && typeof row === "object"
+          ? filter(row as Record<string, unknown>)
+          : false;
+      },
+    ];
+  }
   if (orderBy.length) ir.orderBy = orderBy;
   if (limit !== undefined) ir.limit = limit;
   return makeBuilder(ir);

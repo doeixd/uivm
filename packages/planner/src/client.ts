@@ -577,6 +577,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private nestedCount = 0;
 
   private currentParams: Params;
+  private paramEpoch = 0;
   private paramWaiting = false;
   private awaitingParamFrame = false;
   private lastWatermarkValue = 0n;
@@ -790,6 +791,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         cutId: this.cutId,
         view: this.view.name,
         params: this.currentParams,
+        paramEpoch: this.paramEpoch,
       });
     } catch {
       /* transport closed */
@@ -1057,6 +1059,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   private sendParamsUpdate(next: Params): void {
     this.currentParams = next;
+    this.paramEpoch += 1;
     this.client.emitEvent({
       type: "cut:params",
       cutId: this.cutId,
@@ -1068,6 +1071,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         type: "updateParams",
         cutId: this.cutId,
         params: next,
+        paramEpoch: this.paramEpoch,
       });
     } catch {
       /* transport closed */
@@ -1096,6 +1100,11 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   handleFrame(frame: DeltaFrame): void {
     if (this.disposed) return;
+    // Drop stale frames from earlier param epochs (proven via CutParamsFixed.tla) so
+    // an in-flight broadcast from an old param never prematurely clears `waiting` or
+    // overwrites mirrors with stale rows.
+    const frameEpoch = frame.paramEpoch ?? 0;
+    if (frameEpoch < this.paramEpoch) return;
     this.lastWatermarkValue = frame.watermark;
     this.client.noteWatermark(frame.watermark);
     this.client.emitEvent({

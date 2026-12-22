@@ -179,13 +179,16 @@ export function createLocalCollection<Row extends object>(
   return collection;
 }
 
+const FORBIDDEN_ROW_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /**
- * Fast shallow copy that omits TanStack DB's `$`-prefixed virtual props.
+ * Fast shallow copy that omits TanStack DB's `$`-prefixed virtual props and
+ * dangerous prototype-pollution keys.
  */
 export function cleanRow<T extends object>(row: T): T {
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(row)) {
-    if (key.startsWith("$")) continue;
+    if (key.startsWith("$") || FORBIDDEN_ROW_KEYS.has(key)) continue;
     out[key] = (row as Record<string, unknown>)[key];
   }
   return out as T;

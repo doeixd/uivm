@@ -220,6 +220,7 @@ class CutSession {
   private pending: RowDelta[] = [];
   private disposed = false;
   private liveCounter = 0;
+  private paramEpoch = 0;
 
   constructor(
     private readonly ctx: {
@@ -231,11 +232,13 @@ class CutSession {
       readonly send: (message: ServerMessage) => void;
       readonly getLsn: () => bigint;
       readonly nextLiveId: () => string;
+      readonly hasRootScope: boolean;
       readonly isRowVisible: (tableName: string, meta: TableMeta<any, any>, row: AnyRow) => boolean;
     },
   ) {}
 
-  start(params: Params = {}): void {
+  start(params: Params = {}, paramEpoch = 0): void {
+    this.paramEpoch = paramEpoch;
     const arrangement = createArrangement();
     arrangement.emit = true;
     this.current = arrangement;
@@ -243,8 +246,11 @@ class CutSession {
     this.flush(true);
   }
 
-  updateParams(params: Params): void {
+  updateParams(params: Params, paramEpoch?: number): void {
     if (this.disposed) return;
+    if (paramEpoch !== undefined && paramEpoch >= this.paramEpoch) {
+      this.paramEpoch = paramEpoch;
+    }
     const oldArrangement = this.current;
     const next = createArrangement();
     next.emit = false;
@@ -278,7 +284,17 @@ class CutSession {
     const plan = this.ctx.plan;
     const rootTable = this.ctx.tables.get(plan.root);
     if (!rootTable) return;
-    const rootBuilder = buildServerRootQuery(plan, rootTable.collection as AnyCollection, params);
+    const rootBuilder = buildServerRootQuery(
+      plan,
+      rootTable.collection as AnyCollection,
+      params,
+      this.ctx.hasRootScope
+        ? {
+            rootFilter: (row) =>
+              this.ctx.isRowVisible(plan.root, this.ctx.rootMeta, cleanRow(row)),
+          }
+        : undefined,
+    );
     const rootLive = this.makeLive(rootBuilder, "root");
     arrangement.rootLive = rootLive;
     this.trackRoot(arrangement, rootLive);
@@ -701,7 +717,12 @@ class CutSession {
     const lsn = this.ctx.getLsn();
     const deltas = this.pending.map((delta) => makeDelta(delta, lsn));
     this.pending = [];
-    const frame: DeltaFrame = { cutId: this.ctx.cutId, watermark: lsn, deltas };
+    const frame: DeltaFrame = {
+      cutId: this.ctx.cutId,
+      watermark: lsn,
+      deltas,
+      ...(this.paramEpoch > 0 ? { paramEpoch: this.paramEpoch } : {}),
+    };
     this.ctx.send({ type: "frame", frame });
   }
 
@@ -1022,6 +1043,36 @@ export function createServer(config: ServerConfig): IvmServer {
     }
   };
 
+  const MAX_ACK_CACHE = 512;
+  const recentAcks = new Map<number, DeltaFrame>();
+  let mutationChain: Promise<void> = Promise.resolve();
+
+  const enqueueMutation = (fn: () => Promise<void>): void => {
+    const run = async () => {
+      if (closed) return;
+      await fn();
+    };
+    mutationChain = mutationChain.then(run, run);
+  };
+
+  const rememberAck = (clientSeq: number, frame: DeltaFrame) => {
+    if (recentAcks.size >= MAX_ACK_CACHE) {
+      const oldest = recentAcks.keys().next().value;
+      if (oldest !== undefined) recentAcks.delete(oldest);
+    }
+    recentAcks.set(clientSeq, frame);
+  };
+
+  const sanitizeParams = (raw: unknown): Params => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, readonly unknown[]> = {};
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+      if (Array.isArray(value)) out[key] = value;
+    }
+    return out;
+  };
+
   const sendAck = (
     clientSeq: number,
     tableName: string,
@@ -1042,6 +1093,7 @@ export function createServer(config: ServerConfig): IvmServer {
         },
       ],
     };
+    rememberAck(clientSeq, frame);
     send({ type: "frame", frame });
   };
 
@@ -1051,13 +1103,14 @@ export function createServer(config: ServerConfig): IvmServer {
     op: "insert" | "update" | "delete",
     keyInput: string,
     rowInput: unknown,
+    authorizedKey?: string,
   ): { key: string; row?: AnyRow } => {
     const meta = table.meta;
     if (op === "insert") {
-      if (!rowInput || typeof rowInput !== "object") {
+      if (!rowInput || typeof rowInput !== "object" || Array.isArray(rowInput)) {
         throw makeValidationError(tableName, keyInput, "insert requires a row object");
       }
-      const incoming = rowInput as AnyRow;
+      const incoming = cleanRow(rowInput as AnyRow);
       const validated = validateRow(
         tableName,
         meta,
@@ -1065,6 +1118,13 @@ export function createServer(config: ServerConfig): IvmServer {
         incoming,
       );
       const key = String(meta.getKey(validated));
+      if (authorizedKey !== undefined && key !== authorizedKey) {
+        throw makeValidationError(
+          tableName,
+          key,
+          `Validated key "${key}" does not match authorized key "${authorizedKey}"`,
+        );
+      }
       if (table.collection.has(key)) {
         throw new IvmConflictError({
           message: `Duplicate key ${key} in table ${tableName}`,
@@ -1077,11 +1137,19 @@ export function createServer(config: ServerConfig): IvmServer {
       return { key, row: clean };
     }
     if (op === "update") {
-      if (!rowInput || typeof rowInput !== "object") {
+      if (!rowInput || typeof rowInput !== "object" || Array.isArray(rowInput)) {
         throw makeValidationError(tableName, keyInput, "update requires a row object");
       }
-      const incoming = rowInput as AnyRow;
+      const incoming = cleanRow(rowInput as AnyRow);
       const validated = validateRow(tableName, meta, keyInput, incoming);
+      const validatedKey = String(meta.getKey(validated));
+      if (validatedKey !== keyInput) {
+        throw makeValidationError(
+          tableName,
+          keyInput,
+          `Update row key "${validatedKey}" does not match target key "${keyInput}"`,
+        );
+      }
       if (!table.collection.has(keyInput)) {
         throw new IvmNotFoundError({
           message: `Missing row ${keyInput} in table ${tableName}`,
@@ -1143,10 +1211,11 @@ export function createServer(config: ServerConfig): IvmServer {
         ? safeKeyOf(meta, rowInput as AnyRow)
         : keyInput;
     const allowed = await checkAuthorize(tableName, meta, op, authKey, authRow);
+    if (closed) return { key: keyInput };
     if (!allowed) {
       throw makeAuthError(tableName, authKey);
     }
-    const result = applyAuthorizedMutation(tableName, table, op, keyInput, rowInput);
+    const result = applyAuthorizedMutation(tableName, table, op, keyInput, rowInput, authKey);
     recordAndBroadcast();
     if (clientSeq !== undefined) {
       sendAck(clientSeq, tableName, result.key, true, result.row);
@@ -1155,40 +1224,28 @@ export function createServer(config: ServerConfig): IvmServer {
   };
 
   const handleMutateBatch = async (msg: Extract<ClientMessage, { type: "mutateBatch" }>) => {
+    const cached = recentAcks.get(msg.clientSeq);
+    if (cached) {
+      send({ type: "frame", frame: cached });
+      return;
+    }
+    if (!Array.isArray(msg.ops)) {
+      sendAck(msg.clientSeq, "@batch", "", false, makeValidationError("@batch", "", "ops must be an array"));
+      return;
+    }
     if (msg.ops.length === 0) {
       sendAck(msg.clientSeq, "@batch", "", true, []);
       return;
     }
-    // Pre-flight every op (table lookup, authorization, schema/validate, conflict/notFound)
-    // against a staged overlay BEFORE mutating any real server table -> all-or-nothing atomicity.
-    const stagedRows = new Map<string, Map<string, AnyRow | null>>();
-    const stagedChanges = new Map<string, CollectionChange<AnyRow>[]>();
-    const results: Array<{ table: string; op: "insert" | "update" | "delete"; key: string; row?: AnyRow }> = [];
-
-    const hasInStage = (tableName: string, tbl: ManualCollection<any>, key: string): boolean => {
-      const stage = stagedRows.get(tableName);
-      if (stage && stage.has(key)) return stage.get(key) !== null;
-      return tbl.collection.has(key);
-    };
-    const getInStage = (tableName: string, tbl: ManualCollection<any>, key: string): AnyRow | undefined => {
-      const stage = stagedRows.get(tableName);
-      if (stage && stage.has(key)) return stage.get(key) ?? undefined;
-      const existing = tbl.collection.get(key);
-      return existing ? cleanRow(existing as AnyRow) : undefined;
-    };
-    const setStage = (tableName: string, key: string, value: AnyRow | null) => {
-      let stage = stagedRows.get(tableName);
-      if (!stage) stagedRows.set(tableName, (stage = new Map()));
-      stage.set(key, value);
-    };
-    const pushChange = (tableName: string, change: CollectionChange<AnyRow>) => {
-      let list = stagedChanges.get(tableName);
-      if (!list) stagedChanges.set(tableName, (list = []));
-      list.push(change);
-    };
 
     try {
+      // Phase 1 (async): verify tables exist and run ALL async `authorize` gates BEFORE
+      // running synchronous staged state checks & commit (eliminates TOCTOU across awaits).
+      const authKeys: string[] = [];
       for (const op of msg.ops) {
+        if (!op || typeof op !== "object" || typeof op.table !== "string" || typeof op.key !== "string") {
+          throw makeValidationError("@batch", "", "Malformed batch operation");
+        }
         const tbl = tables.get(op.table);
         if (!tbl) {
           throw new IvmNotFoundError({
@@ -1202,22 +1259,62 @@ export function createServer(config: ServerConfig): IvmServer {
           op.row !== undefined
             ? op.row
             : op.op === "delete"
-              ? getInStage(op.table, tbl, op.key)
+              ? resolveAuthRow(tbl, "delete", op.key, undefined)
               : undefined;
         const authKey =
           op.op === "insert" && op.row && typeof op.row === "object"
             ? safeKeyOf(meta, op.row as AnyRow)
             : op.key;
         const allowed = await checkAuthorize(op.table, meta, op.op, authKey, authRow);
+        if (closed) return;
         if (!allowed) throw makeAuthError(op.table, authKey);
+        authKeys.push(authKey);
+      }
+
+      if (closed) return;
+
+      // Phase 2 (100% synchronous, uninterrupted): validate, check conflicts/keys against live
+      // state + intra-batch overlay, and commit atomically under a single LSN!
+      const stagedRows = new Map<string, Map<string, AnyRow | null>>();
+      const stagedChanges = new Map<string, CollectionChange<AnyRow>[]>();
+      const results: Array<{ table: string; op: "insert" | "update" | "delete"; key: string; row?: AnyRow }> = [];
+
+      const hasInStage = (tableName: string, tbl: ManualCollection<any>, key: string): boolean => {
+        const stage = stagedRows.get(tableName);
+        if (stage && stage.has(key)) return stage.get(key) !== null;
+        return tbl.collection.has(key);
+      };
+      const setStage = (tableName: string, key: string, value: AnyRow | null) => {
+        let stage = stagedRows.get(tableName);
+        if (!stage) stagedRows.set(tableName, (stage = new Map()));
+        stage.set(key, value);
+      };
+      const pushChange = (tableName: string, change: CollectionChange<AnyRow>) => {
+        let list = stagedChanges.get(tableName);
+        if (!list) stagedChanges.set(tableName, (list = []));
+        list.push(change);
+      };
+
+      for (let i = 0; i < msg.ops.length; i++) {
+        const op = msg.ops[i]!;
+        const authKey = authKeys[i]!;
+        const tbl = tables.get(op.table)!;
+        const meta = tbl.meta;
 
         if (op.op === "insert") {
-          if (!op.row || typeof op.row !== "object") {
+          if (!op.row || typeof op.row !== "object" || Array.isArray(op.row)) {
             throw makeValidationError(op.table, op.key, "insert requires a row object");
           }
-          const incoming = op.row as AnyRow;
+          const incoming = cleanRow(op.row as AnyRow);
           const validated = validateRow(op.table, meta, safeKeyOf(meta, incoming), incoming);
           const key = String(meta.getKey(validated));
+          if (key !== authKey) {
+            throw makeValidationError(
+              op.table,
+              key,
+              `Validated key "${key}" does not match authorized key "${authKey}"`,
+            );
+          }
           if (hasInStage(op.table, tbl, key)) {
             throw new IvmConflictError({
               message: `Duplicate key ${key} in table ${op.table}`,
@@ -1230,11 +1327,19 @@ export function createServer(config: ServerConfig): IvmServer {
           pushChange(op.table, { type: "insert", key, value: clean });
           results.push({ table: op.table, op: "insert", key, row: clean });
         } else if (op.op === "update") {
-          if (!op.row || typeof op.row !== "object") {
+          if (!op.row || typeof op.row !== "object" || Array.isArray(op.row)) {
             throw makeValidationError(op.table, op.key, "update requires a row object");
           }
-          const incoming = op.row as AnyRow;
+          const incoming = cleanRow(op.row as AnyRow);
           const validated = validateRow(op.table, meta, op.key, incoming);
+          const validatedKey = String(meta.getKey(validated));
+          if (validatedKey !== op.key) {
+            throw makeValidationError(
+              op.table,
+              op.key,
+              `Update row key "${validatedKey}" does not match target key "${op.key}"`,
+            );
+          }
           if (!hasInStage(op.table, tbl, op.key)) {
             throw new IvmNotFoundError({
               message: `Missing row ${op.key} in table ${op.table}`,
@@ -1246,7 +1351,7 @@ export function createServer(config: ServerConfig): IvmServer {
           setStage(op.table, op.key, clean);
           pushChange(op.table, { type: "update", key: op.key, value: clean });
           results.push({ table: op.table, op: "update", key: op.key, row: clean });
-        } else {
+        } else if (op.op === "delete") {
           if (!hasInStage(op.table, tbl, op.key)) {
             throw new IvmNotFoundError({
               message: `Missing row ${op.key} in table ${op.table}`,
@@ -1257,10 +1362,11 @@ export function createServer(config: ServerConfig): IvmServer {
           setStage(op.table, op.key, null);
           pushChange(op.table, { type: "delete", key: op.key });
           results.push({ table: op.table, op: "delete", key: op.key });
+        } else {
+          throw makeValidationError(op.table, op.key, `Unsupported op "${String(op.op)}"`);
         }
       }
 
-      // All ops validated & authorized — commit atomically under a single LSN!
       for (const [tableName, changes] of stagedChanges) {
         tables.get(tableName)!.apply(changes);
       }
@@ -1278,6 +1384,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       sendAck(msg.clientSeq, "@batch", "", true, results);
     } catch (error) {
+      if (closed) return;
       const first = msg.ops[0];
       emitEvent({
         type: "mutation",
@@ -1293,6 +1400,15 @@ export function createServer(config: ServerConfig): IvmServer {
   };
 
   const handleMutate = async (msg: Extract<ClientMessage, { type: "mutate" }>) => {
+    const cached = recentAcks.get(msg.clientSeq);
+    if (cached) {
+      send({ type: "frame", frame: cached });
+      return;
+    }
+    if (typeof msg.table !== "string" || typeof msg.key !== "string") {
+      sendAck(msg.clientSeq, String(msg.table ?? ""), String(msg.key ?? ""), false, makeValidationError(String(msg.table ?? ""), String(msg.key ?? ""), "Malformed mutation payload"));
+      return;
+    }
     const table = tables.get(msg.table);
     if (!table) {
       const error = new IvmNotFoundError({
@@ -1305,6 +1421,7 @@ export function createServer(config: ServerConfig): IvmServer {
     }
     try {
       await performMutation(msg.table, table, msg.op, msg.key, msg.row, msg.clientSeq);
+      if (closed) return;
       emitEvent({
         type: "mutation",
         source: "client",
@@ -1315,6 +1432,7 @@ export function createServer(config: ServerConfig): IvmServer {
         clientSeq: msg.clientSeq,
       });
     } catch (error) {
+      if (closed) return;
       emitEvent({
         type: "mutation",
         source: "client",
@@ -1332,6 +1450,7 @@ export function createServer(config: ServerConfig): IvmServer {
     if (closed) return;
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "subscribe") {
+      if (typeof msg.cutId !== "string" || typeof msg.view !== "string") return;
       subscribeCount++;
       const view = viewsByName.get(msg.view);
       if (!view) return;
@@ -1339,6 +1458,8 @@ export function createServer(config: ServerConfig): IvmServer {
       const plan = view.plan;
       const rootTable = tables.get(plan.root);
       if (!rootTable) return;
+      const cleanParams = sanitizeParams(msg.params);
+      const hasRootScope = Boolean(rootTable.meta.scope || config.scope);
       const sessionCut = new CutSession({
         cutId: msg.cutId,
         view,
@@ -1348,6 +1469,7 @@ export function createServer(config: ServerConfig): IvmServer {
         send,
         getLsn: () => lsn,
         nextLiveId: () => `${++liveSeq}`,
+        hasRootScope,
         isRowVisible: (tableName, meta, row) => isRowVisible(tableName, meta, row, session),
       });
       cuts.set(msg.cutId, sessionCut);
@@ -1355,21 +1477,24 @@ export function createServer(config: ServerConfig): IvmServer {
         type: "cut:subscribe",
         cutId: msg.cutId,
         view: view.name,
-        params: msg.params ?? {},
+        params: cleanParams,
       });
-      sessionCut.start(msg.params ?? {});
+      sessionCut.start(cleanParams, typeof msg.paramEpoch === "number" ? msg.paramEpoch : 0);
     } else if (msg.type === "updateParams") {
+      if (typeof msg.cutId !== "string") return;
       const cut = cuts.get(msg.cutId);
       if (cut) {
+        const cleanParams = sanitizeParams(msg.params);
         emitEvent({
           type: "cut:updateParams",
           cutId: msg.cutId,
           view: cut.viewName,
-          params: msg.params ?? {},
+          params: cleanParams,
         });
-        cut.updateParams(msg.params ?? {});
+        cut.updateParams(cleanParams, typeof msg.paramEpoch === "number" ? msg.paramEpoch : undefined);
       }
     } else if (msg.type === "unsubscribe") {
+      if (typeof msg.cutId !== "string") return;
       const cut = cuts.get(msg.cutId);
       if (cut) {
         emitEvent({
@@ -1381,9 +1506,9 @@ export function createServer(config: ServerConfig): IvmServer {
         cuts.delete(msg.cutId);
       }
     } else if (msg.type === "mutate") {
-      void handleMutate(msg);
+      enqueueMutation(() => handleMutate(msg));
     } else if (msg.type === "mutateBatch") {
-      void handleMutateBatch(msg);
+      enqueueMutation(() => handleMutateBatch(msg));
     }
   });
 
@@ -1429,10 +1554,24 @@ export function createServer(config: ServerConfig): IvmServer {
     };
     try {
       const effectiveParams = params ?? {};
+      const hasRootScope = Boolean(rootTable.meta.scope || config.scope);
       const rootLive =
-        params !== undefined || plan.server.rootWhere.length > 0 || plan.server.limit !== undefined
+        params !== undefined ||
+        plan.server.rootWhere.length > 0 ||
+        plan.server.limit !== undefined ||
+        hasRootScope
           ? makeTempLive(
-              buildServerRootQuery(plan, rootTable.collection as AnyCollection, effectiveParams),
+              buildServerRootQuery(
+                plan,
+                rootTable.collection as AnyCollection,
+                effectiveParams,
+                hasRootScope
+                  ? {
+                      rootFilter: (row) =>
+                        isRowVisible(plan.root, rootTable.meta, cleanRow(row), effectiveSession),
+                    }
+                  : undefined,
+              ),
               "root",
             )
           : (rootTable.collection as AnyCollection);
@@ -1581,6 +1720,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       for (const cut of cuts.values()) cut.dispose();
       cuts.clear();
+      recentAcks.clear();
       for (const table of tables.values()) table.cleanup();
     },
   };

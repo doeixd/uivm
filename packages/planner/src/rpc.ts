@@ -20,6 +20,7 @@ export const SubscribeRpc = Rpc.make("uivm.subscribe", {
     cutId: Schema.String,
     view: Schema.String,
     params: ParamsSchema,
+    paramEpoch: Schema.optionalKey(Schema.Number),
   },
   success: DeltaFrameSchema,
   stream: true,
@@ -29,6 +30,7 @@ export const UpdateParamsRpc = Rpc.make("uivm.updateParams", {
   payload: {
     cutId: Schema.String,
     params: ParamsSchema,
+    paramEpoch: Schema.optionalKey(Schema.Number),
   },
   success: Schema.Void,
 });
@@ -147,7 +149,7 @@ export function createRpcServerBridge(): RpcServerBridge {
   };
 
   const handlersLayer = IvmRpcGroup.toLayer({
-    "uivm.subscribe": ({ cutId, view, params }) =>
+    "uivm.subscribe": ({ cutId, view, params, paramEpoch }) =>
       Stream.unwrap(
         Effect.gen(function* () {
           const queue = yield* Queue.unbounded<DeltaFrame, Cause.Done>();
@@ -159,6 +161,7 @@ export function createRpcServerBridge(): RpcServerBridge {
             cutId,
             view,
             params: params as Record<string, readonly unknown[]>,
+            ...(paramEpoch !== undefined ? { paramEpoch } : {}),
           });
           return Stream.fromQueue(queue).pipe(
             Stream.ensuring(
@@ -172,12 +175,13 @@ export function createRpcServerBridge(): RpcServerBridge {
           );
         }),
       ) as any,
-    "uivm.updateParams": ({ cutId, params }) =>
+    "uivm.updateParams": ({ cutId, params, paramEpoch }) =>
       Effect.sync(() => {
         dispatchInbound({
           type: "updateParams",
           cutId,
           params: params as Record<string, readonly unknown[]>,
+          ...(paramEpoch !== undefined ? { paramEpoch } : {}),
         });
       }),
     "uivm.unsubscribe": ({ cutId }) =>
@@ -292,6 +296,7 @@ export function createTransportFromRpcClient(
           cutId: msg.cutId,
           view: msg.view,
           params: msg.params as Record<string, Array<unknown>>,
+          ...(msg.paramEpoch !== undefined ? { paramEpoch: msg.paramEpoch } : {}),
         }) as unknown as Stream.Stream<DeltaFrame, unknown>;
         const fiber = Effect.runFork(
           Stream.runForEach(stream, (frame) => Effect.sync(() => emitFrame(frame))).pipe(
@@ -310,6 +315,7 @@ export function createTransportFromRpcClient(
           rpcClient["uivm.updateParams"]({
             cutId: msg.cutId,
             params: msg.params as Record<string, Array<unknown>>,
+            ...(msg.paramEpoch !== undefined ? { paramEpoch: msg.paramEpoch } : {}),
           }) as unknown as Effect.Effect<void, unknown>,
         ).catch((error) => {
           if (!closed) options?.onError?.(error);

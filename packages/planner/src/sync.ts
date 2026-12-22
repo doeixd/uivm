@@ -2,6 +2,7 @@
  * Offline mutation queue + reconnect replay (#6) and multi-tab BroadcastChannel
  * synchronization (#7) for `@doeixd/uivm`.
  */
+import { deepEquals } from "@tanstack/db";
 import { decodeDeltaFrame, stringifyDeltaFrame, parseDeltaFrame, type DeltaFrame } from "@doeixd/uivm-core";
 import { cleanRow } from "./collections.js";
 import type { IvmClient } from "./client.js";
@@ -76,7 +77,7 @@ export function createOfflineTransport(
   const queueListeners = new Set<(count: number) => void>();
   const activeCuts = new Map<
     string,
-    { readonly view: string; params: Record<string, readonly unknown[]> }
+    { readonly view: string; params: Record<string, readonly unknown[]>; paramEpoch?: number }
   >();
   const inFlight = new Map<number, QueuedMutationMessage>();
 
@@ -167,7 +168,13 @@ export function createOfflineTransport(
     if (resubscribe) {
       for (const [cutId, info] of activeCuts) {
         try {
-          base.send({ type: "subscribe", cutId, view: info.view, params: info.params });
+          base.send({
+            type: "subscribe",
+            cutId,
+            view: info.view,
+            params: info.params,
+            ...(info.paramEpoch !== undefined ? { paramEpoch: info.paramEpoch } : {}),
+          });
         } catch {
           /* ignore */
         }
@@ -175,6 +182,13 @@ export function createOfflineTransport(
     }
     flushQueue();
   };
+
+  // Auto-flush persisted offline mutations loaded from storage when starting online
+  if (online && queue.length > 0) {
+    queueMicrotask(() => {
+      if (!closed && online && queue.length > 0) flushQueue();
+    });
+  }
 
   const unsubBase = base.onMessage((message: ServerMessage) => {
     if (closed) return;
@@ -197,13 +211,20 @@ export function createOfflineTransport(
       if (closed) return;
       const msg = message as ClientMessage;
       if (msg.type === "subscribe") {
-        activeCuts.set(msg.cutId, { view: msg.view, params: msg.params });
+        activeCuts.set(msg.cutId, {
+          view: msg.view,
+          params: msg.params,
+          ...(msg.paramEpoch !== undefined ? { paramEpoch: msg.paramEpoch } : {}),
+        });
         if (online) base.send(msg);
         return;
       }
       if (msg.type === "updateParams") {
         const existing = activeCuts.get(msg.cutId);
-        if (existing) existing.params = msg.params;
+        if (existing) {
+          existing.params = msg.params;
+          if (msg.paramEpoch !== undefined) existing.paramEpoch = msg.paramEpoch;
+        }
         if (online) base.send(msg);
         return;
       }
@@ -213,10 +234,12 @@ export function createOfflineTransport(
         return;
       }
       if (isMutationMessage(msg)) {
-        if (online) {
+        // Never bypass a non-empty queue (proven via OfflineQueueFixed.tla): preserves strict FIFO order.
+        if (online && queue.length === 0) {
           sendLiveMutation(msg);
         } else {
           enqueue(msg);
+          if (online) flushQueue();
         }
         return;
       }
@@ -363,10 +386,22 @@ export function attachBroadcastSync(
       for (const change of data.changes) {
         if (change.type === "delete") {
           if (coll.has(change.key)) coll.delete(change.key);
-        } else if (coll.has(change.key)) {
-          client.tx.upsert(data.table, change.value);
         } else {
-          client.tx.insert(data.table, change.value);
+          const cleaned = cleanRow(change.value);
+          const existing = coll.get(change.key);
+          if (existing) {
+            if (deepEquals(cleanRow(existing as Record<string, unknown>), cleaned)) continue;
+            coll.update(change.key, (draft: Record<string, unknown>) => {
+              for (const k of Object.keys(draft)) {
+                if (!k.startsWith("$") && !(k in cleaned)) delete draft[k];
+              }
+              for (const [k, v] of Object.entries(cleaned)) {
+                draft[k] = v;
+              }
+            });
+          } else {
+            coll.insert(cleaned as any);
+          }
         }
       }
     } finally {
@@ -396,7 +431,8 @@ export function attachBroadcastSync(
 
 type TabRelayPacket =
   | { readonly __uivmRelay: true; readonly kind: "client"; readonly tabId: string; readonly message: ClientMessage }
-  | { readonly __uivmRelay: true; readonly kind: "frame"; readonly targetTabId: string; readonly frameJson: string };
+  | { readonly __uivmRelay: true; readonly kind: "frame"; readonly targetTabId: string; readonly frameJson: string }
+  | { readonly __uivmRelay: true; readonly kind: "bye"; readonly tabId: string };
 
 export interface BroadcastLeaderOptions {
   readonly role: "leader";
@@ -483,6 +519,7 @@ export function createBroadcastTabTransport(
         closed = true;
         listeners.clear();
         try {
+          channel.postMessage({ __uivmRelay: true, kind: "bye", tabId } satisfies TabRelayPacket);
           channel.removeEventListener("message", onChannel);
           channel.close();
         } catch {
@@ -495,6 +532,7 @@ export function createBroadcastTabTransport(
   // Leader mode: owns `upstream` and namespaces follower cutIds + clientSeqs cleanly.
   const upstream = options.upstream;
   const followerSeqMap = new Map<number, { tabId: string; followerSeq: number }>();
+  const followerCuts = new Map<string, Set<string>>();
   let leaderSeqOffset = 1_000_000;
 
   const prefixCut = (followerTabId: string, cutId: string) =>
@@ -562,15 +600,34 @@ export function createBroadcastTabTransport(
   const onChannel = (event: { data: unknown }) => {
     if (closed) return;
     const packet = event.data as TabRelayPacket | undefined;
-    if (!packet || packet.__uivmRelay !== true || packet.kind !== "client") return;
-    if (packet.tabId === tabId) return;
+    if (!packet || packet.__uivmRelay !== true) return;
+    if (packet.kind === "bye") {
+      const cuts = followerCuts.get(packet.tabId);
+      if (cuts) {
+        followerCuts.delete(packet.tabId);
+        for (const upstreamCutId of cuts) {
+          upstream.send({ type: "unsubscribe", cutId: upstreamCutId });
+        }
+      }
+      for (const [seq, info] of [...followerSeqMap]) {
+        if (info.tabId === packet.tabId) followerSeqMap.delete(seq);
+      }
+      return;
+    }
+    if (packet.kind !== "client" || packet.tabId === tabId) return;
     const msg = packet.message;
     if (msg.type === "subscribe") {
-      upstream.send({ ...msg, cutId: prefixCut(packet.tabId, msg.cutId) });
+      const upstreamCutId = prefixCut(packet.tabId, msg.cutId);
+      let cuts = followerCuts.get(packet.tabId);
+      if (!cuts) followerCuts.set(packet.tabId, (cuts = new Set()));
+      cuts.add(upstreamCutId);
+      upstream.send({ ...msg, cutId: upstreamCutId });
     } else if (msg.type === "updateParams") {
       upstream.send({ ...msg, cutId: prefixCut(packet.tabId, msg.cutId) });
     } else if (msg.type === "unsubscribe") {
-      upstream.send({ ...msg, cutId: prefixCut(packet.tabId, msg.cutId) });
+      const upstreamCutId = prefixCut(packet.tabId, msg.cutId);
+      followerCuts.get(packet.tabId)?.delete(upstreamCutId);
+      upstream.send({ ...msg, cutId: upstreamCutId });
     } else if (msg.type === "mutate" || msg.type === "mutateBatch") {
       const mappedSeq = ++leaderSeqOffset;
       followerSeqMap.set(mappedSeq, { tabId: packet.tabId, followerSeq: msg.clientSeq });
@@ -601,6 +658,7 @@ export function createBroadcastTabTransport(
       closed = true;
       unsubUpstream();
       followerSeqMap.clear();
+      followerCuts.clear();
       listeners.clear();
       try {
         channel.removeEventListener("message", onChannel);

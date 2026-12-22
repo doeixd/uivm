@@ -14,11 +14,13 @@ export type ClientMessage =
       readonly cutId: string;
       readonly view: string;
       readonly params: Record<string, readonly unknown[]>;
+      readonly paramEpoch?: number;
     }
   | {
       readonly type: "updateParams";
       readonly cutId: string;
       readonly params: Record<string, readonly unknown[]>;
+      readonly paramEpoch?: number;
     }
   | { readonly type: "unsubscribe"; readonly cutId: string }
   | {
@@ -326,6 +328,8 @@ export function createTransportFromSocket(
 
 export interface SseTransportHandlerOptions {
   readonly maxQueueSize?: number;
+  /** Maximum control POST payload size in bytes. Defaults to 1 MiB (1_048_576). */
+  readonly maxBodyBytes?: number;
   readonly heartbeatMs?: number;
   readonly codec?: SocketCodec;
   /** Optional CORS origin header (true -> "*", or explicit origin string). */
@@ -354,6 +358,7 @@ export function createSseTransportHandler(
 ): SseTransportHandler {
   const codec = options.codec ?? defaultSocketCodec;
   const maxQueueSize = Math.max(1, options.maxQueueSize ?? 1000);
+  const maxBodyBytes = Math.max(256, options.maxBodyBytes ?? 1_048_576);
   const heartbeatMs = options.heartbeatMs ?? 30_000;
   const corsOrigin =
     options.cors === true ? "*" : typeof options.cors === "string" ? options.cors : undefined;
@@ -441,7 +446,7 @@ export function createSseTransportHandler(
 
     let resumeWatermark: bigint | undefined;
     try {
-      const url = new URL(request.url);
+      const url = new URL(request.url, "http://localhost");
       const raw = request.headers.get("last-event-id") ?? url.searchParams.get("lastWatermark");
       if (raw && /^\d+$/.test(raw)) resumeWatermark = BigInt(raw);
     } catch {
@@ -536,14 +541,53 @@ export function createSseTransportHandler(
     return createConnection(request).response;
   };
 
+  const isValidClientPayload = (value: unknown): boolean => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+    const t = (value as { type?: unknown }).type;
+    return (
+      t === "subscribe" ||
+      t === "updateParams" ||
+      t === "unsubscribe" ||
+      t === "mutate" ||
+      t === "mutateBatch"
+    );
+  };
+
   const handlePost = async (request: Request): Promise<Response> => {
     if (closed) return new Response("closed", { status: 503, headers: corsHeaders });
+    const declaredLen = request.headers.get("content-length");
+    if (declaredLen && /^\d+$/.test(declaredLen) && Number(declaredLen) > maxBodyBytes) {
+      return new Response(JSON.stringify({ ok: false, error: "Payload too large" }), {
+        status: 413,
+        headers: { "content-type": "application/json", ...corsHeaders },
+      });
+    }
     try {
       const text = await request.text();
+      if (encoder.encode(text).byteLength > maxBodyBytes) {
+        return new Response(JSON.stringify({ ok: false, error: "Payload too large" }), {
+          status: 413,
+          headers: { "content-type": "application/json", ...corsHeaders },
+        });
+      }
       const decoded = codec.decode(text);
       if (Array.isArray(decoded)) {
+        for (const message of decoded) {
+          if (!isValidClientPayload(message)) {
+            return new Response(JSON.stringify({ ok: false, error: "Invalid client message" }), {
+              status: 400,
+              headers: { "content-type": "application/json", ...corsHeaders },
+            });
+          }
+        }
         for (const message of decoded) deliverInbound(message);
       } else {
+        if (!isValidClientPayload(decoded)) {
+          return new Response(JSON.stringify({ ok: false, error: "Invalid client message" }), {
+            status: 400,
+            headers: { "content-type": "application/json", ...corsHeaders },
+          });
+        }
         deliverInbound(decoded);
       }
       return new Response(JSON.stringify({ ok: true }), {
