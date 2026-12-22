@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { AsyncResult, clock, type DeltaFrame } from "@doeixd/uivm-core";
 import {
   cleanRow,
+  count,
   createBroadcastTabTransport,
   createClient,
   createInMemoryTransport,
@@ -11,7 +12,9 @@ import {
   dehydrateCut,
   defineView,
   eq,
+  hydrateClient,
   localSingleton,
+  sum,
   table,
   type BroadcastChannelLike,
   type ClientMessage,
@@ -560,6 +563,360 @@ describe("Security, RLS limit, and resource cleanup hardening", () => {
     await wire.idle();
     expect(dehydrateCut(server).tables.todos ?? []).toEqual([]);
     expect(mounted.rows.keys()).toEqual([]);
+
+    mounted.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("converges shared rows mutated in-flight during updateParams without prematurely clearing waiting (ParamInFlightFixed.tla)", async () => {
+    // Reproduces the exact 6-state TLC counterexample from ParamInFlightBug.tla against
+    // the real server+client: an in-flight epoch-0 delta updates a row/group that stays
+    // visible in epoch-1 (so the epoch-1 transition frame emits NO delta for it).
+    const todos = table<Todo>("todos", { key: "id" });
+    const route = localSingleton("route", { projectId: "p1" });
+    const aggView = defineView({
+      name: "aggInFlight",
+      tables: { todos, route },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ route: t.route }, ({ todos: todo, route: r }) =>
+            eq(todo.projectId, r.projectId),
+          )
+          .groupBy(({ todos: todo }) => todo.done)
+          .select(({ todos: todo }) => ({
+            done: todo.done,
+            total: count(todo.id),
+          })),
+    });
+
+    // Queueable bridge between real client and real server so we can deliver
+    // server->client and client->server messages in exact TLC trace order!
+    const c2sQueue: ClientMessage[] = [];
+    const s2cQueue: ServerMessage[] = [];
+    let onServerMsg!: (msg: ClientMessage) => void;
+    let onClientMsg!: (msg: ServerMessage) => void;
+
+    const serverTransport: Transport = {
+      send(msg) {
+        s2cQueue.push(msg as ServerMessage);
+      },
+      onMessage(listener) {
+        onServerMsg = listener as (msg: ClientMessage) => void;
+        return () => {};
+      },
+    };
+    const clientTransport: Transport = {
+      send(msg) {
+        c2sQueue.push(msg as ClientMessage);
+      },
+      onMessage(listener) {
+        onClientMsg = listener as (msg: ServerMessage) => void;
+        return () => {};
+      },
+    };
+
+    const server = createServer({
+      transport: serverTransport,
+      views: [aggView],
+      tables: [todos],
+      initialData: {
+        todos: [
+          // Under p1 initially: done=false has count 1
+          { id: "a1", tenantId: "a", projectId: "p1", title: "A1", done: false },
+          // Under p2: done=false ALREADY has count 2!
+          { id: "b1", tenantId: "a", projectId: "p2", title: "B1", done: false },
+          { id: "b2", tenantId: "a", projectId: "p2", title: "B2", done: false },
+          { id: "b3", tenantId: "a", projectId: "p2", title: "B3", done: true },
+        ],
+      },
+    });
+    const client = createClient({
+      transport: clientTransport,
+      views: [aggView],
+      localTables: [route],
+    });
+    const mounted = client.mount(aggView);
+
+    // State 1: deliver initial subscribe -> server sends epoch 0 snapshot (done=false: 1)
+    while (c2sQueue.length) onServerMsg(c2sQueue.shift()!);
+    await Promise.resolve();
+    while (s2cQueue.length) onClientMsg(s2cQueue.shift()!);
+    expect(mounted.rows.keys()).toHaveLength(1);
+    const falseKey = mounted.rows.keys()[0]!;
+    const initFalse = mounted.rows.get(falseKey)!;
+    expect(AsyncResult.isSuccess(initFalse) && initFalse.value.done).toBe(false);
+    expect(AsyncResult.isSuccess(initFalse) && initFalse.value.total).toBe(1);
+
+    // State 2: client switches route p1 -> p2 (clientEpoch = 1, waiting = true), hold updateParams in c2sQueue!
+    client.singleton(route).set({ projectId: "p2" });
+    expect(c2sQueue.some((m) => m.type === "updateParams")).toBe(true);
+    const waitingBefore = mounted.rows.get(falseKey)!;
+    expect(AsyncResult.isSuccess(waitingBefore) && waitingBefore.waiting).toBe(true);
+
+    // State 3: BEFORE server receives updateParams(p2), server inserts a2 into p1 (done=false: 1 -> 2).
+    // Server emits an epoch-0 DeltaFrame updating group `falseKey` to total=2!
+    server.insert(todos, { id: "a2", tenantId: "a", projectId: "p1", title: "A2", done: false });
+    await Promise.resolve();
+    expect(s2cQueue).toHaveLength(1);
+    expect((s2cQueue[0] as any).frame.paramEpoch ?? 0).toBe(0);
+
+    // State 4: server now processes updateParams(p2, epoch=1).
+    // Because p1's group `falseKey` was ALREADY total=2 and p2's group `falseKey` is ALSO total=2,
+    // the epoch-1 transition frame ONLY emits delta for group done=true (+1) and NO delta for `falseKey`!
+    while (c2sQueue.length) onServerMsg(c2sQueue.shift()!);
+    await Promise.resolve();
+    expect(s2cQueue).toHaveLength(2);
+    const epoch1Frame = (s2cQueue[1] as any).frame as DeltaFrame;
+    expect(epoch1Frame.paramEpoch).toBe(1);
+    expect(epoch1Frame.deltas.some((d) => d.path[0] === falseKey)).toBe(false);
+
+    // State 5: client receives the earlier epoch-0 frame while awaitingParamFrame === true.
+    // MUST preserve FR-6 (`waiting: true`, exposed still showing old total=1) while updating mirror!
+    onClientMsg(s2cQueue.shift()!);
+    const duringWait = mounted.rows.get(falseKey)!;
+    expect(AsyncResult.isSuccess(duringWait) && duringWait.waiting).toBe(true);
+    expect(AsyncResult.isSuccess(duringWait) && duringWait.value.total).toBe(1);
+
+    // State 6: client receives the epoch-1 frame -> settles waiting=false AND exposes total=2 (not stale 1)!
+    onClientMsg(s2cQueue.shift()!);
+    expect(mounted.rows.keys()).toHaveLength(2);
+    const trueKey = mounted.rows.keys().find((k) => k !== falseKey)!;
+    const settledFalse = mounted.rows.get(falseKey)!;
+    const settledTrue = mounted.rows.get(trueKey)!;
+    expect(AsyncResult.isSuccess(settledFalse) && !settledFalse.waiting && settledFalse.value.total).toBe(2);
+    expect(AsyncResult.isSuccess(settledTrue) && !settledTrue.waiting && settledTrue.value.total).toBe(1);
+
+    mounted.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("shares arrangements across concurrent clients, warm-adopts on param switch, and GCs to 0 (SharedArrangement.tla)", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const route = localSingleton("route", { projectId: "p1" });
+    const view = defineView({
+      name: "sharedTodos",
+      tables: { todos, route },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ route: t.route }, ({ todos: todo, route: r }) =>
+            eq(todo.projectId, r.projectId),
+          )
+          .select(({ todos: todo }) => ({ id: todo.id, title: todo.title }))
+          .orderBy(({ todos: todo }) => todo.id),
+    });
+
+    // Multiplexed 2-client in-memory bus sharing 1 server transport
+    const serverListeners = new Set<(msg: ClientMessage) => void>();
+    const clientAListeners = new Set<(msg: ServerMessage) => void>();
+    const clientBListeners = new Set<(msg: ServerMessage) => void>();
+    const cutOwner = new Map<string, "A" | "B">();
+
+    const makeClientBus = (id: "A" | "B", listeners: Set<(msg: ServerMessage) => void>): Transport => ({
+      send(msg) {
+        const cm = msg as ClientMessage;
+        if ("cutId" in cm && typeof cm.cutId === "string") cutOwner.set(cm.cutId, id);
+        queueMicrotask(() => {
+          for (const l of [...serverListeners]) l(cm);
+        });
+      },
+      onMessage(l) {
+        listeners.add(l as (msg: ServerMessage) => void);
+        return () => listeners.delete(l as (msg: ServerMessage) => void);
+      },
+    });
+
+    const serverBus: Transport = {
+      send(msg) {
+        const sm = msg as ServerMessage;
+        queueMicrotask(() => {
+          const owner = sm.type === "frame" ? cutOwner.get(sm.frame.cutId) : undefined;
+          if (!owner || owner === "A") {
+            for (const l of [...clientAListeners]) l(sm);
+          }
+          if (!owner || owner === "B") {
+            for (const l of [...clientBListeners]) l(sm);
+          }
+        });
+      },
+      onMessage(l) {
+        serverListeners.add(l as (msg: ClientMessage) => void);
+        return () => serverListeners.delete(l as (msg: ClientMessage) => void);
+      },
+    };
+
+    const flushBus = async () => {
+      for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 5));
+    };
+
+    const server = createServer({
+      transport: serverBus,
+      views: [view],
+      tables: [todos],
+      initialData: {
+        todos: [
+          { id: "a1", tenantId: "a", projectId: "p1", title: "P1-1", done: false },
+          { id: "b1", tenantId: "a", projectId: "p2", title: "P2-1", done: false },
+        ],
+      },
+    });
+
+    const clientA = createClient({
+      transport: makeClientBus("A", clientAListeners),
+      views: [view],
+      localTables: [route],
+    });
+    const clientB = createClient({
+      transport: makeClientBus("B", clientBListeners),
+      views: [view],
+      localTables: [route],
+    });
+
+    // Both mount on p1 -> 1 shared arrangement, 1 build!
+    const mountA = clientA.mount(view);
+    const mountB = clientB.mount(view);
+    await flushBus();
+    expect(server.stats().activeCuts).toBe(2);
+    expect(server.stats().sharedArrangements).toBe(1);
+    expect(server.stats().arrangementBuilds).toBe(1);
+    expect(mountA.rows.keys()).toEqual(["a1"]);
+    expect(mountB.rows.keys()).toEqual(["a1"]);
+
+    // Client A switches p1 -> p2: splits cleanly from shared p1 without disturbing B
+    clientA.singleton(route).set({ projectId: "p2" });
+    await flushBus();
+    expect(server.stats().sharedArrangements).toBe(2);
+    expect(server.stats().arrangementBuilds).toBe(2);
+    expect(mountA.rows.keys()).toEqual(["b1"]);
+    expect(mountB.rows.keys()).toEqual(["a1"]);
+
+    // Concurrent server mutations on both params propagate to exact subscribers
+    server.update(todos, "a1", { id: "a1", tenantId: "a", projectId: "p1", title: "P1-updated", done: false });
+    server.update(todos, "b1", { id: "b1", tenantId: "a", projectId: "p2", title: "P2-updated", done: false });
+    await flushBus();
+    const bRow = mountB.rows.get("a1")!;
+    const aRow = mountA.rows.get("b1")!;
+    expect(AsyncResult.isSuccess(bRow) && bRow.value.title).toBe("P1-updated");
+    expect(AsyncResult.isSuccess(aRow) && aRow.value.title).toBe("P2-updated");
+
+    // Client B switches p1 -> p2: warm-adopts A's p2 arrangement & GCs p1 -> 0 new builds!
+    clientB.singleton(route).set({ projectId: "p2" });
+    await flushBus();
+    expect(server.stats().sharedArrangements).toBe(1);
+    expect(server.stats().arrangementBuilds).toBe(2);
+    expect(mountB.rows.keys()).toEqual(["b1"]);
+
+    // Client B disposes; Client A is sole owner and switches p2 -> p1 IN PLACE (0 new builds!)
+    mountB.dispose();
+    await flushBus();
+    clientA.singleton(route).set({ projectId: "p1" });
+    await flushBus();
+    expect(server.stats().sharedArrangements).toBe(1);
+    expect(server.stats().arrangementBuilds).toBe(2);
+    expect(mountA.rows.keys()).toEqual(["a1"]);
+
+    mountA.dispose();
+    await flushBus();
+    expect(server.stats().activeCuts).toBe(0);
+    expect(server.stats().sharedArrangements).toBe(0);
+
+    clientA.dispose();
+    clientB.dispose();
+    server.close();
+  });
+
+  it("maintains exact server aggregates across raw mutations, param switches, and SSR dehydrate/hydrate (ServerAggregate.tla)", async () => {
+    interface MetricRow {
+      id: string;
+      env: string;
+      group: string;
+      points: number;
+    }
+    const metrics = table<MetricRow>("metrics", { key: "id" });
+    const envParam = localSingleton("envParam", { env: "prod" });
+    const summaryView = defineView({
+      name: "metricSummary",
+      tables: { metrics, envParam },
+      query: (q, t) =>
+        q
+          .from({ m: t.metrics })
+          .innerJoin({ e: t.envParam }, ({ m, e }) => eq(m.env, e.env))
+          .groupBy(({ m }) => m.group)
+          .select(({ m }) => ({
+            group: m.group,
+            cnt: count(m.id),
+            pts: sum(m.points),
+          }))
+          .orderBy(({ m }) => m.group),
+    });
+    expect(summaryView.plan.serverAggregate).toBe(true);
+
+    const wire = createInMemoryTransport();
+    const server = createServer({
+      transport: wire.server,
+      views: [summaryView],
+      tables: [metrics],
+      initialData: {
+        metrics: [
+          { id: "m1", env: "prod", group: "api", points: 10 },
+          { id: "m2", env: "prod", group: "api", points: 25 },
+          { id: "m3", env: "prod", group: "web", points: 5 },
+          { id: "m4", env: "staging", group: "api", points: 100 },
+        ],
+      },
+    });
+
+    // 1. SSR dehydrateCut snapshot contains ONLY aggregated group rows for env="prod"
+    const ssrSnap = dehydrateCut(server, summaryView, { "envParam.env": ["prod"] });
+    expect(Object.keys(ssrSnap.tables)).toEqual(["__agg:metricSummary"]);
+    expect(ssrSnap.tables["__agg:metricSummary"]).toHaveLength(2);
+
+    // 2. Hydrate fresh client BEFORE live frames settle -> instant exact aggregates!
+    const client = createClient({
+      transport: wire.client,
+      views: [summaryView],
+      localTables: [envParam],
+    });
+    hydrateClient(client, ssrSnap);
+    const mounted = client.mount(summaryView);
+    const preApi = mounted.rows.get("api")!;
+    expect(AsyncResult.isSuccess(preApi) && preApi.value).toEqual({
+      group: "api",
+      cnt: 2,
+      pts: 35,
+    });
+    await wire.idle();
+
+    // 3. Raw server mutations: insert, group reassignment, env reassignment, delete
+    server.insert(metrics, { id: "m5", env: "prod", group: "web", points: 15 });
+    server.update(metrics, "m1", { id: "m1", env: "prod", group: "web", points: 10 });
+    await wire.idle();
+    const api1 = mounted.rows.get("api")!;
+    const web1 = mounted.rows.get("web")!;
+    expect(AsyncResult.isSuccess(api1) && api1.value).toEqual({ group: "api", cnt: 1, pts: 25 });
+    expect(AsyncResult.isSuccess(web1) && web1.value).toEqual({ group: "web", cnt: 3, pts: 30 });
+
+    // 4. Reactive param switch prod -> staging (in-place, 0 graph rebuilds!)
+    const buildsBefore = server.stats().arrangementBuilds;
+    client.singleton(envParam).set({ env: "staging" });
+    await wire.idle();
+    expect(server.stats().arrangementBuilds).toBe(buildsBefore);
+    expect(mounted.rows.keys()).toEqual(["api"]);
+    const stagingApi = mounted.rows.get("api")!;
+    expect(AsyncResult.isSuccess(stagingApi) && stagingApi.value).toEqual({
+      group: "api",
+      cnt: 1,
+      pts: 100,
+    });
+
+    // 5. Dehydrate staging matches live view identically
+    const stagingSnap = dehydrateCut(server, summaryView, { "envParam.env": ["staging"] });
+    expect(stagingSnap.tables["__agg:metricSummary"]).toEqual([
+      { group: "api", cnt: 1, pts: 100, __ivmAggKey: "api" },
+    ]);
 
     mounted.dispose();
     client.dispose();

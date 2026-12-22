@@ -729,6 +729,9 @@ describe("planner runtime (native @tanstack/db)", () => {
     expect(getResponse.status).toBe(200);
     expect(getResponse.headers.get("content-type")).toContain("text/event-stream");
     const reader = getResponse.body!.getReader();
+    const preamble = await reader.read();
+    expect(preamble.done).toBe(false);
+    expect(new TextDecoder().decode(preamble.value)).toBe(": connected\n\n");
     handler.serverTransport.send({ type: "frame", frame });
     const chunk = await reader.read();
     expect(chunk.done).toBe(false);

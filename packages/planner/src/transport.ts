@@ -531,6 +531,9 @@ export function createSseTransportHandler(
           const pending = backlog.splice(0);
           for (const item of pending) connection.enqueue(item.encoded, item.eventId);
         }
+        if (queue.length === 0) {
+          controller.enqueue(encoder.encode(": connected\n\n"));
+        }
         pump();
       },
       pull() {
@@ -745,6 +748,7 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
   let closed = false;
   let dynamicHeaders: Record<string, string> = { ...(options.headers ?? {}) };
   let authRefreshInFlight: Promise<void> | undefined;
+  const pendingPosts: unknown[] = [];
 
   const refreshAuth = (httpStatus: number): Promise<void> => {
     if (!options.onAuthExpired) return Promise.resolve();
@@ -808,6 +812,9 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
     if (closed) return;
     attempt = 0;
     setStatus("open");
+    if (pendingPosts.length > 0) {
+      for (const msg of pendingPosts.splice(0)) postMessage(msg);
+    }
   };
 
   const handleMessage = (event: { data?: unknown; lastEventId?: string }) => {
@@ -881,56 +888,60 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
     if (next.readyState === 1) handleOpen();
   };
 
+  const postMessage = (message: unknown) => {
+    if (closed) return;
+    if (!fetchFn) {
+      options.onError?.(new Error("fetch is not available in this environment"), "send");
+      return;
+    }
+    const body = codec.encode(message);
+    const postOnce = () =>
+      fetchFn(controlUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...dynamicHeaders,
+        },
+        ...(options.withCredentials ? { credentials: "include" as const } : {}),
+        body,
+      });
+
+    let req: Promise<Response>;
+    try {
+      req = postOnce();
+    } catch (error) {
+      if (!closed) options.onError?.(error, "send");
+      return;
+    }
+    void req
+      .then(async (res) => {
+        if (closed) return;
+        const fail = (st: number, suffix = "") =>
+          options.onError?.(new Error(`SSE control POST failed${suffix} (${st})`), "send");
+        if ((res.status === 401 || res.status === 403) && options.onAuthExpired) {
+          await refreshAuth(res.status);
+          if (closed) return;
+          const retryRes = await postOnce();
+          if (!retryRes.ok && !closed) fail(retryRes.status, " after auth refresh");
+          return;
+        }
+        if (!res.ok) fail(res.status);
+      })
+      .catch((error) => {
+        if (!closed) options.onError?.(error, "send");
+      });
+  };
+
   connect();
 
   return {
     send(message) {
       if (closed) return;
-      if (!fetchFn) {
-        options.onError?.(new Error("fetch is not available in this environment"), "send");
+      if (status !== "open") {
+        pendingPosts.push(message);
         return;
       }
-      const body = codec.encode(message);
-      const postOnce = () =>
-        fetchFn(controlUrl, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...dynamicHeaders,
-          },
-          ...(options.withCredentials ? { credentials: "include" as const } : {}),
-          body,
-        });
-
-      let req: Promise<Response>;
-      try {
-        req = postOnce();
-      } catch (error) {
-        if (!closed) options.onError?.(error, "send");
-        return;
-      }
-      void req
-        .then(async (res) => {
-          if (closed) return;
-          if ((res.status === 401 || res.status === 403) && options.onAuthExpired) {
-            await refreshAuth(res.status);
-            if (closed) return;
-            const retryRes = await postOnce();
-            if (!retryRes.ok && !closed) {
-              options.onError?.(
-                new Error(`SSE control POST failed after auth refresh with status ${retryRes.status}`),
-                "send",
-              );
-            }
-            return;
-          }
-          if (!res.ok && !closed) {
-            options.onError?.(new Error(`SSE control POST failed with status ${res.status}`), "send");
-          }
-        })
-        .catch((error) => {
-          if (!closed) options.onError?.(error, "send");
-        });
+      postMessage(message);
     },
     onMessage(listener) {
       listeners.add(listener);
@@ -949,6 +960,7 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
     close() {
       if (closed) return;
       closed = true;
+      pendingPosts.length = 0;
       clearTimer();
       teardownSource();
       listeners.clear();

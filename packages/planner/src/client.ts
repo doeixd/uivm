@@ -379,30 +379,28 @@ function replaceDraft(draft: Record<string, any>, next: AnyRow): void {
   }
 }
 
-function txResultOf(tx: any): TxResult {
-  const settled = Promise.resolve()
-    .then(() => tx.when("settled"))
-    .then(() => undefined);
-  settled.catch(() => {});
-  return {
-    tx,
-    settled,
-    when: (state) => tx.when(state),
-    then: (onfulfilled, onrejected) => settled.then(onfulfilled, onrejected),
-    catch: (onrejected) => settled.catch(onrejected),
-  };
-}
-
-function txResultFromPromise(promise: Promise<unknown>, tx?: any): TxResult {
+function txResultFromPromise(
+  promise: Promise<unknown>,
+  tx?: any,
+  when?: (state: "settled" | "persisted") => Promise<any>,
+): TxResult {
   const settled = promise.then(() => undefined);
   settled.catch(() => {});
   return {
     tx,
     settled,
-    when: () => settled,
+    when: when ?? (() => settled),
     then: (onfulfilled, onrejected) => settled.then(onfulfilled, onrejected),
     catch: (onrejected) => settled.catch(onrejected),
   };
+}
+
+function txResultOf(tx: any): TxResult {
+  return txResultFromPromise(
+    Promise.resolve().then(() => tx.when("settled")),
+    tx,
+    (state) => tx.when(state),
+  );
 }
 
 function attemptTx(fn: () => any): TxResult {
@@ -544,13 +542,8 @@ function recordFrameOp(map: Map<string, FrameOp>, key: string, delta: Delta<any,
   }
 }
 
-function buildMirrorChanges(
-  mirror: ManualCollection,
-  ops: Map<string, FrameOp>,
-): Array<
-  | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
-  | { readonly type: "delete"; readonly key: string }
-> {
+function applyMirrorOps(mirror: ManualCollection | undefined, ops: Map<string, FrameOp>): void {
+  if (!mirror || ops.size === 0) return;
   const changes: Array<
     | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
     | { readonly type: "delete"; readonly key: string }
@@ -562,12 +555,6 @@ function buildMirrorChanges(
       changes.push({ type: "delete", key });
     }
   }
-  return changes;
-}
-
-function applyMirrorOps(mirror: ManualCollection | undefined, ops: Map<string, FrameOp>): void {
-  if (!mirror || ops.size === 0) return;
-  const changes = buildMirrorChanges(mirror, ops);
   if (changes.length) mirror.apply(changes);
 }
 
@@ -606,7 +593,6 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private readonly orderCols: readonly string[] | null;
   private waitingKeys: string[] | undefined;
   private orderVer = 0;
-  private readonly fullScans = 0;
   private readonly listeners = new Set<(deltas: readonly Delta<RowType, unknown>[]) => void>();
   private readonly oneListeners = new Set<(entry: Entry<RowType, unknown> | undefined) => void>();
   private readonly countListeners = new Set<(count: number) => void>();
@@ -1243,11 +1229,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   handleFrame(frame: DeltaFrame): void {
     if (this.disposed) return;
-    // Drop stale frames from earlier param epochs (proven via CutParamsFixed.tla) so
-    // an in-flight broadcast from an old param never prematurely clears `waiting` or
-    // overwrites mirrors with stale rows.
     const frameEpoch = frame.paramEpoch ?? 0;
-    if (frameEpoch < this.paramEpoch) return;
+    const isEarlierEpoch = frameEpoch < this.paramEpoch;
+    if (isEarlierEpoch && !this.awaitingParamFrame) return;
     this.lastWatermarkValue = frame.watermark;
     this.client.noteWatermark(frame.watermark);
     this.client.emitEvent({
@@ -1257,8 +1241,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       watermark: frame.watermark,
       deltaCount: frame.deltas.length,
     });
-    const wasAwaiting = this.awaitingParamFrame;
-    if (wasAwaiting) {
+    const settledParam = this.awaitingParamFrame && !isEarlierEpoch;
+    if (settledParam) {
       this.awaitingParamFrame = false;
       this.paramWaiting = false;
       this.waitingKeys = undefined;
@@ -1328,14 +1312,16 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       this.applyingFrame = false;
     }
 
-    if (this.bufChanges.length > 0) {
-      this.applyChanges(this.bufChanges.splice(0));
-    }
-    if (wasAwaiting) this.clearWaiting();
-    if (this.refreshSet.size > 0) {
-      const keys = [...this.refreshSet];
-      this.refreshSet.clear();
-      this.refreshKeys(keys);
+    if (!this.awaitingParamFrame) {
+      if (this.bufChanges.length > 0) {
+        this.applyChanges(this.bufChanges.splice(0));
+      }
+      if (settledParam) this.clearWaiting();
+      if (this.refreshSet.size > 0) {
+        const keys = [...this.refreshSet];
+        this.refreshSet.clear();
+        this.refreshKeys(keys);
+      }
     }
   }
 
@@ -1449,7 +1435,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       nestedEntries,
       mirrorRows: this.disposed ? 0 : ((this.rootMirror.collection as any).size ?? this.rootMirror.collection.toArray.length),
       resultRows: this.disposed ? 0 : ((this.result as any).size ?? this.result.toArray.length),
-      fullScans: this.fullScans,
+      fullScans: 0,
     };
   }
 
