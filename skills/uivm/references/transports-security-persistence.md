@@ -220,7 +220,31 @@ const whereAst = drizzleWhereAst(expr);       // { op, args }
 const sorts = drizzleOrderBy(orderByExpr);    // ParsedOrderBy[]
 const plan = drizzleLoadSubset(loadOptions);  // { filters, sorts, limit? }
 ```
-To persist server mutations to SQLite/Postgres, seed `createServer({ initialData })` from your database at boot and mirror confirmed changes via `onEvent` / server persistence hooks or `server.insert`/`update`/`delete`.
+To persist server mutations automatically inside real SQL transactions, pass `createDrizzlePersistence(db, bindings, { eq })` to `createServer({ persistence })`:
+
+```ts
+import { createDrizzlePersistence } from "@doeixd/uivm/drizzle";
+import { createServer, createPostgresPubSub } from "@doeixd/uivm/server";
+import { eq, inArray, and } from "drizzle-orm";
+
+const persistence = createDrizzlePersistence(db, { todos: pgTodos }, { eq, inArray, and });
+
+const server = createServer({
+  transport,
+  views: [projectTodos],
+  tables: [todos],
+  persistence,                       // runs tx.batch inside db.transaction(), rolls back memory on SQL errors
+  subsetIdleTtlMs: 60_000,           // lazy `loadSubset` on subscribe + idle RAM eviction when activeCuts === 0
+  pubsub: createPostgresPubSub(pg),  // or createRedisPubSub(pub, sub) / createMemoryPubSub()
+});
+```
+
+### Live Pagination, Ephemeral Presence, Auth Refresh & Undo/Redo
+- **Incremental top-K pagination:** `mounted.loadMore(25)` sends `setLimit` and expands a `.limit(K)` server cut in place (emitting only `+1` deltas for newly revealed rows without retracting existing rows).
+- **Ephemeral Presence:** `const room = client.presence("issue:i1", { user: "Ada" })` (`peers()`, `set(partial)`, `subscribe(fn)`, `leave()`) multiplexes live presence over the existing transport without touching SQL or bumping LSN.
+- **Auth refresh & sleeping-client `@resync`:** Pass `onAuthExpired: async (status) => ({ Authorization: "Bearer ..." })` to `createSseTransport`; pass `maxHistoryFrames` to `createSseTransportHandler` so clients reconnecting past retention automatically receive `@resync` and re-subscribe cleanly.
+- **Undo/Redo & remote conflict detection:** `createUndoHistory(client, { maxDepth, onConflict })` exposes reversible `insert`/`patch`/`delete`/`undo`/`redo` plus `trackEditing(table, key, baseRow, checkCurrentRow)`.
+- **Effect Schema v4:** Raw callable Effect v4 `Schema.Struct(...)` schemas can be passed directly to `table(..., { schema })` / `tableFromDrizzle(..., { schema })` and validated synchronously on the client via `validateTableRow(table, candidate)` (emitting structured `ValidationIssue[]` on `IvmValidationError.issues`).
 
 ---
 

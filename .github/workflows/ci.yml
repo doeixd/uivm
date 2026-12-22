@@ -4,20 +4,35 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   verify:
+    name: Build, Test, Bundle Size & Benchmarks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 22
           cache: npm
-      - run: npm ci
-      - run: npm run check
-      - run: npm run example:todo
-      - run: npm run example:sqlite
-      - run: npm run demo:build
-      - run: npm run size
+
+      - name: Install root workspace dependencies
+        run: npm ci
+
+      - name: Typecheck, build & test all packages
+        run: npm run check
+
+      - name: Enforce bundle size budgets
+        run: npm run size
+
+      - name: Run performance benchmarks
+        run: npm run bench
+
+      - name: Verify Pulse full-stack example
+        working-directory: examples/fullstack-vite-plus
+        run: |
+          npm install --no-audit --no-fund
+          npx tsc --noEmit
+          npx vitest run
+          npx vite build

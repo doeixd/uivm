@@ -1,6 +1,17 @@
 export * from "./query.js";
 export * from "./fragment.js";
-export * from "./plan.js";
+export {
+  analyzeCutPlan,
+  planView,
+  serializeView,
+  type CutPlan,
+  type IncludeSpec,
+  type JoinType,
+  type OrderBySpec,
+  type ParamSpec,
+  type Params,
+  type SideJoinSpec,
+} from "./plan.js";
 export * from "./collections.js";
 export {
   createInMemoryTransport,
@@ -25,4 +36,5 @@ export * from "./db.js";
 export * from "./surface.js";
 export * from "./sync.js";
 export * from "./url.js";
-export * from "./hydrate.js";
+export * from "./undo.js";
+export { dehydrateClient, hydrateClient, type ConfirmedSnapshot } from "./hydrate.js";

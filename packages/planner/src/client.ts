@@ -129,6 +129,15 @@ export interface MountStats {
   readonly resultRows: number;
 }
 
+export interface PresenceRoomHandle<TData extends Record<string, unknown> = Record<string, unknown>> {
+  readonly room: string;
+  readonly peerId: string;
+  peers(): ReadonlyMap<string, Readonly<TData>>;
+  set(data: Partial<TData>): void;
+  subscribe(listener: (peers: ReadonlyMap<string, Readonly<TData>>) => void): () => void;
+  leave(): void;
+}
+
 export interface MountedView<RowType = unknown> {
   readonly cutId: string;
   readonly view: ViewDef<any, any>;
@@ -142,6 +151,10 @@ export interface MountedView<RowType = unknown> {
   readonly watermark: bigint;
   params(): Params;
   updateParams(params: Params): void;
+  /** Incrementally expand a `.limit(K)` live cut window without resetting mounted rows. */
+  loadMore(delta: number): void;
+  /** Current live window limit (when the view uses `.limit(K)` or `loadMore`). */
+  windowLimit(): number | undefined;
   dispose(): void;
   stats(): MountStats;
 }
@@ -235,6 +248,11 @@ export interface IvmClient {
   ): Collection<Row, string> | undefined;
   /** Typed ergonomic handle for a `localSingleton` / `localAtom` table. */
   singleton<State extends object>(table: LocalSingleton<State>): SingletonHandle<State>;
+  /** Ephemeral presence room multiplexed over the active transport (auto-leaves on `dispose()`). */
+  presence<TData extends Record<string, unknown> = Record<string, unknown>>(
+    room: string,
+    initialData?: TData,
+  ): PresenceRoomHandle<TData>;
   activeCuts(): number;
   pendingMutations(): number;
   /** Subscribe to live client DevEvents (used by `@doeixd/uivm/devtools` and telemetry). */
@@ -585,6 +603,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   private currentParams: Params;
   private paramEpoch = 0;
+  private currentLimit?: number;
   private paramWaiting = false;
   private awaitingParamFrame = false;
   private lastWatermarkValue = 0n;
@@ -681,30 +700,38 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
     }
 
+    this.currentLimit = this.plan.server.limit?.count;
+
     this.result = createLiveQueryCollection({
       id: `ivm:${cutId}:result`,
       query: (q: InitialQueryBuilder) => {
         const builder = (view.query as any)(q, bound);
         try {
           const ir = (builder as { _getQuery?: () => any })._getQuery?.();
-          if (ir && ir.limit != null && (!ir.orderBy || ir.orderBy.length === 0)) {
+          if (ir && ir.limit != null) {
+            const hasOrder = Boolean(ir.orderBy && ir.orderBy.length > 0);
             const rootAlias = ir.from?.alias ?? this.plan.rootAlias;
             const bindingId = ir.from?.bindingId;
-            // Guard against TanStack DB's LimitOffsetRequireOrderByError with
-            // the same deterministic root-key order used by the server cut.
-            return new BaseQueryBuilder({
-              ...ir,
-              orderBy: [
-                {
-                  expression: new IR.PropRef(
-                    [rootAlias, this.rootMeta.keyColumn],
-                    rootAlias,
-                    bindingId,
-                  ),
-                  compareOptions: { direction: "asc", nulls: "first" },
-                },
-              ],
-            });
+            const serverEnforcesLimit =
+              this.plan.server.limit !== undefined && this.plan.client.where.length === 0;
+            if (!hasOrder || serverEnforcesLimit) {
+              return new BaseQueryBuilder({
+                ...ir,
+                limit: serverEnforcesLimit ? undefined : ir.limit,
+                orderBy: hasOrder
+                  ? ir.orderBy
+                  : [
+                      {
+                        expression: new IR.PropRef(
+                          [rootAlias, this.rootMeta.keyColumn],
+                          rootAlias,
+                          bindingId,
+                        ),
+                        compareOptions: { direction: "asc", nulls: "first" },
+                      },
+                    ],
+              });
+            }
           }
         } catch {
           /* fall through to the original builder */
@@ -1343,6 +1370,49 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.syncFromResult();
   }
 
+  loadMore(delta: number): void {
+    if (this.disposed || !Number.isFinite(delta) || delta <= 0) return;
+    const base = this.currentLimit ?? this.exposedOrder.length;
+    this.currentLimit = base + Math.floor(delta);
+    try {
+      this.client.transport.send({
+        type: "setLimit",
+        cutId: this.cutId,
+        limit: this.currentLimit,
+      });
+    } catch {
+      /* transport closed */
+    }
+  }
+
+  windowLimit(): number | undefined {
+    return this.currentLimit;
+  }
+
+  resubscribe(): void {
+    if (this.disposed) return;
+    this.paramEpoch += 1;
+    this.awaitingParamFrame = true;
+    try {
+      this.client.transport.send({
+        type: "subscribe",
+        cutId: this.cutId,
+        view: this.view.name,
+        params: this.currentParams,
+        paramEpoch: this.paramEpoch,
+      });
+      if (this.currentLimit !== undefined && this.currentLimit !== this.plan.server.limit?.count) {
+        this.client.transport.send({
+          type: "setLimit",
+          cutId: this.cutId,
+          limit: this.currentLimit,
+        });
+      }
+    } catch {
+      /* transport closed */
+    }
+  }
+
   stats(): MountStats {
     if (this.disposed) {
       return {
@@ -1466,6 +1536,15 @@ class ClientRuntime implements IvmClient {
   private readonly knownServerTables = new Set<string>();
 
   private readonly pendingAcks = new Map<number, PendingAck>();
+  private readonly presenceRooms = new Map<
+    string,
+    {
+      readonly peers: Map<string, Record<string, unknown>>;
+      readonly listeners: Set<(peers: ReadonlyMap<string, Record<string, unknown>>) => void>;
+      ownData: Record<string, unknown>;
+      joined: boolean;
+    }
+  >();
   private clientSeq = 0;
   private cutCounter = 0;
   private readonly clientInstanceId: string;
@@ -2439,12 +2518,115 @@ class ClientRuntime implements IvmClient {
     });
   }
 
+  presence<TData extends Record<string, unknown> = Record<string, unknown>>(
+    room: string,
+    initialData: TData = {} as TData,
+  ): PresenceRoomHandle<TData> {
+    let state = this.presenceRooms.get(room);
+    if (!state) {
+      state = {
+        peers: new Map(),
+        listeners: new Set(),
+        ownData: { ...initialData },
+        joined: false,
+      };
+      this.presenceRooms.set(room, state);
+    } else {
+      state.ownData = { ...state.ownData, ...initialData };
+    }
+    const peerId = this.clientInstanceId;
+    state.peers.set(peerId, { ...state.ownData });
+    if (!state.joined) {
+      state.joined = true;
+      try {
+        this.transport.send({
+          type: "presence",
+          room,
+          peerId,
+          op: "join",
+          data: { ...state.ownData },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    return {
+      room,
+      peerId,
+      peers: () => new Map(state!.peers) as ReadonlyMap<string, Readonly<TData>>,
+      set: (partial) => {
+        if (this.disposed) return;
+        state!.ownData = { ...state!.ownData, ...partial };
+        state!.peers.set(peerId, { ...state!.ownData });
+        try {
+          this.transport.send({
+            type: "presence",
+            room,
+            peerId,
+            op: "update",
+            data: { ...state!.ownData },
+          });
+        } catch {
+          /* ignore */
+        }
+        const snap = new Map(state!.peers);
+        for (const l of [...state!.listeners]) l(snap);
+      },
+      subscribe: (listener) => {
+        state!.listeners.add(listener as any);
+        return () => state!.listeners.delete(listener as any);
+      },
+      leave: () => {
+        if (!state!.joined) return;
+        state!.joined = false;
+        state!.peers.delete(peerId);
+        try {
+          this.transport.send({
+            type: "presence",
+            room,
+            peerId,
+            op: "leave",
+          });
+        } catch {
+          /* ignore */
+        }
+        if (state!.listeners.size === 0) this.presenceRooms.delete(room);
+      },
+    };
+  }
+
+  private handlePresenceFrame(room: string, frame: DeltaFrame): void {
+    const state = this.presenceRooms.get(room);
+    if (!state) return;
+    for (const delta of frame.deltas) {
+      const peerId = delta.path[0];
+      if (!peerId) continue;
+      if (delta.weight === -1) {
+        state.peers.delete(peerId);
+      } else if (AsyncResult.isSuccess(delta.value)) {
+        state.peers.set(peerId, clean((delta.value.value ?? {}) as AnyRow));
+      }
+    }
+    const snap = new Map(state.peers);
+    for (const l of [...state.listeners]) l(snap);
+  }
+
   private onServerMessage(message: ServerMessage): void {
     if (this.disposed) return;
     if (!message || (message as any).type !== "frame") return;
     const frame = message.frame;
     if (frame.cutId === "@ack") {
       this.handleAck(frame);
+      return;
+    }
+    if (frame.cutId === "@resync") {
+      for (const runtime of [...this.mounts.values()]) {
+        if (!this.isUnadoptedPreload(runtime)) runtime.resubscribe();
+      }
+      return;
+    }
+    if (frame.cutId.startsWith("@presence:")) {
+      this.handlePresenceFrame(frame.cutId.slice("@presence:".length), frame);
       return;
     }
     this.mounts.get(frame.cutId)?.handleFrame(frame);
@@ -2530,6 +2712,22 @@ class ClientRuntime implements IvmClient {
     for (const runtime of [...this.mounts.values()]) {
       runtime.dispose();
     }
+    for (const [room, state] of [...this.presenceRooms]) {
+      if (state.joined) {
+        try {
+          this.transport.send({
+            type: "presence",
+            room,
+            peerId: this.clientInstanceId,
+            op: "leave",
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+      state.listeners.clear();
+    }
+    this.presenceRooms.clear();
     this.mounts.clear();
     try {
       unsubscribeOf(this.transportUnsub);

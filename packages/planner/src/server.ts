@@ -11,6 +11,7 @@ import {
   IvmNotFoundError,
   IvmValidationError,
   Option,
+  PROTOCOL_VERSION,
   clock,
   type Delta,
   type DeltaFrame,
@@ -18,6 +19,8 @@ import {
   type KeyPath,
   type ValidationIssue,
 } from "@doeixd/uivm-core";
+import type { PersistenceMutationOp, ServerPersistenceAdapter } from "./drizzle.js";
+import type { IvmPubSubBridge, PubSubMutationOp } from "./pubsub.js";
 import {
   cleanRow,
   createManualCollection,
@@ -106,6 +109,16 @@ export interface ServerConfig {
     readonly table: string;
     readonly session: unknown;
   }) => ((row: Readonly<Record<string, unknown>>) => boolean) | undefined;
+  /** Optional transactional persistence adapter (e.g. `createDrizzlePersistence`). */
+  readonly persistence?: ServerPersistenceAdapter;
+  /** Optional lazy subset loader invoked on cut subscribe (falls back to `persistence.loadSubset`). */
+  readonly loadSubset?: ServerPersistenceAdapter["loadSubset"];
+  /** Evict lazily loaded subsets from server memory after this many ms with 0 active cuts. */
+  readonly subsetIdleTtlMs?: number;
+  /** Optional multi-node pub/sub bridge (`createMemoryPubSub`, `createPostgresPubSub`, `createRedisPubSub`). */
+  readonly pubsub?: IvmPubSubBridge;
+  /** Unique server node identifier used for pub/sub echo suppression. */
+  readonly nodeId?: string;
   readonly maxQueueSize?: number;
   /** Optional zero-overhead observability / DevTools hook. */
   readonly onEvent?: (event: ServerDevEvent) => void;
@@ -222,6 +235,8 @@ class CutSession {
   private disposed = false;
   private liveCounter = 0;
   private paramEpoch = 0;
+  private currentParams: Params = {};
+  private limitOverride?: number;
 
   constructor(
     private readonly ctx: {
@@ -240,6 +255,7 @@ class CutSession {
 
   start(params: Params = {}, paramEpoch = 0): void {
     this.paramEpoch = paramEpoch;
+    this.currentParams = params;
     const arrangement = createArrangement();
     arrangement.emit = true;
     this.current = arrangement;
@@ -249,6 +265,7 @@ class CutSession {
 
   updateParams(params: Params, paramEpoch?: number): void {
     if (this.disposed) return;
+    this.currentParams = params;
     if (paramEpoch !== undefined && paramEpoch >= this.paramEpoch) {
       this.paramEpoch = paramEpoch;
     }
@@ -256,6 +273,29 @@ class CutSession {
     const next = createArrangement();
     next.emit = false;
     this.build(next, params);
+
+    const diffs = oldArrangement ? this.diffArrangements(oldArrangement, next) : [];
+    if (oldArrangement) {
+      oldArrangement.emit = false;
+      oldArrangement.active = false;
+      this.cleanupArrangement(oldArrangement);
+    }
+    this.current = next;
+    next.emit = true;
+    this.pending = diffs;
+    this.flush(true);
+  }
+
+  /** Incrementally expand or resize a top-K window without resetting already-mounted rows. */
+  setLimit(nextLimit: number): void {
+    if (this.disposed || !Number.isFinite(nextLimit)) return;
+    const clamped = Math.max(1, Math.floor(nextLimit));
+    if (this.limitOverride === clamped) return;
+    this.limitOverride = clamped;
+    const oldArrangement = this.current;
+    const next = createArrangement();
+    next.emit = false;
+    this.build(next, this.currentParams);
 
     const diffs = oldArrangement ? this.diffArrangements(oldArrangement, next) : [];
     if (oldArrangement) {
@@ -282,7 +322,19 @@ class CutSession {
   }
 
   private build(arrangement: Arrangement, params: Params): void {
-    const plan = this.ctx.plan;
+    const plan: CutPlan =
+      this.limitOverride !== undefined
+        ? {
+            ...this.ctx.plan,
+            server: {
+              ...this.ctx.plan.server,
+              limit: {
+                count: this.limitOverride,
+                overscan: this.ctx.plan.server.limit?.overscan ?? 0,
+              },
+            },
+          }
+        : this.ctx.plan;
     const rootTable = this.ctx.tables.get(plan.root);
     if (!rootTable) return;
     const rootBuilder = buildServerRootQuery(
@@ -1212,6 +1264,166 @@ export function createServer(config: ServerConfig): IvmServer {
     return { key: keyInput };
   };
 
+  const nodeId = config.nodeId ?? `node-${Math.random().toString(36).slice(2, 8)}`;
+  const subsetLoader = config.loadSubset ?? config.persistence?.loadSubset;
+  const subsetIdleTtlMs = config.subsetIdleTtlMs ?? 0;
+  const lazyLoadedKeys = new Map<string, Set<string>>();
+  const loadedSubsets = new Set<string>();
+  let subsetEvictTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const cancelSubsetEviction = () => {
+    if (subsetEvictTimer !== undefined) {
+      clearTimeout(subsetEvictTimer);
+      subsetEvictTimer = undefined;
+    }
+  };
+
+  const scheduleSubsetEviction = () => {
+    if (subsetIdleTtlMs <= 0 || cuts.size > 0 || lazyLoadedKeys.size === 0) return;
+    cancelSubsetEviction();
+    subsetEvictTimer = setTimeout(() => {
+      subsetEvictTimer = undefined;
+      if (closed || cuts.size > 0) return;
+      for (const [tblName, keys] of lazyLoadedKeys) {
+        const tbl = tables.get(tblName);
+        if (!tbl) continue;
+        const deletes: CollectionChange<AnyRow>[] = [];
+        for (const k of keys) {
+          if (tbl.collection.has(k)) deletes.push({ type: "delete", key: k });
+        }
+        if (deletes.length > 0) tbl.apply(deletes);
+      }
+      lazyLoadedKeys.clear();
+      loadedSubsets.clear();
+    }, subsetIdleTtlMs);
+    (subsetEvictTimer as { unref?: () => void }).unref?.();
+  };
+
+  const ensureSubsetLoaded = (plan: CutPlan, params: Params) => {
+    if (!subsetLoader) return;
+    cancelSubsetEviction();
+    const targetTables = [
+      { table: plan.root, limit: plan.server.limit?.count },
+      ...plan.server.joins.filter((j) => j.kind === "server").map((j) => ({ table: j.table, limit: undefined })),
+      ...plan.server.includes.filter((i) => i.kind === "server").map((i) => ({ table: i.table, limit: undefined })),
+    ];
+    for (const target of targetTables) {
+      const subsetKey = `${target.table}:${JSON.stringify(params)}:${target.limit ?? ""}`;
+      if (loadedSubsets.has(subsetKey)) continue;
+      loadedSubsets.add(subsetKey);
+      const tbl = tables.get(target.table);
+      if (!tbl) continue;
+      void Promise.resolve(subsetLoader({ table: target.table, params, ...(target.limit !== undefined ? { limit: target.limit } : {}) }))
+        .then((rows) => {
+          if (closed || !Array.isArray(rows) || rows.length === 0) return;
+          const changes: CollectionChange<AnyRow>[] = [];
+          let tracked = lazyLoadedKeys.get(target.table);
+          if (!tracked) lazyLoadedKeys.set(target.table, (tracked = new Set()));
+          for (const raw of rows) {
+            const clean = cleanRow(raw as AnyRow);
+            const k = safeKeyOf(tbl.meta, clean);
+            if (!k) continue;
+            if (!tbl.collection.has(k)) {
+              tracked.add(k);
+              changes.push({ type: "insert", key: k, value: clean });
+            }
+          }
+          if (changes.length > 0) {
+            tbl.apply(changes);
+            recordAndBroadcast();
+          }
+        })
+        .catch(() => {
+          loadedSubsets.delete(subsetKey);
+        });
+    }
+  };
+
+  // Multi-node pub/sub fan-out
+  const publishPubSub = (ops: readonly PubSubMutationOp[]) => {
+    if (!config.pubsub || ops.length === 0) return;
+    void Promise.resolve(config.pubsub.publish({ nodeId, ops })).catch(() => {});
+  };
+
+  const unsubPubSub = config.pubsub?.subscribe((event) => {
+    if (closed || !event || event.nodeId === nodeId || !Array.isArray(event.ops)) return;
+    let changed = false;
+    for (const item of event.ops) {
+      const tbl = tables.get(item.table);
+      if (!tbl) continue;
+      if (item.op === "delete") {
+        if (tbl.collection.has(item.key)) {
+          tbl.apply([{ type: "delete", key: item.key }]);
+          changed = true;
+        }
+      } else if (item.row) {
+        const clean = cleanRow(item.row as AnyRow);
+        if (tbl.collection.has(item.key)) {
+          tbl.apply([{ type: "update", key: item.key, value: clean }]);
+        } else {
+          tbl.apply([{ type: "insert", key: item.key, value: clean }]);
+        }
+        changed = true;
+      }
+    }
+    if (changed) recordAndBroadcast();
+  });
+
+  // Ephemeral presence rooms (never touches SQL or bumps LSN!)
+  const presenceRooms = new Map<string, Map<string, Record<string, unknown>>>();
+
+  const handlePresence = (msg: Extract<ClientMessage, { type: "presence" }>) => {
+    if (typeof msg.room !== "string" || typeof msg.peerId !== "string") return;
+    let room = presenceRooms.get(msg.room);
+    if (!room) presenceRooms.set(msg.room, (room = new Map()));
+    const deltas: Delta[] = [];
+    if (msg.op === "leave") {
+      const prev = room.get(msg.peerId);
+      if (prev !== undefined) {
+        room.delete(msg.peerId);
+        deltas.push({
+          path: [msg.peerId],
+          value: success(prev),
+          weight: -1,
+          clock: clock(lsn, 0),
+        });
+      }
+      if (room.size === 0) presenceRooms.delete(msg.room);
+    } else {
+      const nextData = cleanRow((msg.data ?? {}) as AnyRow);
+      room.set(msg.peerId, nextData);
+      // On join, send full room snapshot so the joining peer sees all existing peers too
+      if (msg.op === "join") {
+        for (const [pid, pdata] of room) {
+          deltas.push({
+            path: [pid],
+            value: success(pdata),
+            weight: 1,
+            clock: clock(lsn, 0),
+          });
+        }
+      } else {
+        deltas.push({
+          path: [msg.peerId],
+          value: success(nextData),
+          weight: 1,
+          clock: clock(lsn, 0),
+        });
+      }
+    }
+    if (deltas.length > 0) {
+      send({
+        type: "frame",
+        frame: {
+          cutId: `@presence:${msg.room}`,
+          watermark: lsn,
+          protocolVersion: PROTOCOL_VERSION,
+          deltas,
+        },
+      });
+    }
+  };
+
   const recordAndBroadcast = () => {
     lsn += 1n;
     flushAll();
@@ -1256,8 +1468,40 @@ export function createServer(config: ServerConfig): IvmServer {
     if (!allowed) {
       throw makeAuthError(tableName, authKey);
     }
+    const prevRow = table.collection.has(authKey)
+      ? cleanRow(table.collection.get(authKey) as AnyRow)
+      : undefined;
     const result = applyAuthorizedMutation(tableName, table, op, keyInput, rowInput, authKey);
+    if (config.persistence) {
+      try {
+        const persisted = await config.persistence.persist([
+          {
+            table: tableName,
+            op,
+            key: result.key,
+            ...(result.row !== undefined ? { row: result.row } : {}),
+          },
+        ]);
+        const canonical = persisted?.[`${tableName}:${result.key}`];
+        if (canonical && op !== "delete") {
+          const cleaned = cleanRow(canonical as AnyRow);
+          table.apply([{ type: "update", key: result.key, value: cleaned }]);
+          result.row = cleaned;
+        }
+      } catch (persistErr) {
+        // Roll back in-memory mutation if DB persistence rejected (e.g. SQL constraint error)
+        if (op === "insert") {
+          table.apply([{ type: "delete", key: result.key }]);
+        } else if (prevRow !== undefined) {
+          table.apply([{ type: op === "delete" ? "insert" : "update", key: result.key, value: prevRow }]);
+        }
+        throw persistErr;
+      }
+    }
     recordAndBroadcast();
+    publishPubSub([
+      { table: tableName, op, key: result.key, ...(result.row !== undefined ? { row: result.row } : {}) },
+    ]);
     if (clientSeq !== undefined) {
       sendAck(clientSeq, tableName, result.key, true, result.row, clientId);
     }
@@ -1418,10 +1662,41 @@ export function createServer(config: ServerConfig): IvmServer {
         }
       }
 
+      if (config.persistence) {
+        const persistOps: PersistenceMutationOp[] = results.map((r) => ({
+          table: r.table,
+          op: r.op,
+          key: r.key,
+          ...(r.row !== undefined ? { row: r.row } : {}),
+        }));
+        const persisted = await config.persistence.persist(persistOps);
+        if (closed) return;
+        if (persisted) {
+          for (const r of results) {
+            const canonical = persisted[`${r.table}:${r.key}`];
+            if (canonical && r.op !== "delete") {
+              const cleaned = cleanRow(canonical as AnyRow);
+              r.row = cleaned;
+              const changes = stagedChanges.get(r.table);
+              const matching = changes?.find((c) => c.key === r.key && c.type !== "delete");
+              if (matching && "value" in matching) (matching as { value: AnyRow }).value = cleaned;
+            }
+          }
+        }
+      }
+
       for (const [tableName, changes] of stagedChanges) {
         tables.get(tableName)!.apply(changes);
       }
       recordAndBroadcast();
+      publishPubSub(
+        results.map((r) => ({
+          table: r.table,
+          op: r.op,
+          key: r.key,
+          ...(r.row !== undefined ? { row: r.row } : {}),
+        })),
+      );
       for (const r of results) {
         emitEvent({
           type: "mutation",
@@ -1537,6 +1812,7 @@ export function createServer(config: ServerConfig): IvmServer {
         view: view.name,
         params: cleanParams,
       });
+      ensureSubsetLoaded(plan, cleanParams);
       sessionCut.start(cleanParams, typeof msg.paramEpoch === "number" ? msg.paramEpoch : 0);
     } else if (msg.type === "updateParams") {
       if (typeof msg.cutId !== "string") return;
@@ -1549,8 +1825,13 @@ export function createServer(config: ServerConfig): IvmServer {
           view: cut.viewName,
           params: cleanParams,
         });
+        const view = viewsByName.get(cut.viewName);
+        if (view) ensureSubsetLoaded(view.plan, cleanParams);
         cut.updateParams(cleanParams, typeof msg.paramEpoch === "number" ? msg.paramEpoch : undefined);
       }
+    } else if (msg.type === "setLimit") {
+      if (typeof msg.cutId !== "string" || typeof msg.limit !== "number") return;
+      cuts.get(msg.cutId)?.setLimit(msg.limit);
     } else if (msg.type === "unsubscribe") {
       if (typeof msg.cutId !== "string") return;
       const cut = cuts.get(msg.cutId);
@@ -1562,7 +1843,10 @@ export function createServer(config: ServerConfig): IvmServer {
         });
         cut.dispose();
         cuts.delete(msg.cutId);
+        scheduleSubsetEviction();
       }
+    } else if (msg.type === "presence") {
+      handlePresence(msg);
     } else if (msg.type === "mutate") {
       enqueueMutation(() => handleMutate(msg));
     } else if (msg.type === "mutateBatch") {
@@ -1708,6 +1992,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       const result = applyAuthorizedMutation(tableName, table, "insert", key, row);
       recordAndBroadcast();
+      publishPubSub([{ table: tableName, op: "insert", key: result.key, ...(result.row ? { row: result.row } : {}) }]);
       emitEvent({ type: "mutation", source: "server", table: tableName, op: "insert", key: result.key, ok: true });
       return result as never;
     },
@@ -1727,8 +2012,9 @@ export function createServer(config: ServerConfig): IvmServer {
       if (!checkAuthorizeSync(tableName, table.meta, "update", key, row)) {
         throw makeAuthError(tableName, key);
       }
-      applyAuthorizedMutation(tableName, table, "update", key, row);
+      const res = applyAuthorizedMutation(tableName, table, "update", key, row);
       recordAndBroadcast();
+      publishPubSub([{ table: tableName, op: "update", key, ...(res.row ? { row: res.row } : {}) }]);
       emitEvent({ type: "mutation", source: "server", table: tableName, op: "update", key, ok: true });
     },
     delete(tableOrName: Table<any, any, any> | string, key: string) {
@@ -1747,6 +2033,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       applyAuthorizedMutation(tableName, table, "delete", key, undefined);
       recordAndBroadcast();
+      publishPubSub([{ table: tableName, op: "delete", key }]);
       emitEvent({ type: "mutation", source: "server", table: tableName, op: "delete", key, ok: true });
     },
     stats: () => ({
@@ -1769,6 +2056,15 @@ export function createServer(config: ServerConfig): IvmServer {
     close() {
       if (closed) return;
       closed = true;
+      cancelSubsetEviction();
+      try {
+        unsubPubSub?.();
+      } catch {
+        /* ignore */
+      }
+      presenceRooms.clear();
+      lazyLoadedKeys.clear();
+      loadedSubsets.clear();
       outbound.length = 0;
       drainingOutbound = false;
       try {

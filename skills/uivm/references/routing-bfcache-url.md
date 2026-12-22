@@ -1,0 +1,126 @@
+# Routing, Live BFCache, Parallel Loaders & Typed URL State
+
+## 1. Typed URL <-> `localSingleton` Sync (`@doeixd/uivm/client`)
+
+```ts
+import { defineUrlState, syncUrlTable, urlParam, localSingleton } from "@doeixd/uivm/client";
+
+const filters = localSingleton("filters", {
+  status: "all" as "all" | "open" | "done",
+  search: "",
+});
+
+export const filtersUrl = defineUrlState(filters, {
+  query: {
+    status: urlParam.enum(["all", "open", "done"] as const, "all"),
+    search: urlParam.string("", { key: "q" }),
+  },
+  history: "replace",
+});
+
+// Bidirectional sync (supports browser History API or `createMemoryUrlAdapter("/initial")` in tests)
+const sync = syncUrlTable(client, filtersUrl);
+```
+Built-in codecs: `urlParam.string`, `urlParam.number`, `urlParam.boolean`, `urlParam.enum`, `urlParam.array`, `urlParam.schema` (Standard Schema v1 / Effect Schema). Default values are elided from query strings automatically.
+
+---
+
+## 2. Built-in Nested Router (`@doeixd/uivm/router`)
+
+Zero-dependency (`4.80 KB gz`) strictly typed nested router with persistent layouts, parallel async `loader()`s, hover/intent prefetching, live BFCache (`client.park()`), scroll restoration, and one-line SSR `dehydrate()`:
+
+```ts
+import { defineRoute, defineRouter, mountRouterOutlet, routerLink } from "@doeixd/uivm/router";
+
+const routerDef = defineRouter({
+  routes: [
+    defineRoute({ id: "overview", path: "/", surface: OverviewSurface }),
+    defineRoute({
+      id: "project",
+      path: "/projects/:projectId",
+      surface: ProjectLayout, // stays mounted across sibling child transitions!
+      loader: async ({ params, signal }) => fetchProjectMeta(params.projectId, { signal }),
+      children: [
+        defineRoute({ id: "issues", path: "issues", surface: IssuesSurface }),
+        defineRoute({
+          id: "issueDetail",
+          path: "issues/:issueId",
+          surface: IssueDetailSurface,
+          loader: async ({ params, signal }) => fetchActivity(params.issueId, { signal }),
+        }),
+      ],
+    }),
+  ] as const,
+  routeTable: route,
+  queryTables: [filtersUrl],
+  globalViews: [allProjectsView],
+  cache: { parkMs: 30_000, maxParked: 12, prefetchTtlMs: 8_000, restoreScroll: true },
+});
+
+// Server SSR (1 line):
+const snap = routerDef.dehydrate(server, req.url);
+
+// Browser:
+const router = routerDef.createClientRouter(client);
+mountRouterOutlet(outletEl, router, { services });
+
+// Compile-time checked <a href> with hover/focus intent prefetching:
+h.a([...routerLink(router, "issueDetail", { projectId: "p1", issueId: "i1" })], ["Open"]);
+
+// Parallel neighbor prefetching:
+router.prefetchAll([
+  router.href("issueDetail", { projectId: "p1", issueId: "i1" }),
+  router.href("issueDetail", { projectId: "p1", issueId: "i3" }),
+]);
+```
+
+### Live BFCache (`client.park()`)
+- When a route surface unmounts in `mountRouterOutlet`, its cuts park via `client.park(mounted, { ttlMs: parkMs, maxParked })` BEFORE `routeTable` changes (`onBeforeCommit`) so parked cuts retain their original params and keep receiving live `DeltaFrame`s!
+- Navigating Back/Forward adopts the warm, up-to-date parked cut in `< 1 ms` with `0` extra server subscribes.
+
+---
+
+## 3. `@solidjs/router` 2.x Adapter (`@doeixd/uivm/solid-router`)
+
+Zero hard dependency on `@solidjs/router` (`1.25 KB gz`), designed for SolidJS 2.0 JSX + `@solidjs/router` 2.x:
+
+```tsx
+import { createRouter, defineRoutes, intentPreload, useLocation, useParams } from "@solidjs/router";
+import { createSolidRouterBridge } from "@doeixd/uivm/solid-router";
+
+export const bridge = createSolidRouterBridge(() => getClient(), {
+  routeTable: route,
+  queryTables: [filtersUrl],
+  globalViews: [allProjectsView],
+  parkMs: 30_000,
+});
+
+export const Router = createRouter({
+  preloadLinks: intentPreload(),
+  routes: defineRoutes([
+    bridge.route({
+      path: "/projects/:projectId",
+      views: [activeProjectView],
+      component: ProjectLayout,
+      children: [
+        bridge.route({ path: "/issues", views: [projectIssuesView], component: Issues }),
+        bridge.route({ path: "/issues/:issueId", surface: DetailSurface, component: IssueDetail }),
+      ],
+    }),
+  ]),
+});
+
+// Root layout:
+<Router>
+  {(props) => {
+    bridge.sync({ location: useLocation(), params: useParams() });
+    return <Shell>{props.children}</Shell>;
+  }}
+</Router>
+
+// Inside JSX route components (0ms preload/BFCache adoption + auto-park on onCleanup):
+const issues = bridge.useView(projectIssuesView); // { rows, entries, one, value, count, waiting, mounted }
+
+// One-line SSR dehydration from `@solidjs/router`'s `Router.match(url)`:
+const snap = await bridge.dehydrate(server, Router, request.url);
+```

@@ -128,12 +128,15 @@ export type Delta<A = unknown, E = unknown> = {
   readonly ackClientSeq?: number;
 };
 
+export const PROTOCOL_VERSION = 1 as const;
+
 export const DeltaFrameSchema = Schema.Struct({
   cutId: Schema.String,
   watermark: Schema.BigIntFromString,
   deltas: Schema.Array(DeltaSchema),
   paramEpoch: Schema.optionalKey(Schema.Number),
   clientId: Schema.optionalKey(Schema.String),
+  protocolVersion: Schema.optionalKey(Schema.Number),
 });
 
 export type DeltaFrame = {
@@ -142,6 +145,7 @@ export type DeltaFrame = {
   readonly deltas: ReadonlyArray<Delta>;
   readonly paramEpoch?: number;
   readonly clientId?: string;
+  readonly protocolVersion?: number;
 };
 
 export const DeltaFrameWireCodec = Schema.toCodecJson(DeltaFrameSchema);

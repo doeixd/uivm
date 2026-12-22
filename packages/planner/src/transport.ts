@@ -22,7 +22,23 @@ export type ClientMessage =
       readonly params: Record<string, readonly unknown[]>;
       readonly paramEpoch?: number;
     }
+  | {
+      readonly type: "setLimit";
+      readonly cutId: string;
+      readonly limit: number;
+    }
   | { readonly type: "unsubscribe"; readonly cutId: string }
+  | {
+      readonly type: "presence";
+      readonly room: string;
+      readonly peerId: string;
+      readonly op: "join" | "update" | "leave";
+      readonly data?: Record<string, unknown>;
+    }
+  | {
+      readonly type: "resync";
+      readonly lastWatermark: string;
+    }
   | {
       readonly type: "mutate";
       readonly clientSeq: number;
@@ -330,6 +346,8 @@ export function createTransportFromSocket(
 
 export interface SseTransportHandlerOptions {
   readonly maxQueueSize?: number;
+  /** Max recent delta frames kept for gap-free `lastWatermark` replay (defaults to `256`). Older reconnects receive `@resync`. */
+  readonly maxHistoryFrames?: number;
   /** Maximum control POST payload size in bytes. Defaults to 1 MiB (1_048_576). */
   readonly maxBodyBytes?: number;
   readonly heartbeatMs?: number;
@@ -360,6 +378,7 @@ export function createSseTransportHandler(
 ): SseTransportHandler {
   const codec = options.codec ?? defaultSocketCodec;
   const maxQueueSize = Math.max(1, options.maxQueueSize ?? 1000);
+  const maxHistoryFrames = Math.max(0, options.maxHistoryFrames ?? 256);
   const maxBodyBytes = Math.max(256, options.maxBodyBytes ?? 1_048_576);
   const heartbeatMs = options.heartbeatMs ?? 30_000;
   const corsOrigin =
@@ -377,6 +396,8 @@ export function createSseTransportHandler(
   const connections = new Set<SseConnection>();
   const pendingInbound: unknown[] = [];
   const backlog: Array<{ encoded: string; eventId?: string }> = [];
+  const frameHistory: Array<{ watermark: bigint; encoded: string; eventId: string }> = [];
+  let oldestHistoryWatermark: bigint | undefined;
   let closed = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -410,14 +431,31 @@ export function createSseTransportHandler(
     send(message) {
       if (closed) return;
       let eventId: string | undefined;
+      let frameWatermark: bigint | undefined;
       if (isFrameMessage(message)) {
         const watermark = message.frame.watermark;
+        frameWatermark = watermark;
         eventId = watermark.toString();
         if (serverWatermark === undefined || watermark > serverWatermark) {
           serverWatermark = watermark;
         }
       }
       const encoded = codec.encode(message);
+      if (
+        maxHistoryFrames > 0 &&
+        frameWatermark !== undefined &&
+        eventId !== undefined &&
+        isFrameMessage(message) &&
+        message.frame.cutId !== "@ack"
+      ) {
+        frameHistory.push({ watermark: frameWatermark, encoded, eventId });
+        if (frameHistory.length > maxHistoryFrames) {
+          frameHistory.shift();
+          oldestHistoryWatermark = frameHistory[0]?.watermark;
+        } else if (oldestHistoryWatermark === undefined) {
+          oldestHistoryWatermark = frameWatermark;
+        }
+      }
       if (connections.size === 0) {
         if (backlog.length >= maxQueueSize) backlog.shift();
         backlog.push({ encoded, ...(eventId !== undefined ? { eventId } : {}) });
@@ -511,7 +549,35 @@ export function createSseTransportHandler(
         connections.add(connection);
         ensureHeartbeat();
         request.signal?.addEventListener("abort", closeConnection, { once: true });
-        if (backlog.length > 0) {
+        if (
+          resumeWatermark !== undefined &&
+          serverWatermark !== undefined &&
+          resumeWatermark < serverWatermark
+        ) {
+          backlog.length = 0;
+          if (
+            oldestHistoryWatermark !== undefined &&
+            resumeWatermark < oldestHistoryWatermark &&
+            frameHistory.length >= maxHistoryFrames
+          ) {
+            // Client slept past server frame retention -> emit compact `@resync` signal!
+            const resyncMsg: ServerMessage = {
+              type: "frame",
+              frame: {
+                cutId: "@resync",
+                watermark: serverWatermark,
+                deltas: [],
+              },
+            };
+            connection.enqueue(codec.encode(resyncMsg), serverWatermark.toString());
+          } else {
+            for (const item of frameHistory) {
+              if (item.watermark > resumeWatermark) {
+                connection.enqueue(item.encoded, item.eventId);
+              }
+            }
+          }
+        } else if (backlog.length > 0) {
           const pending = backlog.splice(0);
           for (const item of pending) connection.enqueue(item.encoded, item.eventId);
         }
@@ -549,9 +615,12 @@ export function createSseTransportHandler(
     return (
       t === "subscribe" ||
       t === "updateParams" ||
+      t === "setLimit" ||
       t === "unsubscribe" ||
       t === "mutate" ||
-      t === "mutateBatch"
+      t === "mutateBatch" ||
+      t === "presence" ||
+      t === "resync"
     );
   };
 
@@ -636,6 +705,7 @@ export function createSseTransportHandler(
       listeners.clear();
       pendingInbound.length = 0;
       backlog.length = 0;
+      frameHistory.length = 0;
     },
   };
 }
@@ -679,6 +749,14 @@ export interface SseClientTransportOptions {
   readonly maxReconnectDelayMs?: number;
   /** Custom wire codec (defaults to Effect Schema DeltaFrame codec). */
   readonly codec?: SocketCodec;
+  /**
+   * Optional auth-refresh hook invoked when a control POST returns HTTP 401/403.
+   * May return updated request headers (e.g. `{ Authorization: "Bearer ..." }`);
+   * the transport retries the POST once and reconnects the SSE stream automatically.
+   */
+  readonly onAuthExpired?: (
+    status: number,
+  ) => void | Record<string, string> | Promise<void | Record<string, string>>;
   /** Called on transport or decode errors. */
   readonly onError?: (error: unknown, kind: "sse" | "send" | "decode") => void;
 }
@@ -715,6 +793,29 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let attempt = 0;
   let closed = false;
+  let dynamicHeaders: Record<string, string> = { ...(options.headers ?? {}) };
+  let authRefreshInFlight: Promise<void> | undefined;
+
+  const refreshAuth = (httpStatus: number): Promise<void> => {
+    if (!options.onAuthExpired) return Promise.resolve();
+    if (!authRefreshInFlight) {
+      authRefreshInFlight = Promise.resolve()
+        .then(() => options.onAuthExpired!(httpStatus))
+        .then((nextHeaders) => {
+          if (nextHeaders && typeof nextHeaders === "object") {
+            dynamicHeaders = { ...dynamicHeaders, ...nextHeaders };
+          }
+          if (!closed) {
+            attempt = 0;
+            connect();
+          }
+        })
+        .finally(() => {
+          authRefreshInFlight = undefined;
+        });
+    }
+    return authRefreshInFlight;
+  };
 
   const setStatus = (next: TransportStatus) => {
     if (status === next) return;
@@ -840,23 +941,39 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
         return;
       }
       const body = codec.encode(message);
-      let req: Promise<Response>;
-      try {
-        req = fetchFn(controlUrl, {
+      const postOnce = () =>
+        fetchFn(controlUrl, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            ...(options.headers ?? {}),
+            ...dynamicHeaders,
           },
           ...(options.withCredentials ? { credentials: "include" as const } : {}),
           body,
         });
+
+      let req: Promise<Response>;
+      try {
+        req = postOnce();
       } catch (error) {
         if (!closed) options.onError?.(error, "send");
         return;
       }
       void req
-        .then((res) => {
+        .then(async (res) => {
+          if (closed) return;
+          if ((res.status === 401 || res.status === 403) && options.onAuthExpired) {
+            await refreshAuth(res.status);
+            if (closed) return;
+            const retryRes = await postOnce();
+            if (!retryRes.ok && !closed) {
+              options.onError?.(
+                new Error(`SSE control POST failed after auth refresh with status ${retryRes.status}`),
+                "send",
+              );
+            }
+            return;
+          }
           if (!res.ok && !closed) {
             options.onError?.(new Error(`SSE control POST failed with status ${res.status}`), "send");
           }

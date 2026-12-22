@@ -233,6 +233,8 @@ export function defineSurface<
             rows: surfaceOwnedRows,
             params: () => ownedMounted.params(),
             updateParams: (p) => ownedMounted.updateParams(p),
+            loadMore: (delta) => ownedMounted.loadMore(delta),
+            windowLimit: () => ownedMounted.windowLimit(),
             stats: () => ownedMounted.stats(),
             dispose: () => ownedMounted.dispose(),
           };

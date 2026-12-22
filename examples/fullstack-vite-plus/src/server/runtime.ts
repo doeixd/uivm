@@ -8,7 +8,6 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   createServer,
   createSseTransportHandler,
-  dehydrateCut,
   type ConfirmedSnapshot,
   type IvmServer,
   type SseTransportHandler,
@@ -53,39 +52,34 @@ export function createPulseRuntime(options?: {
     cors: true,
   });
 
-  // Sync confirmed server table writes through to SQLite on every successful mutation
-  const syncMutationToSqlite = (table: string, op: "insert" | "update" | "delete", key: string) => {
-    if (op === "delete") {
-      if (table === "projects") repo.deleteProject(key);
-      else if (table === "issues") repo.deleteIssue(key);
-      else if (table === "comments") repo.deleteComment(key);
-      return;
-    }
-    const confirmed = dehydrateCut(server);
-    const rows = confirmed.tables[table] ?? [];
-    const row = rows.find((r) => String(r.id) === key);
-    if (!row) return;
-    if (table === "projects") repo.upsertProject(row as unknown as ProjectRow);
-    else if (table === "issues") repo.upsertIssue(row as unknown as IssueRow);
-    else if (table === "comments") repo.upsertComment(row as unknown as CommentRow);
-  };
-
+  // Transactional write-through persistence into SQLite (runs before broadcast; rolls back memory on SQL errors)
   const server = createServer({
     transport: sse.serverTransport,
     views: allPulseViews,
     tables: pulseDb,
     initialData,
+    persistence: {
+      persist(ops) {
+        for (const item of ops) {
+          if (item.op === "delete") {
+            if (item.table === "projects") repo.deleteProject(item.key);
+            else if (item.table === "issues") repo.deleteIssue(item.key);
+            else if (item.table === "comments") repo.deleteComment(item.key);
+            continue;
+          }
+          if (!item.row) continue;
+          if (item.table === "projects") repo.upsertProject(item.row as unknown as ProjectRow);
+          else if (item.table === "issues") repo.upsertIssue(item.row as unknown as IssueRow);
+          else if (item.table === "comments") repo.upsertComment(item.row as unknown as CommentRow);
+        }
+      },
+    },
     authorize: ({ op, table }) => {
       // Interactive RBAC demo: "member" role cannot delete issues or projects!
       if (currentRole === "member" && op === "delete" && (table === "issues" || table === "projects")) {
         return false;
       }
       return true;
-    },
-    onEvent: (event) => {
-      if (event.type === "mutation" && event.ok) {
-        syncMutationToSqlite(event.table, event.op, event.key);
-      }
     },
   });
 

@@ -303,16 +303,46 @@ hydrateClient(client, snapshot);
 - **Observability & DevTools overlay:** Pass `onEvent` to `createClient` / `createServer`, call `client.inspect()` / `server.inspect()`, or mount `@doeixd/uivm/devtools` (`mountDevtools(client)`) for a live Cuts / CutPlan / Event Waterfall / Local State drawer.
 - **Escape hatches:** `mounted.result` (raw TanStack DB live query `Collection`), `client.localTable(t)`, and `createClient({ nativeCollections })` let you plug in Electric, PowerSync, or Query collections without fighting the framework.
 
-### Optional Drizzle ORM Seam (`@doeixd/uivm/drizzle`)
+### Optional Drizzle ORM Persistence, Lazy Subsets & Multi-Node Fan-Out
 ```ts
-import { tableFromDrizzle, drizzleLoadSubset } from "@doeixd/uivm/drizzle";
+import { tableFromDrizzle, createDrizzlePersistence } from "@doeixd/uivm/drizzle";
+import { createServer, createPostgresPubSub } from "@doeixd/uivm/server";
+import { eq } from "drizzle-orm";
 
-const todos = tableFromDrizzle(pgTodos); // infers Row ($inferSelect), InputRow ($inferInsert), table name & PK
+const todos = tableFromDrizzle(pgTodos); // infers Row, InputRow, table name & PK
+const persistence = createDrizzlePersistence(db, { todos: pgTodos }, { eq });
+
+const server = createServer({
+  transport: sse.serverTransport,
+  views: [projectTodos],
+  tables: [todos],
+  persistence,                       // transactional write-through + SQL rollback on errors
+  subsetIdleTtlMs: 60_000,           // lazy `loadSubset` on subscribe + idle RAM eviction
+  pubsub: createPostgresPubSub(pg),  // multi-node fan-out (or createRedisPubSub / createMemoryPubSub)
+});
 ```
+
+### Live Pagination, Ephemeral Presence, Auth Refresh & Undo/Redo
+- **Incremental top-K pagination:** `mounted.loadMore(25)` expands a `.limit(K)` live cut on the server without retracting or re-rendering already-mounted rows.
+- **Ephemeral Presence:** `const room = client.presence("issue:i-102", { user: "Ada" })` multiplexes live peer cursors/viewers over the existing transport without touching SQL or bumping LSN.
+- **Resilient SSE reconnects:** `createSseTransport({ onAuthExpired })` refreshes expired tokens on HTTP 401/403 and retries once; `createSseTransportHandler({ maxHistoryFrames })` replays missed frames or emits `@resync` for transparent full re-subscription after long sleeps.
+- **Undo/Redo & remote conflict notices:** `createUndoHistory(client, { onConflict })` provides bounded `undo()`/`redo()` stacks and remote-edit conflict detection via `trackEditing(...)`.
+- **Nested routing & `@solidjs/router` 2.x:** Use `@doeixd/uivm/router` (`defineRoute`, `defineRouter`, `mountRouterOutlet`, `routerLink`, parallel `loader()`s, `client.park()` live BFCache) or `@doeixd/uivm/solid-router` (`createSolidRouterBridge`, `bridge.route`, `bridge.sync`, `bridge.useView`, `bridge.dehydrate`) for Solid 2.0 JSX + `@solidjs/router` 2.x apps.
+- **Typed URL state:** `defineUrlState` + `urlParam` codecs (`string`, `number`, `boolean`, `enum`, `array`, `schema`) + `syncUrlTable` keep `localSingleton` tables synced bidirectionally with URL paths and query params.
 
 ---
 
-## Performance & Memory Guarantees
+## Benchmarks & Performance Guarantees
+
+Measured with `npm run bench` (Node.js v26.5.0):
+
+| Metric | Result |
+|---|---|
+| 1,000-row initial cut subscribe + hydrate | **177.55 ms** |
+| 1-row mutation E2E on 1,000-row live view (avg of 50) | **7.16 ms** |
+| Wire delta size (1-row update vs 1,000-row refetch) | **625 B vs 129.1 KB (99.5% smaller)** |
+| Live `loadMore(25)` incremental expansion (25 → 50 rows) | **12.97 ms** |
+| BFCache `client.park()` Back adoption latency | **0.16 ms (0 extra server subscribes)** |
 
 - **Bounded memory (NFR-1):** Unmounting or filtering a 50-row × 10-comment view (51 keyed lists, 550 DOM slots) down to 0 rows returns active client arrangements, Solid owners, and DOM slot maps to `0`.
 - **Single multiplexed cut (NFR-2):** 50 parent rows projecting nested comments open exactly `1` server cut subscription — never `51`.
@@ -325,18 +355,20 @@ const todos = tableFromDrizzle(pgTodos); // infers Row ($inferSelect), InputRow 
 
 ```bash
 npm install
-npm run build           # Compile all workspace packages (tsc -b)
-npm test                # Run full Vitest suite (core, planner, dom, integration, rpc, sse, security)
-npm run bench           # Run Vitest microbenchmarks (column-granular updates & keyedList mount)
-npm run check           # Build + test
-npm run size            # Check minified & gzipped bundle sizes
-npm run demo            # Launch interactive Vite browser demo (examples/browser-demo)
-npm run example:todo    # End-to-end headless Todo + Comments + SSR Hydration + SolidJS 2.0 DOM demo
-npm run example:sqlite  # End-to-end node:sqlite + Drizzle schema persistence demo
+npm run build                # Compile all workspace packages (tsc -b)
+npm test                     # Run full Vitest suite (core, planner, dom, router, solid-router, rpc, sse, security)
+npm run bench                # Run reproducible E2E IVM, wire-size, loadMore & BFCache benchmarks
+npm run check                # Build + test
+npm run size                 # Check minified & gzipped bundle sizes across all 7 browser entrypoints
+npm run demo                 # Launch interactive Vite browser demo (examples/browser-demo)
+npm run example:todo         # End-to-end headless Todo + Comments + SSR Hydration + SolidJS 2.0 DOM demo
+npm run example:sqlite       # End-to-end node:sqlite + Drizzle schema persistence demo
+npm run example:solid-router # End-to-end Solid 2.0 + @solidjs/router 2.x adapter demo
 ```
 
 See also:
-- [examples/fullstack-vite-plus/](./examples/fullstack-vite-plus/) — **Full-stack template ("Pulse" Issue Tracker)** using **Vite+ (`vp`)**, **Drizzle ORM**, **SQLite (`node:sqlite`)**, **SolidJS 2.0**, nested pages (`/`, `/projects/:id/issues`, `/projects/:id/issues/:issueId`, `/projects/:id/settings`), SSR hydration, co-located fragments/surfaces, atomic `tx.batch`, offline queue, and live DevTools.
+- [examples/fullstack-vite-plus/](./examples/fullstack-vite-plus/) — **Full-stack template ("Pulse" Issue Tracker)** using **Vite+ (`vp`)**, **Drizzle ORM**, **SQLite (`node:sqlite`)**, **SolidJS 2.0**, `@doeixd/uivm/router` nested `ProjectLayout` + live BFCache + `<a href>` `routerLink`, SSR hydration, Effect Schema v4 validation, Dark/Light themes, Vim chords (`j`/`k` holdable stepping), atomic `tx.batch`, offline queue, and live DevTools.
+- [examples/solid-router-starter/](./examples/solid-router-starter/) — **SolidJS 2.0 JSX + `@solidjs/router` 2.x starter** showcasing `createSolidRouterBridge`, `bridge.route` (preserving `Router.paths`), `intentPreload()`, `bridge.useView` + live BFCache, `loadMore()`, undo/redo, and one-line SSR `bridge.dehydrate()`.
 - [examples/browser-demo/](./examples/browser-demo/) — Interactive Vite browser app with configurable latency, live render counters (`render #1`), optimistic toggles, `IvmAuthError` rollback, and project route switching.
 - [examples/todo-app/run.mjs](./examples/todo-app/run.mjs) — Headless end-to-end demo exercising SSR hydration, SolidJS 2.0 DOM patching, optimistic updates, validation/auth rollback, and route transitions.
 - [examples/sqlite-drizzle/run.mjs](./examples/sqlite-drizzle/run.mjs) — Real `node:sqlite` + `@doeixd/uivm/drizzle` persistence demo surviving server restarts.
