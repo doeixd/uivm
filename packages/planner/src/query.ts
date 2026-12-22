@@ -1,0 +1,302 @@
+/**
+ * Typed table descriptors and native @tanstack/db query-based `defineView`.
+ *
+ * Views are authored with TanStack DB's own `Query` builder and operators, then
+ * analyzed once at definition time into a serializable CutPlan.
+ */
+import {
+  Query,
+  and,
+  or,
+  not,
+  eq,
+  gt,
+  gte,
+  lt,
+  lte,
+  inArray,
+  like,
+  ilike,
+  isUndefined,
+  isNull,
+  upper,
+  lower,
+  length,
+  concat,
+  coalesce,
+  caseWhen,
+  add,
+  subtract,
+  multiply,
+  divide,
+  count,
+  sum,
+  avg,
+  min,
+  max,
+  include,
+  toArray,
+  materialize,
+  type Collection,
+  type InitialQueryBuilder,
+  type QueryBuilder,
+  type QueryResult,
+} from "@tanstack/db";
+import type { StandardSchemaV1 } from "@standard-schema/spec";
+import type { LiveStream } from "@doeixd/uivm-core";
+import { createLocalCollection, safeCleanupCollection } from "./collections.js";
+import { analyzeCutPlan, type CutPlan } from "./plan.js";
+
+export {
+  Query,
+  and,
+  or,
+  not,
+  eq,
+  gt,
+  gte,
+  lt,
+  lte,
+  inArray,
+  like,
+  ilike,
+  isUndefined,
+  isNull,
+  upper,
+  lower,
+  length,
+  concat,
+  coalesce,
+  caseWhen,
+  add,
+  subtract,
+  multiply,
+  divide,
+  count,
+  sum,
+  avg,
+  min,
+  max,
+  include,
+  toArray,
+  materialize,
+};
+export type {
+  Collection,
+  InitialQueryBuilder,
+  QueryBuilder,
+  QueryResult,
+};
+
+export type TableKind = "server" | "local";
+
+export interface TableMeta<Row extends object = any, InputRow extends object = Row> {
+  readonly kind: TableKind;
+  readonly name: string;
+  readonly keyColumn: string;
+  readonly getKey: (row: Row) => string;
+  /** Optional Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1`, Zod, Valibot, ArkType) forwarded natively to TanStack DB and run on server writes. */
+  readonly schema?: StandardSchemaV1<InputRow, Row>;
+  /** Optional lightweight sync predicate (returns `false` or throws -> `IvmValidationError`). */
+  readonly validate?: (row: Row) => void | boolean;
+  /** Optional per-table server write gate; returning `false` short-circuits BEFORE validation/mutation with `IvmAuthError`. */
+  readonly authorize?: (ctx: {
+    readonly op: "insert" | "update" | "delete";
+    readonly key: string;
+    readonly row?: Row;
+    readonly session?: unknown;
+  }) => boolean | Promise<boolean>;
+}
+
+export interface TableOptions<Row extends object, InputRow extends object = Row> {
+  readonly key?: (keyof Row & string) | ((row: Row) => string | number);
+  readonly keyColumn?: keyof Row & string;
+  readonly schema?: StandardSchemaV1<InputRow, Row>;
+  readonly validate?: (row: Row) => void | boolean;
+  readonly authorize?: TableMeta<Row, InputRow>["authorize"];
+}
+
+export interface Table<
+  Row extends object = Record<string, any>,
+  Kind extends TableKind = TableKind,
+  InputRow extends object = Row,
+> {
+  readonly __ivmTable: TableMeta<Row, InputRow>;
+  readonly __kind?: Kind;
+  readonly __row?: Row;
+  readonly __input?: InputRow;
+}
+
+export type TableOutput<T> = T extends Table<infer R, any, any> ? R : never;
+export type TableInput<T> = T extends Table<any, any, infer I> ? I : never;
+
+function makeTable<Row extends object, InputRow extends object, Kind extends TableKind>(
+  kind: Kind,
+  name: string,
+  options?: TableOptions<Row, InputRow>,
+): Table<Row, Kind, InputRow> {
+  const keyOption = options?.key;
+  const keyColumn =
+    options?.keyColumn ??
+    (typeof keyOption === "string" ? keyOption : "id");
+  const getKey: (row: Row) => string =
+    typeof keyOption === "function"
+      ? (row) => String(keyOption(row))
+      : (row) => {
+          const value = (row as Record<string, unknown>)[String(keyColumn)];
+          return String(value);
+        };
+  const meta: TableMeta<Row, InputRow> = {
+    kind,
+    name,
+    keyColumn: String(keyColumn),
+    getKey,
+    ...(options?.schema ? { schema: options.schema } : {}),
+    ...(options?.validate ? { validate: options.validate } : {}),
+    ...(options?.authorize ? { authorize: options.authorize } : {}),
+  };
+  return { __ivmTable: meta } as Table<Row, Kind, InputRow>;
+}
+
+export const table = <Row extends object, InputRow extends object = Row>(
+  name: string,
+  options?: TableOptions<Row, InputRow>,
+): Table<Row, "server", InputRow> => makeTable("server", name, options);
+
+export const localTable = <Row extends object, InputRow extends object = Row>(
+  name: string,
+  options?: TableOptions<Row, InputRow>,
+): Table<Row, "local", InputRow> => makeTable("local", name, options);
+
+export function getTableMeta(
+  tableDef: Table<any, any, any> | TableMeta<any, any>,
+): TableMeta<any, any> {
+  if (tableDef && typeof tableDef === "object" && "__ivmTable" in tableDef) {
+    return (tableDef as Table<any, any, any>).__ivmTable;
+  }
+  return tableDef as TableMeta<any, any>;
+}
+
+export type BoundCollections<TTables extends Record<string, Table<any, any, any>>> = {
+  readonly [K in keyof TTables]: TTables[K] extends Table<infer R, any, any>
+    ? Collection<R, string>
+    : Collection<Record<string, any>, string>;
+};
+
+/**
+ * Maps TanStack DB's inferred query row type into the client-exposed row type:
+ * - Strips `$*` virtual properties
+ * - Deeply `Readonly<...>`
+ * - Replaces any nested `Collection<ChildRow, ...>` produced by `include(...)`
+ *   with `LiveStream<NormalizeViewRow<ChildRow>>`
+ */
+export type NormalizeViewRow<T> = T extends Collection<infer Child, any, any, any, any>
+  ? LiveStream<NormalizeViewRow<Child>>
+  : T extends ReadonlyArray<infer U>
+    ? ReadonlyArray<NormalizeViewRow<U>>
+    : T extends object
+      ? {
+          readonly [K in keyof T as K extends `$${string}` ? never : K]: NormalizeViewRow<T[K]>;
+        }
+      : T;
+
+export type InferViewRow<TBuilder extends QueryBuilder<any>> =
+  QueryResult<TBuilder> extends ReadonlyArray<infer Row>
+    ? NormalizeViewRow<Row>
+    : NormalizeViewRow<QueryResult<TBuilder>>;
+
+export interface ViewDef<
+  TTables extends Record<string, Table<any, any, any>> = Record<string, Table<any, any, any>>,
+  Row = any,
+> {
+  readonly name: string;
+  readonly tables: TTables;
+  readonly query: (q: InitialQueryBuilder, t: BoundCollections<TTables>) => QueryBuilder<any>;
+  readonly plan: CutPlan;
+  readonly overscan: number;
+  readonly __row?: Row;
+}
+
+export interface DefineViewConfig<
+  TTables extends Record<string, Table<any, any, any>>,
+  TQuery extends QueryBuilder<any>,
+> {
+  readonly name: string;
+  readonly tables: TTables;
+  readonly query: (q: InitialQueryBuilder, t: BoundCollections<TTables>) => TQuery;
+  readonly overscan?: number;
+}
+
+function buildView<
+  TTables extends Record<string, Table<any, any, any>>,
+  TQuery extends QueryBuilder<any>,
+>(
+  name: string,
+  tables: TTables,
+  query: (q: InitialQueryBuilder, t: BoundCollections<TTables>) => TQuery,
+  overscan: number,
+): ViewDef<TTables, InferViewRow<TQuery>> {
+  const stubs = {} as Record<string, Collection<any, string>>;
+  const idToMeta = new Map<string, TableMeta<any, any>>();
+  const collections: Array<Collection<any, string>> = [];
+  for (const [key, tableDef] of Object.entries(tables)) {
+    const meta = getTableMeta(tableDef);
+    const id = `__ivm_stub__:${meta.name}`;
+    const stub = createLocalCollection(meta, [], id);
+    stubs[key] = stub;
+    collections.push(stub);
+    idToMeta.set(id, meta);
+  }
+
+  try {
+    const builder = query(new Query(), stubs as unknown as BoundCollections<TTables>);
+    const ir = (builder as unknown as { _getQuery(): any })._getQuery();
+    const plan = analyzeCutPlan(ir, idToMeta, overscan);
+    return {
+      name,
+      tables,
+      query: query as ViewDef<TTables, InferViewRow<TQuery>>["query"],
+      plan,
+      overscan,
+    };
+  } finally {
+    for (const collection of collections.reverse()) {
+      safeCleanupCollection(collection);
+    }
+  }
+}
+
+export function defineView<
+  TTables extends Record<string, Table<any, any, any>>,
+  TQuery extends QueryBuilder<any>,
+>(
+  config: DefineViewConfig<TTables, TQuery>,
+): ViewDef<TTables, InferViewRow<TQuery>>;
+export function defineView<
+  TTables extends Record<string, Table<any, any, any>>,
+  TQuery extends QueryBuilder<any>,
+>(
+  name: string,
+  tables: TTables,
+  query: (q: InitialQueryBuilder, t: BoundCollections<TTables>) => TQuery,
+  options?: { readonly overscan?: number },
+): ViewDef<TTables, InferViewRow<TQuery>>;
+export function defineView(
+  configOrName: DefineViewConfig<any, any> | string,
+  maybeTables?: Record<string, Table<any, any, any>>,
+  maybeQuery?: (q: InitialQueryBuilder, t: any) => QueryBuilder<any>,
+  options?: { readonly overscan?: number },
+): ViewDef<any, any> {
+  if (typeof configOrName === "string") {
+    if (!maybeTables || !maybeQuery) {
+      throw new TypeError("defineView(name, tables, query) requires tables and query");
+    }
+    return buildView(configOrName, maybeTables, maybeQuery, options?.overscan ?? 0);
+  }
+  return buildView(
+    configOrName.name,
+    configOrName.tables,
+    configOrName.query,
+    configOrName.overscan ?? 0,
+  );
+}

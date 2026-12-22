@@ -1,0 +1,1026 @@
+/**
+ * @doeixd/uivm-dom — a small fine-grained DOM template surface backed directly by
+ * SolidJS 2.0 reactivity (real DOM nodes, split-phase createEffect, parent-owned
+ * createRoot ownership). No virtual DOM and no JSX compiler are required.
+ */
+import {
+  createEffect,
+  createMemo,
+  createRoot,
+  createSignal,
+  flush,
+  getOwner,
+  onCleanup,
+  runWithOwner,
+  type Accessor,
+  type Owner,
+  type Setter,
+} from "solid-js";
+import type { Delta, Entry, LiveStream } from "@doeixd/uivm-core";
+import {
+  ATTR_BRAND,
+  type AttrDescriptor,
+  type AttrsInput,
+  type ClassValue,
+  type DomChild,
+  type Html,
+  type KeyedListOptions,
+  type MatchEntryOptions,
+  type StyleObject,
+  type TagBuilder,
+} from "./types.js";
+
+export * from "./types.js";
+export { flush };
+
+// ---------------------------------------------------------------------------
+// Attribute descriptors and helpers
+// ---------------------------------------------------------------------------
+
+const descriptor = (
+  kind: AttrDescriptor["kind"],
+  value: unknown,
+  name?: string,
+): AttrDescriptor =>
+  name === undefined
+    ? ({ [ATTR_BRAND]: true, kind, value } as AttrDescriptor)
+    : ({ [ATTR_BRAND]: true, kind, name, value } as AttrDescriptor);
+
+export const isAttrDescriptor = (value: unknown): value is AttrDescriptor =>
+  typeof value === "object" &&
+  value !== null &&
+  (value as { [ATTR_BRAND]?: unknown })[ATTR_BRAND] === true;
+
+const camelToKebab = (name: string): string =>
+  name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
+
+const EVENT_NAMES: Record<string, string> = {
+  DoubleClick: "dblclick",
+  Dblclick: "dblclick",
+};
+
+const PROP_NAMES: Record<string, string> = {
+  Value: "value",
+  Checked: "checked",
+  Selected: "selected",
+  Indeterminate: "indeterminate",
+  Disabled: "disabled",
+  Readonly: "readOnly",
+};
+
+const ATTR_NAMES: Record<string, string> = {
+  Type: "type",
+  Id: "id",
+  Name: "name",
+  Title: "title",
+  Placeholder: "placeholder",
+  Href: "href",
+  Src: "src",
+  Alt: "alt",
+  Role: "role",
+  Rel: "rel",
+  Target: "target",
+  HtmlFor: "for",
+  For: "for",
+  Lang: "lang",
+  Dir: "dir",
+  Action: "action",
+  Method: "method",
+  Autocomplete: "autocomplete",
+  Tabindex: "tabindex",
+  Colspan: "colspan",
+  Rowspan: "rowspan",
+  Rows: "rows",
+  Cols: "cols",
+  Min: "min",
+  Max: "max",
+  Step: "step",
+  Width: "width",
+  Height: "height",
+  Required: "required",
+  Hidden: "hidden",
+  Multiple: "multiple",
+  Autofocus: "autofocus",
+  Novalidate: "novalidate",
+  Contenteditable: "contenteditable",
+};
+
+function helperDescriptor(name: string, args: ReadonlyArray<unknown>): AttrDescriptor {
+  if (name === "Class") {
+    const value = args.length <= 1 ? args[0] : args;
+    return descriptor("class", value);
+  }
+  if (name === "Style") return descriptor("style", args[0]);
+  if (name === "Key") return descriptor("key", args[0]);
+  if (name === "Attr") return descriptor("attr", args[1], String(args[0] ?? ""));
+  if (name.startsWith("On") && name.length > 2) {
+    const rest = name.slice(2);
+    const eventName = EVENT_NAMES[rest] ?? rest.toLowerCase();
+    return descriptor("event", args[0], eventName);
+  }
+  if (name.startsWith("Aria") && name.length > 4) {
+    return descriptor("attr", args[0], `aria-${name.slice(4).toLowerCase()}`);
+  }
+  if (name.startsWith("Data") && name.length > 4) {
+    return descriptor("attr", args[0], `data-${camelToKebab(name.slice(4))}`);
+  }
+  if (name in PROP_NAMES) return descriptor("prop", args[0], PROP_NAMES[name]);
+  if (name in ATTR_NAMES) return descriptor("attr", args[0], ATTR_NAMES[name]);
+  return descriptor("attr", args[0], camelToKebab(name));
+}
+
+function flattenAttrs(attrs: AttrsInput | undefined, out: AttrDescriptor[]): void {
+  if (attrs === null || attrs === undefined || attrs === false) return;
+  if (Array.isArray(attrs)) {
+    for (const item of attrs) flattenAttrs(item as AttrsInput, out);
+    return;
+  }
+  if (isAttrDescriptor(attrs)) out.push(attrs);
+}
+
+// ---------------------------------------------------------------------------
+// Reactive leaf binding helpers
+// ---------------------------------------------------------------------------
+
+const unownedDisposers = new WeakMap<Node, Array<() => void>>();
+
+function registerUnownedDisposer(node: Node, dispose: () => void): void {
+  const existing = unownedDisposers.get(node);
+  if (existing) existing.push(dispose);
+  else unownedDisposers.set(node, [dispose]);
+}
+
+function createManagedEffect(
+  target: Node,
+  compute: () => unknown,
+  apply: (next: any) => void | (() => void),
+): void {
+  if (getOwner()) {
+    createEffect(compute as any, apply as any);
+    return;
+  }
+  const dispose = createRoot((disposeRoot) => {
+    createEffect(compute as any, apply as any);
+    return disposeRoot;
+  });
+  registerUnownedDisposer(target, dispose);
+}
+
+function bindReactive<T>(
+  target: Node,
+  compute: () => T,
+  apply: (next: T) => void,
+): void {
+  createManagedEffect(target, compute, (next: unknown) => {
+    apply(next as T);
+  });
+}
+
+const hasAccessor = (value: unknown): boolean => {
+  if (typeof value === "function") return true;
+  if (Array.isArray(value)) return value.some((item) => hasAccessor(item));
+  if (value && typeof value === "object" && !(value instanceof Node)) {
+    // Object maps in ClassValue only contain boolean values; still be safe.
+    return Object.values(value as Record<string, unknown>).some((v) => typeof v === "function");
+  }
+  return false;
+};
+
+// ---------------------------------------------------------------------------
+// Attribute application
+// ---------------------------------------------------------------------------
+
+function classValueToString(value: unknown): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (v: unknown): void => {
+    if (v === null || v === undefined || v === false) return;
+    if (typeof v === "function") {
+      add((v as () => unknown)());
+      return;
+    }
+    if (typeof v === "string") {
+      for (const token of v.split(/\s+/)) {
+        if (token && !seen.has(token)) {
+          seen.add(token);
+          out.push(token);
+        }
+      }
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (const item of v) add(item);
+      return;
+    }
+    if (typeof v === "object") {
+      for (const [key, on] of Object.entries(v as Record<string, unknown>)) {
+        if (on && !seen.has(key)) {
+          seen.add(key);
+          out.push(key);
+        }
+      }
+    }
+  };
+  add(value);
+  return out.join(" ");
+}
+
+function applyClassString(el: Element, next: string): void {
+  if (next) {
+    if (el.getAttribute("class") !== next) el.setAttribute("class", next);
+  } else if (el.hasAttribute("class")) {
+    el.removeAttribute("class");
+  }
+}
+
+function applyStyleObject(
+  el: Element,
+  previous: Set<string>,
+  next: StyleObject | null | undefined,
+): Set<string> {
+  const style = (el as { style?: CSSStyleDeclaration }).style;
+  const nextKeys = new Set<string>();
+  if (!style) return nextKeys;
+  if (next) {
+    for (const [key, value] of Object.entries(next as Record<string, unknown>)) {
+      if (value === null || value === undefined) continue;
+      const cssKey = key.startsWith("--") ? key : camelToKebab(key);
+      const stringValue = String(value);
+      if (style.getPropertyValue(cssKey) !== stringValue) {
+        style.setProperty(cssKey, stringValue);
+      }
+      nextKeys.add(cssKey);
+    }
+  }
+  for (const key of previous) {
+    if (!nextKeys.has(key)) style.removeProperty(key);
+  }
+  return nextKeys;
+}
+
+function desiredAttrValue(name: string, value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const ariaOrData = name.startsWith("aria-") || name.startsWith("data-");
+  if (value === false) return ariaOrData ? "false" : null;
+  if (value === true) {
+    if (ariaOrData || name === "contenteditable") return "true";
+    return "";
+  }
+  return String(value);
+}
+
+function applyAttrValue(el: Element, name: string, value: unknown): void {
+  const desired = desiredAttrValue(name, value);
+  if (desired === null) {
+    if (el.hasAttribute(name)) el.removeAttribute(name);
+    return;
+  }
+  if (el.getAttribute(name) !== desired) el.setAttribute(name, desired);
+}
+
+function applyPropValue(el: Element, name: string, value: unknown): void {
+  const isBoolean =
+    name === "checked" ||
+    name === "selected" ||
+    name === "indeterminate" ||
+    name === "disabled" ||
+    name === "readOnly";
+  const isValue = name === "value";
+  const next = isBoolean
+    ? Boolean(value)
+    : isValue
+      ? value === null || value === undefined
+        ? ""
+        : String(value)
+      : value;
+  const target = el as unknown as Record<string, unknown>;
+  try {
+    if (target[name] !== next) target[name] = next;
+  } catch {
+    applyAttrValue(el, name, next);
+  }
+}
+
+function applyEvent(el: Element, eventName: string, handler: unknown): void {
+  if (typeof handler !== "function") return;
+  const fn = handler as (...args: any[]) => void;
+  const wrapped = (event: Event): void => {
+    if (eventName === "input" || eventName === "change") {
+      const target = (event.target ?? event.currentTarget) as any;
+      const value =
+        target && (target.type === "checkbox" || target.type === "radio")
+          ? Boolean(target.checked)
+          : target?.value;
+      fn(value, event);
+    } else {
+      fn(event);
+    }
+  };
+  el.addEventListener(eventName, wrapped);
+  const remove = () => {
+    try {
+      el.removeEventListener(eventName, wrapped);
+    } catch {
+      /* ignore */
+    }
+  };
+  if (getOwner()) {
+    onCleanup(remove);
+  } else {
+    registerUnownedDisposer(el, remove);
+  }
+}
+
+function applyAttrs(el: Element, attrs: AttrsInput | undefined): void {
+  const descriptors: AttrDescriptor[] = [];
+  flattenAttrs(attrs, descriptors);
+  if (descriptors.length === 0) return;
+
+  const classDescriptors: AttrDescriptor[] = [];
+  for (const d of descriptors) {
+    switch (d.kind) {
+      case "class":
+        classDescriptors.push(d);
+        break;
+      case "style": {
+        const styleValue = d.value;
+        if (typeof styleValue === "function") {
+          let previous = new Set<string>();
+          bindReactive(el, () => (styleValue as () => StyleObject | null | undefined)(), (next) => {
+            previous = applyStyleObject(el, previous, next);
+          });
+        } else {
+          applyStyleObject(el, new Set(), styleValue as StyleObject | null | undefined);
+        }
+        break;
+      }
+      case "key":
+        // Keyed lists track identity by stream key; avoid polluting HTML with a non-standard `key` attribute.
+        break;
+      case "prop": {
+        const name = d.name!;
+        const propValue = d.value;
+        if (typeof propValue === "function") {
+          bindReactive(el, () => (propValue as () => unknown)(), (next) =>
+            applyPropValue(el, name, next),
+          );
+        } else {
+          applyPropValue(el, name, propValue);
+        }
+        break;
+      }
+      case "attr": {
+        const name = d.name!;
+        const attrValue = d.value;
+        if (typeof attrValue === "function") {
+          bindReactive(el, () => (attrValue as () => unknown)(), (next) =>
+            applyAttrValue(el, name, next),
+          );
+        } else {
+          applyAttrValue(el, name, attrValue);
+        }
+        break;
+      }
+      case "event":
+        applyEvent(el, d.name!, d.value);
+        break;
+    }
+  }
+
+  if (classDescriptors.length > 0) {
+    const reactive = classDescriptors.some((d) => hasAccessor(d.value));
+    if (reactive) {
+      bindReactive(
+        el,
+        () =>
+          classDescriptors
+            .map((d) => classValueToString(d.value))
+            .filter((part) => part.length > 0)
+            .join(" "),
+        (next) => applyClassString(el, next),
+      );
+    } else {
+      const value = classDescriptors
+        .map((d) => classValueToString(d.value))
+        .filter((part) => part.length > 0)
+        .join(" ");
+      applyClassString(el, value);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reactive child branches
+// ---------------------------------------------------------------------------
+
+function insertAfterAnchor(anchor: Node, nodes: ReadonlyArray<Node>): void {
+  const parent = anchor.parentNode;
+  if (!parent) return;
+  const before = anchor.nextSibling;
+  for (const node of nodes) parent.insertBefore(node, before);
+}
+
+function mountBranch(
+  anchor: Node,
+  owner: Owner | null,
+  build: () => DomChild,
+): () => void {
+  let nodes: Node[] = [];
+  const disposeBranch = runWithOwner(owner, () =>
+    createRoot((disposeRoot) => {
+      nodes = materializeNodes(build());
+      return disposeRoot;
+    }),
+  );
+  insertAfterAnchor(anchor, nodes);
+  return () => {
+    try {
+      disposeBranch();
+    } catch {
+      /* ignore */
+    }
+    for (const node of nodes) {
+      try {
+        node.parentNode?.removeChild(node);
+      } catch {
+        /* ignore */
+      }
+    }
+    nodes = [];
+  };
+}
+
+function appendDomChild(parent: Node, child: DomChild): void {
+  if (child === null || child === undefined || typeof child === "boolean") return;
+  if (typeof child === "string" || typeof child === "number" || typeof child === "bigint") {
+    parent.appendChild(document.createTextNode(String(child)));
+    return;
+  }
+  if (child instanceof Node) {
+    parent.appendChild(child);
+    return;
+  }
+  if (Array.isArray(child)) {
+    for (const item of child) appendDomChild(parent, item as DomChild);
+    return;
+  }
+  if (typeof child === "function") {
+    const fn = child as () => DomChild;
+    const textNode = document.createTextNode("");
+    parent.appendChild(textNode);
+    const owner = getOwner();
+    let mode: "text" | "branch" = "text";
+    let anchor: Comment | undefined;
+    let lastBranchCleanup: (() => void) | undefined;
+    createManagedEffect(
+      textNode,
+      () => fn(),
+      (next: DomChild) => {
+        const primitive =
+          next === null || next === undefined || typeof next === "boolean"
+            ? ""
+            : typeof next === "string" ||
+                typeof next === "number" ||
+                typeof next === "bigint"
+              ? String(next)
+              : undefined;
+        if (primitive !== undefined && mode === "text") {
+          if (textNode.data !== primitive) textNode.data = primitive;
+          return;
+        }
+        if (mode === "text") {
+          const comment = document.createComment("");
+          const textParent = textNode.parentNode;
+          if (textParent) {
+            textParent.insertBefore(comment, textNode);
+            textParent.removeChild(textNode);
+          } else {
+            parent.appendChild(comment);
+          }
+          anchor = comment;
+          mode = "branch";
+        }
+        lastBranchCleanup?.();
+        lastBranchCleanup = mountBranch(anchor!, owner, () => next);
+        return () => {
+          lastBranchCleanup?.();
+          lastBranchCleanup = undefined;
+        };
+      },
+    );
+    return;
+  }
+}
+
+function materializeNodes(child: DomChild): Node[] {
+  const fragment = document.createDocumentFragment();
+  appendDomChild(fragment, child);
+  return Array.from(fragment.childNodes);
+}
+
+// ---------------------------------------------------------------------------
+// Element builders
+// ---------------------------------------------------------------------------
+
+const SVG_TAGS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "symbol",
+  "use",
+  "path",
+  "circle",
+  "ellipse",
+  "line",
+  "polygon",
+  "polyline",
+  "rect",
+  "text",
+  "tspan",
+  "linearGradient",
+  "radialGradient",
+  "stop",
+  "clipPath",
+  "mask",
+  "pattern",
+  "filter",
+  "feGaussianBlur",
+  "marker",
+  "foreignObject",
+]);
+
+function createElementForTag(tag: string): Element {
+  if (SVG_TAGS.has(tag)) {
+    return document.createElementNS("http://www.w3.org/2000/svg", tag);
+  }
+  return document.createElement(tag);
+}
+
+function buildElement(tag: string, attrs: AttrsInput | undefined, children: DomChild): Element {
+  const el = createElementForTag(tag);
+  applyAttrs(el, attrs);
+  appendDomChild(el, children);
+  return el;
+}
+
+const isAttrsArg = (value: unknown): boolean => {
+  if (value === null || value === undefined || value === false) return true;
+  if (isAttrDescriptor(value)) return true;
+  if (Array.isArray(value)) {
+    return value.every(
+      (item) => item === null || item === undefined || item === false || isAttrDescriptor(item),
+    );
+  }
+  return false;
+};
+
+const tagCache = new Map<string, TagBuilder<Element>>();
+
+function makeTagBuilder(tag: string): TagBuilder<Element> {
+  let builder = tagCache.get(tag);
+  if (!builder) {
+    builder = function (this: unknown, a?: unknown, b?: unknown): Element {
+      if (arguments.length >= 2) {
+        return buildElement(tag, a as AttrsInput, b as DomChild);
+      }
+      if (arguments.length === 0) return buildElement(tag, undefined, undefined);
+      if (isAttrsArg(a)) return buildElement(tag, a as AttrsInput, undefined);
+      return buildElement(tag, undefined, a as DomChild);
+    } as TagBuilder<Element>;
+    tagCache.set(tag, builder);
+  }
+  return builder;
+}
+
+// ---------------------------------------------------------------------------
+// Keyed list
+// ---------------------------------------------------------------------------
+
+interface Slot<A, E> {
+  readonly key: string;
+  readonly setEntry: Setter<Entry<A, E>>;
+  readonly dispose: () => void;
+  readonly nodes: Node[];
+}
+
+const mountedLists = new WeakMap<Element, KeyedListMount<any, any>>();
+const activeLists = new Set<KeyedListMount<any, any>>();
+
+const sameKeyOrder = (a: readonly string[], b: readonly string[]): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+};
+
+class KeyedListMount<A, E> {
+  readonly el: HTMLElement;
+  private readonly slots = new Map<string, Slot<A, E>>();
+  private readonly stream: LiveStream<A, E>;
+  private options: KeyedListOptions<A, E, any>;
+  private readonly owner: Owner | null;
+  private unsubscribe: (() => void) | undefined;
+  private disposed = false;
+  private owned = false;
+  private lastOrder: string[] = [];
+
+  constructor(
+    el: HTMLElement,
+    stream: LiveStream<A, E>,
+    options: KeyedListOptions<A, E, any>,
+  ) {
+    this.el = el;
+    this.stream = stream;
+    this.options = options;
+    this.owner = getOwner();
+    mountedLists.set(el, this);
+    activeLists.add(this);
+    if (this.owner) {
+      this.owned = true;
+      onCleanup(() => this.dispose());
+    }
+    this.unsubscribe = stream.subscribe((deltas) => this.onDeltas(deltas));
+    for (const key of stream.keys()) {
+      const entry = stream.get(key);
+      if (entry !== undefined) this.createSlot(key, entry);
+    }
+    this.syncOrder(this.desiredKeys());
+  }
+
+  attachOwner(): void {
+    if (this.owned) return;
+    const owner = getOwner();
+    if (!owner) return;
+    this.owned = true;
+    onCleanup(() => this.dispose());
+  }
+
+  get slotCount(): number {
+    return this.slots.size;
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  private createSlot(key: string, initialEntry: Entry<A, E>): void {
+    let setEntry!: Setter<Entry<A, E>>;
+    let nodes: Node[] = [];
+    const dispose = runWithOwner(this.owner, () =>
+      createRoot((disposeRoot) => {
+        const [entry, setter] = createSignal<Entry<A, E>>(initialEntry, { equals: false });
+        setEntry = setter;
+        nodes = materializeNodes(this.options.render(entry, key));
+        return disposeRoot;
+      }),
+    );
+    this.slots.set(key, { key, setEntry, dispose, nodes });
+  }
+
+  private removeSlot(key: string): void {
+    const slot = this.slots.get(key);
+    if (!slot) return;
+    this.slots.delete(key);
+    try {
+      slot.dispose();
+    } catch {
+      /* ignore */
+    }
+    for (const node of slot.nodes) {
+      try {
+        node.parentNode?.removeChild(node);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private onDeltas(deltas: readonly Delta<A, E>[]): void {
+    if (this.disposed) return;
+    const ops = new Map<string, { weight: 1 | -1; entry?: Entry<A, E> }>();
+    for (const delta of deltas) {
+      const path = delta.path;
+      const key = String(path[path.length - 1]);
+      if (delta.weight === 1) {
+        ops.set(key, { weight: 1, entry: delta.value as Entry<A, E> });
+      } else {
+        ops.set(key, { weight: -1 });
+      }
+    }
+
+    let structureChanged = false;
+    for (const [key, op] of ops) {
+      const existing = this.slots.get(key);
+      if (op.weight === 1 && op.entry !== undefined) {
+        if (existing) {
+          const nextEntry = op.entry;
+          runWithOwner(null, () => {
+            existing.setEntry(() => nextEntry);
+          });
+        } else {
+          structureChanged = true;
+          this.createSlot(key, op.entry);
+        }
+      } else if (existing) {
+        structureChanged = true;
+        this.removeSlot(key);
+      }
+    }
+
+    const nextKeys = this.desiredKeys();
+    if (structureChanged || !sameKeyOrder(this.lastOrder, nextKeys)) {
+      this.syncOrder(nextKeys);
+    } else {
+      this.lastOrder = nextKeys;
+    }
+    flush();
+  }
+
+  private desiredKeys(): string[] {
+    const keys = [...this.stream.keys()];
+    const seen = new Set(keys);
+    for (const key of this.slots.keys()) {
+      if (!seen.has(key)) {
+        seen.add(key);
+        keys.push(key);
+      }
+    }
+    return keys;
+  }
+
+  private syncOrder(keys: string[]): void {
+    if (this.disposed) return;
+    this.lastOrder = keys;
+    let cursor: Node | null = this.el.firstChild;
+    for (const key of keys) {
+      const slot = this.slots.get(key);
+      if (!slot) continue;
+      for (const node of slot.nodes) {
+        if (node === cursor) {
+          cursor = cursor.nextSibling;
+        } else {
+          this.el.insertBefore(node, cursor);
+        }
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    mountedLists.delete(this.el);
+    activeLists.delete(this);
+    try {
+      this.unsubscribe?.();
+    } catch {
+      /* ignore */
+    }
+    this.unsubscribe = undefined;
+    const slots = [...this.slots.values()];
+    this.slots.clear();
+    for (const slot of slots) {
+      try {
+        slot.dispose();
+      } catch {
+        /* ignore */
+      }
+      for (const node of slot.nodes) {
+        try {
+          node.parentNode?.removeChild(node);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    try {
+      this.stream.dispose?.();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">(
+  stream: LiveStream<A, E>,
+  options: KeyedListOptions<A, E, TTag>,
+): HTMLElementTagNameMap[TTag] {
+  const tag = (options.tag ?? "div") as string;
+  const el = document.createElement(tag) as HTMLElementTagNameMap[TTag] & HTMLElement;
+  applyAttrs(el, options.attrs);
+  new KeyedListMount(el, stream, options as KeyedListOptions<A, E, any>);
+  return el;
+}
+
+// ---------------------------------------------------------------------------
+// matchEntry / when / text
+// ---------------------------------------------------------------------------
+
+function createBranchEffect(
+  anchor: Comment,
+  compute: () => unknown,
+  apply: (next: any) => DomChild | undefined,
+): void {
+  const owner = getOwner();
+  createManagedEffect(
+    anchor,
+    compute,
+    (next: unknown) => {
+      const cleanup = mountBranch(anchor, owner, () => apply(next));
+      return cleanup;
+    },
+  );
+}
+
+function matchEntry<A, E>(entry: Accessor<Entry<A, E>>, options: MatchEntryOptions<A, E>): Node {
+  const anchor = document.createComment("");
+  const tag = createMemo(() => entry()._tag);
+  createBranchEffect(
+    anchor,
+    () => tag(),
+    (nextTag) => {
+      if (nextTag === "Success") {
+        const value: Accessor<A> = () => (entry() as { value: A }).value;
+        return options.onSuccess(value, entry);
+      }
+      if (nextTag === "Initial") {
+        return options.onInitial ? options.onInitial(entry) : undefined;
+      }
+      const cause: Accessor<any> = () => (entry() as { cause: unknown }).cause;
+      return options.onFailure ? options.onFailure(cause, entry) : undefined;
+    },
+  );
+  return anchor;
+}
+
+function when<T>(
+  condition: Accessor<T | false | null | undefined>,
+  render: (value: Accessor<T>) => DomChild,
+  fallback?: () => DomChild,
+): Node {
+  const anchor = document.createComment("");
+  const truthy = createMemo(() => Boolean(condition()));
+  createBranchEffect(
+    anchor,
+    () => truthy(),
+    (isTruthy: boolean) => {
+      if (isTruthy) {
+        const value = () => condition() as T;
+        return render(value);
+      }
+      return fallback ? fallback() : undefined;
+    },
+  );
+  return anchor;
+}
+
+function formatText(value: unknown): string {
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function createText(value: unknown): Text {
+  if (typeof value === "function") {
+    const node = document.createTextNode("");
+    bindReactive(node, () => (value as () => unknown)(), (next) => {
+      const text = formatText(next);
+      if (node.data !== text) node.data = text;
+    });
+    return node;
+  }
+  return document.createTextNode(formatText(value));
+}
+
+// ---------------------------------------------------------------------------
+// h proxy
+// ---------------------------------------------------------------------------
+
+const hTarget: Record<string, unknown> = {
+  keyedList: createKeyedList,
+  matchEntry,
+  when,
+  text: createText,
+};
+
+const hProxy = new Proxy(hTarget, {
+  get(target, prop, receiver) {
+    if (typeof prop !== "string") return Reflect.get(target, prop, receiver);
+    if (prop in target) return target[prop];
+    if (/^[A-Z]/.test(prop)) {
+      const helper = (...args: unknown[]): AttrDescriptor => helperDescriptor(prop, args);
+      target[prop] = helper;
+      return helper;
+    }
+    const builder = makeTagBuilder(prop);
+    target[prop] = builder;
+    return builder;
+  },
+});
+
+export const h: Html = hProxy as unknown as Html;
+
+// ---------------------------------------------------------------------------
+// mount
+// ---------------------------------------------------------------------------
+
+export interface MountStats {
+  readonly lists: number;
+  readonly slots: number;
+}
+
+export interface MountHandle {
+  readonly container: Element;
+  readonly root: Node;
+  unmount(): void;
+  stats(): MountStats;
+}
+
+function adoptUnownedSubtree(root: Node): void {
+  const owner = getOwner();
+  if (!owner) return;
+  const visit = (node: Node): void => {
+    const disposers = unownedDisposers.get(node);
+    if (disposers) {
+      unownedDisposers.delete(node);
+      runWithOwner(owner, () => {
+        for (const dispose of disposers) {
+          onCleanup(dispose);
+        }
+      });
+    }
+    if (node.nodeType === 1) {
+      const list = mountedLists.get(node as Element);
+      if (list && !(list as any).owned) {
+        runWithOwner(owner, () => list.attachOwner());
+      }
+    }
+    for (const child of Array.from(node.childNodes)) visit(child);
+  };
+  visit(root);
+}
+
+export function mount(
+  container: Element | string,
+  root: Node | (() => Node),
+): MountHandle {
+  const containerEl =
+    typeof container === "string"
+      ? (document.querySelector(container) as Element | null)
+      : container;
+  if (!containerEl) throw new Error(`Mount container not found: ${String(container)}`);
+
+  let rootNode!: Node;
+  let disposeRoot: (() => void) | undefined;
+  let unmounted = false;
+
+  disposeRoot = createRoot((dispose) => {
+    rootNode = typeof root === "function" ? root() : root;
+    adoptUnownedSubtree(rootNode);
+    containerEl.appendChild(rootNode);
+    return dispose;
+  });
+
+  flush();
+
+  const collectStats = (): MountStats => {
+    let lists = 0;
+    let slots = 0;
+    for (const list of activeLists) {
+      if (list.isDisposed) continue;
+      if (list.el === containerEl || containerEl.contains(list.el)) {
+        lists++;
+        slots += list.slotCount;
+      }
+    }
+    return { lists, slots };
+  };
+
+  return {
+    container: containerEl,
+    get root() {
+      return rootNode;
+    },
+    unmount() {
+      if (unmounted) return;
+      unmounted = true;
+      try {
+        disposeRoot?.();
+      } catch {
+        /* ignore */
+      }
+      // Fallback for eagerly built keyed lists that were never adopted.
+      const fallbackList = rootNode.nodeType === 1
+        ? mountedLists.get(rootNode as Element)
+        : undefined;
+      fallbackList?.dispose();
+      try {
+        rootNode.parentNode?.removeChild(rootNode);
+      } catch {
+        /* ignore */
+      }
+    },
+    stats: collectStats,
+  };
+}
+
+/** Global count of mounted keyed lists (for leak checks in tests). */
+export const activeKeyedListCount = (): number => activeLists.size;

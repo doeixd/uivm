@@ -1,0 +1,313 @@
+# `@doeixd/uivm`
+
+**UI View Maintenance — one relational query graph from database to DOM.**
+
+`@doeixd/uivm` is a unified Incremental View Maintenance (IVM) frontend/server runtime where the server and browser execute the same live relational query, split automatically by a cut-line planner, and a fine-grained **SolidJS 2.0** DOM graph acts as the terminal view operator.
+
+No component state. No reducers or action boilerplate. No REST endpoints. No VDOM diffing. No N+1 subscriptions.
+
+Two things stay explicit in your types:
+1. **Table ownership** — `table` (server-owned) vs. `localTable` (browser-owned).
+2. **Epistemic state** — every row is an Effect `AsyncResult<A, E>` (`Initial`, `Success` with `waiting`, or `Failure` with `previousSuccess`).
+
+---
+
+## Install
+
+```bash
+npm install @doeixd/uivm
+```
+
+---
+
+## Architecture
+
+Instead of reimplementing databases, serialization, or reactivity from scratch, `@doeixd/uivm` is a thin, strictly typed packaging layer over three foundations:
+
+| Layer | Powered By | What You Get |
+|---|---|---|
+| **Relational IVM & Optimistic Tx** | **`@tanstack/db`** | Native SQL-like live queries (`where`, `innerJoin`, `leftJoin`, `orderBy`, `limit`, `include()`), eager auto-indexing (`BasicIndex`), synchronous local tables, and optimistic mutations with rollback. |
+| **Epistemic State & Wire Protocol** | **`effect`** (`effect/reactivity` + `Schema`) | `AsyncResult` (`Initial` / `Success` / `Failure` with `waiting` & `previousSuccess`), algebraic join/filter lifts, typed tagged domain errors (`IvmAuthError`, `IvmValidationError`, …), and BigInt/Error-safe JSON codecs via `effect/Schema`. |
+| **Fine-Grained DOM Sink** | **`solid-js` 2.0** *(core only — no JSX compiler, no VDOM)* | Strictly typed Foldkit-style `h` proxy API (`h.div`, `h.Class`, `h.OnClick`, …), `h.keyedList`, `h.matchEntry`, `h.when`, 0 post-mount row/sibling re-renders, and automatic parent-owned cascading cleanup. |
+
+```text
+  Server Tables (TanStack DB)              Local Tables (Browser TanStack DB)
+  [todos] [comments] [projects]            [route] [formDrafts]
+               │                                        │
+               ▼                                        │
+     ┌───────────────────┐                              │
+     │  Server Cut (IVM) │  ◄── parameterized cursor ───┤  (e.g. route.projectId)
+     │  top-K + includes │                              │
+     └─────────┬─────────┘                              │
+               │ 1 multiplexed DeltaFrame stream        │
+               │ (single causal watermark + @ack)       │
+               ▼                                        ▼
+     ┌────────────────────────────────────────────────────┐
+     │        Client IVM Graph (TanStack DB)              │
+     │  mirrors + local joins + optimistic $hasPending    │
+     └─────────────────────────┬──────────────────────────┘
+                               │ keyed AsyncResult deltas
+                               ▼
+     ┌────────────────────────────────────────────────────┐
+     │      Fine-Grained DOM Sink (SolidJS 2.0 + h)       │
+     │  per-key createRoot • 0 sibling renders • auto-GC  │
+     └────────────────────────────────────────────────────┘
+```
+
+---
+
+## Entrypoints & Packages
+
+All packages are ESM-only and marked `"sideEffects": false`:
+
+| Import Path | Contents |
+|---|---|
+| **`@doeixd/uivm`** | Full umbrella export (`core` + `planner` + `dom`). |
+| **`@doeixd/uivm/core`** | Wire protocol `Schema` (`Clock`, `KeyPath`, `Entry`, `Delta`, `DeltaFrame`, `stringifyDeltaFrame` / `parseDeltaFrame`), `LiveStream<A, E>`, typed tagged errors (`IvmAuthError`, `IvmValidationError`, `IvmNotFoundError`, `IvmConflictError`, `IvmOfflineError`, `IvmHydrationError`), and `AsyncResult` relational lifts (`matchesFilter`, `liftInnerJoin`, `liftLeftJoin`, `mapEntry`). |
+| **`@doeixd/uivm/client`** | Browser-only bundle (`table`, `localTable`, `defineView`, `createClient`, `hydrateClient`, `dehydrateClient`, transports) — tree-shakes server code out of client bundles. |
+| **`@doeixd/uivm/server`** | Server-only bundle (`table`, `defineView`, `createServer`, `dehydrateCut`, transports) — tree-shakes client code out of server bundles. |
+| **`@doeixd/uivm/dom`** | Strictly typed SolidJS 2.0 `h` proxy API, `h.keyedList`, `h.matchEntry`, `h.when`, `h.text`, `mount`, `flush`, and `activeKeyedListCount`. |
+| **`@doeixd/uivm/testing`** | Zero-production-cost test helpers (`createMemoryHarness`, `fixture`). |
+| **`@doeixd/uivm/drizzle`** | Structural Drizzle ORM helpers (`tableFromDrizzle`, `drizzleWhereAst`, `drizzleOrderBy`, `drizzleLoadSubset`) with zero runtime dependency on `drizzle-orm`. |
+
+Modular underlying packages are also available individually: `@doeixd/uivm-core`, `@doeixd/uivm-planner`, and `@doeixd/uivm-dom`.
+
+---
+
+## Quick Start
+
+### 1. Declare Server & Local Tables
+
+```ts
+import { table, localTable } from "@doeixd/uivm/client";
+
+interface Todo {
+  id: string;
+  projectId: string;
+  title: string;
+  done: boolean;
+}
+
+interface Comment {
+  id: string;
+  todoId: string;
+  body: string;
+}
+
+// Server-owned tables (pinned left of the cut line)
+export const todos = table<Todo>("todos", {
+  key: "id",
+  // Optional Standard Schema v1 validator (Effect Schema, Zod, Valibot, ArkType) or predicate:
+  validate: (row) => row.title.trim().length > 0,
+  // Optional narrow write gate (returns false -> IvmAuthError before validation/mutation):
+  authorize: ({ op }) => op !== "delete",
+});
+
+export const comments = table<Comment>("comments", { key: "id" });
+
+// Browser-owned local table (pinned right of the cut line, synchronous commits)
+export const route = localTable<{ id: string; projectId: string }>("route", {
+  key: "id",
+});
+```
+
+### 2. Define One Shared View
+
+Author views directly with **TanStack DB's native query builder** — including correlated nested `include()` subqueries and joins across server and local tables:
+
+```ts
+import { defineView, eq, include } from "@doeixd/uivm/client";
+
+export const projectTodos = defineView({
+  name: "projectTodos",
+  tables: { todos, comments, route },
+  query: (q, t) =>
+    q
+      .from({ todos: t.todos })
+      .innerJoin({ route: t.route }, ({ todos: todo, route: r }) =>
+        eq(todo.projectId, r.projectId),
+      )
+      .select(({ todos: todo }) => ({
+        id: todo.id,
+        title: todo.title,
+        done: todo.done,
+        comments: include(
+          q
+            .from({ comments: t.comments })
+            .where(({ comments: comment }) => eq(comment.todoId, todo.id))
+            .select(({ comments: comment }) => ({
+              id: comment.id,
+              body: comment.body,
+            }))
+            .orderBy(({ comments: comment }) => comment.id),
+        ),
+      }))
+      .orderBy(({ todos: todo }) => todo.id)
+      .limit(50),
+});
+```
+
+### 3. Connect Server & Client
+
+```ts
+import { createServer } from "@doeixd/uivm/server";
+import { createClient, createInMemoryTransport } from "@doeixd/uivm/client";
+
+const transport = createInMemoryTransport(); // or createTransportFromSocket(ws) / createSseTransportHandler()
+
+const server = createServer({
+  transport: transport.server,
+  views: [projectTodos],
+  tables: [todos, comments],
+  initialData: {
+    todos: [{ id: "t1", projectId: "p1", title: "Ship v0.1", done: false }],
+    comments: [{ id: "c1", todoId: "t1", body: "Looking sharp!" }],
+  },
+});
+
+const client = createClient({
+  transport: transport.client,
+  views: [projectTodos],
+  localData: { route: [{ id: "active", projectId: "p1" }] },
+});
+
+// Fully inferred deeply-readonly row type:
+// { readonly id: string; readonly title: string; readonly done: boolean; readonly comments: LiveStream<...> }
+const mounted = client.mount(projectTodos);
+```
+
+### 4. Render with the Strictly Typed `h` Proxy (Zero JSX, Zero VDOM)
+
+```ts
+import { untrack } from "solid-js";
+import { AsyncResult, Cause, Option } from "@doeixd/uivm/core";
+import { h, mount } from "@doeixd/uivm/dom";
+
+const handle = mount("#app", () =>
+  h.div([h.Class("app")], [
+    h.keyedList(mounted.rows, {
+      tag: "ul",
+      attrs: h.Class("todo-list"),
+      render: (entry, key) =>
+        // Called ONCE when `key` enters. Subsequent deltas patch reactive bindings in place.
+        h.li(
+          [
+            h.DataKey(key),
+            h.Class(() => ({
+              row: true,
+              done: AsyncResult.isSuccess(entry()) && entry().value.done,
+            })),
+          ],
+          [
+            h.matchEntry(entry, {
+              onInitial: () => h.span([h.Class("skeleton")], ["Loading…"]),
+              onFailure: (cause) =>
+                h.span([h.Class("error")], [
+                  h.text(() => {
+                    const err = Cause.findErrorOption(cause());
+                    return Option.isSome(err) ? String(err.value) : "Save failed";
+                  }),
+                ]),
+              onSuccess: (todo, res) => [
+                h.input([
+                  h.Type("checkbox"),
+                  h.Checked(() => todo().done),
+                  // Direct optimistic transaction (`row` is inferred as Readonly<Todo>)
+                  h.OnChange((checked: boolean) => {
+                    client.tx.update(todos, key, (row) => ({ ...row, done: checked }));
+                  }),
+                ]),
+                h.span([h.Class("title")], [h.text(() => todo().title)]),
+                h.small([h.Class("state")], [h.text(() => (res().waiting ? "saving…" : "saved"))]),
+
+                // Nested live stream stays mounted across parent updates & auto-disposes on parent delete
+                h.keyedList(untrack(() => todo().comments), {
+                  tag: "ul",
+                  attrs: h.Class("comments"),
+                  render: (comment) =>
+                    h.li([], [
+                      h.matchEntry(comment, {
+                        onSuccess: (c) => h.text(() => c().body),
+                        onInitial: () => "…",
+                      }),
+                    ]),
+                }),
+              ],
+            }),
+          ],
+        ),
+    }),
+  ]),
+);
+
+// Navigate projects synchronously: old rows flip to `waiting: true` until the new cut watermark lands
+client.tx.update(route, "active", (r) => ({ ...r, projectId: "p2" }));
+
+// Clean teardown: disposes all Solid owners, nested keyed lists, and server cuts
+handle.unmount();
+mounted.dispose();
+```
+
+---
+
+## Key Capabilities
+
+### Parameterized Cuts & Router Integration
+Route state (`pathname`, `params`, `search`) lives in a `localTable`. Updating `route` updates the parameterized cut in place (`waiting: true` → atomic `DeltaFrame` swap → stale keys and nested lists disposed) without remounting the view or opening a new subscription.
+
+For link hover/intent preloading, call `client.preload(view, params, { ttlMs: 5_000 })`. When `client.mount(view)` runs with matching params, it adopts the warm cut with 0 ms latency and 1 total server subscription (or auto-disposes when the TTL expires).
+
+### Confirmed-Only SSR Hydration
+```ts
+import { dehydrateCut } from "@doeixd/uivm/server";
+import { hydrateClient } from "@doeixd/uivm/client";
+
+// On the server: captures ONLY confirmed rows matching the cut params + watermark
+const snapshot = dehydrateCut(server, projectTodos, { "route.projectId": ["p1"] });
+
+// On the client: seeds mirrors synchronously before first paint (zero Initial flash)
+hydrateClient(client, snapshot);
+```
+`dehydrateClient(client)` also serializes confirmed rows only — never promoting in-flight optimistic overlays to authoritative state.
+
+### Typed Domain Errors Across the Wire
+`@doeixd/uivm/core` ships Effect `Schema.TaggedError` classes (`IvmAuthError`, `IvmValidationError`, `IvmNotFoundError`, `IvmConflictError`, `IvmOfflineError`, `IvmHydrationError`) wired into `DeltaFrameSchema`. Their `_tag`, `table`, `key`, and `message` fields survive JSON serialization intact, so templates can branch exhaustively with `AsyncResult.builder(entry()).onErrorTag("IvmAuthError", ...)`.
+
+### Pluggable Transports
+- `createInMemoryTransport()` — deterministic in-process transport for tests & demos.
+- `createTransportFromSocket(ws)` — WebSocket adapter using `effect/Schema` `DeltaFrame` encoding, exposing `status` and `lastWatermark`.
+- `createSseTransportHandler({ maxQueueSize, heartbeatMs })` — Web Standard `Request → Response` SSE + control POST handler with bounded backpressure and watermark `id:` frames.
+- **Escape hatches:** `mounted.result` (raw TanStack DB live query `Collection`), `client.localTable(t)`, and `createClient({ nativeCollections })` let you plug in Electric, PowerSync, Query, or `effect/rpc` transports without fighting the framework.
+
+### Optional Drizzle ORM Seam (`@doeixd/uivm/drizzle`)
+```ts
+import { tableFromDrizzle, drizzleLoadSubset } from "@doeixd/uivm/drizzle";
+
+const todos = tableFromDrizzle(pgTodos); // infers Row ($inferSelect), InputRow ($inferInsert), table name & PK
+```
+
+---
+
+## Performance & Memory Guarantees
+
+- **Bounded memory (NFR-1):** Unmounting or filtering a 50-row × 10-comment view (51 keyed lists, 550 DOM slots) down to 0 rows returns active client arrangements, Solid owners, and DOM slot maps to `0`.
+- **Single multiplexed cut (NFR-2):** 50 parent rows projecting nested comments open exactly `1` server cut subscription — never `51`.
+- **Zero post-mount row or sibling re-renders (NFR-3):** Toggling `done` on 1 row in a 50-row list invokes `render` `0` additional times across all 50 rows; in-place updates skip DOM order reconciliation completely (`O(1)`).
+- **Indexed by default (NFR-4):** All collections run with `autoIndex: "eager"` and `BasicIndex` (zero scan-fallback warnings).
+
+---
+
+## Examples & Development
+
+```bash
+npm install
+npm run build         # Compile all workspace packages (tsc -b)
+npm test              # Run full Vitest suite (core, planner, dom, integration, umbrella)
+npm run check         # Build + test
+npm run example:todo  # Run end-to-end Todo + Comments + SSR Hydration + SolidJS 2.0 DOM demo
+```
+
+See also:
+- [examples/todo-app/run.mjs](./examples/todo-app/run.mjs) — End-to-end demo exercising server cuts, SSR hydration, fine-grained SolidJS 2.0 DOM patching, optimistic updates, validation rollback, `authorize` gates, and route transitions.
+- [examples/sse-server/server.mjs](./examples/sse-server/server.mjs) — Standalone Web Standard SSE + control POST server using `createSseTransportHandler`.
+- [PLAN.md](./PLAN.md) — Full technical specification and architectural invariants.

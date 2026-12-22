@@ -1,0 +1,30 @@
+import { fileURLToPath } from "node:url";
+import { defineConfig } from "vitest/config";
+
+const fromRoot = (rel: string) => fileURLToPath(new URL(rel, import.meta.url));
+
+export default defineConfig({
+  resolve: {
+    conditions: ["browser", "development"],
+    alias: {
+      "@doeixd/uivm/core": fromRoot("./packages/uivm/src/core.ts"),
+      "@doeixd/uivm/client": fromRoot("./packages/uivm/src/client.ts"),
+      "@doeixd/uivm/server": fromRoot("./packages/uivm/src/server.ts"),
+      "@doeixd/uivm/dom": fromRoot("./packages/uivm/src/dom.ts"),
+      "@doeixd/uivm/testing": fromRoot("./packages/uivm/src/testing.ts"),
+      "@doeixd/uivm/drizzle": fromRoot("./packages/uivm/src/drizzle.ts"),
+      "@doeixd/uivm": fromRoot("./packages/uivm/src/index.ts"),
+      "@doeixd/uivm-core": fromRoot("./packages/core/src/index.ts"),
+      "@doeixd/uivm-planner/client": fromRoot("./packages/planner/src/client-entry.ts"),
+      "@doeixd/uivm-planner/server": fromRoot("./packages/planner/src/server-entry.ts"),
+      "@doeixd/uivm-planner/testing": fromRoot("./packages/planner/src/testing.ts"),
+      "@doeixd/uivm-planner/drizzle": fromRoot("./packages/planner/src/drizzle.ts"),
+      "@doeixd/uivm-planner": fromRoot("./packages/planner/src/index.ts"),
+      "@doeixd/uivm-dom": fromRoot("./packages/dom/src/index.ts"),
+    },
+  },
+  test: {
+    environment: "happy-dom",
+    include: ["packages/*/test/**/*.test.ts"],
+  },
+});

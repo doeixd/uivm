@@ -1,0 +1,53 @@
+{
+  "name": "@doeixd/uivm",
+  "version": "0.1.0",
+  "description": "UI View Maintenance — unified single-graph Incremental View Maintenance runtime across server, client, and fine-grained SolidJS 2.0 DOM",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/doeixd/uivm.git",
+    "directory": "packages/uivm"
+  },
+  "homepage": "https://github.com/doeixd/uivm#readme",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./dom": {
+      "types": "./dist/dom.d.ts",
+      "import": "./dist/dom.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
+    },
+    "./drizzle": {
+      "types": "./dist/drizzle.d.ts",
+      "import": "./dist/drizzle.js"
+    }
+  },
+  "dependencies": {
+    "@doeixd/uivm-core": "0.1.0",
+    "@doeixd/uivm-dom": "0.1.0",
+    "@doeixd/uivm-planner": "0.1.0"
+  }
+}

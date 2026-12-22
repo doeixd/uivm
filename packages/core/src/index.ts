@@ -1,0 +1,279 @@
+/**
+ * @doeixd/uivm-core — wire protocol, Effect AsyncResult lifting, and small helpers.
+ *
+ * Everything serializable is defined through Effect Schema so BigInt clocks
+ * and Failure errors round-trip safely over JSON.
+ */
+import { Cause, Equal, Option, Schema } from "effect";
+import { AsyncResult } from "effect/reactivity";
+
+export { AsyncResult, Cause, Equal, Option, Schema };
+
+// ---------------------------------------------------------------------------
+// Typed domain errors (PLAN §2, §3.4 / FR-11)
+// ---------------------------------------------------------------------------
+
+const ErrorFields = {
+  message: Schema.String,
+  table: Schema.optionalKey(Schema.String),
+  key: Schema.optionalKey(Schema.String),
+} as const;
+
+export class IvmAuthError extends Schema.TaggedError<IvmAuthError>()(
+  "IvmAuthError",
+  ErrorFields,
+) {}
+export class IvmValidationError extends Schema.TaggedError<IvmValidationError>()(
+  "IvmValidationError",
+  ErrorFields,
+) {}
+export class IvmNotFoundError extends Schema.TaggedError<IvmNotFoundError>()(
+  "IvmNotFoundError",
+  ErrorFields,
+) {}
+export class IvmConflictError extends Schema.TaggedError<IvmConflictError>()(
+  "IvmConflictError",
+  ErrorFields,
+) {}
+export class IvmOfflineError extends Schema.TaggedError<IvmOfflineError>()(
+  "IvmOfflineError",
+  ErrorFields,
+) {}
+export class IvmHydrationError extends Schema.TaggedError<IvmHydrationError>()(
+  "IvmHydrationError",
+  ErrorFields,
+) {}
+
+const isTaggedError = (tag: string, error: unknown): boolean => {
+  if (error === null || typeof error !== "object") return false;
+  const candidate = error as { _tag?: unknown; name?: unknown };
+  return candidate._tag === tag || candidate.name === tag;
+};
+
+export const isIvmAuthError = (error: unknown): error is IvmAuthError =>
+  isTaggedError("IvmAuthError", error);
+export const isIvmValidationError = (error: unknown): error is IvmValidationError =>
+  isTaggedError("IvmValidationError", error);
+export const isIvmNotFoundError = (error: unknown): error is IvmNotFoundError =>
+  isTaggedError("IvmNotFoundError", error);
+export const isIvmConflictError = (error: unknown): error is IvmConflictError =>
+  isTaggedError("IvmConflictError", error);
+export const isIvmOfflineError = (error: unknown): error is IvmOfflineError =>
+  isTaggedError("IvmOfflineError", error);
+export const isIvmHydrationError = (error: unknown): error is IvmHydrationError =>
+  isTaggedError("IvmHydrationError", error);
+
+export const IvmErrorSchema = Schema.Union([
+  IvmAuthError,
+  IvmValidationError,
+  IvmNotFoundError,
+  IvmConflictError,
+  IvmOfflineError,
+  IvmHydrationError,
+  Schema.Defect(),
+]);
+export type IvmError =
+  | IvmAuthError
+  | IvmValidationError
+  | IvmNotFoundError
+  | IvmConflictError
+  | IvmOfflineError
+  | IvmHydrationError;
+
+// ---------------------------------------------------------------------------
+// Wire protocol schema (PLAN §2)
+// ---------------------------------------------------------------------------
+
+export const ClockSchema = Schema.Struct({
+  serverLsn: Schema.BigIntFromString,
+  clientSeq: Schema.Number,
+});
+export type Clock = typeof ClockSchema.Type;
+
+export const KeyPathSchema = Schema.NonEmptyArray(Schema.String);
+export type KeyPath = readonly [string, ...ReadonlyArray<string>];
+
+export type Entry<A, E = unknown> = AsyncResult.AsyncResult<A, E>;
+
+export const EntrySchema = AsyncResult.Schema({
+  success: Schema.Unknown,
+  error: IvmErrorSchema,
+});
+
+export const DeltaSchema = Schema.Struct({
+  path: KeyPathSchema,
+  value: EntrySchema,
+  weight: Schema.Literals([1, -1]),
+  clock: ClockSchema,
+  ackClientSeq: Schema.optionalKey(Schema.Number),
+});
+
+export type Delta<A = unknown, E = unknown> = {
+  readonly path: KeyPath;
+  readonly value: Entry<A, E>;
+  readonly weight: 1 | -1;
+  readonly clock: Clock;
+  readonly ackClientSeq?: number;
+};
+
+export const DeltaFrameSchema = Schema.Struct({
+  cutId: Schema.String,
+  watermark: Schema.BigIntFromString,
+  deltas: Schema.Array(DeltaSchema),
+});
+
+export type DeltaFrame = {
+  readonly cutId: string;
+  readonly watermark: bigint;
+  readonly deltas: ReadonlyArray<Delta>;
+};
+
+export const DeltaFrameWireCodec = Schema.toCodecJson(DeltaFrameSchema);
+export const DeltaFrameJsonCodec = Schema.fromJsonString(DeltaFrameWireCodec);
+
+export const encodeDeltaFrame = (frame: DeltaFrame): unknown =>
+  Schema.encodeSync(DeltaFrameWireCodec)(frame as any);
+
+export const decodeDeltaFrame = (wire: unknown): DeltaFrame =>
+  Schema.decodeUnknownSync(DeltaFrameWireCodec)(wire) as DeltaFrame;
+
+export const stringifyDeltaFrame = (frame: DeltaFrame): string =>
+  Schema.encodeSync(DeltaFrameJsonCodec)(frame as any);
+
+export const parseDeltaFrame = (json: string): DeltaFrame =>
+  Schema.decodeUnknownSync(DeltaFrameJsonCodec)(json) as DeltaFrame;
+
+// ---------------------------------------------------------------------------
+// LiveStream interface (consumed by h.keyedList)
+// ---------------------------------------------------------------------------
+
+export interface LiveStream<A = unknown, E = unknown> {
+  readonly path?: KeyPath;
+  keys(): readonly string[];
+  get(key: string): Entry<A, E> | undefined;
+  entries(): ReadonlyMap<string, Entry<A, E>>;
+  subscribe(listener: (deltas: ReadonlyArray<Delta<A, E>>) => void): () => void;
+  dispose?(): void;
+}
+
+// ---------------------------------------------------------------------------
+// Clock & path helpers
+// ---------------------------------------------------------------------------
+
+export const clock = (serverLsn: bigint = 0n, clientSeq: number = 0): Clock => ({
+  serverLsn,
+  clientSeq,
+});
+
+export const isNewerClock = (a: Clock, b: Clock): boolean =>
+  a.serverLsn !== b.serverLsn ? a.serverLsn > b.serverLsn : a.clientSeq > b.clientSeq;
+
+export const pathKey = (path: KeyPath): string => JSON.stringify(path);
+
+export const isPathPrefix = (prefix: KeyPath, path: KeyPath): boolean =>
+  prefix.length <= path.length && prefix.every((p, i) => path[i] === p);
+
+export const pathStartsWith = (path: KeyPath, prefix: KeyPath): boolean =>
+  isPathPrefix(prefix, path);
+
+// ---------------------------------------------------------------------------
+// AsyncResult lifts & filters (§2, FR-1, FR-8)
+// ---------------------------------------------------------------------------
+
+/** Lift a unary map through AsyncResult. Delegates to AsyncResult.map. */
+export const mapEntry = <A, B, E>(
+  entry: Entry<A, E>,
+  f: (a: A) => B,
+): Entry<B, E> => AsyncResult.map(entry, f);
+
+/**
+ * FR-8: Initial entries stay mounted. Otherwise evaluate the predicate against
+ * the current or previous success value (AsyncResult.value returns the previous
+ * success for a Failure).
+ */
+export const matchesFilter = <A, E>(
+  entry: Entry<A, E>,
+  predicate: (value: A) => boolean,
+): boolean => {
+  if (AsyncResult.isInitial(entry)) return true;
+  return Option.match(AsyncResult.value(entry), {
+    onNone: () => false,
+    onSome: predicate,
+  });
+};
+
+const previousValueOf = <A, E>(entry: Entry<A, E>): Option.Option<A> => {
+  if (AsyncResult.isSuccess(entry)) return Option.some(entry.value);
+  if (AsyncResult.isFailure(entry)) {
+    return Option.map(entry.previousSuccess, (s) => s.value);
+  }
+  return Option.none();
+};
+
+const previousSuccessOf = <A, E>(
+  entry: Entry<A, E>,
+): Option.Option<AsyncResult.Success<A, E>> => {
+  if (AsyncResult.isSuccess(entry)) return Option.some(entry);
+  if (AsyncResult.isFailure(entry)) return entry.previousSuccess;
+  return Option.none();
+};
+
+/**
+ * Entry ∩ Entry inner join lift, following the PLAN §2 table exactly.
+ */
+export const liftInnerJoin = <A, B, E1, E2>(
+  left: Entry<A, E1>,
+  right: Entry<B, E2>,
+): Entry<readonly [A, B], E1 | E2> => {
+  const waiting = left.waiting || right.waiting;
+  if (AsyncResult.isInitial(left)) return AsyncResult.initial(waiting);
+  if (AsyncResult.isSuccess(left)) {
+    const a = left.value;
+    if (AsyncResult.isInitial(right)) return AsyncResult.initial(true);
+    if (AsyncResult.isSuccess(right)) {
+      return AsyncResult.success([a, right.value] as const, { waiting });
+    }
+    const previousSuccess = Option.map(right.previousSuccess, (s) =>
+      AsyncResult.success([a, s.value] as const, { waiting: s.waiting }),
+    );
+    return AsyncResult.failure(right.cause as Cause.Cause<E1 | E2>, {
+      previousSuccess,
+      waiting,
+    });
+  }
+  // Left is a Failure: propagate its cause and join any previous success.
+  const previousSuccess = Option.flatMap(previousSuccessOf(left), (ls) =>
+    Option.map(previousValueOf(right), (b) =>
+      AsyncResult.success([ls.value, b] as const, { waiting: ls.waiting }),
+    ),
+  );
+  return AsyncResult.failure(left.cause as Cause.Cause<E1 | E2>, {
+    previousSuccess,
+    waiting,
+  });
+};
+
+/**
+ * Entry ⟕ Entry left join lift. Right stays an Entry inside the pair so
+ * templates can render waiting/failure state for the optional relation.
+ */
+export const liftLeftJoin = <A, B, E1, E2>(
+  left: Entry<A, E1>,
+  right: Entry<B, E2>,
+): Entry<readonly [A, Entry<B, E2>], E1 | E2> => {
+  if (AsyncResult.isInitial(left)) return AsyncResult.initial(left.waiting);
+  if (AsyncResult.isSuccess(left)) {
+    const waiting = left.waiting || right.waiting;
+    if (AsyncResult.isInitial(right)) {
+      return AsyncResult.success([left.value, right] as const, { waiting: true });
+    }
+    return AsyncResult.success([left.value, right] as const, { waiting });
+  }
+  const previousSuccess = Option.map(previousSuccessOf(left), (ls) =>
+    AsyncResult.success([ls.value, right] as const, { waiting: ls.waiting }),
+  );
+  return AsyncResult.failure(left.cause as Cause.Cause<E1 | E2>, {
+    previousSuccess,
+    waiting: left.waiting,
+  });
+};

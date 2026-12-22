@@ -1,0 +1,1885 @@
+/**
+ * Client runtime. One remote cut subscription per mounted view; root rows,
+ * side-joined table rows and nested projections all arrive multiplexed in the
+ * same DeltaFrames. Each mount runs a native @tanstack/db live query over the
+ * cut mirrors and local collections; optimistic transactions are genuine
+ * TanStack DB optimistic writes whose mutation handlers await our @ack frames.
+ */
+import {
+  AsyncResult,
+  Cause,
+  Option,
+  clock,
+  type Delta,
+  type DeltaFrame,
+  type Entry,
+  type KeyPath,
+  type LiveStream,
+} from "@doeixd/uivm-core";
+import {
+  BaseQueryBuilder,
+  BasicIndex,
+  IR,
+  createLiveQueryCollection,
+  deepEquals,
+  type Collection,
+} from "@tanstack/db";
+import {
+  cleanRow,
+  createLocalCollection,
+  createManualCollection,
+  safeCleanupCollection,
+  type ManualCollection,
+} from "./collections.js";
+import type { CutPlan, IncludeSpec, Params, SideJoinSpec } from "./plan.js";
+import {
+  getTableMeta,
+  type InitialQueryBuilder,
+  type Table,
+  type TableMeta,
+  type ViewDef,
+} from "./query.js";
+import type { ServerMessage, Transport } from "./transport.js";
+
+type AnyRow = Record<string, any>;
+
+export interface TxResult {
+  readonly tx: any;
+  readonly settled: Promise<void>;
+  when(state: "settled" | "persisted"): Promise<any>;
+  then<TResult1 = void, TResult2 = never>(
+    onfulfilled?: ((value: void) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2>;
+  catch<TResult = never>(
+    onrejected?: ((reason: any) => TResult | PromiseLike<TResult>) | null,
+  ): Promise<void | TResult>;
+}
+
+export interface ClientTx {
+  insert<Row extends object>(table: Table<Row, any>, row: Row): TxResult;
+  insert(table: string, row: Record<string, unknown>): TxResult;
+  update<Row extends object>(
+    table: Table<Row, any>,
+    key: string,
+    fn: (row: Readonly<Row>) => Row,
+  ): TxResult;
+  update(
+    table: string,
+    key: string,
+    fn: (row: Record<string, any>) => Record<string, any>,
+  ): TxResult;
+  delete(table: Table<any, any> | string, key: string): TxResult;
+}
+
+export interface MountStats {
+  readonly active: boolean;
+  readonly entries: number;
+  readonly visible: number;
+  readonly nestedStreams: number;
+  readonly nestedEntries: number;
+  readonly mirrorRows: number;
+  readonly resultRows: number;
+}
+
+export interface MountedView<RowType = unknown> {
+  readonly cutId: string;
+  readonly view: ViewDef<any, any>;
+  readonly rows: LiveStream<RowType> & { dispose(): void };
+  readonly result: Collection<any, string>;
+  readonly tx: ClientTx;
+  readonly watermark: bigint;
+  params(): Params;
+  updateParams(params: Params): void;
+  dispose(): void;
+  stats(): MountStats;
+}
+
+export interface IvmClient {
+  readonly tx: ClientTx;
+  readonly lastWatermark: bigint;
+  mount<TTables extends Record<string, Table<any, any>>, Row>(
+    view: ViewDef<TTables, Row>,
+    options?: { cutId?: string },
+  ): MountedView<Row>;
+  mount<Row = unknown>(viewName: string, options?: { cutId?: string }): MountedView<Row>;
+  preload<TTables extends Record<string, Table<any, any>>, Row>(
+    view: ViewDef<TTables, Row> | string,
+    params?: Params,
+    options?: { ttlMs?: number },
+  ): () => void;
+  localTable<Row extends object = Record<string, any>>(
+    table: Table<Row, "local"> | string,
+  ): Collection<Row, string> | undefined;
+  activeCuts(): number;
+  pendingMutations(): number;
+  dispose(): void;
+}
+
+export interface ClientConfig {
+  readonly transport: Transport;
+  readonly views: readonly ViewDef<any, any>[] | Record<string, ViewDef<any, any>>;
+  readonly localData?: Record<string, readonly AnyRow[]>;
+  readonly localTables?: readonly Table<any, any, any>[];
+  readonly cutIdPrefix?: string;
+  readonly nativeCollections?: Record<string, Collection<any, string>>;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const clean = <T extends object>(row: T): T => cleanRow(row);
+
+const unsubscribeOf = (sub: any): void => {
+  if (!sub) return;
+  try {
+    if (typeof sub === "function") sub();
+    else if (typeof sub.unsubscribe === "function") sub.unsubscribe();
+  } catch {
+    /* ignore */
+  }
+};
+
+function isCollectionLike(value: unknown): value is Collection<any, string> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { subscribeChanges?: unknown }).subscribeChanges === "function" &&
+    typeof (value as { toArray?: unknown }).toArray !== "undefined" &&
+    typeof (value as { cleanup?: unknown }).cleanup === "function"
+  );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!sameValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (!(key in b)) return false;
+      if (!sameValue(a[key], b[key])) return false;
+    }
+    return true;
+  }
+  try {
+    return deepEquals(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function entryEqual(a: Entry<unknown, unknown>, b: Entry<unknown, unknown>): boolean {
+  if (a._tag !== b._tag || a.waiting !== b.waiting) return false;
+  if (AsyncResult.isSuccess(a) && AsyncResult.isSuccess(b)) {
+    return sameValue(a.value, b.value);
+  }
+  if (AsyncResult.isFailure(a) && AsyncResult.isFailure(b)) {
+    if (a.cause !== b.cause) return false;
+    const aPrev = Option.isSome(a.previousSuccess) ? a.previousSuccess.value : undefined;
+    const bPrev = Option.isSome(b.previousSuccess) ? b.previousSuccess.value : undefined;
+    if ((aPrev === undefined) !== (bPrev === undefined)) return false;
+    if (aPrev && bPrev && !entryEqual(aPrev, bPrev)) return false;
+    return true;
+  }
+  return true;
+}
+
+const causeError = (cause: Cause.Cause<unknown>): unknown => {
+  const found = Cause.findErrorOption(cause);
+  if (Option.isSome(found)) {
+    return found.value instanceof Error ? found.value : new Error(String(found.value));
+  }
+  return new Error(Cause.pretty(cause as any));
+};
+
+function canonicalParams(params: Params): string {
+  const normalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(normalize);
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+        out[key] = normalize((value as Record<string, unknown>)[key]);
+      }
+      return out;
+    }
+    return value;
+  };
+  return JSON.stringify(normalize(params));
+}
+
+function replaceDraft(draft: Record<string, any>, next: AnyRow): void {
+  const cleaned = clean(next);
+  for (const key of Object.keys(draft)) {
+    if (key.startsWith("$")) continue;
+    if (!(key in cleaned)) delete draft[key];
+  }
+  for (const [key, value] of Object.entries(cleaned)) {
+    if (key.startsWith("$")) continue;
+    draft[key] = value;
+  }
+}
+
+function txResultOf(tx: any): TxResult {
+  const settled = Promise.resolve()
+    .then(() => tx.when("settled"))
+    .then(() => undefined);
+  settled.catch(() => {});
+  return {
+    tx,
+    settled,
+    when: (state) => tx.when(state),
+    then: (onfulfilled, onrejected) => settled.then(onfulfilled, onrejected),
+    catch: (onrejected) => settled.catch(onrejected),
+  };
+}
+
+function txResultFromPromise(promise: Promise<unknown>): TxResult {
+  const settled = promise.then(() => undefined);
+  settled.catch(() => {});
+  return {
+    tx: undefined,
+    settled,
+    when: () => settled,
+    then: (onfulfilled, onrejected) => settled.then(onfulfilled, onrejected),
+    catch: (onrejected) => settled.catch(onrejected),
+  };
+}
+
+function attemptTx(fn: () => any): TxResult {
+  try {
+    return txResultOf(fn());
+  } catch (error) {
+    return txResultFromPromise(Promise.reject(error));
+  }
+}
+
+const tableNameOf = (table: Table<any, any, any> | string): string =>
+  typeof table === "string" ? table : getTableMeta(table).name;
+
+const tableMetaOf = (table: Table<any, any, any> | string): TableMeta | undefined =>
+  typeof table === "string" ? undefined : getTableMeta(table);
+
+// ---------------------------------------------------------------------------
+// Stable child stream wrapping TanStack DB include() child collections (FR-3)
+// ---------------------------------------------------------------------------
+
+class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E> {
+  readonly path: KeyPath;
+  private entriesMap = new Map<string, Entry<A, E>>();
+  private listeners = new Set<(deltas: readonly Delta<A, E>[]) => void>();
+  private subscription: any;
+  private disposed = false;
+
+  constructor(
+    private readonly runtime: MountRuntime<any>,
+    private readonly parentKey: string,
+    private readonly field: string,
+    private readonly collection: Collection<any, string>,
+  ) {
+    this.path = [parentKey, field];
+    for (const row of collection.toArray) {
+      const key = childKeyOf(row as AnyRow);
+      if (key === undefined) continue;
+      const waiting = (row as AnyRow).$hasPendingWrites === true;
+      this.entriesMap.set(key, AsyncResult.success(clean(row as AnyRow) as A, { waiting }) as Entry<A, E>);
+    }
+    this.subscription = collection.subscribeChanges(
+      (changes: any[]) => this.onChanges(changes),
+      { includeInitialState: false },
+    );
+  }
+
+  get arrangementSize(): number {
+    return this.entriesMap.size;
+  }
+
+  private keysFromCollection(): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const row of this.collection.toArray) {
+      const key = childKeyOf(row as AnyRow);
+      if (key === undefined || seen.has(key)) continue;
+      if (!this.entriesMap.has(key)) continue;
+      seen.add(key);
+      out.push(key);
+    }
+    for (const key of this.entriesMap.keys()) {
+      if (!seen.has(key)) out.push(key);
+    }
+    return out;
+  }
+
+  keys(): readonly string[] {
+    if (this.disposed) return [];
+    return this.keysFromCollection();
+  }
+
+  get(key: string): Entry<A, E> | undefined {
+    return this.entriesMap.get(key);
+  }
+
+  entries(): ReadonlyMap<string, Entry<A, E>> {
+    if (this.disposed) return new Map();
+    const out = new Map<string, Entry<A, E>>();
+    for (const key of this.keysFromCollection()) {
+      const entry = this.entriesMap.get(key);
+      if (entry) out.set(key, entry);
+    }
+    return out;
+  }
+
+  subscribe(listener: (deltas: readonly Delta<A, E>[]) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private onChanges(changes: any[]): void {
+    if (this.disposed) return;
+    const deltas: Delta<A, E>[] = [];
+    for (const change of changes) {
+      const key = String(change.key);
+      if (change.type === "delete") {
+        const old = this.entriesMap.get(key);
+        if (!old) continue;
+        this.entriesMap.delete(key);
+        deltas.push({
+          path: [this.parentKey, this.field, key],
+          value: old,
+          weight: -1,
+          clock: clock(this.runtime.watermark, 0),
+        });
+        continue;
+      }
+      const raw = change.value as AnyRow | undefined;
+      if (!raw) continue;
+      const waiting = raw.$hasPendingWrites === true;
+      const next = AsyncResult.success(clean(raw) as A, { waiting }) as Entry<A, E>;
+      const old = this.entriesMap.get(key);
+      if (old && entryEqual(old, next)) continue;
+      this.entriesMap.set(key, next);
+      if (old) {
+        deltas.push({
+          path: [this.parentKey, this.field, key],
+          value: old,
+          weight: -1,
+          clock: clock(this.runtime.watermark, 0),
+        });
+      }
+      deltas.push({
+        path: [this.parentKey, this.field, key],
+        value: next,
+        weight: 1,
+        clock: clock(this.runtime.watermark, 0),
+      });
+    }
+    if (deltas.length) {
+      for (const listener of [...this.listeners]) listener(deltas);
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    try {
+      unsubscribeOf(this.subscription);
+    } catch {
+      /* ignore */
+    }
+    this.subscription = undefined;
+    this.listeners.clear();
+    this.entriesMap.clear();
+  }
+}
+
+function childKeyOf(row: AnyRow): string | undefined {
+  const key = row?.["$key"];
+  if (typeof key === "string" || typeof key === "number") return String(key);
+  if (Array.isArray(key)) {
+    return key.length === 1 ? String(key[0]) : JSON.stringify(key);
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Mount runtime
+// ---------------------------------------------------------------------------
+
+class MountRuntime<RowType = any> implements MountedView<RowType> {
+  readonly cutId: string;
+  readonly view: ViewDef<any, any>;
+  readonly plan: CutPlan;
+  readonly rootMeta: TableMeta;
+  readonly rootMirror: ManualCollection;
+  readonly sideMirrors = new Map<string, ManualCollection>();
+  readonly includeMirrors = new Map<string, ManualCollection>();
+  readonly extraMirrors = new Map<string, ManualCollection>();
+  readonly result: Collection<any, string>;
+  readonly rows: LiveStream<RowType> & { dispose(): void };
+  readonly tx: ClientTx;
+
+  private readonly client: ClientRuntime;
+  private readonly aliasSideMirror = new Map<string, ManualCollection>();
+  private readonly fieldInclude = new Map<string, { mirror: ManualCollection; meta: TableMeta }>();
+  private readonly includeRefs = new Map<string, Map<string, Set<string>>>();
+  private readonly resultSub: any;
+  private readonly mirrorSubs: any[] = [];
+  private readonly exposed = new Map<string, Entry<RowType, unknown>>();
+  private readonly exposedOrder: string[] = [];
+  private readonly listeners = new Set<(deltas: readonly Delta<RowType, unknown>[]) => void>();
+  private readonly rejections = new Map<string, Cause.Cause<unknown>>();
+  private readonly nested = new Map<string, Map<string, CollectionLiveStream>>();
+  private nestedCount = 0;
+
+  private currentParams: Params;
+  private paramWaiting = false;
+  private awaitingParamFrame = false;
+  private lastWatermarkValue = 0n;
+  private disposed = false;
+  private applyingFrame = false;
+
+  constructor(
+    client: ClientRuntime,
+    view: ViewDef<any, any>,
+    cutId: string,
+    initialParams?: Params,
+  ) {
+    this.client = client;
+    this.view = view;
+    this.plan = view.plan;
+    this.cutId = cutId;
+    this.lastWatermarkValue = client.getHydratedWatermark();
+
+    const rootMeta = client.tableMeta(view, this.plan.root);
+    if (!rootMeta) {
+      throw new Error(`View "${view.name}" is missing metadata for root table "${this.plan.root}"`);
+    }
+    this.rootMeta = rootMeta;
+
+    this.rootMirror = this.createServerMirror(
+      rootMeta,
+      `ivm:${cutId}:root:${rootMeta.name}`,
+    );
+
+    for (const joinSpec of this.plan.server.joins) {
+      if (joinSpec.kind !== "server") continue;
+      if (this.sideMirrors.has(joinSpec.table)) {
+        this.aliasSideMirror.set(joinSpec.alias, this.sideMirrors.get(joinSpec.table)!);
+        continue;
+      }
+      const meta = client.tableMeta(view, joinSpec.table);
+      if (!meta) continue;
+      const mirror = this.createServerMirror(
+        meta,
+        `ivm:${cutId}:side:${joinSpec.alias}:${meta.name}`,
+      );
+      this.sideMirrors.set(meta.name, mirror);
+      this.aliasSideMirror.set(joinSpec.alias, mirror);
+    }
+
+    for (const incSpec of this.plan.server.includes) {
+      if (incSpec.kind !== "server") continue;
+      let mirror = this.includeMirrors.get(incSpec.table);
+      const meta = client.tableMeta(view, incSpec.table);
+      if (!meta) continue;
+      if (!mirror) {
+        mirror = this.createServerMirror(
+          meta,
+          `ivm:${cutId}:include:${incSpec.field}:${meta.name}`,
+        );
+        this.includeMirrors.set(meta.name, mirror);
+      }
+      this.fieldInclude.set(incSpec.field, { mirror, meta });
+    }
+
+    // Any remaining server tables referenced by the view need a collection to
+    // bind into the native query even if no cut stream feeds them directly.
+    for (const tableDef of Object.values(view.tables) as unknown[]) {
+      const meta = getTableMeta(tableDef as Table<any, any, any>);
+      if (meta.kind !== "server") continue;
+      if (meta.name === rootMeta.name) continue;
+      if (this.sideMirrors.has(meta.name) || this.includeMirrors.has(meta.name)) continue;
+      if (this.extraMirrors.has(meta.name)) continue;
+      const mirror = this.createServerMirror(meta, `ivm:${cutId}:extra:${meta.name}`);
+      this.extraMirrors.set(meta.name, mirror);
+    }
+
+    const bound: Record<string, Collection<any, string>> = {};
+    for (const [key, tableDef] of Object.entries(view.tables) as Array<[string, unknown]>) {
+      const meta = getTableMeta(tableDef as Table<any, any, any>);
+      if (meta.kind === "local") {
+        const local = client.localCollection(meta.name);
+        if (local) bound[key] = local;
+        continue;
+      }
+      const native = client.nativeCollection(meta.name);
+      if (native) {
+        bound[key] = native;
+        continue;
+      }
+      if (meta.name === rootMeta.name) {
+        bound[key] = this.rootMirror.collection;
+      } else if (this.sideMirrors.has(meta.name)) {
+        bound[key] = this.sideMirrors.get(meta.name)!.collection;
+      } else if (this.includeMirrors.has(meta.name)) {
+        bound[key] = this.includeMirrors.get(meta.name)!.collection;
+      } else if (this.extraMirrors.has(meta.name)) {
+        bound[key] = this.extraMirrors.get(meta.name)!.collection;
+      }
+    }
+
+    this.result = createLiveQueryCollection({
+      id: `ivm:${cutId}:result`,
+      query: (q: InitialQueryBuilder) => {
+        const builder = (view.query as any)(q, bound);
+        try {
+          const ir = (builder as { _getQuery?: () => any })._getQuery?.();
+          if (ir && ir.limit != null && (!ir.orderBy || ir.orderBy.length === 0)) {
+            const rootAlias = ir.from?.alias ?? this.plan.rootAlias;
+            const bindingId = ir.from?.bindingId;
+            // Guard against TanStack DB's LimitOffsetRequireOrderByError with
+            // the same deterministic root-key order used by the server cut.
+            return new BaseQueryBuilder({
+              ...ir,
+              orderBy: [
+                {
+                  expression: new IR.PropRef(
+                    [rootAlias, this.rootMeta.keyColumn],
+                    rootAlias,
+                    bindingId,
+                  ),
+                  compareOptions: { direction: "asc", nulls: "first" },
+                },
+              ],
+            });
+          }
+        } catch {
+          /* fall through to the original builder */
+        }
+        return builder;
+      },
+      autoIndex: "eager",
+      defaultIndexType: BasicIndex,
+    } as any) as unknown as Collection<any, string>;
+    (this.result as any).startSyncImmediate?.();
+
+    this.rows = {
+      keys: () => (this.disposed ? [] : [...this.exposedOrder]),
+      get: (key: string) => (this.disposed ? undefined : this.exposed.get(key)),
+      entries: () => {
+        const out = new Map<string, Entry<RowType, unknown>>();
+        if (this.disposed) return out;
+        for (const key of this.exposedOrder) {
+          const entry = this.exposed.get(key);
+          if (entry) out.set(key, entry);
+        }
+        return out;
+      },
+      subscribe: (listener) => {
+        this.listeners.add(listener);
+        return () => this.listeners.delete(listener);
+      },
+      dispose: () => this.dispose(),
+    };
+
+    this.tx = client.txFor(this);
+    this.currentParams = initialParams ?? client.computeParamsFor(view);
+
+    this.resultSub = this.result.subscribeChanges(
+      () => {
+        if (!this.disposed && !this.applyingFrame) this.syncFromResult();
+      },
+      { includeInitialState: true },
+    );
+
+    const onMirrorChange = () => {
+      if (this.disposed || this.applyingFrame) return;
+      // While optimistic root writes are pending, the derived result stream
+      // drives value updates; wait until the overlay settles to clear waiting.
+      try {
+        const pendingRoot = this.rootMirror.collection.toArray.some(
+          (row) => (row as AnyRow).$hasPendingWrites === true,
+        );
+        if (pendingRoot) return;
+      } catch {
+        /* ignore */
+      }
+      this.syncFromResult();
+    };
+    this.mirrorSubs.push(this.rootMirror.collection.subscribeChanges(onMirrorChange));
+    for (const mirror of this.sideMirrors.values()) {
+      this.mirrorSubs.push(mirror.collection.subscribeChanges(onMirrorChange));
+    }
+    for (const mirror of this.includeMirrors.values()) {
+      this.mirrorSubs.push(mirror.collection.subscribeChanges(onMirrorChange));
+    }
+    for (const mirror of this.extraMirrors.values()) {
+      this.mirrorSubs.push(mirror.collection.subscribeChanges(onMirrorChange));
+    }
+
+    this.syncFromResult();
+
+    try {
+      client.transport.send({
+        type: "subscribe",
+        cutId: this.cutId,
+        view: this.view.name,
+        params: this.currentParams,
+      });
+    } catch {
+      /* transport closed */
+    }
+  }
+
+  get watermark(): bigint {
+    return this.lastWatermarkValue;
+  }
+
+  private createServerMirror(meta: TableMeta, id: string): ManualCollection {
+    const hydrated = this.client.getHydratedRows(meta.name);
+    const handler = (op: "insert" | "update" | "delete") => async ({
+      transaction,
+    }: {
+      transaction: { mutations: Array<any> };
+    }) => {
+      const mutations = transaction.mutations ?? [];
+      await Promise.all(
+        mutations.map((mutation: any) => {
+          const key = String(mutation.key);
+          const row =
+            mutation.type === "delete"
+              ? undefined
+              : cleanRow((mutation.modified ?? {}) as AnyRow);
+          return this.client.sendMutation(this, meta, {
+            op: (mutation.type ?? op) as "insert" | "update" | "delete",
+            key,
+            row,
+          });
+        }),
+      );
+    };
+    return createManualCollection(meta, {
+      id,
+      initialRows: hydrated ?? [],
+      withSchema: false,
+      onInsert: handler("insert"),
+      onUpdate: handler("update"),
+      onDelete: handler("delete"),
+    });
+  }
+
+  // ---- nested registry ----------------------------------------------------
+
+  private ensureChildStream(
+    parentKey: string,
+    field: string,
+    collection: Collection<any, string>,
+  ): CollectionLiveStream {
+    let byField = this.nested.get(parentKey);
+    if (!byField) {
+      byField = new Map();
+      this.nested.set(parentKey, byField);
+    }
+    const existing = byField.get(field);
+    if (existing) return existing as CollectionLiveStream;
+    const stream = new CollectionLiveStream(this, parentKey, field, collection);
+    byField.set(field, stream);
+    this.nestedCount++;
+    return stream;
+  }
+
+  private dropParentNested(parentKey: string): void {
+    const byField = this.nested.get(parentKey);
+    if (!byField) return;
+    this.nested.delete(parentKey);
+    for (const stream of byField.values()) {
+      stream.dispose();
+      this.nestedCount = Math.max(0, this.nestedCount - 1);
+    }
+  }
+
+  private disposeAllNested(): void {
+    for (const byField of [...this.nested.values()]) {
+      for (const stream of byField.values()) stream.dispose();
+    }
+    this.nested.clear();
+    this.nestedCount = 0;
+  }
+
+  // ---- result -> exposed rows ---------------------------------------------
+
+  private resultRowKey(row: AnyRow): string {
+    const cleaned = cleanRow(row);
+    try {
+      const metaKey = String(this.rootMeta.getKey(cleaned));
+      if (metaKey !== "undefined" && metaKey !== "") return metaKey;
+    } catch {
+      /* fall through to virtual key */
+    }
+    const virtualKey = row["$key"];
+    if (typeof virtualKey === "string" || typeof virtualKey === "number") {
+      if (typeof virtualKey === "string" && virtualKey.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(virtualKey);
+          if (Array.isArray(parsed) && parsed.length > 0) return String(parsed[0]);
+        } catch {
+          /* ignore */
+        }
+      }
+      return String(virtualKey);
+    }
+    if (Array.isArray(virtualKey) && virtualKey.length > 0) return String(virtualKey[0]);
+    return JSON.stringify(virtualKey ?? "");
+  }
+
+  private materializeRow(
+    parentKey: string,
+    raw: AnyRow,
+  ): { value: RowType; pending: boolean } {
+    const pending = raw.$hasPendingWrites === true;
+    const value: AnyRow = {};
+    for (const key of Object.keys(raw)) {
+      if (key.startsWith("$")) continue;
+      const fieldValue = raw[key];
+      if (isCollectionLike(fieldValue)) {
+        value[key] = this.ensureChildStream(parentKey, key, fieldValue);
+      } else {
+        value[key] = fieldValue;
+      }
+    }
+    return { value: value as RowType, pending };
+  }
+
+  private isRootPending(key: string, resultRow: AnyRow): boolean {
+    if (resultRow.$hasPendingWrites === true) return true;
+    try {
+      const mirrorRow = this.rootMirror.collection.get(key) as AnyRow | undefined;
+      if (mirrorRow?.$hasPendingWrites === true) return true;
+      const native = this.client.nativeCollection(this.rootMeta.name);
+      if (native) {
+        const nativeRow = native.get(key) as AnyRow | undefined;
+        if (nativeRow?.$hasPendingWrites === true) return true;
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+
+  /** Recompute entries from this.result and emit minimal root deltas. */
+  syncFromResult(): void {
+    if (this.disposed) return;
+    if (this.awaitingParamFrame) return;
+
+    const desired = new Map<
+      string,
+      { entry: Entry<RowType, unknown>; order: number }
+    >();
+    const rows = this.result.toArray as AnyRow[];
+    let order = 0;
+    for (const raw of rows) {
+      const key = this.resultRowKey(raw);
+      const { value, pending: resultPending } = this.materializeRow(key, raw);
+      const pending = resultPending || this.isRootPending(key, raw);
+      const rejection = this.rejections.get(key);
+      let entry: Entry<RowType, unknown>;
+      if (rejection && !pending) {
+        entry = AsyncResult.failure<RowType, unknown>(rejection as Cause.Cause<unknown>, {
+          previousSuccess: Option.some(
+            AsyncResult.success(value, { waiting: false }) as AsyncResult.Success<RowType, unknown>,
+          ),
+          waiting: false,
+        }) as Entry<RowType, unknown>;
+      } else {
+        const waiting = pending || this.paramWaiting;
+        entry = AsyncResult.success(value, { waiting }) as Entry<RowType, unknown>;
+      }
+      desired.set(key, { entry, order: order++ });
+    }
+
+    const deltas: Delta<RowType, unknown>[] = [];
+
+    // Remove stale keys.
+    for (const key of [...this.exposed.keys()]) {
+      if (desired.has(key)) continue;
+      const old = this.exposed.get(key)!;
+      this.exposed.delete(key);
+      this.dropParentNested(key);
+      deltas.push({
+        path: [key],
+        value: old as Entry<RowType, unknown>,
+        weight: -1,
+        clock: clock(this.lastWatermarkValue, 0),
+      });
+    }
+
+    const nextOrder: string[] = [];
+    for (const [key, { entry }] of desired) {
+      nextOrder.push(key);
+      const prev = this.exposed.get(key);
+      if (prev && entryEqual(prev, entry)) continue;
+      this.exposed.set(key, entry);
+      deltas.push({
+        path: [key],
+        value: entry,
+        weight: 1,
+        clock: clock(this.lastWatermarkValue, 0),
+      });
+    }
+
+    this.exposedOrder.splice(0, this.exposedOrder.length, ...nextOrder);
+
+    if (deltas.length) {
+      for (const listener of [...this.listeners]) listener(deltas);
+    }
+  }
+
+  // ---- params & FR-6 waiting ----------------------------------------------
+
+  computeParams(): Params {
+    return this.client.computeParamsFor(this.view);
+  }
+
+  params(): Params {
+    return this.currentParams;
+  }
+
+  private markWaitingForParam(): void {
+    this.paramWaiting = true;
+    this.awaitingParamFrame = true;
+    const deltas: Delta<RowType, unknown>[] = [];
+    for (const [key, entry] of this.exposed) {
+      if (AsyncResult.isSuccess(entry) && !entry.waiting) {
+        const next = AsyncResult.success(entry.value, { waiting: true }) as Entry<RowType, unknown>;
+        this.exposed.set(key, next);
+        deltas.push({
+          path: [key],
+          value: next,
+          weight: 1,
+          clock: clock(this.lastWatermarkValue, 0),
+        });
+      }
+    }
+    if (deltas.length) {
+      for (const listener of [...this.listeners]) listener(deltas);
+    }
+  }
+
+  private sendParamsUpdate(next: Params): void {
+    this.currentParams = next;
+    try {
+      this.client.transport.send({
+        type: "updateParams",
+        cutId: this.cutId,
+        params: next,
+      });
+    } catch {
+      /* transport closed */
+    }
+  }
+
+  applyLocalParams(): void {
+    if (this.disposed) return;
+    const next = this.computeParams();
+    if (canonicalParams(next) === canonicalParams(this.currentParams)) {
+      // Local data can affect projections/filters without changing cut params.
+      this.syncFromResult();
+      return;
+    }
+    this.markWaitingForParam();
+    this.sendParamsUpdate(next);
+  }
+
+  updateParams(params: Params): void {
+    if (this.disposed) return;
+    this.markWaitingForParam();
+    this.sendParamsUpdate(params);
+  }
+
+  // ---- frames --------------------------------------------------------------
+
+  handleFrame(frame: DeltaFrame): void {
+    if (this.disposed) return;
+    this.lastWatermarkValue = frame.watermark;
+    this.client.noteWatermark(frame.watermark);
+    const wasAwaiting = this.awaitingParamFrame;
+    if (wasAwaiting) {
+      this.awaitingParamFrame = false;
+      this.paramWaiting = false;
+    }
+
+    interface Op {
+      insert?: AnyRow;
+      retract?: unknown;
+    }
+
+    const rootOps = new Map<string, Op>();
+    const sideOps = new Map<string, Map<string, Op>>();
+    const includeOps = new Map<string, Map<string, Op>>();
+
+    for (const delta of frame.deltas) {
+      if (delta.ackClientSeq !== undefined) continue;
+      const path = delta.path;
+      if (path.length === 1) {
+        const key = path[0]!;
+        let op = rootOps.get(key);
+        if (!op) rootOps.set(key, (op = {}));
+        if (delta.weight === 1) {
+          if (AsyncResult.isSuccess(delta.value)) {
+            op.insert = clean(delta.value.value as AnyRow);
+          }
+        } else {
+          op.retract = delta.value;
+        }
+      } else if (path.length === 3 && path[0] === "__tables") {
+        const alias = path[1]!;
+        const key = path[2]!;
+        let byKey = sideOps.get(alias);
+        if (!byKey) sideOps.set(alias, (byKey = new Map()));
+        let op = byKey.get(key);
+        if (!op) byKey.set(key, (op = {}));
+        if (delta.weight === 1) {
+          if (AsyncResult.isSuccess(delta.value)) {
+            op.insert = clean(delta.value.value as AnyRow);
+          }
+        } else {
+          op.retract = delta.value;
+        }
+      } else if (path.length === 3) {
+        const parentKey = path[0]!;
+        const field = path[1]!;
+        const childKey = path[2]!;
+        let byKey = includeOps.get(field);
+        if (!byKey) includeOps.set(field, (byKey = new Map()));
+        let refsByChild = this.includeRefs.get(field);
+        if (!refsByChild) this.includeRefs.set(field, (refsByChild = new Map()));
+        let parents = refsByChild.get(childKey);
+        if (delta.weight === 1) {
+          if (!parents) refsByChild.set(childKey, (parents = new Set()));
+          parents.add(parentKey);
+          let op = byKey.get(childKey);
+          if (!op) byKey.set(childKey, (op = {}));
+          if (AsyncResult.isSuccess(delta.value)) {
+            op.insert = clean(delta.value.value as AnyRow);
+          }
+        } else {
+          parents?.delete(parentKey);
+          if (!parents || parents.size === 0) {
+            refsByChild.delete(childKey);
+            let op = byKey.get(childKey);
+            if (!op) byKey.set(childKey, (op = {}));
+            op.retract = delta.value;
+          }
+        }
+      }
+    }
+
+    this.applyingFrame = true;
+    try {
+      if (rootOps.size > 0) {
+        const changes = this.buildChanges(this.rootMirror, rootOps);
+        if (changes.length) this.rootMirror.apply(changes);
+      }
+      for (const [alias, ops] of sideOps) {
+        const mirror = this.aliasSideMirror.get(alias);
+        if (!mirror) continue;
+        const changes = this.buildChanges(mirror, ops);
+        if (changes.length) mirror.apply(changes);
+      }
+      for (const [field, ops] of includeOps) {
+        const target = this.fieldInclude.get(field);
+        if (!target) continue;
+        const changes = this.buildChanges(target.mirror, ops);
+        if (changes.length) target.mirror.apply(changes);
+      }
+    } finally {
+      this.applyingFrame = false;
+    }
+    this.syncFromResult();
+  }
+
+  private buildChanges(
+    mirror: ManualCollection,
+    ops: Map<string, { insert?: AnyRow; retract?: unknown }>,
+  ): Array<
+    | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
+    | { readonly type: "delete"; readonly key: string }
+  > {
+    const changes: Array<
+      | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
+      | { readonly type: "delete"; readonly key: string }
+    > = [];
+    for (const [key, op] of ops) {
+      const exists = mirror.collection.has(key);
+      if (op.insert !== undefined) {
+        changes.push({ type: exists ? "update" : "insert", key, value: op.insert });
+      } else if (op.retract !== undefined) {
+        // Always write deletes even when hidden by an optimistic delete.
+        changes.push({ type: "delete", key });
+      }
+    }
+    return changes;
+  }
+
+  // ---- rejections ---------------------------------------------------------
+
+  clearRejection(key: string): void {
+    this.rejections.delete(key);
+  }
+
+  markRejected(key: string, cause: Cause.Cause<unknown>): void {
+    this.rejections.set(key, cause);
+  }
+
+  // ---- confirmation snapshot ---------------------------------------------
+
+  snapshotConfirmedTables(): Record<string, ReadonlyArray<AnyRow>> {
+    if (this.disposed) return {};
+    const out: Record<string, Array<AnyRow>> = {};
+    const collect = (mirror: ManualCollection) => {
+      const name = mirror.meta.name;
+      let list = out[name];
+      if (!list) out[name] = list = [];
+      const collection = mirror.collection as any;
+      const base = collection.base;
+      let rows: Iterable<any> | undefined;
+      try {
+        rows = base && typeof base.values === "function" ? base.values() : undefined;
+      } catch {
+        rows = undefined;
+      }
+      if (rows) {
+        for (const row of rows) list.push(cleanRow(row as AnyRow));
+      } else {
+        for (const row of collection.toArray as AnyRow[]) list.push(cleanRow(row));
+      }
+    };
+    collect(this.rootMirror);
+    for (const mirror of this.sideMirrors.values()) collect(mirror);
+    for (const mirror of this.includeMirrors.values()) collect(mirror);
+    return out;
+  }
+
+  // ---- stats / dispose ----------------------------------------------------
+
+  seedFromHydration(tables: ReadonlyMap<string, ReadonlyArray<AnyRow>>): void {
+    if (this.disposed || this.awaitingParamFrame) return;
+    const applyMirror = (mirror: ManualCollection, rows: readonly AnyRow[] | undefined) => {
+      if (!rows) return;
+      const nextKeys = new Set(rows.map((row) => String(mirror.meta.getKey(row))));
+      const changes: Array<
+        | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
+        | { readonly type: "delete"; readonly key: string }
+      > = [];
+      for (const row of mirror.collection.toArray as AnyRow[]) {
+        const key = String(mirror.meta.getKey(row));
+        if (!nextKeys.has(key)) changes.push({ type: "delete", key });
+      }
+      for (const row of rows) {
+        const key = String(mirror.meta.getKey(row));
+        changes.push({
+          type: mirror.collection.has(key) ? "update" : "insert",
+          key,
+          value: cleanRow(row),
+        });
+      }
+      if (changes.length) mirror.apply(changes);
+    };
+    applyMirror(this.rootMirror, tables.get(this.rootMeta.name));
+    for (const mirror of this.sideMirrors.values()) {
+      applyMirror(mirror, tables.get(mirror.meta.name));
+    }
+    for (const mirror of this.includeMirrors.values()) {
+      applyMirror(mirror, tables.get(mirror.meta.name));
+    }
+    this.syncFromResult();
+  }
+
+  stats(): MountStats {
+    if (this.disposed) {
+      return {
+        active: false,
+        entries: 0,
+        visible: 0,
+        nestedStreams: 0,
+        nestedEntries: 0,
+        mirrorRows: 0,
+        resultRows: 0,
+      };
+    }
+    let nestedEntries = 0;
+    for (const byField of this.nested.values()) {
+      for (const stream of byField.values()) nestedEntries += stream.arrangementSize;
+    }
+    return {
+      active: true,
+      entries: this.exposed.size,
+      visible: this.exposed.size,
+      nestedStreams: this.nestedCount,
+      nestedEntries,
+      mirrorRows: this.rootMirror.collection.toArray.length,
+      resultRows: this.result.toArray.length,
+    };
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.client.unregisterMount(this);
+    try {
+      this.client.transport.send({ type: "unsubscribe", cutId: this.cutId });
+    } catch {
+      /* ignore */
+    }
+    try {
+      unsubscribeOf(this.resultSub);
+    } catch {
+      /* ignore */
+    }
+    for (const sub of this.mirrorSubs.splice(0)) {
+      try {
+        unsubscribeOf(sub);
+      } catch {
+        /* ignore */
+      }
+    }
+    this.disposeAllNested();
+    this.listeners.clear();
+    this.exposed.clear();
+    this.exposedOrder.length = 0;
+    this.rejections.clear();
+    try {
+      safeCleanupCollection(this.result as any);
+    } catch {
+      /* ignore */
+    }
+    for (const mirror of this.includeMirrors.values()) mirror.cleanup();
+    for (const mirror of this.sideMirrors.values()) mirror.cleanup();
+    for (const mirror of this.extraMirrors.values()) mirror.cleanup();
+    this.rootMirror.cleanup();
+    this.sideMirrors.clear();
+    this.includeMirrors.clear();
+    this.extraMirrors.clear();
+    this.aliasSideMirror.clear();
+    this.fieldInclude.clear();
+    this.includeRefs.clear();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Client runtime
+// ---------------------------------------------------------------------------
+
+interface PendingAck {
+  resolve(value: unknown): void;
+  reject(error: unknown): void;
+  onReject?: (cause: Cause.Cause<unknown>) => void;
+  onSuccess?: (value: unknown) => void;
+  table: string;
+  key: string;
+  op: string;
+}
+
+interface PreloadEntry {
+  runtime: MountRuntime<any>;
+  timer: ReturnType<typeof setTimeout>;
+  adopted: boolean;
+}
+
+export interface ClientHydrationAccess {
+  readonly knownServerTables: ReadonlySet<string>;
+  seed(watermark: bigint, tables: Record<string, readonly AnyRow[]>): void;
+  snapshot(): { readonly watermark: bigint; readonly tables: Record<string, ReadonlyArray<AnyRow>> };
+}
+
+export const clientHydration = new WeakMap<IvmClient, ClientHydrationAccess>();
+
+let clientCounter = 0;
+
+class ClientRuntime implements IvmClient {
+  readonly transport: Transport;
+  readonly views = new Map<string, ViewDef<any, any>>();
+  readonly localCollections = new Map<string, Collection<any, string>>();
+  readonly localMetas = new Map<string, TableMeta>();
+  readonly tableMetas = new Map<string, TableMeta>();
+  readonly mounts = new Map<string, MountRuntime>();
+  private readonly nativeCollections = new Map<string, Collection<any, string>>();
+  private readonly preloads = new Map<string, PreloadEntry>();
+  private readonly hydratedTables = new Map<string, ReadonlyArray<AnyRow>>();
+  private hydratedWatermark = 0n;
+  private lastWatermarkValue = 0n;
+  private readonly knownServerTables = new Set<string>();
+
+  private readonly pendingAcks = new Map<number, PendingAck>();
+  private clientSeq = 0;
+  private cutCounter = 0;
+  private readonly cutIdPrefix: string;
+  private readonly transportUnsub: () => void;
+  private localUnsubs: Array<() => void> = [];
+  private disposed = false;
+  readonly tx: ClientTx;
+
+  constructor(config: ClientConfig) {
+    this.transport = config.transport;
+    this.cutIdPrefix = config.cutIdPrefix ?? "cut";
+    const clientId = ++clientCounter;
+
+    const viewList = Array.isArray(config.views)
+      ? config.views
+      : Object.values(config.views);
+    for (const v of viewList) {
+      this.views.set(v.name, v);
+      this.registerViewTables(v);
+    }
+
+    for (const [name, collection] of Object.entries(config.nativeCollections ?? {})) {
+      this.nativeCollections.set(name, collection);
+    }
+
+    const localMetas = new Map<string, TableMeta>();
+    for (const v of this.views.values()) {
+      for (const tableDef of Object.values(v.tables) as unknown[]) {
+        const meta = getTableMeta(tableDef as Table<any, any, any>);
+        if (meta.kind === "local") localMetas.set(meta.name, meta);
+      }
+    }
+    for (const tableDef of config.localTables ?? []) {
+      const meta = getTableMeta(tableDef);
+      if (meta.kind === "local") localMetas.set(meta.name, meta);
+    }
+    for (const [name, meta] of localMetas) {
+      this.localMetas.set(name, meta);
+      const seed = config.localData?.[name] ?? [];
+      const collection = createLocalCollection(
+        meta,
+        seed,
+        `ivm:local:${clientId}:${name}`,
+      );
+      this.localCollections.set(name, collection);
+      const sub = collection.subscribeChanges(() => this.onLocalChange(name));
+      this.localUnsubs.push(() => unsubscribeOf(sub));
+    }
+
+    this.transportUnsub = this.transport.onMessage((message: ServerMessage) => {
+      this.onServerMessage(message);
+    });
+
+    this.tx = {
+      insert: ((table: Table<any, any> | string, row: AnyRow) =>
+        this.txInsert(table, row)) as ClientTx["insert"],
+      update: ((
+        table: Table<any, any> | string,
+        key: string,
+        fn: (row: AnyRow) => AnyRow,
+      ) => this.txUpdate(table, key, fn)) as ClientTx["update"],
+      delete: ((table: Table<any, any> | string, key: string) =>
+        this.txDelete(table, key)) as ClientTx["delete"],
+    };
+
+    const access: ClientHydrationAccess = {
+      knownServerTables: this.knownServerTables,
+      seed: (watermark, tables) => this.seedHydration(watermark, tables),
+      snapshot: () => this.snapshotHydration(),
+    };
+    clientHydration.set(this, access);
+    Object.defineProperty(this, "__ivmHydrationAccess", {
+      value: access,
+      enumerable: false,
+    });
+  }
+
+  private registerViewTables(view: ViewDef<any, any>): void {
+    for (const tableDef of Object.values(view.tables) as unknown[]) {
+      const meta = getTableMeta(tableDef as Table<any, any, any>);
+      this.tableMetas.set(meta.name, meta);
+      if (meta.kind === "server") this.knownServerTables.add(meta.name);
+    }
+    // Plans also know server table names even if a view's tables object is
+    // unusually shaped; register those too.
+    if (view.plan) {
+      this.knownServerTables.add(view.plan.root);
+      for (const join of view.plan.server.joins) {
+        if (join.kind === "server") this.knownServerTables.add(join.table);
+      }
+      for (const inc of view.plan.server.includes) {
+        if (inc.kind === "server") this.knownServerTables.add(inc.table);
+      }
+    }
+  }
+
+  tableMeta(view: ViewDef<any, any>, tableName: string): TableMeta | undefined {
+    for (const tableDef of Object.values(view.tables) as unknown[]) {
+      const meta = getTableMeta(tableDef as Table<any, any, any>);
+      if (meta.name === tableName) return meta;
+    }
+    return this.tableMetas.get(tableName);
+  }
+
+  // ---- hydration ----------------------------------------------------------
+
+  getHydratedRows(tableName: string): readonly AnyRow[] | undefined {
+    return this.hydratedTables.get(tableName);
+  }
+
+  getHydratedWatermark(): bigint {
+    return this.hydratedWatermark;
+  }
+
+  noteWatermark(watermark: bigint): void {
+    if (watermark > this.lastWatermarkValue) this.lastWatermarkValue = watermark;
+  }
+
+  get lastWatermark(): bigint {
+    let max = this.lastWatermarkValue;
+    for (const runtime of this.mounts.values()) {
+      if (runtime.watermark > max) max = runtime.watermark;
+    }
+    return max;
+  }
+
+  private seedHydration(watermark: bigint, tables: Record<string, readonly AnyRow[]>): void {
+    this.hydratedWatermark = watermark;
+    this.lastWatermarkValue = watermark;
+    for (const [name, rows] of Object.entries(tables)) {
+      if (!this.knownServerTables.has(name)) continue;
+      const cleaned = rows.map((row) => cleanRow(row));
+      this.hydratedTables.set(name, cleaned);
+    }
+    // If runtimes are already mounted, seed their matching mirrors too.
+    for (const runtime of this.mounts.values()) {
+      runtime.seedFromHydration(this.hydratedTables);
+    }
+  }
+
+  private snapshotHydration(): {
+    readonly watermark: bigint;
+    readonly tables: Record<string, ReadonlyArray<AnyRow>>;
+  } {
+    const tables: Record<string, Map<string, AnyRow>> = {};
+    for (const runtime of this.mounts.values()) {
+      const snap = runtime.snapshotConfirmedTables();
+      for (const [name, rows] of Object.entries(snap)) {
+        let map = tables[name];
+        if (!map) tables[name] = map = new Map();
+        const meta = this.tableMetas.get(name);
+        for (const row of rows) {
+          let key: string;
+          try {
+            key = meta ? String(meta.getKey(row)) : String((row as AnyRow).id ?? "");
+          } catch {
+            key = JSON.stringify(row);
+          }
+          map.set(key, row);
+        }
+      }
+    }
+    const out: Record<string, ReadonlyArray<AnyRow>> = {};
+    for (const [name, map] of Object.entries(tables)) out[name] = [...map.values()];
+    if (Object.keys(out).length === 0) {
+      for (const [name, rows] of this.hydratedTables) out[name] = [...rows];
+    }
+    let watermark = this.lastWatermarkValue;
+    for (const runtime of this.mounts.values()) {
+      if (runtime.watermark > watermark) watermark = runtime.watermark;
+    }
+    return { watermark, tables: out };
+  }
+
+  // ---- local tables -------------------------------------------------------
+
+  localCollection(name: string): Collection<any, string> | undefined {
+    return this.localCollections.get(name);
+  }
+
+  localRows(name: string): readonly AnyRow[] {
+    const coll = this.localCollections.get(name);
+    if (!coll) return [];
+    return coll.toArray.map((row) => clean(row as AnyRow));
+  }
+
+  localTable<Row extends object = Record<string, any>>(
+    table: Table<Row, "local"> | string,
+  ): Collection<Row, string> | undefined {
+    const name = tableNameOf(table);
+    return this.localCollections.get(name) as Collection<Row, string> | undefined;
+  }
+
+  computeParamsFor(view: ViewDef<any, any>): Params {
+    const params: Record<string, readonly unknown[]> = {};
+    for (const spec of view.plan.params) {
+      const rows = this.localRows(spec.table);
+      const values: unknown[] = [];
+      for (const row of rows) {
+        const value = row[spec.column];
+        if (value !== undefined && value !== null && !values.includes(value)) {
+          values.push(value);
+        }
+      }
+      params[spec.key] = values;
+    }
+    return params;
+  }
+
+  private isUnadoptedPreload(runtime: MountRuntime): boolean {
+    for (const entry of this.preloads.values()) {
+      if (!entry.adopted && entry.runtime === runtime) return true;
+    }
+    return false;
+  }
+
+  private onLocalChange(_name: string): void {
+    if (this.disposed) return;
+    for (const runtime of [...this.mounts.values()]) {
+      if (this.isUnadoptedPreload(runtime)) continue;
+      runtime.applyLocalParams();
+    }
+  }
+
+  // ---- mounting & preloading ---------------------------------------------
+
+  private resolveView(viewOrName: ViewDef<any, any> | string): ViewDef<any, any> {
+    const view = typeof viewOrName === "string" ? this.views.get(viewOrName) : viewOrName;
+    if (!view) throw new Error(`Unknown view "${String(viewOrName)}"`);
+    if (typeof viewOrName !== "string" && !this.views.has(view.name)) {
+      this.views.set(view.name, view);
+      this.registerViewTables(view);
+    }
+    return view;
+  }
+
+  mount(
+    viewOrName: ViewDef<any, any> | string,
+    options?: { cutId?: string },
+  ): MountedView<any> {
+    if (this.disposed) throw new Error("Client is disposed");
+    const view = this.resolveView(viewOrName);
+    const computedParams = this.computeParamsFor(view);
+    if (!options?.cutId) {
+      const key = this.preloadKey(view.name, computedParams);
+      const preloaded = this.preloads.get(key);
+      if (preloaded && !preloaded.adopted) {
+        clearTimeout(preloaded.timer);
+        preloaded.adopted = true;
+        this.preloads.delete(key);
+        return preloaded.runtime;
+      }
+    }
+    const cutId = options?.cutId ?? `${this.cutIdPrefix}:${view.name}:${++this.cutCounter}`;
+    const runtime = new MountRuntime(this, view, cutId);
+    this.mounts.set(cutId, runtime);
+    return runtime;
+  }
+
+  private preloadKey(viewName: string, params: Params): string {
+    return `${viewName}\u0000${canonicalParams(params)}`;
+  }
+
+  preload(
+    viewOrName: ViewDef<any, any> | string,
+    params?: Params,
+    options?: { ttlMs?: number },
+  ): () => void {
+    if (this.disposed) throw new Error("Client is disposed");
+    const view = this.resolveView(viewOrName);
+    const effectiveParams = params ?? this.computeParamsFor(view);
+    const key = this.preloadKey(view.name, effectiveParams);
+    const existing = this.preloads.get(key);
+    if (existing && !existing.adopted) {
+      clearTimeout(existing.timer);
+      existing.timer = setTimeout(() => this.expirePreload(key), options?.ttlMs ?? 5_000);
+      return () => this.cancelPreload(key);
+    }
+    const cutId = `${this.cutIdPrefix}:preload:${view.name}:${++this.cutCounter}`;
+    const runtime = new MountRuntime(this, view, cutId, effectiveParams);
+    this.mounts.set(cutId, runtime);
+    const entry: PreloadEntry = {
+      runtime,
+      timer: setTimeout(() => this.expirePreload(key), options?.ttlMs ?? 5_000),
+      adopted: false,
+    };
+    this.preloads.set(key, entry);
+    return () => this.cancelPreload(key);
+  }
+
+  private expirePreload(key: string): void {
+    const entry = this.preloads.get(key);
+    if (!entry) return;
+    this.preloads.delete(key);
+    if (!entry.adopted) entry.runtime.dispose();
+  }
+
+  private cancelPreload(key: string): void {
+    const entry = this.preloads.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.preloads.delete(key);
+    if (!entry.adopted) entry.runtime.dispose();
+  }
+
+  unregisterMount(runtime: MountRuntime): void {
+    this.mounts.delete(runtime.cutId);
+    for (const [key, entry] of this.preloads) {
+      if (entry.runtime === runtime) {
+        clearTimeout(entry.timer);
+        this.preloads.delete(key);
+      }
+    }
+  }
+
+  nativeCollection(name: string): Collection<any, string> | undefined {
+    return this.nativeCollections.get(name);
+  }
+
+  // ---- mutations ----------------------------------------------------------
+
+  txFor(runtime: MountRuntime): ClientTx {
+    return {
+      insert: ((table: Table<any, any> | string, row: AnyRow) =>
+        this.txInsert(table, row, runtime)) as ClientTx["insert"],
+      update: ((
+        table: Table<any, any> | string,
+        key: string,
+        fn: (row: AnyRow) => AnyRow,
+      ) => this.txUpdate(table, key, fn, runtime)) as ClientTx["update"],
+      delete: ((table: Table<any, any> | string, key: string) =>
+        this.txDelete(table, key, runtime)) as ClientTx["delete"],
+    };
+  }
+
+  private findServerTarget(tableName: string): {
+    runtime: MountRuntime;
+    manual: ManualCollection;
+    meta: TableMeta;
+  } | undefined {
+    for (const runtime of this.mounts.values()) {
+      if (runtime.rootMeta.name === tableName) {
+        return { runtime, manual: runtime.rootMirror, meta: runtime.rootMeta };
+      }
+      for (const mirror of runtime.sideMirrors.values()) {
+        if (mirror.meta.name === tableName) {
+          return { runtime, manual: mirror, meta: mirror.meta };
+        }
+      }
+      for (const mirror of runtime.includeMirrors.values()) {
+        if (mirror.meta.name === tableName) {
+          return { runtime, manual: mirror, meta: mirror.meta };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private resolveServerMeta(tableOrName: Table<any, any> | string): TableMeta | undefined {
+    const explicit = tableMetaOf(tableOrName);
+    if (explicit) return explicit;
+    const target = this.findServerTarget(tableNameOf(tableOrName));
+    return target?.meta ?? this.tableMetas.get(tableNameOf(tableOrName));
+  }
+
+  private isLocalTable(table: Table<any, any> | string): boolean {
+    const name = tableNameOf(table);
+    const descriptorMeta = tableMetaOf(table);
+    if (descriptorMeta) return descriptorMeta.kind === "local";
+    return this.localCollections.has(name) && !this.findServerTarget(name);
+  }
+
+  private findTargetFor(
+    table: Table<any, any> | string,
+    preferredRuntime?: MountRuntime,
+  ): { runtime: MountRuntime; manual: ManualCollection; meta: TableMeta } | undefined {
+    const name = tableNameOf(table);
+    const descriptorMeta = tableMetaOf(table);
+    if (descriptorMeta?.kind === "local") return undefined;
+    if (preferredRuntime && this.mounts.has(preferredRuntime.cutId)) {
+      if (preferredRuntime.rootMeta.name === name) {
+        return {
+          runtime: preferredRuntime,
+          manual: preferredRuntime.rootMirror,
+          meta: preferredRuntime.rootMeta,
+        };
+      }
+      for (const mirror of preferredRuntime.sideMirrors.values()) {
+        if (mirror.meta.name === name) {
+          return { runtime: preferredRuntime, manual: mirror, meta: mirror.meta };
+        }
+      }
+      for (const mirror of preferredRuntime.includeMirrors.values()) {
+        if (mirror.meta.name === name) {
+          return { runtime: preferredRuntime, manual: mirror, meta: mirror.meta };
+        }
+      }
+    }
+    return this.findServerTarget(name);
+  }
+
+  private txInsert(
+    table: Table<any, any> | string,
+    row: AnyRow,
+    preferredRuntime?: MountRuntime,
+  ): TxResult {
+    const name = tableNameOf(table);
+    if (this.isLocalTable(table)) {
+      const local = this.localCollections.get(name);
+      if (!local) throw new Error(`Unknown local table "${name}"`);
+      return attemptTx(() => local.insert(clean(row) as any));
+    }
+    const native = this.nativeCollections.get(name);
+    if (native) {
+      return attemptTx(() => native.insert(clean(row) as any));
+    }
+    const target = this.findTargetFor(table, preferredRuntime);
+    if (target) {
+      const cleanValue = clean(row);
+      const key = String(target.meta.getKey(cleanValue));
+      target.runtime.clearRejection(key);
+      return attemptTx(() => target.manual.collection.insert(cleanValue as any));
+    }
+    const meta = this.resolveServerMeta(table);
+    const cleanValue = clean(row);
+    const key = meta ? String(meta.getKey(cleanValue)) : String(cleanValue.id ?? "");
+    return txResultFromPromise(this.sendRaw({ op: "insert", key, row: cleanValue }, name));
+  }
+
+  private txUpdate(
+    table: Table<any, any> | string,
+    key: string,
+    fn: (row: AnyRow) => AnyRow,
+    preferredRuntime?: MountRuntime,
+  ): TxResult {
+    const name = tableNameOf(table);
+    if (this.isLocalTable(table)) {
+      const local = this.localCollections.get(name);
+      if (!local) throw new Error(`Unknown local table "${name}"`);
+      return attemptTx(() =>
+        local.update(key, (draft: any) => {
+          const prev = clean({ ...draft } as AnyRow);
+          const next = fn(prev);
+          replaceDraft(draft, next ?? prev);
+        }),
+      );
+    }
+    const native = this.nativeCollections.get(name);
+    if (native) {
+      return attemptTx(() =>
+        native.update(key, (draft: any) => {
+          const prev = clean({ ...draft } as AnyRow);
+          const next = fn(prev);
+          replaceDraft(draft, next ?? prev);
+        }),
+      );
+    }
+    const target = this.findTargetFor(table, preferredRuntime);
+    if (target) {
+      target.runtime.clearRejection(key);
+      return attemptTx(() =>
+        target.manual.collection.update(key, (draft: any) => {
+          const prev = clean({ ...draft } as AnyRow);
+          const next = fn(prev);
+          replaceDraft(draft, next ?? prev);
+        }),
+      );
+    }
+    const meta = this.resolveServerMeta(table);
+    const existing = meta ? this.findServerRow(meta, key) : undefined;
+    const prev = existing ?? {};
+    const next = clean(fn(prev));
+    return txResultFromPromise(this.sendRaw({ op: "update", key, row: next }, name));
+  }
+
+  private txDelete(
+    table: Table<any, any> | string,
+    key: string,
+    preferredRuntime?: MountRuntime,
+  ): TxResult {
+    const name = tableNameOf(table);
+    if (this.isLocalTable(table)) {
+      const local = this.localCollections.get(name);
+      if (!local) throw new Error(`Unknown local table "${name}"`);
+      return attemptTx(() => local.delete(key));
+    }
+    const native = this.nativeCollections.get(name);
+    if (native) {
+      return attemptTx(() => native.delete(key));
+    }
+    const target = this.findTargetFor(table, preferredRuntime);
+    if (target) {
+      target.runtime.clearRejection(key);
+      return attemptTx(() => target.manual.collection.delete(key));
+    }
+    return txResultFromPromise(this.sendRaw({ op: "delete", key }, name));
+  }
+
+  private findServerRow(meta: TableMeta, key: string): AnyRow | undefined {
+    for (const runtime of this.mounts.values()) {
+      if (runtime.rootMeta.name === meta.name) {
+        const row = runtime.rootMirror.collection.get(key);
+        if (row) return clean(row as AnyRow);
+      }
+      for (const mirror of runtime.sideMirrors.values()) {
+        if (mirror.meta.name === meta.name) {
+          const row = mirror.collection.get(key);
+          if (row) return clean(row as AnyRow);
+        }
+      }
+      for (const mirror of runtime.includeMirrors.values()) {
+        if (mirror.meta.name === meta.name) {
+          const row = mirror.collection.get(key);
+          if (row) return clean(row as AnyRow);
+        }
+      }
+    }
+    return undefined;
+  }
+
+  // ---- wire ---------------------------------------------------------------
+
+  sendMutation(
+    runtime: MountRuntime,
+    meta: TableMeta,
+    message: {
+      readonly op: "insert" | "update" | "delete";
+      readonly key: string;
+      readonly row: AnyRow | undefined;
+    },
+  ): Promise<unknown> {
+    const clientSeq = ++this.clientSeq;
+    return new Promise((resolve, reject) => {
+      this.pendingAcks.set(clientSeq, {
+        resolve,
+        reject,
+        onReject: (cause) => runtime.markRejected(message.key, cause),
+        onSuccess: () => runtime.clearRejection(message.key),
+        table: meta.name,
+        key: message.key,
+        op: message.op,
+      });
+      try {
+        this.transport.send({
+          type: "mutate",
+          clientSeq,
+          table: meta.name,
+          op: message.op,
+          key: message.key,
+          ...(message.row !== undefined ? { row: message.row } : {}),
+        });
+      } catch (error) {
+        this.pendingAcks.delete(clientSeq);
+        reject(error);
+      }
+    });
+  }
+
+  private sendRaw(
+    message: { op: string; key: string; row?: AnyRow },
+    table: string,
+  ): Promise<unknown> {
+    const clientSeq = ++this.clientSeq;
+    return new Promise((resolve, reject) => {
+      this.pendingAcks.set(clientSeq, {
+        resolve,
+        reject,
+        table,
+        key: message.key,
+        op: message.op,
+      });
+      try {
+        this.transport.send({
+          type: "mutate",
+          clientSeq,
+          table,
+          op: message.op as "insert" | "update" | "delete",
+          key: message.key,
+          ...(message.row !== undefined ? { row: message.row } : {}),
+        });
+      } catch (error) {
+        this.pendingAcks.delete(clientSeq);
+        reject(error);
+      }
+    });
+  }
+
+  private onServerMessage(message: ServerMessage): void {
+    if (this.disposed) return;
+    if (!message || (message as any).type !== "frame") return;
+    const frame = message.frame;
+    if (frame.cutId === "@ack") {
+      this.handleAck(frame);
+      return;
+    }
+    this.mounts.get(frame.cutId)?.handleFrame(frame);
+  }
+
+  private handleAck(frame: DeltaFrame): void {
+    for (const delta of frame.deltas) {
+      const seq = delta.ackClientSeq;
+      if (seq === undefined) continue;
+      const pending = this.pendingAcks.get(seq);
+      if (!pending) continue;
+      this.pendingAcks.delete(seq);
+      if (delta.weight === 1 && AsyncResult.isSuccess(delta.value)) {
+        pending.onSuccess?.(delta.value.value);
+        pending.resolve(delta.value.value);
+      } else if (AsyncResult.isFailure(delta.value)) {
+        const cause = delta.value.cause as Cause.Cause<unknown>;
+        pending.onReject?.(cause);
+        pending.reject(causeError(cause));
+      } else {
+        pending.resolve(undefined);
+      }
+    }
+  }
+
+  activeCuts(): number {
+    return this.mounts.size;
+  }
+
+  pendingMutations(): number {
+    return this.pendingAcks.size;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const [key, entry] of [...this.preloads]) {
+      clearTimeout(entry.timer);
+      this.preloads.delete(key);
+      if (!entry.adopted) entry.runtime.dispose();
+    }
+    for (const runtime of [...this.mounts.values()]) {
+      runtime.dispose();
+    }
+    this.mounts.clear();
+    try {
+      unsubscribeOf(this.transportUnsub);
+    } catch {
+      /* ignore */
+    }
+    for (const unsub of this.localUnsubs) unsub();
+    this.localUnsubs = [];
+    this.pendingAcks.clear();
+    for (const collection of this.localCollections.values()) {
+      safeCleanupCollection(collection as any);
+    }
+    this.localCollections.clear();
+  }
+}
+
+export function createClient(config: ClientConfig): IvmClient {
+  return new ClientRuntime(config);
+}
