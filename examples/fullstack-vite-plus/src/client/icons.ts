@@ -175,6 +175,27 @@ export function SpinnerIcon(size = 13) {
   ]);
 }
 
+/** Subtle connected / live signal icon */
+export function WifiIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M2.25 6.25a8.25 8.25 0 0 1 11.5 0")]),
+    h.path([h.Attr("d", "M4.5 8.75a5 5 0 0 1 7 0")]),
+    h.path([h.Attr("d", "M6.75 11.25a1.85 1.85 0 0 1 2.5 0")]),
+    h.circle([h.Attr("cx", "8"), h.Attr("cy", "13.1"), h.Attr("r", "0.65"), h.Attr("fill", "currentColor"), h.Attr("stroke", "none")]),
+  ]);
+}
+
+/** Subtle offline / disconnected signal icon */
+export function WifiOffIcon(size = 13) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M2.25 6.25a8.25 8.25 0 0 1 4.25-2.1")]),
+    h.path([h.Attr("d", "M10.25 4.35a8.25 8.25 0 0 1 3.5 1.9")]),
+    h.path([h.Attr("d", "M4.5 8.75a5 5 0 0 1 2.5-1.3")]),
+    h.path([h.Attr("d", "M6.75 11.25a1.85 1.85 0 0 1 2.5 0")]),
+    h.path([h.Attr("d", "M2.5 2.5l11 11")]),
+  ]);
+}
+
 export type IssueStatus = "backlog" | "in_progress" | "done";
 export type IssuePriority = "low" | "medium" | "high";
 

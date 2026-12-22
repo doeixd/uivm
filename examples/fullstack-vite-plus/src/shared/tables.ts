@@ -1,54 +1,89 @@
-import type { ValidationIssue } from "@doeixd/uivm/core";
+import { Schema } from "@doeixd/uivm/core";
 import { createDb, localSingleton } from "@doeixd/uivm/client";
 import { tableFromDrizzle } from "@doeixd/uivm/drizzle";
 import { commentsTable, issuesTable, projectsTable } from "../db/schema.js";
 
-// Server-owned tables derived directly from our Drizzle SQLite schema
-// Structured field-level `validate` rules run identically on BOTH client (`validateTableRow`) and server!
+// Shared Effect Schemas — auto-converted to Standard Schema v1 inside `tableFromDrizzle`
+// and enforced identically on BOTH client (`validateTableRow`) and server (`IvmValidationError.issues`)!
+export const ProjectSchema = Schema.Struct({
+  id: Schema.String,
+  slug: Schema.String.pipe(
+    Schema.check(
+      Schema.makeFilter(
+        (s: string) =>
+          (s.trim().length >= 2 && /^[a-z0-9-]+$/.test(s.trim())) ||
+          "Slug must be lowercase letters, numbers, or hyphens.",
+      ),
+    ),
+  ),
+  name: Schema.String.pipe(
+    Schema.check(
+      Schema.makeFilter((s: string) => {
+        const len = s.trim().length;
+        if (len < 2) return "Project name must be at least 2 characters.";
+        if (len > 60) return "Project name must be 60 characters or fewer.";
+        return true;
+      }),
+    ),
+  ),
+  description: Schema.String,
+  color: Schema.String,
+  createdAt: Schema.String,
+});
+
+export const IssueSchema = Schema.Struct({
+  id: Schema.String,
+  projectId: Schema.String,
+  key: Schema.String,
+  title: Schema.String.pipe(
+    Schema.check(
+      Schema.makeFilter((s: string) => {
+        const len = s.trim().length;
+        if (len < 3) return "Issue title must be at least 3 characters.";
+        if (len > 140) return "Issue title must be 140 characters or fewer.";
+        return true;
+      }),
+    ),
+  ),
+  description: Schema.String,
+  status: Schema.Literals(["backlog", "in_progress", "done"]),
+  priority: Schema.Literals(["low", "medium", "high"]),
+  assignee: Schema.String,
+  done: Schema.Boolean,
+  createdAt: Schema.String,
+});
+
+export const CommentSchema = Schema.Struct({
+  id: Schema.String,
+  issueId: Schema.String,
+  author: Schema.String,
+  body: Schema.String.pipe(
+    Schema.check(
+      Schema.makeFilter((s: string) => {
+        const len = s.trim().length;
+        if (len < 2) return "Comment must be at least 2 characters.";
+        if (len > 2000) return "Comment must be 2,000 characters or fewer.";
+        return true;
+      }),
+    ),
+  ),
+  createdAt: Schema.String,
+});
+
+// Server-owned tables derived directly from our Drizzle SQLite schema + Effect Schema validation
 export const projects = tableFromDrizzle(projectsTable, {
   name: "projects",
-  validate: (row) => {
-    const out: ValidationIssue[] = [];
-    const name = row.name.trim();
-    const slug = row.slug.trim();
-    if (name.length < 2) {
-      out.push({ path: "name", message: "Project name must be at least 2 characters." });
-    } else if (name.length > 60) {
-      out.push({ path: "name", message: "Project name must be 60 characters or fewer." });
-    }
-    if (slug.length < 2 || !/^[a-z0-9-]+$/.test(slug)) {
-      out.push({ path: "slug", message: "Slug must be lowercase letters, numbers, or hyphens." });
-    }
-    return out;
-  },
+  schema: ProjectSchema,
 });
 
 export const issues = tableFromDrizzle(issuesTable, {
   name: "issues",
-  validate: (row) => {
-    const out: ValidationIssue[] = [];
-    const title = row.title.trim();
-    if (title.length < 3) {
-      out.push({ path: "title", message: "Issue title must be at least 3 characters." });
-    } else if (title.length > 140) {
-      out.push({ path: "title", message: "Issue title must be 140 characters or fewer." });
-    }
-    return out;
-  },
+  schema: IssueSchema,
 });
 
 export const comments = tableFromDrizzle(commentsTable, {
   name: "comments",
-  validate: (row) => {
-    const out: ValidationIssue[] = [];
-    const body = row.body.trim();
-    if (body.length < 2) {
-      out.push({ path: "body", message: "Comment must be at least 2 characters." });
-    } else if (body.length > 2000) {
-      out.push({ path: "body", message: "Comment must be 2,000 characters or fewer." });
-    }
-    return out;
-  },
+  schema: CommentSchema,
 });
 
 // Browser-owned singleton local tables (participate natively in joins & parameterized cuts!)

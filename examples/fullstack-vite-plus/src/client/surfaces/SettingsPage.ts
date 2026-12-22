@@ -2,7 +2,7 @@ import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
 import { createTxState, h } from "@doeixd/uivm/dom";
 import { projects, theme } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
-import { AlertCircleIcon } from "../icons.js";
+import { AlertCircleIcon, WifiIcon, WifiOffIcon } from "../icons.js";
 import { AppControlsService, FeedbackService, RouterService } from "../router.js";
 
 export const SettingsPage = defineSurface(
@@ -138,13 +138,16 @@ export const SettingsPage = defineSurface(
                   ),
                 ],
                 [
-                  h.span([
-                    h.Class(() => ({
-                      "status-dot": true,
-                      online: req.services.controls.online(),
-                      offline: !req.services.controls.online(),
-                    })),
-                  ]),
+                  h.span(
+                    [
+                      h.Class(() => ({
+                        "conn-icon": true,
+                        online: req.services.controls.online(),
+                        offline: !req.services.controls.online(),
+                      })),
+                    ],
+                    [() => (req.services.controls.online() ? WifiIcon(13) : WifiOffIcon(13))],
+                  ),
                   h.text(() =>
                     req.services.controls.online()
                       ? "Go Offline"

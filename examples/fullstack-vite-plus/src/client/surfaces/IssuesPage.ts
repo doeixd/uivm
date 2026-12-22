@@ -7,6 +7,7 @@ import { activeProjectView, projectIssuesView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
   CommentIcon,
+  IssuesIcon,
   PlusIcon,
   PriorityIcon,
   SearchIcon,
@@ -15,6 +16,7 @@ import {
   StatusIcon,
   TrashIcon,
 } from "../icons.js";
+import { EmptyState } from "../EmptyState.js";
 import { FeedbackService, RouterService } from "../router.js";
 
 const NEXT_STATUS = {
@@ -47,10 +49,18 @@ export const IssuesPage = defineSurface(
     const [draftPriority, setDraftPriority] = createSignal<"low" | "medium" | "high">("medium");
     const [filterState, setFilterState] = createSignal(req.state.filters.get());
     const [focusedId, setFocusedId] = createSignal<string | null>(null);
+    const [listVersion, setListVersion] = createSignal(0);
     let titleInputEl: HTMLInputElement | undefined;
     let searchInputEl: HTMLInputElement | undefined;
     let formEl: HTMLFormElement | undefined;
     let listEl: HTMLUListElement | undefined;
+
+    onCleanup(
+      req.views.issues.rows.subscribe(() => {
+        setListVersion((v) => v + 1);
+        flush();
+      }),
+    );
 
     const createTx = createTxState({
       onSuccess: (label) => {
@@ -426,12 +436,40 @@ export const IssuesPage = defineSurface(
       h.list(req.views.issues, {
         tag: "ul",
         attrs: [
-          h.Class("issue-list"),
+          h.Class(() => {
+            listVersion();
+            filterState();
+            const total = req.views.issues.rows.keys().length;
+            return {
+              "issue-list": true,
+              hidden: total > 0 && visibleIssueIds().length === 0,
+            };
+          }),
           h.ref((el) => {
             listEl = el as HTMLUListElement;
           }),
         ],
-        empty: () => h.li([h.Class("empty-box")], ["No issues in this project yet."]),
+        empty: () =>
+          h.li(
+            [],
+            [
+              EmptyState({
+                icon: IssuesIcon(16),
+                title: "No issues in this project yet",
+                description: "Capture bugs, tasks, or specs above — every write syncs live to SQLite.",
+                inList: true,
+                testId: "issues-empty",
+                action: h.button(
+                  [
+                    h.Type("button"),
+                    h.Class("btn btn-primary btn-sm"),
+                    h.OnClick(() => titleInputEl?.focus()),
+                  ],
+                  [PlusIcon(12), h.span([], ["Create first issue"]), h.span([h.Class("kbd")], ["c"])],
+                ),
+              }),
+            ],
+          ),
         render: (entry, id) =>
           h.li(
             [
@@ -581,6 +619,33 @@ export const IssuesPage = defineSurface(
             ],
           ),
       }),
+
+      // Filtered-to-zero empty state (when project has issues, but active status/search filter hides all of them)
+      h.when(
+        () => {
+          listVersion();
+          filterState();
+          const total = req.views.issues.rows.keys().length;
+          return total > 0 && visibleIssueIds().length === 0;
+        },
+        () =>
+          EmptyState({
+            icon: SearchIcon(16),
+            title: "No matching issues",
+            description: "No issues match your current status or search filter.",
+            compact: true,
+            testId: "issues-filtered-empty",
+            action: h.button(
+              [
+                h.Type("button"),
+                h.Class("btn btn-sm"),
+                h.Attr("data-clear-filters", "true"),
+                h.OnClick(() => req.state.filters.set({ status: "all", priority: "all", search: "" })),
+              ],
+              ["Clear filters"],
+            ),
+          }),
+      ),
 
       // Subtle Vim / keyboard discoverability footer
       h.div([h.Class("kb-hint-bar")], [

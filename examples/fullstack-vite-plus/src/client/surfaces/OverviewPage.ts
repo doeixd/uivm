@@ -8,9 +8,11 @@ import {
   AlertCircleIcon,
   ArrowUpRightIcon,
   CloseIcon,
+  OverviewGridIcon,
   PlusIcon,
   SpinnerIcon,
 } from "../icons.js";
+import { EmptyState } from "../EmptyState.js";
 import { FeedbackService, RouterService } from "../router.js";
 
 const COLORS = ["#38bdf8", "#a78bfa", "#22c55e", "#eab308", "#f43f5e"] as const;
@@ -182,7 +184,21 @@ export const OverviewPage = defineSurface(
       h.list(req.views.projects, {
         tag: "div",
         attrs: h.Class("project-grid"),
-        empty: () => h.div([h.Class("empty-box")], ["No projects yet. Create one to begin."]),
+        empty: () =>
+          EmptyState({
+            icon: OverviewGridIcon(16),
+            title: "No projects yet",
+            description: "Create a project workspace to track issues and live cuts.",
+            testId: "projects-empty",
+            action: h.button(
+              [
+                h.Type("button"),
+                h.Class("btn btn-primary btn-sm"),
+                h.OnClick(() => openModal()),
+              ],
+              [PlusIcon(12), h.span([], ["New Project"]), h.span([h.Class("kbd")], ["c"])],
+            ),
+          }),
         render: (entry, key) =>
           h.div(
             [

@@ -27,6 +27,8 @@ import {
   SearchIcon,
   SettingsIcon,
   SunIcon,
+  WifiIcon,
+  WifiOffIcon,
 } from "./icons.js";
 import { OverviewPage } from "./surfaces/OverviewPage.js";
 import { IssuesPage } from "./surfaces/IssuesPage.js";
@@ -409,13 +411,17 @@ export function createPulseApp(
       h.div([h.Class("sidebar-footer")], [
         h.div([h.Class("status-row")], [
           h.div([h.Class("status-indicator")], [
-            h.span([
-              h.Class(() => ({
-                "status-dot": true,
-                online: controls.online(),
-                offline: !controls.online(),
-              })),
-            ]),
+            h.span(
+              [
+                h.Class(() => ({
+                  "conn-icon": true,
+                  online: controls.online(),
+                  offline: !controls.online(),
+                })),
+                h.Attr("data-connection-state", () => (controls.online() ? "online" : "offline")),
+              ],
+              [() => (controls.online() ? WifiIcon(13) : WifiOffIcon(13))],
+            ),
             h.span([h.Class("status-indicator-text")], [
               h.text(() =>
                 controls.online()
@@ -472,105 +478,107 @@ export function createPulseApp(
       ]),
     ]),
 
-    // Main content column with ALWAYS-PRESENT 48px sticky header (zero vertical CLS across all routes!)
+    // Main content column with ALWAYS-PRESENT 48px sticky header aligned to exact page container edges
     h.main([h.Class("main")], [
       h.header([h.Class("project-header")], [
-        h.div([h.Class("project-header-title")], [
-          h.button(
-            [
-              h.Type("button"),
-              h.Class("header-crumb-link"),
-              h.OnClick(() =>
-                router.navigate({
-                  page: "overview",
-                  projectId: router.current().projectId,
-                  issueId: "",
+        h.div([h.Class("project-header-inner")], [
+          h.div([h.Class("project-header-title")], [
+            h.button(
+              [
+                h.Type("button"),
+                h.Class("header-crumb-link"),
+                h.OnClick(() =>
+                  router.navigate({
+                    page: "overview",
+                    projectId: router.current().projectId,
+                    issueId: "",
+                  }),
+                ),
+              ],
+              ["Workspace"],
+            ),
+            h.span([h.Class("crumb-sep")], ["/"]),
+            h.when(
+              () => router.current().page === "overview",
+              () => h.span([h.Class("header-project-name")], ["Overview"]),
+              () =>
+                h.matchOne(headerProject, {
+                  onEmpty: () => h.span([h.Class("header-project-name")], ["Project"]),
+                  onSuccess: (p) => [
+                    h.span([h.Class("dot"), h.Style(() => ({ background: p().color }))]),
+                    h.span([h.Class("header-project-name")], [h.text(() => p().name)]),
+                  ],
                 }),
-              ),
-            ],
-            ["Workspace"],
-          ),
-          h.span([h.Class("crumb-sep")], ["/"]),
-          h.when(
-            () => router.current().page === "overview",
-            () => h.span([h.Class("header-project-name")], ["Overview"]),
-            () =>
-              h.matchOne(headerProject, {
-                onEmpty: () => h.span([h.Class("header-project-name")], ["Project"]),
-                onSuccess: (p) => [
-                  h.span([h.Class("dot"), h.Style(() => ({ background: p().color }))]),
-                  h.span([h.Class("header-project-name")], [h.text(() => p().name)]),
-                ],
-              }),
-          ),
-        ]),
-        h.div([h.Class("header-actions")], [
-          h.when(
-            () => router.current().page !== "overview",
-            () =>
-              h.nav([h.Class("tabs")], [
-                h.button(
-                  [
-                    h.Type("button"),
-                    h.Class(() => ({
-                      tab: true,
-                      active:
-                        router.current().page === "issues" ||
-                        router.current().page === "issueDetail",
-                    })),
-                    h.OnClick(() =>
-                      router.navigate({
-                        page: "issues",
-                        projectId: router.current().projectId,
-                        issueId: "",
-                      }),
-                    ),
-                  ],
-                  [IssuesIcon(13), h.span([], ["Issues"])],
-                ),
-                h.button(
-                  [
-                    h.Type("button"),
-                    h.Class(() => ({
-                      tab: true,
-                      active: router.current().page === "settings",
-                    })),
-                    h.Attr("data-nav-settings", "true"),
-                    h.OnClick(() =>
-                      router.navigate({
-                        page: "settings",
-                        projectId: router.current().projectId,
-                        issueId: "",
-                      }),
-                    ),
-                  ],
-                  [SettingsIcon(13), h.span([], ["Settings"])],
-                ),
-              ]),
-          ),
-          h.button(
-            [
-              h.Type("button"),
-              h.Class("header-cmd-btn"),
-              h.Attr("data-open-palette", "true"),
-              h.Title("Command Palette (Ctrl/Cmd + K)"),
-              h.OnClick(() => openPalette()),
-            ],
-            [CommandIcon(12), h.span([h.Class("kbd")], ["⌘K"])],
-          ),
-          h.button(
-            [
-              h.Type("button"),
-              h.Class("header-cmd-btn"),
-              h.Attr("data-open-shortcuts", "true"),
-              h.Title("Keyboard & Vim Shortcuts (?)"),
-              h.OnClick(() => {
-                setShortcutsOpen((v) => !v);
-                flush();
-              }),
-            ],
-            [KeyboardIcon(12), h.span([h.Class("kbd")], ["?"])],
-          ),
+            ),
+          ]),
+          h.div([h.Class("header-actions")], [
+            h.when(
+              () => router.current().page !== "overview",
+              () =>
+                h.nav([h.Class("tabs")], [
+                  h.button(
+                    [
+                      h.Type("button"),
+                      h.Class(() => ({
+                        tab: true,
+                        active:
+                          router.current().page === "issues" ||
+                          router.current().page === "issueDetail",
+                      })),
+                      h.OnClick(() =>
+                        router.navigate({
+                          page: "issues",
+                          projectId: router.current().projectId,
+                          issueId: "",
+                        }),
+                      ),
+                    ],
+                    [IssuesIcon(13), h.span([], ["Issues"])],
+                  ),
+                  h.button(
+                    [
+                      h.Type("button"),
+                      h.Class(() => ({
+                        tab: true,
+                        active: router.current().page === "settings",
+                      })),
+                      h.Attr("data-nav-settings", "true"),
+                      h.OnClick(() =>
+                        router.navigate({
+                          page: "settings",
+                          projectId: router.current().projectId,
+                          issueId: "",
+                        }),
+                      ),
+                    ],
+                    [SettingsIcon(13), h.span([], ["Settings"])],
+                  ),
+                ]),
+            ),
+            h.button(
+              [
+                h.Type("button"),
+                h.Class("header-cmd-btn"),
+                h.Attr("data-open-palette", "true"),
+                h.Title("Command Palette (Ctrl/Cmd + K)"),
+                h.OnClick(() => openPalette()),
+              ],
+              [CommandIcon(12), h.span([h.Class("kbd")], ["⌘K"])],
+            ),
+            h.button(
+              [
+                h.Type("button"),
+                h.Class("header-cmd-btn"),
+                h.Attr("data-open-shortcuts", "true"),
+                h.Title("Keyboard & Vim Shortcuts (?)"),
+                h.OnClick(() => {
+                  setShortcutsOpen((v) => !v);
+                  flush();
+                }),
+              ],
+              [KeyboardIcon(12), h.span([h.Class("kbd")], ["?"])],
+            ),
+          ]),
         ]),
       ]),
       outlet,

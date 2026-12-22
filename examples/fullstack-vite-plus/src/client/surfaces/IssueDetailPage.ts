@@ -7,11 +7,13 @@ import { issueDetailView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
   ChevronLeftIcon,
+  CommentIcon,
   PriorityIcon,
   SpinnerIcon,
   StatusIcon,
   TrashIcon,
 } from "../icons.js";
+import { EmptyState } from "../EmptyState.js";
 import { FeedbackService, RouterService } from "../router.js";
 
 const NEXT_STATUS = {
@@ -100,20 +102,23 @@ export const IssueDetailPage = defineSurface(
       },
     });
 
-    return h.div([h.Class("page page-wide")], [
+    return h.div([h.Class("page")], [
       h.matchOne(req.views.detail, {
         onEmpty: () =>
-          h.div([h.Class("empty-box")], [
-            h.p([], ["Issue not found (it may have been deleted)."]),
-            h.button(
+          EmptyState({
+            icon: AlertCircleIcon(16),
+            title: "Issue not found",
+            description: "This issue may have been deleted or moved to another project.",
+            testId: "issue-not-found",
+            action: h.button(
               [
                 h.Type("button"),
-                h.Class("btn"),
+                h.Class("btn btn-sm"),
                 h.OnClick(() => goBack()),
               ],
-              [ChevronLeftIcon(14), h.span([], ["Back to Issues"])],
+              [ChevronLeftIcon(13), h.span([], ["Back to Issues"]), h.span([h.Class("kbd")], ["u"])],
             ),
-          ]),
+          }),
         onSuccess: (issue, res) => [
           h.div([h.Class("breadcrumb")], [
             h.button(
@@ -193,7 +198,26 @@ export const IssueDetailPage = defineSurface(
                   tag: "ul",
                   attrs: h.Class("comment-list"),
                   empty: () =>
-                    h.li([h.Class("empty-box")], ["No comments yet. Start the discussion."]),
+                    h.li(
+                      [],
+                      [
+                        EmptyState({
+                          icon: CommentIcon(15),
+                          title: "No discussion yet",
+                          description: "Leave a note or status update to start the conversation.",
+                          compact: true,
+                          testId: "comments-empty",
+                          action: h.button(
+                            [
+                              h.Type("button"),
+                              h.Class("btn btn-sm"),
+                              h.OnClick(() => commentInputEl?.focus()),
+                            ],
+                            [h.span([], ["Write a comment"]), h.span([h.Class("kbd")], ["c"])],
+                          ),
+                        }),
+                      ],
+                    ),
                   render: (cEntry, cId) =>
                     h.li([h.Class("comment-card"), h.Attr("data-comment-id", cId)], [
                       h.matchEntry(cEntry, {
