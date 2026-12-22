@@ -9,11 +9,18 @@
     "directory": "packages/planner"
   },
   "homepage": "https://github.com/doeixd/uivm#readme",
+  "bugs": {
+    "url": "https://github.com/doeixd/uivm/issues"
+  },
+  "keywords": ["uivm", "ivm", "tanstack-db", "effect", "realtime", "local-first", "drizzle"],
+  "engines": { "node": ">=22.0.0" },
+  "publishConfig": { "access": "public" },
   "type": "module",
   "sideEffects": false,
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {

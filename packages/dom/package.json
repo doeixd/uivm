@@ -9,11 +9,18 @@
     "directory": "packages/dom"
   },
   "homepage": "https://github.com/doeixd/uivm#readme",
+  "bugs": {
+    "url": "https://github.com/doeixd/uivm/issues"
+  },
+  "keywords": ["uivm", "solid-js", "dom", "ssr", "router", "devtools", "fine-grained"],
+  "engines": { "node": ">=22.0.0" },
+  "publishConfig": { "access": "public" },
   "type": "module",
   "sideEffects": false,
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {
