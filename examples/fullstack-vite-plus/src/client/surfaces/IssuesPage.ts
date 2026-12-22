@@ -341,6 +341,8 @@ export const IssuesPage = defineSurface(
       h.div([h.Class("issues-toolbar")], [
         h.form(
           [
+            h.Attr("method", "post"),
+            h.Attr("action", "/api/uivm/form/issue"),
             h.Class(() => ({
               "create-bar": true,
               "has-error": Boolean(createTx.errorMessage()),
@@ -354,9 +356,15 @@ export const IssuesPage = defineSurface(
             }),
           ],
           [
+            h.input([
+              h.Type("hidden"),
+              h.Name("projectId"),
+              h.Value(() => req.state.route.get().projectId),
+            ]),
             h.span([h.Class("create-bar-icon")], [PlusIcon(14)]),
             h.input([
               h.Type("text"),
+              h.Name("title"),
               h.Class("create-bar-input"),
               h.Attr("data-new-issue-input", "true"),
               h.Attr("aria-invalid", () => (createTx.fieldError("title") ? "true" : "false")),
@@ -375,6 +383,7 @@ export const IssuesPage = defineSurface(
             h.span([h.Class("create-bar-divider")]),
             h.select(
               [
+                h.Name("priority"),
                 h.Class("select create-bar-select"),
                 h.Attr("aria-label", "Priority"),
                 h.Value(() => draftPriority()),
@@ -425,19 +434,27 @@ export const IssuesPage = defineSurface(
             ]),
         ),
 
-        // Minimal segmented status filter bar + inline search
+        // Minimal segmented status filter bar (progressive <a href> works even with JS disabled!)
         h.div([h.Class("filter-bar")], [
           h.div([h.Class("segmented"), h.Role("tablist")], [
-            ...(["all", "backlog", "in_progress", "done"] as const).map((status) =>
-              h.button(
+            ...(["all", "backlog", "in_progress", "done"] as const).map((status) => {
+              const pid = req.state.route.get().projectId;
+              const filterHref =
+                status === "all"
+                  ? `/projects/${encodeURIComponent(pid)}/issues`
+                  : `/projects/${encodeURIComponent(pid)}/issues?status=${status}`;
+              return h.a(
                 [
-                  h.Type("button"),
+                  h.Href(filterHref),
                   h.Class(() => ({ "seg-btn": true, active: filterState().status === status })),
-                  h.OnClick(() => req.state.filters.set({ status })),
+                  h.OnClick((e) => {
+                    e.preventDefault();
+                    req.state.filters.set({ status });
+                  }),
                 ],
                 [status === "in_progress" ? "In Progress" : status[0]!.toUpperCase() + status.slice(1)],
-              ),
-            ),
+              );
+            }),
           ]),
           h.div([h.Class("search-wrap")], [
             h.span([h.Class("search-icon")], [SearchIcon(13)]),

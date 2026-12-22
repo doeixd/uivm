@@ -10,6 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
     />
+    <link rel="stylesheet" href="/src/client/styles.css" />
     <!-- Pre-paint theme script: prevents any dark/light flash (zero FOUC) -->
     <script>
       (function () {
@@ -35,7 +36,7 @@
     <!--uivm-ssr-->
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app" data-uivm-ssr="true"><!--uivm-ssr-html--></div>
     <script type="module" src="/src/client/main.ts"></script>
   </body>
 </html>

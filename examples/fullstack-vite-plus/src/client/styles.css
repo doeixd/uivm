@@ -191,11 +191,28 @@ textarea {
 a.brand,
 a.nav-item,
 a.tab,
+a.seg-btn,
 a.header-crumb-link,
 a.project-card,
 a.issue-title-link,
 a.link-btn {
   text-decoration: none;
+}
+
+a.seg-btn {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Progressive enhancement: hide JS-only keyboard shortcut hints when scripting is disabled */
+@media (scripting: none) {
+  .kb-hint-bar,
+  .nav-kbd,
+  .header-cmd-btn,
+  .header-help-btn,
+  .header-divider {
+    display: none;
+  }
 }
 
 .project-layout,

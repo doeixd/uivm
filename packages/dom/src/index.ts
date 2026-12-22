@@ -7,6 +7,7 @@ import {
   createEffect,
   createMemo,
   createProjection,
+  createRenderEffect,
   createRoot,
   createSignal,
   flush,
@@ -159,17 +160,31 @@ function registerUnownedDisposer(node: Node, dispose: () => void): void {
   else unownedDisposers.set(node, [dispose]);
 }
 
+const SSR_FLAG = Symbol.for("uivm.ssr.active");
+
+/** Internal helper: uses `createRenderEffect` during Node SSR (since Solid 2.0 server skips `createEffect` apply) and `createEffect` in the browser. */
+export function runDomEffect<T>(
+  compute: () => T,
+  apply: (next: T) => void | (() => void),
+): void {
+  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
+    createRenderEffect(compute as any, apply as any);
+  } else {
+    createEffect(compute as any, apply as any);
+  }
+}
+
 function createManagedEffect(
   target: Node,
   compute: () => unknown,
   apply: (next: any) => void | (() => void),
 ): void {
   if (getOwner()) {
-    createEffect(compute as any, apply as any);
+    runDomEffect(compute, apply);
     return;
   }
   const dispose = createRoot((disposeRoot) => {
-    createEffect(compute as any, apply as any);
+    runDomEffect(compute, apply);
     return disposeRoot;
   });
   registerUnownedDisposer(target, dispose);
@@ -185,10 +200,15 @@ function bindReactive<T>(
   });
 }
 
+const isDomNode = (value: unknown): value is Node =>
+  value !== null &&
+  typeof value === "object" &&
+  typeof (value as { nodeType?: unknown }).nodeType === "number";
+
 const hasAccessor = (value: unknown): boolean => {
   if (typeof value === "function") return true;
   if (Array.isArray(value)) return value.some((item) => hasAccessor(item));
-  if (value && typeof value === "object" && !(value instanceof Node)) {
+  if (value && typeof value === "object" && !isDomNode(value)) {
     // Object maps in ClassValue only contain boolean values; still be safe.
     return Object.values(value as Record<string, unknown>).some((v) => typeof v === "function");
   }
@@ -445,11 +465,16 @@ function collectExpandedNodes(roots: readonly Node[], out: Node[] = []): Node[] 
   return out;
 }
 
+const isDetachedNode = (node: Node): boolean =>
+  !node.parentNode || node.parentNode.nodeType === 11;
+
 function insertAfterAnchor(anchor: Node, nodes: ReadonlyArray<Node>): void {
   const parent = anchor.parentNode;
   if (!parent) return;
   const before = anchor.nextSibling;
-  for (const node of nodes) parent.insertBefore(node, before);
+  for (const node of collectExpandedNodes(nodes)) {
+    if (isDetachedNode(node)) parent.insertBefore(node, before);
+  }
 }
 
 function mountBranch(
@@ -492,8 +517,14 @@ function appendDomChild(parent: Node, child: DomChild): void {
     parent.appendChild(document.createTextNode(String(child)));
     return;
   }
-  if (child instanceof Node) {
+  if (isDomNode(child)) {
     parent.appendChild(child);
+    const owned = anchorOwnedNodes.get(child);
+    if (owned && owned.length > 0) {
+      for (const node of collectExpandedNodes(owned)) {
+        if (isDetachedNode(node)) parent.appendChild(node);
+      }
+    }
     return;
   }
   if (Array.isArray(child)) {
@@ -959,11 +990,12 @@ function shallowSeedRecord(obj: Record<string, unknown>): Record<string, unknown
 
 function matchEntry<A, E>(entry: Accessor<Entry<A, E>>, options: MatchEntryOptions<A, E>): Node {
   const anchor = document.createComment("");
-  const tag = createMemo(() => entry()._tag);
+  const tag = createMemo(() => entry()?._tag);
   createBranchEffect(
     anchor,
     () => tag(),
     (nextTag) => {
+      if (!nextTag) return undefined;
       if (nextTag === "Success") {
         const initial = untrack(() => (entry() as { value: A }).value);
         if (isPlainRecord(initial)) {
@@ -1098,7 +1130,8 @@ function matchOne<A, E = unknown>(
   return anchor;
 }
 
-function dispatchMatchError(causeValue: Cause.Cause<any>, handlers: MatchErrorHandlers): DomChild {
+function dispatchMatchError(causeValue: Cause.Cause<any> | undefined, handlers: MatchErrorHandlers): DomChild {
+  if (causeValue == null) return undefined;
   const opt = Cause.findErrorOption(causeValue);
   const err = Option.isSome(opt) ? opt.value : causeValue;
   if (err && typeof err === "object" && "_tag" in err) {
@@ -1257,9 +1290,15 @@ function adoptUnownedSubtree(root: Node): void {
   visit(root);
 }
 
+export interface MountOptions {
+  /** Replace existing children of `container` atomically (used when hydrating SSR HTML). */
+  readonly replace?: boolean;
+}
+
 export function mount(
   container: Element | string,
   root: Node | (() => Node),
+  options?: MountOptions,
 ): MountHandle {
   const containerEl =
     typeof container === "string"
@@ -1271,15 +1310,30 @@ export function mount(
   let disposeRoot: (() => void) | undefined;
   let unmounted = false;
 
+  const shouldReplace =
+    options?.replace === true ||
+    (options?.replace !== false &&
+      typeof containerEl.hasAttribute === "function" &&
+      containerEl.hasAttribute("data-uivm-ssr"));
+
   const hasOuterOwner = getOwner() !== null;
   disposeRoot = createRoot((dispose) => {
     rootNode = typeof root === "function" ? root() : root;
     adoptUnownedSubtree(rootNode);
-    containerEl.appendChild(rootNode);
+    if (!shouldReplace) {
+      containerEl.appendChild(rootNode);
+    }
     return dispose;
   });
 
   if (!hasOuterOwner) flush();
+
+  if (shouldReplace) {
+    // Atomic off-DOM swap: live Solid 2.0 tree is already rendered & hydrated -> zero flash!
+    while (containerEl.firstChild) containerEl.removeChild(containerEl.firstChild);
+    containerEl.removeAttribute?.("data-uivm-ssr");
+    containerEl.appendChild(rootNode);
+  }
 
   const collectStats = (): MountStats => {
     let lists = 0;
@@ -1320,6 +1374,18 @@ export function mount(
     },
     stats: collectStats,
   };
+}
+
+/**
+ * Hydrates a server-rendered container atomically: builds & flushes the live SolidJS 2.0
+ * DOM tree completely off-DOM from the hydrated client snapshot, then swaps it into
+ * `container` in a single synchronous frame (zero blank flash, zero duplicate DOM).
+ */
+export function hydrate(
+  container: Element | string,
+  root: Node | (() => Node),
+): MountHandle {
+  return mount(container, root, { replace: true });
 }
 
 /** Global count of mounted keyed lists (for leak checks in tests). */

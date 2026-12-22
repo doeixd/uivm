@@ -387,6 +387,8 @@ export const IssueDetailPage = defineSurface(
                 }),
                 h.form(
                   [
+                    h.Attr("method", "post"),
+                    h.Attr("action", "/api/uivm/form/comment"),
                     h.Class(() => ({
                       "comment-composer": true,
                       "has-error": Boolean(commentTx.errorMessage()),
@@ -417,7 +419,18 @@ export const IssueDetailPage = defineSurface(
                   ],
                   [
                     h.input([
+                      h.Type("hidden"),
+                      h.Name("projectId"),
+                      h.Value(() => issue().projectId),
+                    ]),
+                    h.input([
+                      h.Type("hidden"),
+                      h.Name("issueId"),
+                      h.Value(() => issue().id),
+                    ]),
+                    h.input([
                       h.Type("text"),
+                      h.Name("author"),
                       h.Class("input author-input"),
                       h.Placeholder("Author"),
                       h.ref((el) => {
@@ -427,6 +440,7 @@ export const IssueDetailPage = defineSurface(
                     ]),
                     h.input([
                       h.Type("text"),
+                      h.Name("body"),
                       h.Class("comment-composer-input"),
                       h.Attr("data-comment-input", "true"),
                       h.Placeholder("Leave a comment… (press c)"),

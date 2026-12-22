@@ -85,6 +85,7 @@ All packages are ESM-only and marked `"sideEffects": false`:
 | **`@doeixd/uivm/devtools`** | Zero-dependency floating DevTools overlay (`mountDevtools(client)`) powered by `client.inspect()` and `client.subscribeEvents()`, built with `h` itself and tree-shaken out of production unless imported. |
 | **`@doeixd/uivm/router`** | Zero-dependency type-safe nested router (`defineRoute`, `defineRouter`, `mountRouterOutlet`, `routerLink`) with persistent layouts, parallel async `loader()`s, hover/intent prefetching, live BFCache (`client.park()`), scroll restoration, and one-line SSR `dehydrate()`. |
 | **`@doeixd/uivm/solid-router`** | Zero-dependency `@solidjs/router` 2.x adapter (`createSolidRouterBridge`, `withUivmRoute`, `createSolidRoutePreload`, `syncSolidRouterState`, `useIvmView`, `useIvmSurface`, `dehydrateSolidRouter`) preserving `Router.paths` literal types, `intentPreload()`, live BFCache on unmount, and SSR dehydration. |
+| **`@doeixd/uivm/ssr`** | Zero-dependency HTML SSR & streaming renderer (`renderToHtml`, `renderToHtmlStream`, `createSsrDocument`, `escapeHtml`) — renders `h`, `keyedList`, `mountSurface`, and `mountRouterOutlet` directly to XSS-escaped HTML on Node/Bun/Deno/Edge without jsdom or `@solidjs/web`, paired with atomic zero-flash `hydrate()`. |
 
 Modular underlying packages are also available individually: `@doeixd/uivm-core`, `@doeixd/uivm-planner`, and `@doeixd/uivm-dom`.
 

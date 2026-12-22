@@ -10,9 +10,11 @@ const fromHere = (rel: string) => fileURLToPath(new URL(rel, import.meta.url));
  */
 function pulseFullstackPlugin() {
   let runtime: PulseServerRuntime | undefined;
+  let viteServer: any;
   return {
     name: "pulse-uivm-fullstack",
     async configureServer(server: any) {
+      viteServer = server;
       const { createPulseRuntime } = await import("./src/server/runtime.js");
       runtime = createPulseRuntime({
         dbPath: process.env.PULSE_DB_PATH ?? fromHere("./data/pulse.db"),
@@ -26,15 +28,28 @@ function pulseFullstackPlugin() {
         runtime = undefined;
       });
     },
-    transformIndexHtml(html: string, ctx: { originalUrl?: string }) {
+    async transformIndexHtml(html: string, ctx: { originalUrl?: string }) {
       if (!runtime) return html;
-      const pathname = new URL(ctx.originalUrl ?? "/", "http://localhost").pathname;
-      const snap = runtime.ssrSnapshotForPath(pathname);
+      const originalUrl = ctx.originalUrl ?? "/";
+      let appHtml = "";
+      let snap = runtime.ssrSnapshotForPath(new URL(originalUrl, "http://localhost").pathname);
+      let role = runtime.getRole();
+      try {
+        const ssrMod = await viteServer.ssrLoadModule("/src/server/ssr.ts");
+        const rendered = ssrMod.renderPulsePageHtml(runtime, originalUrl);
+        appHtml = rendered.html;
+        snap = rendered.snapshot;
+        role = rendered.role;
+      } catch (err) {
+        console.error("[pulse-ssr] fallback to JSON-only SSR:", err);
+      }
       const ssrScript = `<script>window.__UIVM_SSR__=${JSON.stringify({
         snapshot: snap,
-        role: runtime.getRole(),
+        role,
       }).replace(/</g, "\\u003c")};</script>`;
-      return html.replace("<!--uivm-ssr-->", ssrScript);
+      return html
+        .replace("<!--uivm-ssr-->", ssrScript)
+        .replace("<!--uivm-ssr-html-->", appHtml);
     },
   };
 }
@@ -72,6 +87,8 @@ export default defineConfig(({ mode }) => {
       { find: "@doeixd/uivm/drizzle", replacement: fromHere("../../packages/uivm/src/drizzle.ts") },
       { find: "@doeixd/uivm/rpc", replacement: fromHere("../../packages/uivm/src/rpc.ts") },
       { find: "@doeixd/uivm/router", replacement: fromHere("../../packages/uivm/src/router.ts") },
+      { find: "@doeixd/uivm/solid-router", replacement: fromHere("../../packages/uivm/src/solid-router.ts") },
+      { find: "@doeixd/uivm/ssr", replacement: fromHere("../../packages/uivm/src/ssr.ts") },
       { find: /^@doeixd\/uivm$/, replacement: fromHere("../../packages/uivm/src/index.ts") },
       { find: "@doeixd/uivm-core", replacement: fromHere("../../packages/core/src/index.ts") },
       { find: "@doeixd/uivm-planner/client", replacement: fromHere("../../packages/planner/src/client-entry.ts") },
@@ -83,6 +100,8 @@ export default defineConfig(({ mode }) => {
       { find: /^@doeixd\/uivm-planner$/, replacement: fromHere("../../packages/planner/src/index.ts") },
       { find: "@doeixd/uivm-dom/devtools", replacement: fromHere("../../packages/dom/src/devtools.ts") },
       { find: "@doeixd/uivm-dom/router", replacement: fromHere("../../packages/dom/src/router.ts") },
+      { find: "@doeixd/uivm-dom/solid-router", replacement: fromHere("../../packages/dom/src/solid-router.ts") },
+      { find: "@doeixd/uivm-dom/ssr", replacement: fromHere("../../packages/dom/src/ssr.ts") },
       { find: /^@doeixd\/uivm-dom$/, replacement: fromHere("../../packages/dom/src/index.ts") },
     ],
   },

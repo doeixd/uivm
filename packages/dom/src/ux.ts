@@ -4,7 +4,6 @@
  * - `createSurfaceOutlet`: zero-flicker atomic swap surface router outlet with transition state
  */
 import {
-  createEffect,
   createSignal,
   flush,
   getOwner,
@@ -13,7 +12,7 @@ import {
   type Accessor,
 } from "solid-js";
 import { isIvmValidationError, type ValidationIssue } from "@doeixd/uivm-core";
-import { mountSurface, type SurfaceLike, type SurfaceMountHandle } from "./index.js";
+import { mountSurface, runDomEffect, type SurfaceLike, type SurfaceMountHandle } from "./index.js";
 
 // ---------------------------------------------------------------------------
 // 1. createTxState (reactive pending / error / field-level validation tracker)
@@ -260,7 +259,7 @@ export function createSurfaceOutlet<Route>(
 
   let lastRouteValue: Route | undefined;
 
-  createEffect(
+  runDomEffect(
     () => {
       lastRouteValue = route();
       return routeKey();

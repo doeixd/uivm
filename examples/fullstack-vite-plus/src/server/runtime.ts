@@ -17,6 +17,7 @@ import { openPulseSqlite, type PulseSqliteRepo } from "../db/sqlite.js";
 import { pulseDb } from "../shared/tables.js";
 import { pulseRouterDef, toPulseRouteState } from "../shared/routes.js";
 import { allPulseViews } from "../shared/views.js";
+import { issues, comments } from "../shared/tables.js";
 
 export type DemoRole = "admin" | "member";
 
@@ -128,6 +129,67 @@ export function createPulseRuntime(options?: {
       return new Response(JSON.stringify({ role: currentRole, sqlite: repo.counts() }), {
         status: 200,
         headers: { "content-type": "application/json", ...apiCorsHeaders },
+      });
+    }
+    // Progressive-enhancement no-JS HTML form handlers (POST -> SQLite -> 303 See Other)
+    if (url.pathname === "/api/uivm/form/issue" && request.method === "POST") {
+      const form = await request.formData();
+      const projectId = String(form.get("projectId") ?? "p-core").trim() || "p-core";
+      const title = String(form.get("title") ?? "").trim();
+      const rawPrio = String(form.get("priority") ?? "medium");
+      const priority = rawPrio === "low" || rawPrio === "high" ? rawPrio : "medium";
+      if (title.length >= 3) {
+        const prefix = projectId.replace(/^p-/, "").slice(0, 4).toUpperCase() || "ISS";
+        const newIssue: IssueRow = {
+          id: `i-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          projectId,
+          key: `${prefix}-${100 + Math.floor(Math.random() * 900)}`,
+          title,
+          description: "Created via progressive-enhancement HTML form.",
+          status: "backlog",
+          priority,
+          assignee: "Ada",
+          done: false,
+          createdAt: new Date().toISOString(),
+        };
+        try {
+          server.insert(issues, newIssue);
+          repo.upsertIssue(newIssue);
+        } catch {
+          /* ignore validation failure on raw form post */
+        }
+      }
+      return new Response(null, {
+        status: 303,
+        headers: { location: `/projects/${encodeURIComponent(projectId)}/issues` },
+      });
+    }
+    if (url.pathname === "/api/uivm/form/comment" && request.method === "POST") {
+      const form = await request.formData();
+      const projectId = String(form.get("projectId") ?? "p-core").trim() || "p-core";
+      const issueId = String(form.get("issueId") ?? "").trim();
+      const author = String(form.get("author") ?? "Ada").trim() || "Ada";
+      const body = String(form.get("body") ?? "").trim();
+      if (issueId && body.length >= 2) {
+        const newComment: CommentRow = {
+          id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          issueId,
+          author,
+          body,
+          createdAt: new Date().toISOString(),
+        };
+        try {
+          server.insert(comments, newComment);
+          repo.upsertComment(newComment);
+        } catch {
+          /* ignore */
+        }
+      }
+      return new Response(null, {
+        status: 303,
+        headers: {
+          location: `/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(issueId)}`,
+        },
       });
     }
     return new Response("Not found", { status: 404, headers: apiCorsHeaders });

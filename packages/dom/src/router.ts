@@ -4,7 +4,6 @@
  * - `routerLink`: type-safe `<a href>` attributes with SPA click interception & intent prefetching
  */
 import {
-  createEffect,
   createSignal,
   flush,
   getOwner,
@@ -15,6 +14,7 @@ import {
 import {
   h,
   mountSurface,
+  runDomEffect,
   type AttrDescriptor,
   type SurfaceLike,
   type SurfaceMountHandle,
@@ -201,7 +201,7 @@ export function mountRouterOutlet(
     }
   };
 
-  createEffect(
+  runDomEffect(
     () => match(),
     (current) => {
       if (disposed) return;

@@ -10,6 +10,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPulseRuntime } from "./runtime.js";
+import { renderPulsePageStream } from "./ssr.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const distDir = resolve(__dirname, "../../dist");
@@ -51,14 +52,17 @@ const httpServer = createHttpServer(async (req, res) => {
     return;
   }
 
-  const snap = runtime.ssrSnapshotForPath(pathname);
-  const ssrScript = `<script>window.__UIVM_SSR__=${JSON.stringify({
-    snapshot: snap,
-    role: runtime.getRole(),
-  }).replace(/</g, "\\u003c")};</script>`;
-  const html = readFileSync(indexHtmlPath, "utf8").replace("<!--uivm-ssr-->", ssrScript);
+  const fullUrl = req.url ?? "/";
+  const templateHtml = readFileSync(indexHtmlPath, "utf8");
+  const stream = renderPulsePageStream(runtime, fullUrl, templateHtml);
   res.setHeader("content-type", "text/html; charset=utf-8");
-  res.end(html);
+  const reader = stream.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!res.writableEnded) res.write(value);
+  }
+  if (!res.writableEnded) res.end();
 });
 
 httpServer.listen(port, () => {

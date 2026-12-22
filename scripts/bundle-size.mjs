@@ -54,6 +54,12 @@ const targets = [
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
     maxGzipKb: 8,
   },
+  {
+    name: "@doeixd/uivm/ssr (own code)",
+    entry: fromRoot("packages/dom/dist/ssr.js"),
+    external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
+    maxGzipKb: 10,
+  },
 ];
 
 let failed = false;

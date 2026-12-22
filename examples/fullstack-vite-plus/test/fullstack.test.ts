@@ -12,6 +12,7 @@ import {
 } from "@doeixd/uivm/client";
 import { activeKeyedListCount, flush, mount } from "@doeixd/uivm/dom";
 import { createPulseRuntime, type PulseServerRuntime } from "../src/server/runtime.js";
+import { renderPulsePageHtml } from "../src/server/ssr.js";
 import { pulseDb } from "../src/shared/tables.js";
 import { allPulseViews } from "../src/shared/views.js";
 import { createPulseApp } from "../src/client/App.js";
@@ -321,6 +322,26 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(reloaded.projects.find((p) => p.id === "p-core")?.name).toBe("Core Runtime v2");
     expect(reloaded.issues.some((i) => i.title === "Ship full-stack Vite+ template")).toBe(true);
     expect(reloaded.comments.some((c) => c.body === "Persisted straight into SQLite!")).toBe(true);
+
+    // 8. True HTML SSR + Progressive Enhancement (no-JS form POST + 303 redirect!)
+    const ssrRes = renderPulsePageHtml(runtime2, "/projects/p-core/issues");
+    expect(ssrRes.html).toContain("Core Runtime v2");
+    expect(ssrRes.html).toContain('action="/api/uivm/form/issue"');
+    expect(ssrRes.html).toContain('href="/projects/p-core/issues/i-102"');
+    expect(ssrRes.html).toContain("Ship full-stack Vite+ template");
+
+    const fd = new FormData();
+    fd.set("projectId", "p-core");
+    fd.set("title", "Created with JavaScript disabled");
+    fd.set("priority", "high");
+    const postRes = await runtime2.handleApiRequest(
+      new Request("http://localhost/api/uivm/form/issue", { method: "POST", body: fd }),
+    );
+    expect(postRes.status).toBe(303);
+    expect(postRes.headers.get("location")).toBe("/projects/p-core/issues");
+    const ssrAfterPost = renderPulsePageHtml(runtime2, "/projects/p-core/issues");
+    expect(ssrAfterPost.html).toContain("Created with JavaScript disabled");
+
     runtime2.close();
   });
 });

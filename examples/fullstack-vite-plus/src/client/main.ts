@@ -7,13 +7,12 @@ import {
   persistLocalTable,
   type ConfirmedSnapshot,
 } from "@doeixd/uivm/client";
-import { flush, mount } from "@doeixd/uivm/dom";
+import { flush, hydrate } from "@doeixd/uivm/dom";
 import { mountDevtools } from "@doeixd/uivm/devtools";
 import { pulseDb, theme } from "../shared/tables.js";
 import { allPulseViews } from "../shared/views.js";
 import { createPulseApp } from "./App.js";
 import { createPulseRouter, type AppControls } from "./router.js";
-import "./styles.css";
 
 declare global {
   interface Window {
@@ -91,5 +90,5 @@ const controls: AppControls = {
   },
 };
 
-mount("#app", () => createPulseApp(client, router, controls));
+hydrate("#app", () => createPulseApp(client, router, controls));
 mountDevtools(client, { position: "bottom-right" });
