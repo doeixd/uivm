@@ -1,8 +1,5 @@
 # `@doeixd/uivm`
 
-[![CI](https://github.com/doeixd/uivm/actions/workflows/ci.yml/badge.svg)](https://github.com/doeixd/uivm/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/doeixd/uivm)](https://github.com/doeixd/uivm/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/doeixd/uivm/blob/main/LICENSE)
 
 **UI View Maintenance — write one live relational query, stream minimal deltas straight from your database to the DOM.**
 
