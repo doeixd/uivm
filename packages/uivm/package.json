@@ -1,6 +1,6 @@
 {
   "name": "@doeixd/uivm",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "UI View Maintenance — unified single-graph Incremental View Maintenance runtime across server, client, and fine-grained SolidJS 2.0 DOM",
   "license": "MIT",
   "repository": {
@@ -89,8 +89,8 @@
     }
   },
   "dependencies": {
-    "@doeixd/uivm-core": "0.1.0",
-    "@doeixd/uivm-dom": "0.1.0",
-    "@doeixd/uivm-planner": "0.1.0"
+    "@doeixd/uivm-core": "0.2.0",
+    "@doeixd/uivm-dom": "0.2.0",
+    "@doeixd/uivm-planner": "0.2.0"
   }
 }

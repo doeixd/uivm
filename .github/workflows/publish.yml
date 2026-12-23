@@ -12,11 +12,11 @@ jobs:
     name: Build, Test & Publish @doeixd/uivm to npm
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           registry-url: "https://registry.npmjs.org"
           cache: npm
 
@@ -28,7 +28,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npm publish --workspace=@doeixd/uivm-core --provenance --access public
-          npm publish --workspace=@doeixd/uivm-planner --provenance --access public
-          npm publish --workspace=@doeixd/uivm-dom --provenance --access public
-          npm publish --workspace=@doeixd/uivm --provenance --access public
+          npm publish -w packages/core --access public --provenance
+          npm publish -w packages/planner --access public --provenance
+          npm publish -w packages/dom --access public --provenance
+          npm publish -w packages/uivm --access public --provenance

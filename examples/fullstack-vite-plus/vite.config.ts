@@ -54,10 +54,31 @@ function pulseFullstackPlugin() {
   };
 }
 
+/**
+ * Ensures `node:sqlite` stays external in Vitest environments even on Node 22,
+ * where `module.builtinModules` omits `node:sqlite` while Vite 8 recognizes it as a Node built-in.
+ */
+function ensureNodeSqliteExternalPlugin() {
+  return {
+    name: "pulse-node-sqlite-external",
+    configEnvironment: {
+      order: "post" as const,
+      handler(_name: string, envConfig: any) {
+        if (
+          Array.isArray(envConfig.resolve?.external) &&
+          !envConfig.resolve.external.includes("node:sqlite")
+        ) {
+          envConfig.resolve.external.push("node:sqlite");
+        }
+      },
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const isProd = mode === "production";
   return {
-    plugins: [pulseFullstackPlugin()],
+    plugins: [pulseFullstackPlugin(), ensureNodeSqliteExternalPlugin()],
     resolve: {
       conditions: isProd ? ["browser"] : ["browser", "development"],
       dedupe: ["solid-js", "@solidjs/signals", "@tanstack/db", "effect"],

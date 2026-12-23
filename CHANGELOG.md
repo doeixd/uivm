@@ -2,12 +2,17 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-23
 
 ### Added
 - **Incremental Reactive Parameter Relations (`packages/planner/src/plan.ts`, `server.ts`):** `updateParams()` now mutates reactive TanStack DB parameter relations in place (`0` query-graph rebuilds) instead of rebuilding and diffing replacement query graphs.
 - **Shared Query Arrangement Registry (`packages/planner/src/server.ts`):** Identical live cuts (`view`, `params`, `limit`, `scopeKey`) share a single ref-counted server query graph and fan out deltas to all attached subscribers, with conservative RLS isolation by default and optional `ServerConfig.scopeKey` tenant-level sharing. Exposed `sharedArrangements` and `arrangementBuilds` on `server.stats()`.
 - **Server-Side Aggregate Pushdown (`plan.serverAggregate`):** Pure-server `groupBy` / aggregate queries (`count`, `sum`, `avg`, `min`, `max`) execute incrementally on the server and transmit only aggregated group rows over the wire and in `dehydrateCut` SSR snapshots (99.88% wire reduction on 10,000-row dashboards).
+- **TLA+ Protocol Verification & HTTP/SSE/DOM Integration Coverage:** Added `tla-ts` model-checked regression suites (`ParamInFlightFixed.tla`, `SharedArrangement.tla`, `ServerAggregate.tla`) and multi-client HTTP/SSE/DOM integration tests.
+
+### Fixed
+- **In-Flight Parameter & SSE Race Conditions (`packages/planner/src/client.ts`, `transport.ts`):** Converge shared rows mutated while `updateParams()` is in flight without prematurely clearing `waiting`, and harden SSE stream/control race handling.
+- **CI & Full-Stack Template Compatibility (`examples/fullstack-vite-plus/vite.config.ts`, `.github/workflows/`):** Externalize `node:sqlite` in Vitest environments across Node 22/24, upgrade GitHub Actions workflows to Node 24 and `@v7` actions, and gracefully skip npm publish on tag release when `NPM_TOKEN` is unset.
 
 ## [0.1.0] - 2026-12-22
 

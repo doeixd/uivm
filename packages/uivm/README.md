@@ -1,59 +1,59 @@
 # `@doeixd/uivm`
 
-**UI View Maintenance — write one relational query, stream deltas straight from your database to the DOM.**
+[![CI](https://github.com/doeixd/uivm/actions/workflows/ci.yml/badge.svg)](https://github.com/doeixd/uivm/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/doeixd/uivm)](https://github.com/doeixd/uivm/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/doeixd/uivm/blob/main/LICENSE)
 
-`@doeixd/uivm` lets your server and browser share a single live relational query. A build-time cut-line planner splits server work from browser work automatically, streams only minimal row deltas over one connection, and patches exact DOM nodes with fine-grained **SolidJS 2.0** reactivity.
+**UI View Maintenance — write one live relational query, stream minimal deltas straight from your database to the DOM.**
 
-1. **<u>No component state.</u>**
-2. **<u>No reducers or action boilerplate.</u>**
-3. **<u>No REST endpoints.</u>**
-4. **<u>No VDOM diffing.</u>**
-5. **<u>No N+1 subscriptions.</u>**
+`@doeixd/uivm` lets your server and browser share a single reactive relational query. A cut-line planner splits server work from browser work automatically, multiplexes minimal row deltas over one connection, and patches exact DOM properties in place with fine-grained **SolidJS 2.0** reactivity.
 
----
+- **No component state** — derive UI directly from live relational views.
+- **No REST endpoints or cache wiring** — mutations and queries flow over one typed delta protocol.
+- **No VDOM diffing** — column-granular projections patch only the changed text node or attribute.
+- **No N+1 subscriptions** — joins, nested collections, and aggregates stream through one shared cut.
 
 ## Why UIVM?
 
 Most web apps are written three separate times:
+
 - **Server:** write endpoints, pagination, joins, and cache invalidation.
-- **Client data layer:** fetch JSON, normalize caches, wire optimistic updates, and roll them back on error.
-- **UI components:** copy data into component state, subscribe to stores, and diff virtual DOM trees on every change.
+- **Client data layer:** fetch JSON, normalize stores, wire optimistic updates, and roll them back on error.
+- **UI components:** copy rows into local state, manage subscriptions, and diff virtual DOM trees on every update.
 
-Every new filter, sort order, or nested relation means updating all three layers and hoping they stay in sync.
+Every new filter, sort order, or nested relation means updating all three layers and keeping them in sync.
 
-**UIVM treats your entire UI as a single incrementally maintained view.** You describe *what data your screen needs* once, and keep only two things explicit in your types:
+**UIVM treats your UI as an incrementally maintained relational view.** You declare *what data a screen needs* once, and keep only two boundaries explicit in your types:
 
 1. **Where data lives** — `table()` (server-owned) vs. `localTable()` / `localSingleton()` (browser-owned routes, filters, and drafts).
-2. **What you know about a row right now** — every row is an Effect `AsyncResult<Row, Error>` (`Initial`, `Success` with `waiting`, or `Failure` with `previousSuccess` for rollback).
+2. **What is known about a row right now** — every row is an Effect `AsyncResult<Row, Error>` (`Initial`, `Success` with `waiting`, or `Failure` with `previousSuccess` for automatic rollback).
 
 ```text
   Server Tables (SQL / memory)          Local Tables (route, filters, drafts)
   [todos]  [comments]                   [route]
         │                                     │
         ▼                                     │
-  ┌─────────────────┐                         │
-  │   Server Cut    │ ◄── route.projectId ────┤  (parameterized live cut)
-  │ joins • top-K   │                         │
-  └────────┬────────┘                         │
-           │ 1 multiplexed DeltaFrame stream  │
-           ▼                                  ▼
-  ┌──────────────────────────────────────────────┐
-  │       Client Live Query (TanStack DB)        │  O(Δ) mirrors + optimistic writes
-  └──────────────────────┬───────────────────────┘
-                         │ keyed AsyncResult deltas
-                         ▼
-  ┌──────────────────────────────────────────────┐
-  │    Fine-Grained DOM Sink (SolidJS 2.0)       │  0 sibling renders • auto-cleanup
-  └──────────────────────────────────────────────┘
+  ┌────────────────────────┐                  │
+  │   Shared Server Cut    │ ◄── route.projectId (incremental reactive param)
+  │ joins • agg • top-K    │                  │
+  └───────────┬────────────┘                  │
+              │ 1 multiplexed DeltaFrame      │
+              ▼                               ▼
+  ┌───────────────────────────────────────────────────┐
+  │          Client Live Query (TanStack DB)          │  O(Δ) mirrors + optimistic writes
+  └────────────────────────┬──────────────────────────┘
+                           │ keyed AsyncResult deltas
+                           ▼
+  ┌───────────────────────────────────────────────────┐
+  │       Fine-Grained DOM Sink (SolidJS 2.0)         │  0 sibling renders • auto-cleanup
+  └───────────────────────────────────────────────────┘
 ```
 
----
-
-## How It Works (in 60 Seconds)
+## Quick Start in 60 Seconds
 
 ### 1. Declare your tables
 
-Separate server-owned data from browser-owned UI state. Validation and authorization live right on the table.
+Separate server-owned data from browser-owned UI state. Validation and authorization live directly on the table definition.
 
 ```ts
 import { table, localSingleton } from "@doeixd/uivm/client";
@@ -71,13 +71,13 @@ export const todos = table<Todo>("todos", {
   authorize: ({ op }) => op !== "delete",
 });
 
-// Browser-owned state (genuine TanStack DB table, zero dummy id boilerplate)
+// Browser-owned state (first-class TanStack DB table, zero dummy id boilerplate)
 export const route = localSingleton("route", { projectId: "p1" });
 ```
 
 ### 2. Define one shared view
 
-Join server tables and browser state in one TanStack DB query. The planner automatically turns `eq(todo.projectId, r.projectId)` into a parameterized server cut—only matching rows ever cross the wire.
+Join server tables and browser state in a single TanStack DB query. The planner compiles `eq(todo.projectId, r.projectId)` into a parameterized server cut so only matching rows ever cross the wire.
 
 ```ts
 import { defineView, eq } from "@doeixd/uivm/client";
@@ -102,10 +102,9 @@ export const projectTodos = defineView({
 
 ### 3. Connect, render, and mutate
 
-`h` is a strictly typed, zero-JSX SolidJS 2.0 proxy. `render` runs **once per key**—updates patch only the affected DOM property in place.
+`h` is a strictly typed, zero-JSX SolidJS 2.0 proxy. `render` executes **once per row key**—subsequent updates patch only the affected DOM property in place.
 
 ```ts
-import { AsyncResult } from "@doeixd/uivm/core";
 import { createClient, createInMemoryTransport } from "@doeixd/uivm/client";
 import { createServer } from "@doeixd/uivm/server";
 import { h, mount } from "@doeixd/uivm/dom";
@@ -117,7 +116,7 @@ const server = createServer({
   views: [projectTodos],
   tables: [todos],
   initialData: {
-    todos: [{ id: "t1", projectId: "p1", title: "Ship v0.1", done: false }],
+    todos: [{ id: "t1", projectId: "p1", title: "Ship live query", done: false }],
   },
 });
 
@@ -159,17 +158,16 @@ mount("#app", () =>
   }),
 );
 
-// Switch projects: existing rows flip to `waiting: true` until the new cut frame lands,
-// then swap atomically with 0 extra subscriptions.
+// Switch projects: existing rows mark `waiting: true` until the new cut lands,
+// then swap atomically with 0 extra subscriptions and 0 server query rebuilds.
 client.singleton(route).set({ projectId: "p2" });
 ```
 
-What just happened behind the scenes:
-- **Optimistic by default:** checking a box updates *only* that checkbox and its `"saving…"` label immediately, sends a ~600 B delta, and rolls back with a typed `Failure` if validation or `authorize` rejects it.
-- **No sibling work:** toggling 1 row in a 10,000-row list never scans the other 9,999 rows, never re-runs `render`, and doesn't even re-evaluate `() => todo().title`.
-- **Automatic cleanup:** when a row leaves the view, its Solid reactive root and any nested lists dispose automatically.
+What happens automatically on each interaction:
 
----
+- **Optimistic writes with typed rollback:** toggling a checkbox updates *only* that checkbox and its `"saving…"` text immediately, sends a ~625 B delta, and rolls back with a typed `Failure` if `validate` or `authorize` rejects it.
+- **Zero sibling work:** updating 1 row in a 10,000-row list never scans the other 9,999 rows, never re-runs `render`, and never re-evaluates `() => todo().title`.
+- **Cascading disposal:** when a row leaves the view, its Solid reactive root and any nested lists clean up automatically.
 
 ## Get Started
 
@@ -181,61 +179,65 @@ npm install @doeixd/uivm
 
 ### Start from a template
 
-Launch the full-stack **Pulse** issue tracker (**Vite+**, **Drizzle ORM**, **SQLite**, **SolidJS 2.0**, HTML SSR, nested routing, live BFCache, offline queue, and DevTools):
+Run **Pulse**, the full-stack issue tracker template (**Vite+**, **Drizzle ORM**, **SQLite**, **SolidJS 2.0**, HTML SSR, nested routing, live BFCache, offline replay, RBAC, and DevTools):
 
 ```bash
-# Clone & run locally right away
-git clone --depth 1 https://github.com/doeixd/uivm.git && cd uivm && npm install && npm run build && cd examples/fullstack-vite-plus && npm install && npm run dev
-
-# Or scaffold just the template folder
-npx degit doeixd/uivm/examples/fullstack-vite-plus my-uivm-app
+git clone --depth 1 https://github.com/doeixd/uivm.git
+cd uivm && npm install && npm run build
+cd examples/fullstack-vite-plus && npm install && npm run dev
 ```
 
-Prefer JSX with **`@solidjs/router` 2.x**?
+Or scaffold just a starter directory with `degit`:
 
 ```bash
+# Full-stack Vite+ + Drizzle + SQLite + SolidJS 2.0 template
+npx degit doeixd/uivm/examples/fullstack-vite-plus my-uivm-app
+
+# JSX + @solidjs/router 2.x starter
 npx degit doeixd/uivm/examples/solid-router-starter my-solid-uivm-app
 ```
 
 ### Using an AI coding agent?
 
-Install the bundled [Agent Skill](https://github.com/doeixd/uivm/tree/main/skills/uivm) with progressive-disclosure reference docs:
+Install the bundled [Agent Skill](https://github.com/doeixd/uivm/tree/main/skills/uivm) with progressive-disclosure reference guides:
 
 ```bash
 npx skills add doeixd/uivm --skill uivm
 ```
 
----
+## Capabilities
 
-## Grow Only When You Need It
+Start with just `table`, `defineView`, `createClient`, `createServer`, and `mount`. Everything else is opt-in, tree-shakeable (`"sideEffects": false`), and built on the same primitives:
 
-The core (`table`, `defineView`, `createClient`, `createServer`, `mount`) is all you need to start. Everything else is opt-in, tree-shakeable, and built on the same primitives:
-
-- **Nested relations without N+1:** Use TanStack DB's `include()` inside `defineView` (or co-locate fields with `fragment` / `defineSurface`)—parent and child rows stream together over **1 multiplexed cut**.
-- **True HTML SSR & zero-flash hydration:** Render `h` trees and router outlets directly to HTML or a Web `ReadableStream` on Node/Workers via `@doeixd/uivm/ssr`, seed confirmed snapshots via `dehydrateCut` + `hydrateClient`, and hydrate atomically with `hydrate()`.
-- **Routing, BFCache & URL state:** Use `@doeixd/uivm/router` (persistent nested layouts, parallel `loader()`s, hover prefetch, `client.park()` live BFCache) or `@doeixd/uivm/solid-router` for `@solidjs/router` 2.x, plus `defineUrlState` / `urlParam` to bind query params straight to `localSingleton` tables.
-- **Production persistence & scale:** Plug in Drizzle ORM (`createDrizzlePersistence`, `tableFromDrizzle`), lazy `loadSubset` + idle eviction, multi-node `pubsub` (Postgres `LISTEN/NOTIFY` / Redis), **shared server query arrangements** (1 live graph fanned out across all users with the same view, params, and `scopeKey`), **incremental reactive parameter relations** (`0` query rebuilds on `updateParams`), **server-side `groupBy` aggregate pushdown**, incremental `mounted.loadMore(delta)`, ephemeral `client.presence(room)`, offline replay, multi-tab sync, row-level security (`scope`), and `wireProjection: "minimal"`.
-- **Built-in DevTools:** Drop in `mountDevtools(client)` from `@doeixd/uivm/devtools` during development to inspect active cuts, server/client cut plans, watermarks, and live delta frames.
+- **Nested relations & co-located UI:** Use TanStack DB's `include()` inside `defineView`—or co-locate component fields with `fragment`, `includeFragment`, `defineSurface`, and `mountSurface`—so parent and child rows stream together over **1 multiplexed cut**.
+- **Incremental server scalability:**
+  - **Shared query arrangements:** Concurrent clients subscribing to the same `(view, params, limit, scopeKey)` share **1** ref-counted server query graph with automatic fan-out and tenant-level RLS isolation via `scopeKey`.
+  - **Reactive parameter relations:** `updateParams()` mutates server parameter relations in place with **0** query-graph rebuilds.
+  - **Server-side `groupBy` pushdown:** Pure-server aggregates (`count`, `sum`, `avg`, `min`, `max`) execute incrementally on the server and ship only group rows over the wire and in SSR snapshots.
+  - **Wire & memory controls:** `wireProjection: "minimal"`, lazy `loadSubset` with idle eviction, incremental `mounted.loadMore(delta)`, and multi-node `pubsub` (Postgres `LISTEN/NOTIFY` / Redis).
+- **True HTML SSR & zero-flash hydration:** Render `h` trees and router outlets directly to HTML strings or Web `ReadableStream`s via `@doeixd/uivm/ssr`, seed confirmed snapshots with `dehydrateCut` + `hydrateClient`, and hydrate atomically with `hydrate()`.
+- **Routing, live BFCache & URL state:** Use `@doeixd/uivm/router` (persistent nested layouts, parallel `loader()`s, hover prefetch, `client.park()` live BFCache) or `@doeixd/uivm/solid-router` for `@solidjs/router` 2.x, plus `defineUrlState` / `urlParam` to bind query params straight to `localSingleton` tables.
+- **Persistence, resilience & DX:** Drizzle ORM (`createDrizzlePersistence`, `tableFromDrizzle`), SSE/WebSocket/Effect RPC transports, offline FIFO replay, multi-tab `BroadcastChannel` sync, ephemeral `client.presence(room)`, `createUndoHistory`, row-level security `scope`, and floating `mountDevtools(client)`.
 
 <details>
 <summary><strong>Built on three foundations (not reinvented from scratch)</strong></summary>
 
 | Layer | Powered By | What You Get |
 |---|---|---|
-| **Relational IVM & Optimistic Tx** | **`@tanstack/db`** | SQL-like live queries (`where`, `innerJoin`, `leftJoin`, `orderBy`, `limit`, `groupBy`, `include()`), eager `BasicIndex` indexing, synchronous local tables, and optimistic mutations with rollback. |
+| **Relational IVM & Optimistic Tx** | **`@tanstack/db`** | SQL-like live queries (`where`, `innerJoin`, `leftJoin`, `orderBy`, `limit`, `groupBy`, `include()`), eager `BasicIndex` indexing, synchronous local tables, and optimistic transactions with rollback. |
 | **Epistemic State & Protocol** | **`effect`** (`AsyncResult` + `Schema`) | `AsyncResult` (`Initial` / `Success` / `Failure`), typed tagged domain errors (`IvmAuthError`, `IvmValidationError`, …), and BigInt/Error-safe wire codecs. |
 | **Fine-Grained DOM Sink** | **`solid-js` 2.0** *(core only)* | Strictly typed `h` proxy API, column-granular `createProjection` rows, `h.keyedList` with `O(1)` in-place updates, and cascading owner cleanup. |
 
 </details>
 
 <details>
-<summary><strong>All tree-shakeable subpath exports (12 entrypoints, <code>"sideEffects": false</code>)</strong></summary>
+<summary><strong>All 12 tree-shakeable subpath exports (<code>"sideEffects": false</code>)</strong></summary>
 
 | Import Path | Purpose |
 |---|---|
 | `@doeixd/uivm` | Full umbrella (`core` + `planner` + `dom`) |
-| `@doeixd/uivm/client` | Browser-only runtime (`table`, `localSingleton`, `createDb`, `defineView`, `createClient`, transports, offline/multi-tab sync, URL state, undo/redo) |
-| `@doeixd/uivm/server` | Server-only runtime (`createServer`, `dehydrateCut`, SSE/WS handlers, Postgres/Redis pubsub) |
+| `@doeixd/uivm/client` | Browser runtime (`table`, `localSingleton`, `createDb`, `defineView`, `createClient`, transports, offline/multi-tab sync, URL state, undo/redo) |
+| `@doeixd/uivm/server` | Server runtime (`createServer`, `dehydrateCut`, SSE/WS handlers, Postgres/Redis pubsub) |
 | `@doeixd/uivm/dom` | SolidJS 2.0 `h` proxy, `h.list`, `h.keyedList`, `h.matchEntry`, `h.matchOne`, `h.matchError`, `mount`, `hydrate`, `mountSurface` |
 | `@doeixd/uivm/ssr` | Zero-dependency HTML SSR & Web `ReadableStream` renderer (`renderToHtml`, `renderToHtmlStream`) |
 | `@doeixd/uivm/router` | Type-safe nested router (`defineRoute`, `defineRouter`, `mountRouterOutlet`, `routerLink`, live BFCache) |
@@ -248,43 +250,38 @@ The core (`table`, `defineView`, `createClient`, `createServer`, `mount`) is all
 
 </details>
 
----
-
-## Performance & Correctness
+## Performance & Verification
 
 Measured with `npm run bench` (Node.js v26.5.0):
 
 | Metric | Result |
 |---|---|
-| 1-row mutation E2E on **1,000-row** live view (avg of 50) | **1.86 ms** (`0` full scans) |
-| 1-row mutation E2E on **10,000-row** live view (avg of 50) | **0.79 ms** (`0` full scans) |
-| Wire delta vs. full refetch (1k / 10k rows) | **625 B** vs. 129 KB (**99.5%**) / 1.3 MB (**99.95%**) |
-| Incremental `updateParams` on 2,000-row top-25 cut (avg of 20) | **13.24 ms** (**0** query rebuilds) |
-| Server-side `groupBy` pushdown (10,000 rows → group counts) | **1.1 KB** vs. 891 KB (**99.88% smaller**) |
-| BFCache `client.park()` Back adoption | **0.25 ms** (`0` extra server subscribes) |
+| 1-row mutation E2E on **1,000-row** live view (avg of 50) | **0.98 ms** (`0` full scans) |
+| 1-row mutation E2E on **10,000-row** live view (avg of 50) | **0.59 ms** (`0` full scans) |
+| Wire delta vs. full refetch (1k / 10k rows) | **625 B** vs. 129.1 KB (**99.5%**) / 1,301 KB (**99.95%**) |
+| Incremental `updateParams` on 2,000-row top-25 cut (avg of 20) | **9.09 ms** (**0** query rebuilds) |
+| Server-side `groupBy` pushdown (10,000 rows → 5 group counts) | **1,120 B** vs. 891 KB (**99.88% smaller**) |
+| Live `loadMore(25)` incremental expansion (25 → 50 rows) | **11.56 ms** |
+| BFCache `client.park()` Back adoption | **0.12 ms** (`0` extra server subscribes) |
 
-- **True end-to-end `O(Δ)`:** Every stage—TanStack DB IVM, server wire frames, client `subscribeChanges` reconciliation, DOM `orderVersion` fast path, and SolidJS 2.0 `createProjection` leaf updates—scales with the size of the change (`Δ`), not the size of the view.
-- **Formally checked & differentially tested:** Critical wire protocols (`paramEpoch`, atomic `tx.batch`, offline queue replay, SSE `@resync`, persistence visibility) are model-checked with TLA+ (`tla-ts`), and the cut-line planner is verified by a differential semantic-equivalence oracle (including a 60-step randomized fuzzer) against complete-data local TanStack DB execution.
+- **True end-to-end `O(Δ)`:** Every stage—TanStack DB IVM, shared server arrangements, wire frames, client `subscribeChanges` reconciliation, DOM `orderVersion` fast path, and SolidJS 2.0 `createProjection` leaf updates—scales with the size of the delta (`Δ`), not the size of the view.
+- **Formally checked & differentially tested:** Critical wire and server protocols (`paramEpoch` transitions, in-flight param updates, shared arrangements, server aggregate pushdown, atomic `tx.batch`, offline queue replay, SSE `@resync`, and persistence visibility) are model-checked with TLA+ (`tla-ts`), and the cut-line planner is verified by a differential semantic-equivalence oracle (including a 60-step randomized fuzzer) against full-data local TanStack DB execution.
 
----
+## Examples & Documentation
 
-## Examples & Deep-Dive Guides
-
-- [**Pulse Full-Stack Template**](https://github.com/doeixd/uivm/tree/main/examples/fullstack-vite-plus) — Vite+, Drizzle ORM, SQLite, SolidJS 2.0, HTML SSR, nested router + BFCache, RBAC, Effect Schema v4 validation, Vim chords, and DevTools.
+- [**Pulse Full-Stack Template**](https://github.com/doeixd/uivm/tree/main/examples/fullstack-vite-plus) — Vite+, Drizzle ORM, SQLite, SolidJS 2.0, HTML SSR, nested router + BFCache, RBAC, Effect Schema validation, Vim chords, and DevTools.
 - [**Solid 2.0 + `@solidjs/router` Starter**](https://github.com/doeixd/uivm/tree/main/examples/solid-router-starter) — JSX + `@solidjs/router` 2.x integration with `intentPreload()` and SSR.
 - [**Interactive Browser Demo**](https://github.com/doeixd/uivm/tree/main/examples/browser-demo) — Toggle latency, inspect live render counts (`render #1`), optimistic rollbacks, and route cuts (`npm run demo`).
-- [**Headless Scripts**](https://github.com/doeixd/uivm/tree/main/examples) — Todo + SSR (`npm run example:todo`), SQLite + Drizzle (`npm run example:sqlite`), and standalone SSE server.
-- **Reference Guides:** [Architecture & Protocol](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/architecture-and-protocol.md) • [Queries, Fragments & Surfaces](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/queries-fragments-surfaces.md) • [DOM & DevTools](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/dom-and-devtools.md) • [Transports, Persistence & Security](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/transports-security-persistence.md) • [Routing, BFCache & URL State](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/routing-bfcache-url.md) • [Changelog](https://github.com/doeixd/uivm/blob/main/CHANGELOG.md)
-
----
+- [**Headless Examples**](https://github.com/doeixd/uivm/tree/main/examples) — Todo + SSR (`npm run example:todo`), SQLite + Drizzle (`npm run example:sqlite`), and standalone SSE server.
+- **Reference Guides:** [Architecture & Protocol](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/architecture-and-protocol.md) · [Queries, Fragments & Surfaces](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/queries-fragments-surfaces.md) · [DOM & DevTools](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/dom-and-devtools.md) · [Transports, Persistence & Security](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/transports-security-persistence.md) · [Routing, BFCache & URL State](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/routing-bfcache-url.md) · [Changelog](https://github.com/doeixd/uivm/blob/main/CHANGELOG.md)
 
 ## Development
 
 ```bash
 npm install
-npm run check   # Build all workspaces (tsc -b) and run full Vitest suite (112 tests)
+npm run check   # Build all workspaces (tsc -b) and run full Vitest suite (117 tests)
 npm run size    # Verify gzipped bundle size budgets across all 8 browser entrypoints
-npm run bench   # Run reproducible 1k/10k-row E2E, wire-size, loadMore & BFCache benchmarks
+npm run bench   # Run reproducible 1k/10k-row E2E, wire-size, aggregate, loadMore & BFCache benchmarks
 ```
 
 MIT © [doeixd](https://github.com/doeixd)

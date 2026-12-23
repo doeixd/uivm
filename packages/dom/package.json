@@ -1,6 +1,6 @@
 {
   "name": "@doeixd/uivm-dom",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Fine-grained SolidJS 2.0 DOM sink with a strictly typed Foldkit-style h proxy API and cascading keyedList disposal for @doeixd/uivm",
   "license": "MIT",
   "repository": {
@@ -45,7 +45,7 @@
     }
   },
   "dependencies": {
-    "@doeixd/uivm-core": "0.1.0",
+    "@doeixd/uivm-core": "0.2.0",
     "solid-js": "^2.0.6"
   }
 }

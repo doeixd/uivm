@@ -1,6 +1,6 @@
 {
   "name": "@doeixd/uivm-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Wire protocol schemas, Effect AsyncResult relational lifts, and typed domain errors for @doeixd/uivm (UI View Maintenance)",
   "license": "MIT",
   "repository": {

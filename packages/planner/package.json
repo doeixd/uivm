@@ -1,6 +1,6 @@
 {
   "name": "@doeixd/uivm-planner",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Single-graph IVM query planner, server cut-line runtime, client optimistic mirrors, SSR hydration, and transports over @tanstack/db for @doeixd/uivm",
   "license": "MIT",
   "repository": {
@@ -57,7 +57,7 @@
     }
   },
   "dependencies": {
-    "@doeixd/uivm-core": "0.1.0",
+    "@doeixd/uivm-core": "0.2.0",
     "@tanstack/db": "1.0.0-rc.1.10",
     "effect": "4.1.7"
   }
