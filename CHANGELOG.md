@@ -2,6 +2,13 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [0.3.1] - 2026-12-28
+
+### Added
+- **External TanStack DB Collection Seams (`@doeixd/uivm/client`, `@doeixd/uivm/server`):**
+  - **Client-side `fromCollection(name, collection, options?)` & `localTable(name, { collection })`:** Wrap any external TanStack DB `Collection` (`@tanstack/electric-db-collection`, `@tanstack/powersync-db-collection`, `@tanstack/query-db-collection`, TrailBase, PGlite, IndexedDB, or custom synced collections) as a client-side UIVM table that joins seamlessly with UIVM server cuts, `localSingleton` state, `defineDerivedView`, `client.localStream`, `defineSurface`, and SolidJS 2.0 `h.list` / `h.matchEntry`. UIVM never wipes or destroys user-owned external collections on `client.resetSession()` or `client.dispose()`.
+  - **Server-side `createServer({ collections })`:** Use any live external TanStack DB `Collection` as a server table's backing store so external database changes (e.g. Postgres WAL via ElectricSQL) coalesce via microtask and flow automatically through multi-table joins, nested `include()`, Top-K, server-side `groupBy` aggregate pushdown, RLS `scope`, and SSR `dehydrateCut`, with echo suppression for bidirectional mutations and non-destructive `server.close()`.
+
 ## [0.3.0] - 2026-12-28
 
 Major DX, production web primitives, and full-stack boilerplate-reduction release (adds 2 new subpaths — `@doeixd/uivm/vite` and `@doeixd/uivm/node` — bringing `@doeixd/uivm` to 14 tree-shakeable ESM subpaths and expanding the test suite from 109 to 224 passing tests).

@@ -141,6 +141,8 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly ttlMs?: number | ((row: Readonly<Row>) => number | undefined);
   /** Local tables only: true when created via `localSingleton` / `localAtom`. */
   readonly singleton?: boolean;
+  /** Local tables only: optional external TanStack DB `Collection` (e.g. ElectricSQL, PowerSync, TanStack Query, PGlite). */
+  readonly collection?: Collection<Row, any>;
 }
 
 export type TableSchemaInput<Row extends object, InputRow extends object = Row> =
@@ -183,6 +185,12 @@ export interface LocalTableOptions<Row extends object, InputRow extends object =
   readonly maxRows?: number;
   /** Optional auto-expiration TTL in milliseconds for each inserted/updated row (fixed or per-row function). */
   readonly ttlMs?: number | ((row: Readonly<Row>) => number | undefined);
+  /**
+   * Optional external TanStack DB `Collection` (e.g. `@tanstack/electric-db-collection`,
+   * `@tanstack/query-db-collection`, `@tanstack/powersync-db-collection`, or a PGlite/IDB collection).
+   * UIVM subscribes to live changes and never destroys user-owned external collections on `dispose()`.
+   */
+  readonly collection?: Collection<Row, any>;
 }
 
 export interface Table<
@@ -222,13 +230,18 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
   const keyColumn =
     options?.keyColumn ??
     (typeof keyOption === "string" ? keyOption : "id");
+  const externalGetKey = (
+    options?.collection as { config?: { getKey?: (row: Row) => string | number } } | undefined
+  )?.config?.getKey;
   const getKey: (row: Row) => string =
     typeof keyOption === "function"
       ? (row) => String(keyOption(row))
-      : (row) => {
-          const value = (row as Record<string, unknown>)[String(keyColumn)];
-          return String(value);
-        };
+      : keyOption !== undefined || !externalGetKey
+        ? (row) => {
+            const value = (row as Record<string, unknown>)[String(keyColumn)];
+            return String(value);
+          }
+        : (row) => String(externalGetKey(row));
   const normalizedSchema = normalizeTableSchema(options?.schema);
   let normalizedMaxRows: number | undefined;
   if (options?.maxRows !== undefined) {
@@ -254,6 +267,7 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
     ...(options?.broadcast !== undefined ? { broadcast: options.broadcast } : {}),
     ...(normalizedMaxRows !== undefined ? { maxRows: normalizedMaxRows } : {}),
     ...(options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+    ...(options?.collection ? { collection: options.collection } : {}),
   };
   return { __ivmTable: meta } as Table<Row, Kind, InputRow>;
 }
@@ -315,6 +329,29 @@ export const localTable = <Row extends object, InputRow extends object = Row>(
   name: string,
   options?: LocalTableOptions<Row, InputRow>,
 ): Table<Row, "local", InputRow> => makeTable("local", name, options);
+
+/**
+ * Wraps any external TanStack DB `Collection` (e.g. `@tanstack/electric-db-collection`,
+ * `@tanstack/query-db-collection`, `@tanstack/powersync-db-collection`, or a custom
+ * PGlite/IndexedDB collection) as a client-side UIVM table.
+ *
+ * Joins seamlessly with UIVM server cuts, `localSingleton` state, `defineDerivedView`,
+ * `defineSurface`, DevTools, and SolidJS 2.0 `h.list` / `h.matchEntry`. UIVM never
+ * destroys or wipes user-owned external collections on `client.dispose()` / `resetSession()`.
+ */
+export function fromCollection<
+  Row extends object = Record<string, any>,
+  TKey extends string | number = string,
+>(
+  name: string,
+  collection: Collection<Row, TKey>,
+  options?: Omit<LocalTableOptions<Row>, "collection">,
+): Table<Row, "local", Row> {
+  return localTable<Row>(name, {
+    ...(options ?? {}),
+    collection: collection as unknown as Collection<Row, any>,
+  });
+}
 
 export interface SingletonMeta<State extends object = Record<string, any>> {
   readonly key: string;

@@ -136,6 +136,14 @@ export interface ServerConfig {
     | readonly Table<any, any, any>[]
     | { readonly tableList: readonly Table<any, any, any>[] };
   readonly initialData?: Record<string, readonly any[]>;
+  /**
+   * Optional external live TanStack DB `Collection`s (e.g. `@tanstack/electric-db-collection`,
+   * PowerSync, PGlite, or any custom synced collection) used as the backing store for
+   * server tables by table name. External writes arriving on these collections automatically
+   * flow through UIVM's cut-line planner (joins, aggregates, RLS `scope`, `DeltaFrame`s).
+   * UIVM unsubscribes its listeners on `server.close()` and never destroys user-owned collections.
+   */
+  readonly collections?: Readonly<Record<string, Collection<any, any>>>;
   readonly session?: unknown;
   /** Optional typed non-CRUD server actions created via `implementAction(actionDef, { authorize?, handler })`. */
   readonly actions?: readonly ActionImpl<any, any>[];
@@ -1135,17 +1143,81 @@ export function createServer(config: ServerConfig): IvmServer {
       actionsByName.set(impl.def.name, impl);
     }
   }
+  const externalSubscriptions: Array<{
+    readonly name: string;
+    readonly collection: Collection<any, string>;
+    readonly isApplyingInternal: () => boolean;
+    readonly setUnsub: (unsub: () => void) => void;
+  }> = [];
+
   for (const tableDef of tableDefs) {
     const meta = getTableMeta(tableDef);
     if (meta.kind !== "server") continue;
     if (tables.has(meta.name)) continue;
-    tables.set(
-      meta.name,
-      createManualCollection(meta, {
-        id: `ivm:server:${meta.name}`,
-        initialRows: config.initialData?.[meta.name] ?? [],
-      }),
-    );
+    const external = config.collections?.[meta.name] as Collection<any, string> | undefined;
+    if (external) {
+      if (
+        (external as { status?: string }).status === "idle" &&
+        typeof (external as { startSyncImmediate?: () => void }).startSyncImmediate === "function"
+      ) {
+        (external as { startSyncImmediate: () => void }).startSyncImmediate();
+      }
+      let applyingInternalDepth = 0;
+      let externalUnsub: (() => void) | undefined;
+      const adapter: ManualCollection<any> = {
+        meta,
+        collection: external,
+        apply(changes) {
+          if (changes.length === 0) return;
+          applyingInternalDepth++;
+          try {
+            for (const change of changes) {
+              if (change.type === "delete") {
+                if (external.has(change.key)) external.delete(change.key);
+              } else if (change.type === "insert") {
+                external.insert(cleanRow(change.value) as any);
+              } else if (change.type === "update") {
+                if (external.has(change.key)) {
+                  external.update(change.key, (draft: any) => {
+                    const next = cleanRow(change.value) as Record<string, unknown>;
+                    for (const k of Object.keys(draft)) {
+                      if (!(k in next)) delete draft[k];
+                    }
+                    Object.assign(draft, next);
+                  });
+                } else {
+                  external.insert(cleanRow(change.value) as any);
+                }
+              }
+            }
+          } finally {
+            applyingInternalDepth--;
+          }
+        },
+        cleanup() {
+          const fn = externalUnsub;
+          externalUnsub = undefined;
+          fn?.();
+        },
+      };
+      tables.set(meta.name, adapter);
+      externalSubscriptions.push({
+        name: meta.name,
+        collection: external,
+        isApplyingInternal: () => applyingInternalDepth > 0,
+        setUnsub: (fn) => {
+          externalUnsub = fn;
+        },
+      });
+    } else {
+      tables.set(
+        meta.name,
+        createManualCollection(meta, {
+          id: `ivm:server:${meta.name}`,
+          initialRows: config.initialData?.[meta.name] ?? [],
+        }),
+      );
+    }
   }
 
   let lsn = 0n;
@@ -1780,6 +1852,24 @@ export function createServer(config: ServerConfig): IvmServer {
     lsn += 1n;
     flushAll();
   };
+
+  let externalFlushScheduled = false;
+  const scheduleExternalBroadcast = () => {
+    if (closed || externalFlushScheduled) return;
+    externalFlushScheduled = true;
+    queueMicrotask(() => {
+      externalFlushScheduled = false;
+      if (!closed) recordAndBroadcast();
+    });
+  };
+
+  for (const ext of externalSubscriptions) {
+    const sub = ext.collection.subscribeChanges((changes: readonly unknown[]) => {
+      if (closed || ext.isApplyingInternal() || changes.length === 0) return;
+      scheduleExternalBroadcast();
+    });
+    ext.setUnsub(() => unsubscribeOf(sub));
+  }
 
   const resolveTable = (tableOrName: Table<any, any, any> | string) => {
     const tableName = tableNameOf(tableOrName);

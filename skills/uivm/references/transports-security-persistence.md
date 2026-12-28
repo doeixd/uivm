@@ -460,6 +460,26 @@ const server = createServer({
 - **Strict SQL identifier guardrail:** All SQL table and column names are validated against `/^[A-Za-z_][A-Za-z0-9_]*$/` (throwing `TypeError` on any invalid identifier) and quoted with `"..."` to prevent SQL injection.
 - **Methods:** `ensureTables()`, `seedIfEmpty(data)`, synchronous `loadInitial()`, `loadSubset({ table, params, limit })`, and `persist(ops)`.
 
+### External Server TanStack DB Collections (`ServerConfig.collections`)
+Pass any live TanStack DB `Collection` (such as an `@tanstack/electric-db-collection` streaming Postgres WAL changes on your server, PowerSync, or a custom synced collection) directly as the backing store for server tables in `createServer`:
+
+```ts
+import { createServer, table } from "@doeixd/uivm/server";
+
+const issues = table<Issue>("issues", {
+  scope: ({ session }) => (row) => row.tenantId === (session as Session)?.tenantId,
+});
+
+const server = createServer({
+  tables: [projects, issues],
+  collections: { issues: electricServerIssuesCollection }, // external live TanStack DB Collection!
+  views: [issuesWithProjectView, projectStatsView],
+});
+```
+- External changes arriving on the collection coalesce via microtask and automatically broadcast incremental `DeltaFrame`s through multi-table joins, nested `include()`, Top-K, server-side `groupBy` aggregate pushdown, RLS `scope`, and SSR `dehydrateCut`.
+- Bidirectional mutations (`client.tx.*`, `server.insert`/`update`/`delete`) apply cleanly into writable external collections with echo suppression (no duplicate broadcasts).
+- `server.close()` unsubscribes UIVM's listener without destroying the user-owned external collection.
+
 ### Drizzle ORM Helpers (`tableFromDrizzle` & `createDrizzlePersistence`)
 
 ```ts

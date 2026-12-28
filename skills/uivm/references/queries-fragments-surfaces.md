@@ -87,6 +87,26 @@ export const toasts = localTable<{ id: string; text: string; tone?: "info" | "er
 client.db.toasts.insert({ text: "Saved!" });
 ```
 
+### External TanStack DB Collections (`fromCollection` & `localTable({ collection })`)
+Wrap **any** existing TanStack DB `Collection` (`@tanstack/electric-db-collection`, `@tanstack/powersync-db-collection`, `@tanstack/query-db-collection`, PGlite, IndexedDB, etc.) as a client-side UIVM table with zero vendor-specific glue:
+
+```ts
+import { fromCollection, defineView, eq } from "@doeixd/uivm/client";
+
+// Infers Row type & primary key directly from the TanStack DB Collection:
+export const electricCatalog = fromCollection("catalog", electricCatalogCollection);
+// Equivalent to: localTable("catalog", { collection: electricCatalogCollection })
+
+// Join freely with UIVM server cuts, localSingletons, defineDerivedView, and SolidJS 2.0 `h.list`:
+export const activeCatalogView = defineView({
+  name: "activeCatalog",
+  tables: { catalog: electricCatalog, filters },
+  query: (q, t) =>
+    q.from({ c: t.catalog }).innerJoin({ f: t.filters }, ({ c, f }) => eq(c.category, f.category)),
+});
+```
+- UIVM subscribes to live `subscribeChanges`, starts idle sync automatically, and **never wipes or destroys user-owned external collections** during `client.resetSession({ clearLocal: true })` or `client.dispose()`.
+
 ### `localSingleton` / `localAtom`
 Zero-key-boilerplate browser state that is still a genuine `localTable` (so it joins directly into `defineView` and drives parameterized server cuts). Its handle is **callable and auto-tracked** inside `@doeixd/uivm/dom` (`h.*` and `effect()`):
 

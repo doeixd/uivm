@@ -1859,6 +1859,7 @@ class ClientRuntime implements IvmClient {
   >();
   private readonly persistenceHandles = new Map<string, LocalPersistenceHandle>();
   private readonly localSingletonInitials = new Map<string, { readonly key: string; readonly keyColumn: string; readonly initial: AnyRow }>();
+  private readonly externalLocalNames = new Set<string>();
   private readonly localInsertionOrder = new Map<string, Set<string>>();
   private readonly localTtlTimers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
   private readonly presenceRooms = new Map<
@@ -2216,19 +2217,33 @@ class ClientRuntime implements IvmClient {
 
   private registerLocal(meta: TableMeta, seed: readonly AnyRow[], idPrefix: string): Collection<any, string> {
     this.localMetas.set(meta.name, meta);
-    const boundedSeed =
-      meta.maxRows !== undefined && seed.length > meta.maxRows
-        ? seed.slice(seed.length - meta.maxRows)
-        : seed;
-    const collection = createLocalCollection(meta, boundedSeed, `${idPrefix}:${meta.name}`);
-    this.localCollections.set(meta.name, collection);
-    const order = this.getLocalOrder(meta.name);
-    for (const rawRow of boundedSeed) {
-      const row = clean(rawRow);
-      const key = String(meta.getKey(row));
-      order.add(key);
-      if (meta.ttlMs !== undefined) {
-        this.scheduleLocalTtl(meta, key, row);
+    const external = meta.collection as Collection<any, string> | undefined;
+    let collection: Collection<any, string>;
+    if (external) {
+      collection = external;
+      this.externalLocalNames.add(meta.name);
+      if (
+        (collection as { status?: string }).status === "idle" &&
+        typeof (collection as { startSyncImmediate?: () => void }).startSyncImmediate === "function"
+      ) {
+        (collection as { startSyncImmediate: () => void }).startSyncImmediate();
+      }
+      this.localCollections.set(meta.name, collection);
+    } else {
+      const boundedSeed =
+        meta.maxRows !== undefined && seed.length > meta.maxRows
+          ? seed.slice(seed.length - meta.maxRows)
+          : seed;
+      collection = createLocalCollection(meta, boundedSeed, `${idPrefix}:${meta.name}`);
+      this.localCollections.set(meta.name, collection);
+      const order = this.getLocalOrder(meta.name);
+      for (const rawRow of boundedSeed) {
+        const row = clean(rawRow);
+        const key = String(meta.getKey(row));
+        order.add(key);
+        if (meta.ttlMs !== undefined) {
+          this.scheduleLocalTtl(meta, key, row);
+        }
       }
     }
     const sub = collection.subscribeChanges((changes: any[]) => {
@@ -2354,6 +2369,15 @@ class ClientRuntime implements IvmClient {
     if (typeof viewOrName !== "string" && !this.views.has(view.name)) {
       this.views.set(view.name, view);
       this.registerViewTables(view);
+    }
+    for (const tableDef of Object.values(view.tables) as unknown[]) {
+      const meta = getTableMeta(tableDef as Table<any, any, any>);
+      if (meta.kind === "local" && !this.localCollections.has(meta.name)) {
+        const seed = isLocalSingleton(tableDef)
+          ? [{ ...getSingletonMeta(tableDef).initial, [meta.keyColumn]: getSingletonMeta(tableDef).key }]
+          : [];
+        this.registerLocal(meta, seed, "ivm:local:dyn");
+      }
     }
     return view;
   }
@@ -2587,7 +2611,11 @@ class ClientRuntime implements IvmClient {
   private localOrNative(table: Table<any, any> | string): Collection<any, string> | undefined {
     const name = tableNameOf(table);
     if (this.isLocalTable(table)) {
-      const local = this.localCollections.get(name);
+      let local = this.localCollections.get(name);
+      if (!local && typeof table !== "string") {
+        const meta = getTableMeta(table);
+        if (meta.collection) local = this.registerLocal(meta, [], "ivm:local:dyn");
+      }
       if (!local) throw new Error(`Unknown local table "${name}"`);
       return local;
     }
@@ -3041,7 +3069,7 @@ class ClientRuntime implements IvmClient {
     }
     if (options.clearLocal) {
       for (const [name, coll] of this.localCollections) {
-        if (keepNames.has(name)) continue;
+        if (keepNames.has(name) || this.externalLocalNames.has(name)) continue;
         this.clearLocalTimers(name);
         this.localInsertionOrder.get(name)?.clear();
         const meta = this.localMetas.get(name);
@@ -3385,8 +3413,11 @@ class ClientRuntime implements IvmClient {
     this.pendingActions.clear();
     this.persistenceHandles.clear();
     this.eventListeners.clear();
-    for (const c of this.localCollections.values()) safeCleanupCollection(c as any);
+    for (const [name, c] of this.localCollections) {
+      if (!this.externalLocalNames.has(name)) safeCleanupCollection(c as any);
+    }
     this.localCollections.clear();
+    this.externalLocalNames.clear();
   }
 }
 
