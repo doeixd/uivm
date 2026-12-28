@@ -28,7 +28,7 @@ const targets = [
     name: "@doeixd/uivm/client (own code)",
     entry: fromRoot("packages/planner/dist/client-entry.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 25,
+    maxGzipKb: 30,
   },
   {
     name: "@doeixd/uivm/rpc (own code)",

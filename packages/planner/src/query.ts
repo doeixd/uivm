@@ -114,6 +114,10 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   }) => boolean | Promise<boolean>;
   /** Optional read-side row-level security scope (FR-4): returns a predicate selecting rows visible to `session`. */
   readonly scope?: (ctx: { readonly session: unknown }) => (row: Readonly<Row>) => boolean;
+  /** Local tables only: persist rows to `localStorage` (`true` -> `"uivm:local:<name>"`, or custom key). */
+  readonly persist?: boolean | string;
+  /** Local tables only: opt in to multi-tab `BroadcastChannel` synchronization. */
+  readonly broadcast?: boolean;
 }
 
 export type TableSchemaInput<Row extends object, InputRow extends object = Row> =
@@ -128,6 +132,14 @@ export interface TableOptions<Row extends object, InputRow extends object = Row>
   readonly validate?: (row: Row) => TableValidateResult;
   readonly authorize?: TableMeta<Row, InputRow>["authorize"];
   readonly scope?: TableMeta<Row, InputRow>["scope"];
+}
+
+export interface LocalTableOptions<Row extends object, InputRow extends object = Row>
+  extends TableOptions<Row, InputRow> {
+  /** Persist this local table to `localStorage` (`true` uses `"uivm:local:<name>"`, or pass a custom key). */
+  readonly persist?: boolean | string;
+  /** Opt in to multi-tab `BroadcastChannel` sync (tab-local by default when omitted/false). */
+  readonly broadcast?: boolean;
 }
 
 export interface Table<
@@ -158,7 +170,7 @@ function normalizeTableSchema<Row extends object, InputRow extends object>(
 function makeTable<Row extends object, InputRow extends object, Kind extends TableKind>(
   kind: Kind,
   name: string,
-  options?: TableOptions<Row, InputRow>,
+  options?: LocalTableOptions<Row, InputRow>,
 ): Table<Row, Kind, InputRow> {
   const keyOption = options?.key;
   const keyColumn =
@@ -181,6 +193,8 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
     ...(options?.validate ? { validate: options.validate } : {}),
     ...(options?.authorize ? { authorize: options.authorize } : {}),
     ...(options?.scope ? { scope: options.scope } : {}),
+    ...(options?.persist !== undefined ? { persist: options.persist } : {}),
+    ...(options?.broadcast !== undefined ? { broadcast: options.broadcast } : {}),
   };
   return { __ivmTable: meta } as Table<Row, Kind, InputRow>;
 }
@@ -192,7 +206,7 @@ export const table = <Row extends object, InputRow extends object = Row>(
 
 export const localTable = <Row extends object, InputRow extends object = Row>(
   name: string,
-  options?: TableOptions<Row, InputRow>,
+  options?: LocalTableOptions<Row, InputRow>,
 ): Table<Row, "local", InputRow> => makeTable("local", name, options);
 
 export interface SingletonMeta<State extends object = Record<string, any>> {
@@ -214,14 +228,24 @@ export interface LocalSingleton<State extends object = Record<string, any>>
  * Under the hood this is a genuine `localTable`, so it participates directly in
  * `defineView` joins and parameterized server cuts.
  */
+export interface LocalSingletonOptions {
+  readonly key?: string;
+  /** Persist this singleton to `localStorage` (`true` uses `"uivm:local:<name>"`, or pass a custom key). */
+  readonly persist?: boolean | string;
+  /** Opt in to multi-tab `BroadcastChannel` sync (tab-local by default when omitted/false). */
+  readonly broadcast?: boolean;
+}
+
 export function localSingleton<State extends object>(
   name: string,
   initial: State,
-  options?: { readonly key?: string },
+  options?: LocalSingletonOptions,
 ): LocalSingleton<State> {
   const singletonKey = options?.key ?? "singleton";
   const base = makeTable<SingletonRow<State>, SingletonRow<State>, "local">("local", name, {
     key: "id",
+    ...(options?.persist !== undefined ? { persist: options.persist } : {}),
+    ...(options?.broadcast !== undefined ? { broadcast: options.broadcast } : {}),
   });
   return {
     ...base,

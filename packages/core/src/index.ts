@@ -177,6 +177,65 @@ export interface LiveStream<A = unknown, E = unknown> {
 }
 
 // ---------------------------------------------------------------------------
+// Zero-dependency reactive tracking seam (plugged in by `@doeixd/uivm/dom`)
+// ---------------------------------------------------------------------------
+
+export interface LiveSubscribable<T = unknown> {
+  get(): T;
+  subscribe(listener: (value: T) => void): () => void;
+}
+
+export interface StreamSubscribable {
+  subscribe(listener: (...args: any[]) => void): () => void;
+}
+
+export interface ReactiveBridge {
+  readValue<T>(source: LiveSubscribable<T>, cacheKey?: object, granular?: boolean): T;
+  trackStream(source: StreamSubscribable): void;
+}
+
+export interface LiveValue<T> extends LiveSubscribable<T> {
+  /** Read the current value (automatically reactive inside `@doeixd/uivm/dom`). */
+  (): T;
+}
+
+let activeReactiveBridge: ReactiveBridge | undefined;
+
+/** Registers the DOM reactivity bridge (called once by `@doeixd/uivm/dom`). */
+export function setReactiveBridge(bridge: ReactiveBridge | undefined): void {
+  activeReactiveBridge = bridge;
+}
+
+/** Reads a `LiveSubscribable` reactively if a DOM bridge is active, otherwise calls `source.get()`. */
+export function trackLiveValue<T>(
+  source: LiveSubscribable<T>,
+  cacheKey?: object,
+  granular = false,
+): T {
+  return activeReactiveBridge
+    ? activeReactiveBridge.readValue(source, cacheKey, granular)
+    : source.get();
+}
+
+/** Tracks a `LiveStream` dependency if a DOM bridge is active. */
+export function trackLiveStream(source: StreamSubscribable): void {
+  activeReactiveBridge?.trackStream(source);
+}
+
+/** Builds a callable, auto-tracked `LiveValue<T>` backed by `getRaw` + `subscribe`. */
+export function createLiveValue<T>(
+  getRaw: () => T,
+  subscribe: (listener: (value: T) => void) => () => void,
+  cacheKey?: object,
+  granular = false,
+): LiveValue<T> {
+  const raw: LiveSubscribable<T> = { get: getRaw, subscribe };
+  const read = (): T => trackLiveValue(raw, cacheKey ?? fn, granular);
+  const fn = Object.assign(read, { get: read, subscribe }) as LiveValue<T>;
+  return fn;
+}
+
+// ---------------------------------------------------------------------------
 // Clock & path helpers
 // ---------------------------------------------------------------------------
 

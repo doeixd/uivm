@@ -10,14 +10,7 @@ import {
   type Transport,
 } from "@doeixd/uivm/client";
 import { createServer } from "@doeixd/uivm/server";
-import {
-  activeKeyedListCount,
-  h,
-  mount,
-  untrack,
-  useStream,
-  useValue,
-} from "@doeixd/uivm/dom";
+import { activeKeyedListCount, h, mount } from "@doeixd/uivm/dom";
 import { mountDevtools } from "@doeixd/uivm/devtools";
 
 interface Todo {
@@ -43,7 +36,7 @@ const demo = localSingleton("demo", {
 const todos = table<Todo>("todos", {
   key: "id",
   validate: (row) => row.title.trim().length > 0 && !row.title.toUpperCase().includes("BAD"),
-  authorize: ({ op }) => !(client?.db.demo.get().blockDeletes && op === "delete"),
+  authorize: ({ op }) => !(client?.db.demo().blockDeletes && op === "delete"),
 });
 const comments = table<Comment>("comments", { key: "id" });
 
@@ -79,7 +72,7 @@ const projectTodos = defineView({
 function withLatency(base: Transport): Transport {
   return {
     send(message) {
-      const ms = client?.db.demo.get().latencyMs ?? 350;
+      const ms = client?.db.demo().latencyMs ?? 350;
       if (ms <= 0) {
         base.send(message);
         return;
@@ -127,26 +120,19 @@ const mounted = client.mount(projectTodos);
 let nextId = 100;
 
 mount("#app", () => {
-  const routeState = useValue(client.db.route);
-  const demoState = useValue(client.db.demo);
-  const todoStream = useStream(mounted);
-
-  const switchProject = (projectId: string) => {
-    client.db.route.set({ projectId });
-  };
+  const { route: routeState, demo: demoState } = client.db;
 
   const addTodo = () => {
-    const title = client.db.demo.get().draftTitle.trim();
+    const title = demoState().draftTitle.trim();
     if (!title) return;
-    const projectId = client.db.route.get().projectId;
-    const id = `${projectId.slice(0, 1)}-${++nextId}`;
+    const projectId = routeState().projectId;
     client.db.todos.insert({
-      id,
+      id: `${projectId.slice(0, 1)}-${++nextId}`,
       projectId,
       title,
       done: false,
     });
-    client.db.demo.set({ draftTitle: "" });
+    demoState.set({ draftTitle: "" });
   };
 
   return h.div([h.Class("shell")], [
@@ -163,7 +149,7 @@ mount("#app", () => {
           [
             h.Type("button"),
             h.Class(() => ({ active: routeState().projectId === "alpha" })),
-            h.OnClick(() => switchProject("alpha")),
+            h.OnClick(() => routeState.set({ projectId: "alpha" })),
           ],
           ["Project Alpha (12)"],
         ),
@@ -171,7 +157,7 @@ mount("#app", () => {
           [
             h.Type("button"),
             h.Class(() => ({ active: routeState().projectId === "beta" })),
-            h.OnClick(() => switchProject("beta")),
+            h.OnClick(() => routeState.set({ projectId: "beta" })),
           ],
           ["Project Beta (8)"],
         ),
@@ -185,20 +171,17 @@ mount("#app", () => {
             h.Max(1200),
             h.Step(50),
             h.Value(() => demoState().latencyMs),
-            h.OnInput((v: string) => {
-              client.db.demo.set({ latencyMs: Number(v) });
-            }),
+            h.OnInput((v: string) => demoState.set({ latencyMs: Number(v) })),
           ]),
           h.text(() => `${demoState().latencyMs}ms`),
         ]),
         h.label([], [
-          h.input([
-            h.Type("checkbox"),
-            h.Checked(() => demoState().blockDeletes),
-            h.OnChange((checked: boolean) => {
-              client.db.demo.set({ blockDeletes: checked });
-            }),
-          ]),
+          h.input(
+            h.bindCheckbox(
+              () => demoState().blockDeletes,
+              (blockDeletes) => demoState.set({ blockDeletes }),
+            ),
+          ),
           "Block deletes (IvmAuthError)",
         ]),
       ]),
@@ -211,24 +194,24 @@ mount("#app", () => {
           h.Placeholder('New todo (include "BAD" to test rollback)'),
           h.bindInput(
             () => demoState().draftTitle,
-            (draftTitle) => client.db.demo.set({ draftTitle }),
+            (draftTitle) => demoState.set({ draftTitle }),
           ),
         ]),
         h.button([h.Type("button"), h.OnClick(addTodo)], ["Add Todo"]),
       ]),
       h.div([h.Class("stats")], [
-        h.span([], ["Server Cuts: ", h.strong([], [h.text(() => (todoStream.count(), server.stats().subscribeCount))])]),
-        h.span([], ["Keyed Lists: ", h.strong([], [h.text(() => (todoStream.count(), activeKeyedListCount()))])]),
+        h.span([], ["Server Cuts: ", h.strong([], [h.text(() => (mounted.count(), server.stats().subscribeCount))])]),
+        h.span([], ["Keyed Lists: ", h.strong([], [h.text(() => (mounted.count(), activeKeyedListCount()))])]),
         h.span([], ["Total render() calls: ", h.strong([], [h.text(() => demoState().totalRenders)])]),
       ]),
     ]),
 
-    h.keyedList(mounted.rows, {
+    h.list(mounted, {
       tag: "ul",
       attrs: h.Class("todo-list"),
       render: (entry, key) => {
         const myRenderCount = 1;
-        client.db.demo.update((d) => ({ ...d, totalRenders: d.totalRenders + 1 }));
+        demoState.update((d) => ({ ...d, totalRenders: d.totalRenders + 1 }));
         return h.li(
           [
             h.DataKey(key),
@@ -274,13 +257,12 @@ mount("#app", () => {
               ],
               onSuccess: (todo, res) => [
                 h.div([h.Class("row-top")], [
-                  h.input([
-                    h.Type("checkbox"),
-                    h.Checked(() => todo().done),
-                    h.OnChange((checked: boolean) => {
-                      client.db.todos.patch(key, { done: checked });
-                    }),
-                  ]),
+                  h.input(
+                    h.bindCheckbox(
+                      () => todo().done,
+                      (done) => client.db.todos.patch(key, { done }),
+                    ),
+                  ),
                   h.span([h.Class("title")], [h.text(() => todo().title)]),
                   h.span([h.Class("badge")], [`render #${myRenderCount}`]),
                   h.span(
@@ -309,7 +291,7 @@ mount("#app", () => {
                     ["Delete"],
                   ),
                 ]),
-                h.keyedList(untrack(() => todo().comments), {
+                h.list(() => todo().comments, {
                   tag: "ul",
                   attrs: h.Class("comments"),
                   render: (commentEntry) =>

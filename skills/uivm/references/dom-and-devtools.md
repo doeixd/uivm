@@ -97,13 +97,15 @@ Why? `todo().comments` is a stable `CollectionLiveStream` instance for the lifet
 
 ---
 
-## 3. Reading UIVM State Reactively (`useValue`, `useStream`), Single-Row, Errors & Portals
+## 3. Auto-Tracked UIVM State, `createDraft`, Single-Row, Errors & Portals
 
-Keep all UI state in UIVM (`localSingleton` / `localTable` / local-only `defineView`) instead of raw component signals, and bridge it into `h` bindings with:
+All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactive closures (`h.text`, `h.Class`, `h.when`, `h.Value`, etc.) with zero `createSignal`, zero `useValue`, zero `useStream`, and zero `untrack`:
 
-- **`useValue(source)`** — bridges any `LiveValue<T>` (`SingletonHandle<State>`, `mounted.count`, `mounted.one`) into a fine-grained reactive accessor that auto-disposes via `onCleanup` and flushes synchronously on writes outside owners. Plain object states (`localSingleton`) are backed by a column-granular `createProjection` store so updating one field (e.g. `ui.chord`) does not re-run bindings reading unrelated fields (`ui.paletteOpen`).
-- **`useStream(source)`** — bridges any `MountedView` or `LiveStream` (including nested `include()` child streams like `untrack(() => issue().comments)`) into `{ keys, count, rows, get(key) }` reactive accessors with automatic `onCleanup`.
-- **`untrack` & `onCleanup`** — re-exported from `@doeixd/uivm/dom` alongside `flush` (`onCleanup` is owner-safe and no-ops outside a reactive owner).
+- **Callable `SingletonHandle` & `LiveValue`:** `req.state.filters().status`, `client.db.ui().chord`, `client.status().online`, `client.status().pendingMutations`, `mounted.count()`, and `router.isActive(...)` are column-granularly reactive inside DOM closures and plain synchronous reads outside.
+- **Direct `LiveStream` & `localTable` lists:** `h.list(() => issue().comments, ...)` auto-untracks nested `include()` streams; `h.list(client.db.toasts, ...)` renders a `localTable` directly with 0 views; `issue().comments.keys().length` is automatically reactive.
+- **`createDraft(singletonHandle, options?)`:** turns any `localSingleton` into a schema-validated staged form draft with `draft.field("title")`, `draft.select("priority")`, `draft.error("title")`, `draft.pending()`, and `draft.submit(table, candidate, commit, { reset })`.
+- **`h.bindSelect(value, onChange)`:** pairs with `h.bindInput` and `h.bindCheckbox`.
+- **`useValue(source)` & `useStream(source)`:** optional explicit bridge helpers (still exported for custom subscribables), alongside `untrack` and owner-safe `onCleanup`.
 - **`h.matchOne(mountedOrStream, { onEmpty?, onInitial?, onFailure?, onSuccess })`** — renders the first row of a `MountedView` or `LiveStream` reactively without a list wrapper (ideal for detail pages and aggregate summaries).
 - **`h.matchError(causeOrAccessor, handlers)`** — exhaustive matcher over `@doeixd/uivm/core` tagged errors (`IvmAuthError`, `IvmValidationError`, `IvmNotFoundError`, `IvmConflictError`, `IvmOfflineError`, `IvmHydrationError`, plus fallback `_`). Accepts either a raw `Cause` or `Accessor<Cause>` (when given an accessor, returns a reactive child thunk).
 - **`h.when(conditionAccessor, (valAccessor) => DomChild, fallback?)`** — reactive branch switching on truthiness of `conditionAccessor`; memoizes boolean truthiness so non-boolean value changes don't remount the branch.

@@ -1,9 +1,9 @@
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { createTxState, h, useValue } from "@doeixd/uivm/dom";
+import { createTxState, h } from "@doeixd/uivm/dom";
 import { projects, runtime, theme } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
 import { AlertCircleIcon, WifiIcon, WifiOffIcon } from "../icons.js";
-import { AppControlsService, FeedbackService, RouterService } from "../services.js";
+import { AppControlsService, ClientService, FeedbackService } from "../services.js";
 
 export const SettingsPage = defineSurface(
   {
@@ -11,19 +11,14 @@ export const SettingsPage = defineSurface(
     writes: { projects },
     state: { theme, runtime },
     services: {
-      router: RouterService,
+      client: ClientService,
       controls: AppControlsService,
       feedback: FeedbackService,
     },
   },
   (req) => {
-    const runtimeState = useValue(req.state.runtime);
     const saveTx = createTxState({
-      onSuccess: () => req.services.feedback.setPendingDelta(-1),
-      onError: (_err, message) => {
-        req.services.feedback.setPendingDelta(-1);
-        req.services.feedback.notify("error", message);
-      },
+      onError: (_err, message) => req.services.feedback.notify("error", message),
     });
 
     return h.div([h.Class("page")], [
@@ -76,7 +71,6 @@ export const SettingsPage = defineSurface(
                       return;
                     }
                     saveTx.clear();
-                    req.services.feedback.setPendingDelta(1);
                     saveTx.track(req.writes.projects.patch(cur.id, { name: trimmed }));
                   }),
                 ]),
@@ -95,12 +89,11 @@ export const SettingsPage = defineSurface(
                   h.Class("detail-textarea"),
                   h.Rows(3),
                   h.Value(() => project().description),
-                  h.OnChange((description) => {
-                    req.services.feedback.setPendingDelta(1);
+                  h.OnChange((description) =>
                     saveTx.track(
                       req.writes.projects.patch(project().id, { description: String(description) }),
-                    );
-                  }),
+                    ),
+                  ),
                 ]),
               ]),
             ]),
@@ -131,11 +124,11 @@ export const SettingsPage = defineSurface(
                   h.Type("button"),
                   h.Class(() => ({
                     btn: true,
-                    "btn-warn": !runtimeState().online,
+                    "btn-warn": !req.services.client.status().online,
                   })),
                   h.Attr("data-toggle-offline", "true"),
                   h.OnClick(() =>
-                    req.services.controls.setOnline(!req.state.runtime.get().online),
+                    req.services.controls.setOnline(!req.services.client.status().online),
                   ),
                 ],
                 [
@@ -143,16 +136,16 @@ export const SettingsPage = defineSurface(
                     [
                       h.Class(() => ({
                         "conn-icon": true,
-                        online: runtimeState().online,
-                        offline: !runtimeState().online,
+                        online: req.services.client.status().online,
+                        offline: !req.services.client.status().online,
                       })),
                     ],
-                    [() => (runtimeState().online ? WifiIcon(13) : WifiOffIcon(13))],
+                    [() => (req.services.client.status().online ? WifiIcon(13) : WifiOffIcon(13))],
                   ),
                   h.text(() =>
-                    runtimeState().online
+                    req.services.client.status().online
                       ? "Go Offline"
-                      : `Reconnect (${runtimeState().queuedCount} queued)`,
+                      : `Reconnect (${req.services.client.status().queuedMutations} queued)`,
                   ),
                 ],
               ),
@@ -171,21 +164,21 @@ export const SettingsPage = defineSurface(
                   h.Attr("data-toggle-role", "true"),
                   h.OnClick(() =>
                     void req.services.controls.setRole(
-                      req.state.runtime.get().role === "admin" ? "member" : "admin",
+                      req.state.runtime().role === "admin" ? "member" : "admin",
                     ),
                   ),
                 ],
                 [
                   h.text(
                     () =>
-                      `Role: ${runtimeState().role} → ${runtimeState().role === "admin" ? "member" : "admin"}`,
+                      `Role: ${req.state.runtime().role} → ${req.state.runtime().role === "admin" ? "member" : "admin"}`,
                   ),
                 ],
               ),
             ]),
             h.div([h.Class("settings-row")], [
               h.div([h.Class("settings-row-info")], [
-                h.span([h.Class("settings-row-title")], ["Theme (localSingleton + persistLocalTable)"]),
+                h.span([h.Class("settings-row-title")], ["Theme (localSingleton + persist)"]),
                 h.span([h.Class("settings-row-desc")], [
                   "Stored in localStorage and broadcast across tabs with zero FOUC on reload (shortcut: t).",
                 ]),
@@ -194,10 +187,9 @@ export const SettingsPage = defineSurface(
                 [
                   h.Type("button"),
                   h.Class("btn"),
-                  h.OnClick(() => {
-                    const next = req.state.theme.get().mode === "dark" ? "light" : "dark";
-                    req.state.theme.set({ mode: next });
-                  }),
+                  h.OnClick(() =>
+                    req.state.theme.set({ mode: req.state.theme().mode === "dark" ? "light" : "dark" }),
+                  ),
                 ],
                 ["Toggle Theme (t)"],
               ),

@@ -50,6 +50,8 @@ export interface OfflineTransport extends Transport {
   flushQueue(): void;
   /** Subscribe to queue length changes. */
   onQueueChange(listener: (count: number) => void): () => void;
+  /** Subscribe to online/offline status transitions. */
+  onStatusChange(listener: (status: TransportStatus) => void): () => void;
   /** Explicitly toggle online/offline state (useful for navigator.onLine hooks or tests). */
   setOnline(online: boolean): void;
   /** Detach listeners from the underlying transport. */
@@ -107,6 +109,13 @@ export function createOfflineTransport(
 
   const listeners = new Set<(message: ServerMessage) => void>();
   const queueListeners = new Set<(count: number) => void>();
+  const statusListeners = new Set<(status: TransportStatus) => void>();
+  const currentStatus = (): TransportStatus =>
+    closed ? "closed" : online ? (base.status ?? "open") : "reconnecting";
+  const notifyStatus = () => {
+    const s = currentStatus();
+    for (const l of [...statusListeners]) l(s);
+  };
   const activeCuts = new Map<
     string,
     { readonly view: string; params: Record<string, readonly unknown[]>; paramEpoch?: number }
@@ -188,6 +197,7 @@ export function createOfflineTransport(
   const handleOnlineTransition = (nextOnline: boolean) => {
     if (closed || online === nextOnline) return;
     online = nextOnline;
+    notifyStatus();
     if (!online) {
       if (retryUnacked && inFlight.size > 0) {
         // Move unacked in-flight mutations back to the front of the queue in clientSeq order
@@ -291,8 +301,7 @@ export function createOfflineTransport(
       return () => listeners.delete(listener as (message: ServerMessage) => void);
     },
     get status(): TransportStatus {
-      if (closed) return "closed";
-      return online ? (base.status ?? "open") : "reconnecting";
+      return currentStatus();
     },
     get lastWatermark() {
       return base.lastWatermark;
@@ -304,16 +313,22 @@ export function createOfflineTransport(
       queueListeners.add(listener);
       return () => queueListeners.delete(listener);
     },
+    onStatusChange(listener) {
+      statusListeners.add(listener);
+      return () => statusListeners.delete(listener);
+    },
     setOnline(nextOnline: boolean) {
       handleOnlineTransition(nextOnline);
     },
     close() {
       if (closed) return;
       closed = true;
+      notifyStatus();
       unsubBase();
       unsubStatus?.();
       listeners.clear();
       queueListeners.clear();
+      statusListeners.clear();
       activeCuts.clear();
       inFlight.clear();
     },
@@ -374,9 +389,17 @@ export function attachBroadcastSync(
   }
 
   const channel = new Ctor(options.channelName ?? "uivm:local");
+  const allLocalNames = Object.keys(client.inspect().localTables);
+  const localMetas = (client as unknown as { localMetas?: ReadonlyMap<string, { broadcast?: boolean }> })
+    .localMetas;
+  const optedInNames = localMetas
+    ? allLocalNames.filter((n) => localMetas.get(n)?.broadcast === true)
+    : [];
   const tableNames = options.tables
     ? options.tables.map((t) => (typeof t === "string" ? t : getTableMeta(t).name))
-    : Object.keys(client.inspect().localTables);
+    : optedInNames.length > 0
+      ? optedInNames
+      : allLocalNames;
 
   let applyingRemote = false;
   let closed = false;

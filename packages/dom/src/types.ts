@@ -205,9 +205,14 @@ export interface KeyedListOptions<
   readonly disposeStream?: boolean;
 }
 
-export type StreamOrView<A, E = unknown> =
+export type BaseStreamOrView<A, E = unknown> =
   | LiveStream<A, E>
-  | { readonly rows: LiveStream<A, E> };
+  | { readonly rows: LiveStream<A, E> }
+  | { readonly stream: LiveStream<A, E> };
+
+export type StreamOrView<A, E = unknown> =
+  | BaseStreamOrView<A, E>
+  | (() => BaseStreamOrView<A, E>);
 
 export interface LiveValueLike<T> {
   get(): T;
@@ -255,10 +260,10 @@ export type Html = HtmlTagBuilders &
   KnownAttrHelpers &
   DynamicPrefixedHelpers & {
     keyedList<A, E = unknown, TTag extends keyof HTMLElementTagNameMap = "div">(
-      stream: LiveStream<A, E>,
+      stream: StreamOrView<A, E>,
       options: KeyedListOptions<A, E, TTag>,
     ): HTMLElementTagNameMap[TTag];
-    /** Shorthand accepting either a `MountedView` or a `LiveStream` directly (with optional `empty` fallback). */
+    /** Shorthand accepting a `MountedView`, `LiveStream`, local table handle, or `() => stream` thunk (auto-untracked!). */
     list<A, E = unknown, TTag extends keyof HTMLElementTagNameMap = "div">(
       source: StreamOrView<A, E>,
       options: KeyedListOptions<A, E, TTag>,
@@ -290,6 +295,11 @@ export type Html = HtmlTagBuilders &
     bindCheckbox(
       checked: MaybeAccessor<boolean>,
       onChange: (checked: boolean, event: Event) => void,
+    ): readonly AttrDescriptor[];
+    /** One-liner controlled `<select>` binding (`[h.Value(value), h.OnChange(onChange)]`). */
+    bindSelect<V extends string = string>(
+      value: MaybeAccessor<V>,
+      onChange: (value: V, event: Event) => void,
     ): readonly AttrDescriptor[];
     when<T>(
       condition: Accessor<T | false | null | undefined>,

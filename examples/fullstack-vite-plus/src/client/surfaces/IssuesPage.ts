@@ -1,10 +1,10 @@
 import { AsyncResult } from "@doeixd/uivm/core";
-import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { createTxState, h, untrack, useStream, useValue } from "@doeixd/uivm/dom";
+import { defineSurface } from "@doeixd/uivm/client";
+import { createDraft, createTxState, h } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { comments, filters, issueDraft, issues, route, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
-import { activeProjectView, projectIssuesView } from "../../shared/views.js";
+import { activeProjectView, filteredIssuesView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
   CommentIcon,
@@ -36,7 +36,7 @@ export const IssuesPage = defineSurface(
   {
     views: {
       project: activeProjectView,
-      issues: projectIssuesView,
+      issues: filteredIssuesView,
     },
     writes: { issues, comments },
     state: { filters, route, ui, issueDraft },
@@ -46,69 +46,29 @@ export const IssuesPage = defineSurface(
     },
   },
   (req) => {
-    const draft = useValue(req.state.issueDraft);
-    const filterState = useValue(req.state.filters);
-    const uiState = useValue(req.state.ui);
-    const routeState = useValue(req.state.route);
-    const issueStream = useStream(req.views.issues);
-    const issueCount = useValue(req.views.issues.count);
     let titleInputEl: HTMLInputElement | undefined;
     let searchInputEl: HTMLInputElement | undefined;
     let formEl: HTMLFormElement | undefined;
     let listEl: HTMLUListElement | undefined;
 
-    const createTx = createTxState({
+    const draft = createDraft(req.state.issueDraft, {
       onSuccess: (label) => {
-        req.services.feedback.setPendingDelta(-1);
         if (label) req.services.feedback.notify("success", label);
       },
-      onError: (_err, message) => {
-        req.services.feedback.setPendingDelta(-1);
-        req.services.feedback.notify("error", message);
-      },
+      onError: (_err, message) => req.services.feedback.notify("error", message),
     });
 
     const rowTx = createTxState({
-      onSuccess: () => req.services.feedback.setPendingDelta(-1),
-      onError: (_err, message) => {
-        req.services.feedback.setPendingDelta(-1);
-        req.services.feedback.notify("error", message);
-      },
+      onError: (_err, message) => req.services.feedback.notify("error", message),
     });
-
-    const matchesFilters = (
-      row: { status: string; priority: string; title: string; key: string },
-      f = filterState(),
-    ) => {
-      if (f.status !== "all" && row.status !== f.status) return false;
-      if (f.priority !== "all" && row.priority !== f.priority) return false;
-      if (f.search.trim()) {
-        const q = f.search.trim().toLowerCase();
-        if (!row.title.toLowerCase().includes(q) && !row.key.toLowerCase().includes(q)) {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    const visibleIssueIds = (reactive = true): string[] => {
-      const f = reactive ? filterState() : req.state.filters.get();
-      const keys = reactive ? issueStream.keys() : req.views.issues.rows.keys();
-      const out: string[] = [];
-      for (const id of keys) {
-        const entry = reactive ? issueStream.get(id) : req.views.issues.rows.get(id);
-        if (!entry) continue;
-        if (!AsyncResult.isSuccess(entry) || matchesFilters(entry.value, f)) {
-          out.push(id);
-        }
-      }
-      return out;
-    };
 
     const focusRowById = (id: string | null) => {
       req.state.ui.set({ focusedIssueId: id ?? "" });
       if (id) {
-        req.services.router.preloadIssue(id);
+        req.services.router.prefetch("issueDetail", {
+          projectId: req.state.route().projectId,
+          issueId: id,
+        });
         const rowEl = listEl?.querySelector(`[data-issue-row="${id}"]`);
         if (rowEl && typeof (rowEl as HTMLElement).scrollIntoView === "function") {
           (rowEl as HTMLElement).scrollIntoView({ block: "nearest" });
@@ -117,12 +77,12 @@ export const IssuesPage = defineSurface(
     };
 
     const moveFocus = (delta: number) => {
-      const ids = visibleIssueIds(false);
+      const ids = req.views.issues.rows.keys();
       if (ids.length === 0) {
         focusRowById(null);
         return;
       }
-      const cur = req.state.ui.get().focusedIssueId || null;
+      const cur = req.state.ui().focusedIssueId || null;
       const idx = cur ? ids.indexOf(cur) : -1;
       const nextIdx =
         idx === -1
@@ -134,105 +94,66 @@ export const IssuesPage = defineSurface(
     };
 
     const getFocusedRow = () => {
-      const id = (req.state.ui.get().focusedIssueId || null) ?? visibleIssueIds(false)[0] ?? null;
+      const id = (req.state.ui().focusedIssueId || null) ?? req.views.issues.rows.keys()[0] ?? null;
       if (!id) return undefined;
       const entry = req.views.issues.rows.get(id);
       if (!entry || !AsyncResult.isSuccess(entry)) return undefined;
       return { id, row: entry.value };
     };
 
-    const trackRowMutation = <T extends { readonly settled: Promise<unknown> }>(
-      tx: T,
-      label?: string,
-    ) => {
-      req.services.feedback.setPendingDelta(1);
-      return rowTx.track(tx, label ? { label } : undefined);
-    };
-
-    // Page-scoped Vim & keyboard navigation (auto-disposed on route exit via owner cleanup!)
+    // Page-scoped Vim & keyboard navigation (auto-disposed on route exit!)
     bindHotkeys({
       j: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
       ArrowDown: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
       k: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
       ArrowUp: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
       "g g": () => {
-        const ids = visibleIssueIds(false);
-        if (ids[0]) focusRowById(ids[0]);
+        const first = req.views.issues.rows.keys()[0];
+        if (first) focusRowById(first);
       },
       G: () => {
-        const ids = visibleIssueIds(false);
+        const ids = req.views.issues.rows.keys();
         if (ids.length > 0) focusRowById(ids[ids.length - 1]!);
       },
       o: () => {
         const focused = getFocusedRow();
-        if (!focused) return;
-        req.services.router.navigate({
-          page: "issueDetail",
-          projectId: focused.row.projectId,
-          issueId: focused.id,
-        });
+        if (focused) {
+          req.services.router.navigate("issueDetail", {
+            projectId: focused.row.projectId,
+            issueId: focused.id,
+          });
+        }
       },
       Enter: () => {
         const focused = getFocusedRow();
-        if (!focused) return;
-        req.services.router.navigate({
-          page: "issueDetail",
-          projectId: focused.row.projectId,
-          issueId: focused.id,
-        });
+        if (focused) {
+          req.services.router.navigate("issueDetail", {
+            projectId: focused.row.projectId,
+            issueId: focused.id,
+          });
+        }
       },
       x: () => {
         const focused = getFocusedRow();
         if (!focused) return;
         const done = !focused.row.done;
-        trackRowMutation(
-          req.writes.issues.patch(focused.id, {
-            done,
-            status: done ? "done" : "in_progress",
-          }),
+        rowTx.track(
+          req.writes.issues.patch(focused.id, { done, status: done ? "done" : "in_progress" }),
         );
       },
       s: () => {
         const focused = getFocusedRow();
         if (!focused) return;
         const next = NEXT_STATUS[focused.row.status];
-        trackRowMutation(
-          req.writes.issues.patch(focused.id, {
-            status: next,
-            done: next === "done",
-          }),
-        );
+        rowTx.track(req.writes.issues.patch(focused.id, { status: next, done: next === "done" }));
       },
       d: () => {
         const focused = getFocusedRow();
-        if (!focused) return;
-        trackRowMutation(req.writes.issues.delete(focused.id));
+        if (focused) rowTx.track(req.writes.issues.delete(focused.id));
       },
-      c: () => {
-        titleInputEl?.focus();
-      },
-      "/": () => {
-        searchInputEl?.focus();
-      },
+      c: () => titleInputEl?.focus(),
+      "/": () => searchInputEl?.focus(),
     });
-
-    const makeIssuePayload = (title: string) => {
-      const projectId = req.state.route.get().projectId;
-      const prefix = projectId.replace(/^p-/, "").slice(0, 4).toUpperCase() || "ISS";
-      const num = 100 + Math.floor(Math.random() * 900);
-      return {
-        id: `i-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        projectId,
-        key: `${prefix}-${num}`,
-        title,
-        description: "Created live from Pulse full-stack template.",
-        status: "backlog" as const,
-        priority: req.state.issueDraft.get().priority,
-        assignee: "Ada",
-        done: false,
-        createdAt: new Date().toISOString(),
-      };
-    };
 
     const pulseAttention = () => {
       titleInputEl?.focus();
@@ -245,9 +166,9 @@ export const IssuesPage = defineSurface(
     };
 
     const handleCreate = (withWelcomeComment: boolean) => {
-      const title = (titleInputEl?.value ?? req.state.issueDraft.get().title).trim();
+      const title = (titleInputEl?.value ?? draft().title).trim();
       if (!title) {
-        createTx.setValidationIssues(
+        draft.setValidationIssues(
           [{ path: "title", message: "Enter an issue title (at least 3 characters)." }],
           "Enter an issue title (at least 3 characters).",
         );
@@ -255,55 +176,63 @@ export const IssuesPage = defineSurface(
         return;
       }
 
-      const newIssue = makeIssuePayload(title);
-      // Run shared table validation rules synchronously on client before firing mutation!
-      const check = validateTableRow(issues, newIssue);
-      if (!check.ok) {
-        createTx.setValidationIssues(check.issues, check.message);
+      const projectId = req.state.route().projectId;
+      const prefix = projectId.replace(/^p-/, "").slice(0, 4).toUpperCase() || "ISS";
+      const candidate = {
+        id: `i-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        projectId,
+        key: `${prefix}-${100 + Math.floor(Math.random() * 900)}`,
+        title,
+        description: "Created live from Pulse full-stack template.",
+        status: "backlog" as const,
+        priority: draft().priority,
+        assignee: "Ada",
+        done: false,
+        createdAt: new Date().toISOString(),
+      };
+
+      const tx = draft.submit(
+        issues,
+        candidate,
+        (newIssue) => {
+          const f = req.state.filters();
+          if (
+            (f.status !== "all" && f.status !== "backlog") ||
+            (f.priority !== "all" && f.priority !== newIssue.priority) ||
+            (f.search.trim() !== "" && !title.toLowerCase().includes(f.search.trim().toLowerCase()))
+          ) {
+            req.state.filters.set({ status: "all", priority: "all", search: "" });
+          }
+          if (withWelcomeComment) {
+            return req.tx.batch((b) => {
+              b.insert(issues, newIssue);
+              b.insert(comments, {
+                id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                issueId: newIssue.id,
+                author: "Pulse Bot",
+                body: "Issue created atomically with initial comment via `tx.batch` (1 LSN).",
+                createdAt: new Date().toISOString(),
+              });
+            });
+          }
+          return req.writes.issues.insert(newIssue);
+        },
+        {
+          label: withWelcomeComment
+            ? `Created ${candidate.key} + welcome note`
+            : `Created ${candidate.key}`,
+          reset: { title: "" },
+        },
+      );
+      if (!tx) {
         pulseAttention();
         return;
       }
-
-      createTx.clear();
-
-      // If active filters would immediately hide the newly created "backlog" issue, reset them so it appears right away.
-      const currentFilters = req.state.filters.get();
-      if (
-        (currentFilters.status !== "all" && currentFilters.status !== "backlog") ||
-        (currentFilters.priority !== "all" && currentFilters.priority !== newIssue.priority) ||
-        (currentFilters.search.trim() !== "" &&
-          !title.toLowerCase().includes(currentFilters.search.trim().toLowerCase()))
-      ) {
-        req.state.filters.set({ status: "all", priority: "all", search: "" });
-      }
-
-      req.services.feedback.setPendingDelta(1);
-      if (withWelcomeComment) {
-        // Multi-table atomic tx.batch: inserts issue + welcome comment under 1 server LSN!
-        createTx.track(
-          req.tx.batch((tx) => {
-            tx.insert(issues, newIssue);
-            tx.insert(comments, {
-              id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              issueId: newIssue.id,
-              author: "Pulse Bot",
-              body: "Issue created atomically with initial comment via `tx.batch` (1 LSN).",
-              createdAt: new Date().toISOString(),
-            });
-          }),
-          { label: `Created ${newIssue.key} + welcome note` },
-        );
-      } else {
-        createTx.track(req.writes.issues.insert(newIssue), {
-          label: `Created ${newIssue.key}`,
-        });
-      }
       if (titleInputEl) titleInputEl.value = "";
-      req.state.issueDraft.set({ title: "" });
     };
 
     return h.div([h.Class("page")], [
-      // Compact page heading with live project name & count for clear hierarchy
+      // Compact page heading with live project name & unfiltered count via `req.views.issues.parent.count()`!
       h.div([h.Class("issues-page-head")], [
         h.matchOne(req.views.project, {
           onEmpty: () => h.h1([], ["Issues"]),
@@ -312,7 +241,7 @@ export const IssuesPage = defineSurface(
               h.h1([], [h.text(() => p().name)]),
               h.span([h.Class("issues-count-badge")], [
                 h.text(() => {
-                  const total = issueCount();
+                  const total = req.views.issues.parent.count();
                   return `${total} ${total === 1 ? "issue" : "issues"}`;
                 }),
               ]),
@@ -328,7 +257,7 @@ export const IssuesPage = defineSurface(
             h.Attr("action", "/api/uivm/form/issue"),
             h.Class(() => ({
               "create-bar": true,
-              "has-error": Boolean(createTx.errorMessage()),
+              "has-error": Boolean(draft.errorMessage()),
             })),
             h.ref((el) => {
               formEl = el as HTMLFormElement;
@@ -342,39 +271,25 @@ export const IssuesPage = defineSurface(
             h.input([
               h.Type("hidden"),
               h.Name("projectId"),
-              h.Value(() => routeState().projectId),
+              h.Value(() => req.state.route().projectId),
             ]),
             h.span([h.Class("create-bar-icon")], [PlusIcon(14)]),
             h.input([
               h.Type("text"),
-              h.Name("title"),
               h.Class("create-bar-input"),
               h.Attr("data-new-issue-input", "true"),
-              h.Attr("aria-invalid", () => (createTx.fieldError("title") ? "true" : "false")),
               h.Placeholder("New issue title…"),
               h.ref((el) => {
                 titleInputEl = el as HTMLInputElement;
               }),
-              h.bindInput(
-                () => draft().title,
-                (title) => {
-                  req.state.issueDraft.set({ title });
-                  if (createTx.errorMessage()) createTx.clear();
-                },
-              ),
+              ...draft.field("title"),
             ]),
             h.span([h.Class("create-bar-divider")]),
             h.select(
               [
-                h.Name("priority"),
                 h.Class("select create-bar-select"),
                 h.Attr("aria-label", "Priority"),
-                h.Value(() => draft().priority),
-                h.OnChange((v) => {
-                  req.state.issueDraft.set({
-                    priority: String(v) as "low" | "medium" | "high",
-                  });
-                }),
+                ...draft.select("priority"),
               ],
               [
                 h.option([h.Value("low")], ["Low"]),
@@ -387,7 +302,7 @@ export const IssuesPage = defineSurface(
                 h.Type("button"),
                 h.Class("btn btn-sm"),
                 h.Attr("data-create-batch", "true"),
-                h.Attr("aria-busy", () => (createTx.pending() ? "true" : "false")),
+                h.Attr("aria-busy", () => (draft.pending() ? "true" : "false")),
                 h.Title("Atomically insert issue + initial comment under 1 LSN"),
                 h.OnClick(() => handleCreate(true)),
               ],
@@ -398,31 +313,31 @@ export const IssuesPage = defineSurface(
                 h.Type("submit"),
                 h.Class("btn btn-primary btn-sm"),
                 h.Attr("data-create-issue", "true"),
-                h.Attr("aria-busy", () => (createTx.pending() ? "true" : "false")),
+                h.Attr("aria-busy", () => (draft.pending() ? "true" : "false")),
               ],
               [
-                () => (createTx.pending() ? SpinnerIcon(12) : null),
-                h.span([], [h.text(() => (createTx.pending() ? "Adding…" : "Add Issue"))]),
+                () => (draft.pending() ? SpinnerIcon(12) : null),
+                h.span([], [h.text(() => (draft.pending() ? "Adding…" : "Add Issue"))]),
               ],
             ),
           ],
         ),
 
-        // Inline field validation / server error banner
         h.when(
-          () => Boolean(createTx.errorMessage()),
+          () => Boolean(draft.errorMessage()),
           () =>
             h.div([h.Class("field-error"), h.Role("alert"), h.Attr("data-validation-error", "true")], [
               AlertCircleIcon(14),
-              h.span([], [h.text(() => createTx.fieldError("title") ?? createTx.errorMessage() ?? "")]),
+              h.span([], [h.text(() => draft.error("title") ?? draft.errorMessage() ?? "")]),
             ]),
         ),
 
-        // Minimal segmented status filter bar (progressive <a href> works even with JS disabled!)
+        // Segmented status filter bar (progressive <a href> works even with JS disabled!)
         h.div([h.Class("filter-bar")], [
-          h.div([h.Class("segmented"), h.Role("tablist")], [
-            ...(["all", "backlog", "in_progress", "done"] as const).map((status) => {
-              const pid = req.state.route.get().projectId;
+          h.div(
+            [h.Class("segmented"), h.Role("tablist")],
+            (["all", "backlog", "in_progress", "done"] as const).map((status) => {
+              const pid = req.state.route().projectId;
               const filterHref =
                 status === "all"
                   ? `/projects/${encodeURIComponent(pid)}/issues`
@@ -430,7 +345,7 @@ export const IssuesPage = defineSurface(
               return h.a(
                 [
                   h.Href(filterHref),
-                  h.Class(() => ({ "seg-btn": true, active: filterState().status === status })),
+                  h.Class(() => ({ "seg-btn": true, active: req.state.filters().status === status })),
                   h.OnClick((e) => {
                     e.preventDefault();
                     req.state.filters.set({ status });
@@ -439,7 +354,7 @@ export const IssuesPage = defineSurface(
                 [status === "in_progress" ? "In Progress" : status[0]!.toUpperCase() + status.slice(1)],
               );
             }),
-          ]),
+          ),
           h.div([h.Class("search-wrap")], [
             h.span([h.Class("search-icon")], [SearchIcon(13)]),
             h.input([
@@ -450,7 +365,7 @@ export const IssuesPage = defineSurface(
                 searchInputEl = el as HTMLInputElement;
               }),
               h.bindInput(
-                () => filterState().search,
+                () => req.state.filters().search,
                 (search) => req.state.filters.set({ search }),
               ),
             ]),
@@ -458,49 +373,53 @@ export const IssuesPage = defineSurface(
         ]),
       ]),
 
-      // Linear-style continuous hairline issues list
+      // Linear-style continuous hairline issues list driven directly by client-derived `filteredIssuesView`!
       h.list(req.views.issues, {
         tag: "ul",
         attrs: [
           h.Class(() => ({
             "issue-list": true,
-            hidden: issueCount() > 0 && visibleIssueIds(true).length === 0,
+            hidden: req.views.issues.parent.count() > 0 && req.views.issues.count() === 0,
           })),
           h.ref((el) => {
             listEl = el as HTMLUListElement;
           }),
         ],
         empty: () =>
-          h.li(
-            [],
-            [
-              EmptyState({
-                icon: IssuesIcon(16),
-                title: "No issues in this project yet",
-                description: "Capture bugs, tasks, or specs above — every write syncs live to SQLite.",
-                inList: true,
-                testId: "issues-empty",
-                action: h.button(
-                  [
-                    h.Type("button"),
-                    h.Class("btn btn-primary btn-sm"),
-                    h.OnClick(() => titleInputEl?.focus()),
-                  ],
-                  [PlusIcon(12), h.span([], ["Create first issue"]), h.span([h.Class("kbd")], ["c"])],
-                ),
-              }),
-            ],
-          ),
+          req.views.issues.parent.count() === 0
+            ? h.li(
+                [],
+                [
+                  EmptyState({
+                    icon: IssuesIcon(16),
+                    title: "No issues in this project yet",
+                    description:
+                      "Capture bugs, tasks, or specs above — every write syncs live to SQLite.",
+                    inList: true,
+                    testId: "issues-empty",
+                    action: h.button(
+                      [
+                        h.Type("button"),
+                        h.Class("btn btn-primary btn-sm"),
+                        h.OnClick(() => titleInputEl?.focus()),
+                      ],
+                      [PlusIcon(12), h.span([], ["Create first issue"]), h.span([h.Class("kbd")], ["c"])],
+                    ),
+                  }),
+                ],
+              )
+            : null,
         render: (entry, id) =>
           h.li(
             [
               h.Attr("data-issue-row", id),
-              h.Attr("data-kb-focused", () => (uiState().focusedIssueId === id ? "true" : "false")),
+              h.Attr("data-kb-focused", () => (req.state.ui().focusedIssueId === id ? "true" : "false")),
               h.OnMouseEnter(() => {
-                if (req.state.ui.get().focusedIssueId !== id) {
-                  req.state.ui.set({ focusedIssueId: id });
-                }
-                req.services.router.preloadIssue(id);
+                if (req.state.ui().focusedIssueId !== id) req.state.ui.set({ focusedIssueId: id });
+                req.services.router.prefetch("issueDetail", {
+                  projectId: req.state.route().projectId,
+                  issueId: id,
+                });
               }),
               h.OnClick((e) => {
                 const me = e as MouseEvent;
@@ -508,30 +427,27 @@ export const IssuesPage = defineSurface(
                 const target = me.target as Element | null;
                 if (target?.closest("a, button, input, select, textarea, label")) return;
                 if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
-                const cur = untrack(() => entry());
+                const cur = entry();
                 if (!AsyncResult.isSuccess(cur)) return;
                 const projectId = cur.value.projectId;
                 if (me.metaKey || me.ctrlKey) {
-                  const url = req.services.router.ivm.href("issueDetail", { projectId, issueId: id });
-                  window.open(url, "_blank", "noopener");
+                  window.open(
+                    req.services.router.href("issueDetail", { projectId, issueId: id }),
+                    "_blank",
+                    "noopener",
+                  );
                   return;
                 }
                 req.state.ui.set({ focusedIssueId: id });
-                req.services.router.navigate({
-                  page: "issueDetail",
-                  projectId,
-                  issueId: id,
-                });
+                req.services.router.navigate("issueDetail", { projectId, issueId: id });
               }),
               h.Class(() => {
                 const e = entry();
-                const visible = !AsyncResult.isSuccess(e) || matchesFilters(e.value);
                 return {
                   "issue-row": true,
-                  "kb-focus": uiState().focusedIssueId === id,
+                  "kb-focus": req.state.ui().focusedIssueId === id,
                   done: AsyncResult.isSuccess(e) && e.value.done,
                   waiting: e.waiting,
-                  hidden: !visible,
                 };
               }),
             ],
@@ -555,104 +471,89 @@ export const IssuesPage = defineSurface(
                       }),
                     ]),
                   ]),
-                onSuccess: (issue, res) => {
-                  const commentsStream = useStream(untrack(() => issue().comments));
-
-                  return [
-                    h.input([
-                      h.Class("issue-checkbox"),
-                      h.Attr("aria-label", "Toggle done"),
-                      h.bindCheckbox(
-                        () => issue().done,
-                        (done) =>
-                          trackRowMutation(
-                            req.writes.issues.patch(id, {
-                              done,
-                              status: done ? "done" : "in_progress",
-                            }),
-                          ),
+                onSuccess: (issue, res) => [
+                  h.input([
+                    h.Class("issue-checkbox"),
+                    h.Attr("aria-label", "Toggle done"),
+                    h.bindCheckbox(() => issue().done, (done) =>
+                      rowTx.track(
+                        req.writes.issues.patch(id, { done, status: done ? "done" : "in_progress" }),
                       ),
-                    ]),
+                    ),
+                  ]),
+                  h.span(
+                    [h.Class("prio-cell"), h.Title(() => `Priority: ${issue().priority}`)],
+                    [PriorityIcon(() => issue().priority, 13)],
+                  ),
+                  h.span([h.Class("issue-key")], [h.text(() => issue().key)]),
+                  h.button(
+                    [
+                      h.Type("button"),
+                      h.Class("status-btn"),
+                      h.Title(() => `Status: ${STATUS_LABEL[issue().status]} (click or press s)`),
+                      h.OnClick(() => {
+                        const next = NEXT_STATUS[issue().status];
+                        rowTx.track(
+                          req.writes.issues.patch(id, { status: next, done: next === "done" }),
+                        );
+                      }),
+                    ],
+                    [StatusIcon(() => issue().status, 14)],
+                  ),
+                  h.a(
+                    [
+                      h.Class("issue-title-link"),
+                      h.Attr("data-open-issue", id),
+                      ...routerLink(req.services.router, "issueDetail", {
+                        projectId: req.state.route().projectId,
+                        issueId: id,
+                      }),
+                    ],
+                    [h.text(() => issue().title)],
+                  ),
+                  h.div([h.Class("issue-meta-right")], [
+                    h.span(
+                      [h.Class("comment-pill"), h.Title("Comments")],
+                      [
+                        CommentIcon(12),
+                        h.span([h.Attr("data-comment-count", "true")], [
+                          h.text(() => issue().comments.keys().length),
+                        ]),
+                      ],
+                    ),
                     h.span(
                       [
-                        h.Class("prio-cell"),
-                        h.Title(() => `Priority: ${issue().priority}`),
+                        h.Class(() => ({
+                          "sync-tag": true,
+                          "sync-tag-waiting": res().waiting,
+                        })),
                       ],
-                      [PriorityIcon(() => issue().priority, 13)],
+                      [
+                        () => (res().waiting ? SpinnerIcon(11) : null),
+                        h.text(() => (res().waiting ? "saving…" : "synced")),
+                      ],
                     ),
-                    h.span([h.Class("issue-key")], [h.text(() => issue().key)]),
                     h.button(
                       [
                         h.Type("button"),
-                        h.Class("status-btn"),
-                        h.Title(() => `Status: ${STATUS_LABEL[issue().status]} (click or press s)`),
-                        h.OnClick(() => {
-                          const next = NEXT_STATUS[issue().status];
-                          trackRowMutation(
-                            req.writes.issues.patch(id, {
-                              status: next,
-                              done: next === "done",
-                            }),
-                          );
-                        }),
+                        h.Class("btn-icon danger issue-delete-btn"),
+                        h.Attr("data-delete-issue", id),
+                        h.Attr("aria-label", "Delete issue"),
+                        h.Title("Delete issue (shortcut: d — denied when role=member)"),
+                        h.OnClick(() => rowTx.track(req.writes.issues.delete(id))),
                       ],
-                      [StatusIcon(() => issue().status, 14)],
+                      [TrashIcon(13)],
                     ),
-                    h.a(
-                      [
-                        h.Class("issue-title-link"),
-                        h.Attr("data-open-issue", id),
-                        ...routerLink(req.services.router.ivm, "issueDetail", {
-                          projectId: untrack(() => issue().projectId),
-                          issueId: id,
-                        }),
-                      ],
-                      [h.text(() => issue().title)],
-                    ),
-                    h.div([h.Class("issue-meta-right")], [
-                      h.span(
-                        [h.Class("comment-pill"), h.Title("Comments")],
-                        [
-                          CommentIcon(12),
-                          h.span([h.Attr("data-comment-count", "true")], [
-                            h.text(() => commentsStream.count()),
-                          ]),
-                        ],
-                      ),
-                      h.span(
-                        [
-                          h.Class(() => ({
-                            "sync-tag": true,
-                            "sync-tag-waiting": res().waiting,
-                          })),
-                        ],
-                        [
-                          () => (res().waiting ? SpinnerIcon(11) : null),
-                          h.text(() => (res().waiting ? "saving…" : "synced")),
-                        ],
-                      ),
-                      h.button(
-                        [
-                          h.Type("button"),
-                          h.Class("btn-icon danger issue-delete-btn"),
-                          h.Attr("data-delete-issue", id),
-                          h.Attr("aria-label", "Delete issue"),
-                          h.Title("Delete issue (shortcut: d — denied when role=member)"),
-                          h.OnClick(() => trackRowMutation(req.writes.issues.delete(id))),
-                        ],
-                        [TrashIcon(13)],
-                      ),
-                    ]),
-                  ];
-                },
+                  ]),
+                ],
               }),
             ],
           ),
       }),
 
-      // Filtered-to-zero empty state (when project has issues, but active status/search filter hides all of them)
+      // Filtered-to-zero empty state
       h.when(
-        () => issueCount() > 0 && visibleIssueIds(true).length === 0,
+        () => req.views.issues.parent.count() > 0 && req.views.issues.count() === 0,
         () =>
           EmptyState({
             icon: SearchIcon(16),

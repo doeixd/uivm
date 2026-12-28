@@ -1,22 +1,8 @@
-import { service } from "@doeixd/uivm/client";
+import { service, type IvmClient } from "@doeixd/uivm/client";
 import type { IvmRouter } from "@doeixd/uivm/router";
-import type { RouteState } from "../shared/tables.js";
 import type { pulseRoutes } from "../shared/routes.js";
 
-export type PulseIvmRouter = IvmRouter<typeof pulseRoutes>;
-
-export interface PulseRouter {
-  /** Underlying strictly typed `@doeixd/uivm/router` instance (used by `mountRouterOutlet` & `routerLink`). */
-  readonly ivm: PulseIvmRouter;
-  current(): RouteState;
-  href(next: Partial<RouteState>): string;
-  navigate(next: RouteState): void;
-  back(): void;
-  forward(): void;
-  preloadProject(projectId: string): void;
-  preloadIssue(issueId: string): void;
-  dispose(): void;
-}
+export type PulseRouter = IvmRouter<typeof pulseRoutes>;
 
 export interface AppControls {
   setOnline(online: boolean): void;
@@ -25,16 +11,15 @@ export interface AppControls {
 
 export interface FeedbackHandle {
   notify(kind: "error" | "success" | "info", message: string): void;
-  setPendingDelta(delta: number): void;
   openPalette(): void;
   toggleShortcuts(): void;
 }
 
+export const ClientService = service<IvmClient>("PulseClient");
 export const RouterService = service<PulseRouter>("PulseRouter");
 export const AppControlsService = service<AppControls>("AppControls");
 export const FeedbackService = service<FeedbackHandle>("PulseFeedback", {
   notify() {},
-  setPendingDelta() {},
   openPalette() {},
   toggleShortcuts() {},
 });

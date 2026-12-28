@@ -17,15 +17,15 @@ import { ProjectLayout } from "./surfaces/ProjectLayout.js";
 import { IssuesPage } from "./surfaces/IssuesPage.js";
 import { IssueDetailPage } from "./surfaces/IssueDetailPage.js";
 import { SettingsPage } from "./surfaces/SettingsPage.js";
-import type { PulseIvmRouter, PulseRouter } from "./services.js";
+import type { PulseRouter } from "./services.js";
 
 export {
   AppControlsService,
+  ClientService,
   FeedbackService,
   RouterService,
   type AppControls,
   type FeedbackHandle,
-  type PulseIvmRouter,
   type PulseRouter,
 } from "./services.js";
 
@@ -101,53 +101,8 @@ export function createPulseRouter(
     adapterOverride ??
     (initialPathname !== undefined ? createMemoryUrlAdapter(initialPathname) : undefined);
 
-  const ivm = pulseClientRouterDef.createClientRouter(
+  return pulseClientRouterDef.createClientRouter(
     client,
     adapter ? { adapter } : undefined,
-  );
-
-  const current = (): RouteState => toPulseRouteState(ivm.current());
-
-  const navigate = (next: RouteState) => {
-    if (next.page === "overview") {
-      ivm.navigate("overview");
-    } else if (next.page === "issueDetail" && next.issueId) {
-      ivm.navigate("issueDetail", { projectId: next.projectId, issueId: next.issueId });
-    } else if (next.page === "settings") {
-      ivm.navigate("settings", { projectId: next.projectId });
-    } else {
-      ivm.navigate("issues", { projectId: next.projectId });
-    }
-  };
-
-  const href = (next: Partial<RouteState>): string => {
-    const merged: RouteState = { ...current(), ...next };
-    if (merged.page === "overview") return ivm.href("overview");
-    if (merged.page === "issueDetail" && merged.issueId) {
-      return ivm.href("issueDetail", { projectId: merged.projectId, issueId: merged.issueId });
-    }
-    if (merged.page === "settings") {
-      return ivm.href("settings", { projectId: merged.projectId });
-    }
-    return ivm.href("issues", { projectId: merged.projectId });
-  };
-
-  return {
-    ivm: ivm as unknown as PulseIvmRouter,
-    current,
-    href,
-    navigate,
-    back: () => ivm.back(),
-    forward: () => ivm.forward(),
-    preloadProject(projectId: string) {
-      ivm.prefetch("issues", { projectId });
-    },
-    preloadIssue(issueId: string) {
-      const projectId = current().projectId || "p-core";
-      ivm.prefetch("issueDetail", { projectId, issueId });
-    },
-    dispose() {
-      ivm.dispose();
-    },
-  };
+  ) as unknown as PulseRouter;
 }

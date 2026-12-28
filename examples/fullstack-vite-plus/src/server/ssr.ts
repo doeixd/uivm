@@ -31,11 +31,12 @@ function buildSsrApp(runtime: PulseServerRuntime, urlOrPath: string) {
       onMessage: () => () => {},
     },
     views: allPulseViews,
+    persist: false,
   });
   hydrateClient(ssrClient, snapshot);
   const ssrRouter = createPulseRouter(ssrClient, fullPath);
 
-  ssrClient.db.runtime.set({ online: true, queuedCount: 0, role });
+  ssrClient.db.runtime.set({ role });
   const controls: AppControls = {
     setOnline() {},
     async setRole() {},

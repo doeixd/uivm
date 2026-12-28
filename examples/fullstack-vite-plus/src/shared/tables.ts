@@ -107,37 +107,40 @@ export interface FilterState {
   search: string;
 }
 
-export const filters = localSingleton<FilterState>("filters", {
-  status: "all",
-  priority: "all",
-  search: "",
-});
+export const filters = localSingleton<FilterState>(
+  "filters",
+  {
+    status: "all",
+    priority: "all",
+    search: "",
+  },
+  { broadcast: true },
+);
 
 export interface ThemeState {
   mode: "dark" | "light";
 }
 
-export const theme = localSingleton<ThemeState>("theme", {
-  mode: "dark",
-});
+export const theme = localSingleton<ThemeState>(
+  "theme",
+  {
+    mode: "dark",
+  },
+  { persist: "pulse:theme", broadcast: true },
+);
 
 export interface RuntimeState {
-  online: boolean;
-  queuedCount: number;
   role: "admin" | "member";
 }
 
 export const runtime = localSingleton<RuntimeState>("runtime", {
-  online: true,
-  queuedCount: 0,
   role: "admin",
 });
 
-/** Local application UI state (keyboard focus cursor, Vim chord, overlays, pending ops) stored in UIVM. */
+/** Local application UI state (keyboard focus cursor, Vim chord, overlays) stored in UIVM. */
 export interface UiState {
   focusedIssueId: string;
   chord: string;
-  pendingOps: number;
   paletteOpen: boolean;
   paletteQuery: string;
   paletteIndex: number;
@@ -147,7 +150,6 @@ export interface UiState {
 export const ui = localSingleton<UiState>("ui", {
   focusedIssueId: "",
   chord: "",
-  pendingOps: 0,
   paletteOpen: false,
   paletteQuery: "",
   paletteIndex: 0,

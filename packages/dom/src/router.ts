@@ -9,6 +9,7 @@ import {
   getOwner,
   onCleanup,
   runWithOwner,
+  untrack,
   type Accessor,
 } from "solid-js";
 import {
@@ -16,6 +17,7 @@ import {
   mountSurface,
   runDomEffect,
   type AttrDescriptor,
+  type AttrsInput,
   type SurfaceLike,
   type SurfaceMountHandle,
 } from "./index.js";
@@ -96,7 +98,9 @@ export function mountRouterOutlet(
   options: RouterOutletOptions = {},
 ): RouterOutletHandle {
   const owner = getOwner();
-  const [match, setMatch] = createSignal<RouterMatchLike>(router.current(), { equals: false });
+  const [match, setMatch] = createSignal<RouterMatchLike>(untrack(() => router.current()), {
+    equals: false,
+  });
   const [isTransitioning, setTransitioning] = createSignal(false);
   const parkMs = options.parkMs ?? router.cache.parkMs;
   const maxParked = router.cache.maxParked;
@@ -308,6 +312,35 @@ export function mountRouterOutlet(
   return { isTransitioning, match, dispose };
 }
 
+export interface DeclarativeRouterOutletOptions extends RouterOutletOptions {
+  /** Optional attributes applied to the outlet wrapper element (defaults to `h.Class("route-outlet")`). */
+  readonly attrs?: AttrsInput;
+}
+
+export interface DeclarativeRouterOutletHandle extends RouterOutletHandle {
+  /** The host DOM element to place directly in an `h.*` tree. */
+  readonly el: HTMLElement;
+}
+
+/**
+ * Declarative companion to `mountRouterOutlet`: builds the outlet container,
+ * mounts the nested router outlet into it, auto-disposes on owner cleanup,
+ * and returns `{ el, isTransitioning, match, dispose }`.
+ */
+export function routerOutlet(
+  router: RouterLike,
+  options: DeclarativeRouterOutletOptions = {},
+): DeclarativeRouterOutletHandle {
+  const el = h.div(options.attrs ?? [h.Class("route-outlet")]);
+  const handle = mountRouterOutlet(el, router, options);
+  return {
+    el,
+    isTransitioning: handle.isTransitioning,
+    match: handle.match,
+    dispose: handle.dispose,
+  };
+}
+
 export interface RouterLinkOptions {
   /** Prefetch strategy: `"intent"` prefetches on mouseenter & focusin (default); `"none"` disables. */
   readonly prefetch?: "intent" | "none";
@@ -315,6 +348,8 @@ export interface RouterLinkOptions {
   readonly history?: "push" | "replace";
   /** Optional CSS class automatically toggled when this link's route is active. */
   readonly activeClass?: string;
+  /** Optional list of route IDs that also count as active for this link (e.g. `["issues", "issueDetail"]`). */
+  readonly activeIds?: readonly string[];
 }
 
 type RouteRegEntry = {
@@ -391,9 +426,15 @@ export function routerLink(
 
   if (options.activeClass) {
     const activeCls = options.activeClass;
-    const isCurrentlyActive = () =>
-      isRawUrl ? router.current().pathname === hrefOrId : router.isActive(hrefOrId, params);
-    const [active, setActive] = createSignal(isCurrentlyActive());
+    const activeIds = options.activeIds;
+    const isCurrentlyActive = () => {
+      if (isRawUrl) return router.current().pathname === hrefOrId;
+      if (activeIds && activeIds.length > 0) {
+        return activeIds.some((id) => router.isActive(id, params));
+      }
+      return router.isActive(hrefOrId, params);
+    };
+    const [active, setActive] = createSignal(untrack(() => isCurrentlyActive()));
     const unsub = router.subscribe(() => {
       runWithOwner(null, () => setActive(isCurrentlyActive()));
       if (getOwner() === null) flush();

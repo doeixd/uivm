@@ -115,6 +115,7 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     const client = pulseDb.createClient({
       transport: offline,
       views: allPulseViews,
+      persist: false,
     });
 
     // 1. Hydrate synchronously from confirmed SSR snapshot for `/`
@@ -123,15 +124,9 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
 
     const urlAdapter = createMemoryUrlAdapter("/");
     const router = createPulseRouter(client, undefined, urlAdapter);
-    offline.onQueueChange((queuedCount) => {
-      client.db.runtime.set({ queuedCount });
-    });
 
     const controls: AppControls = {
-      setOnline(online) {
-        offline.setOnline(online);
-        client.db.runtime.set({ online });
-      },
+      setOnline: (online) => offline.setOnline(online),
       async setRole(role) {
         runtime1.setRole(role);
         client.db.runtime.set({ role });
@@ -273,20 +268,22 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
 
     // Go offline -> edit project name -> buffered in offline queue -> reconnect & replay!
     (container.querySelector("[data-toggle-offline]") as HTMLButtonElement).click();
-    expect(client.db.runtime.get().online).toBe(false);
+    expect(client.status().online).toBe(false);
     settingsName.value = "Core Runtime v2";
     settingsName.dispatchEvent(new Event("change", { bubbles: true }));
     flush();
     await wait(40);
     expect(offline.queuedCount()).toBe(1);
+    expect(client.status().queuedMutations).toBe(1);
 
     (container.querySelector("[data-toggle-offline]") as HTMLButtonElement).click();
     await wait(100);
     expect(offline.queuedCount()).toBe(0);
+    expect(client.status().queuedMutations).toBe(0);
 
     // Switch role to member -> attempt delete on Issues page -> denied with RBAC error!
     await controls.setRole("member");
-    router.navigate({ page: "issues", projectId: "p-core", issueId: "" });
+    router.navigate("issues", { projectId: "p-core" });
     flush();
     await wait(80);
     (container.querySelector('[data-delete-issue="i-101"]') as HTMLButtonElement).click();

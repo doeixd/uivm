@@ -9,6 +9,14 @@
  */
 import type { IvmClient, MountedView, SingletonHandle, ClientTx } from "./client.js";
 import { bindTableHandle, type BoundTableHandle } from "./db.js";
+import {
+  isDerivedView,
+  mountDerivedView,
+  unwrapViewDefs,
+  type AnyViewDef,
+  type DerivedViewDef,
+  type MountedDerivedView,
+} from "./derived.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
 import type { Params } from "./plan.js";
 import { getTableMeta, type LocalSingleton, type Table, type TableMeta, type TableOutput, type ViewDef } from "./query.js";
@@ -38,10 +46,14 @@ export function service<T>(name = "Service", defaultValue?: T): ServiceTag<T> {
 export type ServiceType<Tag> = Tag extends ServiceTag<infer T> ? T : never;
 
 export type SingletonState<T> = T extends LocalSingleton<infer State> ? State : never;
-export type ViewRowOf<V> = V extends ViewDef<any, infer Row> ? Row : never;
+export type ViewRowOf<V> = V extends DerivedViewDef<any, infer Out, any, any>
+  ? Out
+  : V extends ViewDef<any, infer Row>
+    ? Row
+    : never;
 
 export interface RequirementsSpec<
-  TViews extends Record<string, ViewDef<any, any>> = Record<string, never>,
+  TViews extends Record<string, AnyViewDef<any>> = Record<string, never>,
   TWrites extends Record<string, Table<any, any, any>> = Record<string, never>,
   TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
   TServices extends Record<string, ServiceTag<any>> = Record<string, never>,
@@ -55,7 +67,14 @@ export interface RequirementsSpec<
 type NonEmptyRecord<T> = [T] extends [undefined] ? {} : T;
 
 type ResolvedViews<T> = {
-  readonly [K in keyof NonEmptyRecord<T>]: MountedView<ViewRowOf<NonEmptyRecord<T>[K]>>;
+  readonly [K in keyof NonEmptyRecord<T>]: NonEmptyRecord<T>[K] extends DerivedViewDef<
+    infer BaseRow,
+    infer OutRow,
+    any,
+    any
+  >
+    ? MountedDerivedView<OutRow, BaseRow>
+    : MountedView<ViewRowOf<NonEmptyRecord<T>[K]>>;
 };
 
 type ResolvedWrites<T> = {
@@ -202,29 +221,49 @@ export function defineSurface<
 
       const mountedViews: Record<string, MountedView<any>> = {};
       const mountedList: MountedView<any>[] = [];
+      const derivedList: MountedDerivedView<any, any>[] = [];
 
-      // Deduplicate identical ViewDef references if two keys share the same view name.
+      // Deduplicate identical ViewDef references if two keys share the same view name (or derived views share parents).
       // Wrap `rows` with a no-op `dispose` so `h.list(req.views.x)` unsubscribes on DOM unmount
       // without prematurely killing the `Surface`-owned MountedView (enabling BFCache parking!).
       const byViewName = new Map<string, MountedView<any>>();
+      const acquireBase = (v: ViewDef<any, any>): MountedView<any> => {
+        let mounted = byViewName.get(v.name);
+        if (!mounted) {
+          mounted = client.mount(v);
+          byViewName.set(v.name, mounted);
+          mountedList.push(mounted);
+        }
+        return mounted;
+      };
+      const wrapNoopDispose = <M extends MountedView<any>>(m: M): M =>
+        Object.create(m, {
+          rows: {
+            enumerable: true,
+            value: Object.create(m.rows, { dispose: { value() {} } }),
+          },
+        });
       try {
-        for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
-          [string, ViewDef<any, any>]
-        >) {
-          let mounted = byViewName.get(viewDef.name);
-          if (!mounted) {
-            mounted = client.mount(viewDef);
-            byViewName.set(viewDef.name, mounted);
-            mountedList.push(mounted);
+        const entries = Object.entries(requires.views ?? {}) as Array<[string, AnyViewDef<any>]>;
+        // Mount underlying base ViewDefs first so derived views reuse shared server cuts cleanly.
+        for (const [alias, viewDef] of entries) {
+          if (!isDerivedView(viewDef)) {
+            mountedViews[alias] = wrapNoopDispose(acquireBase(viewDef));
           }
-          mountedViews[alias] = Object.create(mounted, {
-            rows: {
-              enumerable: true,
-              value: Object.create(mounted.rows, { dispose: { value() {} } }),
-            },
-          });
+        }
+        for (const [alias, viewDef] of entries) {
+          if (isDerivedView(viewDef)) {
+            for (const base of unwrapViewDefs(viewDef)) acquireBase(base);
+            const derived = mountDerivedView(client, viewDef, {
+              reuse: byViewName,
+              owned: false,
+            });
+            derivedList.push(derived);
+            mountedViews[alias] = wrapNoopDispose(derived);
+          }
         }
       } catch (error) {
+        for (const d of derivedList) d.dispose();
         for (const mounted of mountedList) mounted.dispose();
         throw error;
       }
@@ -257,6 +296,7 @@ export function defineSurface<
         dispose(disposeOpts) {
           if (disposed) return;
           disposed = true;
+          for (const d of derivedList) d.dispose();
           const parkMs = disposeOpts?.parkMs ?? 0;
           for (const mounted of mountedList) {
             if (parkMs > 0 && typeof client.park === "function") {
@@ -276,18 +316,20 @@ export function defineSurface<
       const cancels: Array<() => void> = [];
       const seen = new Set<string>();
       for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
-        [string, ViewDef<any, any>]
+        [string, AnyViewDef<any>]
       >) {
-        if (seen.has(viewDef.name)) continue;
-        seen.add(viewDef.name);
         const viewParams = (options?.params as Record<string, Params> | undefined)?.[alias];
-        cancels.push(
-          client.preload(
-            viewDef,
-            viewParams,
-            options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : undefined,
-          ),
-        );
+        for (const base of unwrapViewDefs(viewDef)) {
+          if (seen.has(base.name)) continue;
+          seen.add(base.name);
+          cancels.push(
+            client.preload(
+              base,
+              base === (isDerivedView(viewDef) ? viewDef.from : viewDef) ? viewParams : undefined,
+              options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : undefined,
+            ),
+          );
+        }
       }
       return () => {
         for (const cancel of cancels) cancel();
@@ -298,33 +340,43 @@ export function defineSurface<
       const mergedTables: Record<string, Map<string, Record<string, unknown>>> = {};
       const tableMetas = new Map<string, TableMeta>();
       let watermark = server.stats().lsn;
+      const seen = new Set<string>();
       for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
-        [string, ViewDef<any, any>]
+        [string, AnyViewDef<any>]
       >) {
-        for (const tbl of Object.values(viewDef.tables ?? {}) as Array<Table<any, any, any>>) {
-          try {
-            const meta = getTableMeta(tbl);
-            tableMetas.set(meta.name, meta);
-          } catch {
-            /* ignore */
-          }
-        }
         const viewParams = (params as Record<string, Params> | undefined)?.[alias];
-        const snap = dehydrateCut(server, viewDef, viewParams, options);
-        const snapWm = BigInt(snap.watermark);
-        if (snapWm > watermark) watermark = snapWm;
-        for (const [tableName, rows] of Object.entries(snap.tables)) {
-          let map = mergedTables[tableName];
-          if (!map) mergedTables[tableName] = map = new Map();
-          const meta = tableMetas.get(tableName);
-          for (const row of rows) {
-            let key: string;
+        for (const base of unwrapViewDefs(viewDef)) {
+          if (seen.has(base.name)) continue;
+          seen.add(base.name);
+          for (const tbl of Object.values(base.tables ?? {}) as Array<Table<any, any, any>>) {
             try {
-              key = meta ? String(meta.getKey(row)) : String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
+              const meta = getTableMeta(tbl);
+              tableMetas.set(meta.name, meta);
             } catch {
-              key = String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
+              /* ignore */
             }
-            map.set(key, row);
+          }
+          const snap = dehydrateCut(
+            server,
+            base,
+            base === (isDerivedView(viewDef) ? viewDef.from : viewDef) ? viewParams : undefined,
+            options,
+          );
+          const snapWm = BigInt(snap.watermark);
+          if (snapWm > watermark) watermark = snapWm;
+          for (const [tableName, rows] of Object.entries(snap.tables)) {
+            let map = mergedTables[tableName];
+            if (!map) mergedTables[tableName] = map = new Map();
+            const meta = tableMetas.get(tableName);
+            for (const row of rows) {
+              let key: string;
+              try {
+                key = meta ? String(meta.getKey(row)) : String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
+              } catch {
+                key = String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
+              }
+              map.set(key, row);
+            }
           }
         }
       }

@@ -1,10 +1,10 @@
-import { count, defineView, eq } from "@doeixd/uivm/client";
+import { count, defineDerivedView, defineView, eq } from "@doeixd/uivm/client";
 import {
   IssueDetailFragment,
   IssueRowFragment,
   ProjectCardFragment,
 } from "./fragments.js";
-import { comments, issues, projects, route, toasts } from "./tables.js";
+import { comments, filters, issues, projects, route } from "./tables.js";
 
 /** All projects in the workspace (drives the sidebar + overview grid). */
 export const allProjectsView = defineView({
@@ -32,6 +32,17 @@ export const projectStatsView = defineView({
       .orderBy(({ issues: i }) => i.projectId),
 });
 
+/** Client-derived overview projects enriched with live `issueCount` from `projectStatsView` (0 extra server cuts). */
+export const overviewProjectsView = defineDerivedView({
+  name: "overviewProjects",
+  from: allProjectsView,
+  with: { stats: projectStatsView },
+  map: (project, { stats }) => ({
+    ...project,
+    issueCount: Number(stats.find((s) => s.projectId === project.id)?.total ?? 0),
+  }),
+});
+
 /** Single active project (for Project Shell header + Settings page). */
 export const activeProjectView = defineView({
   name: "activeProject",
@@ -56,6 +67,24 @@ export const projectIssuesView = defineView({
       .limit(100),
 });
 
+/** Client-derived filtered issues shared by `IssuesPage` & `IssueDetailPage` (0 server round-trips on typing!). */
+export const filteredIssuesView = defineDerivedView({
+  name: "filteredIssues",
+  from: projectIssuesView,
+  state: { filters },
+  filter: (row, { filters: f }) => {
+    if (f.status !== "all" && row.status !== f.status) return false;
+    if (f.priority !== "all" && row.priority !== f.priority) return false;
+    if (f.search.trim()) {
+      const q = f.search.trim().toLowerCase();
+      if (!row.title.toLowerCase().includes(q) && !row.key.toLowerCase().includes(q)) {
+        return false;
+      }
+    }
+    return true;
+  },
+});
+
 /** Parameterized single-row cut: full detail + comments thread for `route.issueId`. */
 export const issueDetailView = defineView({
   name: "issueDetail",
@@ -65,22 +94,6 @@ export const issueDetailView = defineView({
       .from({ issues: t.issues })
       .innerJoin({ route: t.route }, ({ issues: i, route: r }) => eq(i.id, r.issueId))
       .select(({ issues: i }) => IssueDetailFragment.select(q, i, t)),
-});
-
-/** Local-only view over the `toasts` localTable (0 server cuts, synchronous instant updates). */
-export const toastsView = defineView({
-  name: "toasts",
-  tables: { toasts },
-  query: (q, t) =>
-    q
-      .from({ toasts: t.toasts })
-      .select(({ toasts: item }) => ({
-        id: item.id,
-        seq: item.seq,
-        kind: item.kind,
-        message: item.message,
-      }))
-      .orderBy(({ toasts: item }) => item.seq),
 });
 
 export const allPulseViews = [

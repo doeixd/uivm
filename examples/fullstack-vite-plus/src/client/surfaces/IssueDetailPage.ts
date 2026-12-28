@@ -1,17 +1,10 @@
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import {
-  createTxState,
-  h,
-  onCleanup,
-  untrack,
-  useStream,
-  useValue,
-} from "@doeixd/uivm/dom";
+import { createDraft, createTxState, h, onCleanup } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { commentDraft, comments, filters, issues, route, ui } from "../../shared/tables.js";
+import { commentDraft, comments, issues, route, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
-import { issueDetailView, projectIssuesView } from "../../shared/views.js";
+import { filteredIssuesView, issueDetailView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
   ChevronLeftIcon,
@@ -41,62 +34,38 @@ export const IssueDetailPage = defineSurface(
   {
     views: {
       detail: issueDetailView,
-      siblings: projectIssuesView,
+      siblings: filteredIssuesView,
     },
     writes: { issues, comments },
-    state: { filters, route, ui, commentDraft },
+    state: { route, ui, commentDraft },
     services: {
       router: RouterService,
       feedback: FeedbackService,
     },
   },
   (req) => {
-    const draft = useValue(req.state.commentDraft);
-    const routeState = useValue(req.state.route);
-    const filterState = useValue(req.state.filters);
-    const siblings = useStream(req.views.siblings);
     let commentInputEl: HTMLInputElement | undefined;
     let authorInputEl: HTMLInputElement | undefined;
 
-    const getOrderedSiblingIds = (reactive = true): string[] => {
-      const allIds = [...(reactive ? siblings.keys() : req.views.siblings.rows.keys())];
-      const f = reactive ? filterState() : req.state.filters.get();
-      const filtered = allIds.filter((id) => {
-        const entry = reactive ? siblings.get(id) : req.views.siblings.rows.get(id);
-        if (!entry || !AsyncResult.isSuccess(entry)) return true;
-        const row = entry.value;
-        if (f.status !== "all" && row.status !== f.status) return false;
-        if (f.priority !== "all" && row.priority !== f.priority) return false;
-        if (f.search.trim()) {
-          const q = f.search.trim().toLowerCase();
-          if (!row.title.toLowerCase().includes(q) && !row.key.toLowerCase().includes(q)) {
-            return false;
-          }
-        }
-        return true;
-      });
-      const currentId = reactive ? routeState().issueId : req.state.route.get().issueId;
-      return currentId && filtered.includes(currentId) ? filtered : allIds;
-    };
-
-    const getSiblingPosition = (reactive = true) => {
-      const ids = getOrderedSiblingIds(reactive);
-      const r = reactive ? routeState() : req.state.route.get();
-      const currentId = r.issueId;
-      const index = ids.indexOf(currentId);
-      const projectId = r.projectId;
+    const getSiblingPosition = () => {
+      const r = req.state.route();
+      const filteredIds = req.views.siblings.rows.keys();
+      const ids =
+        r.issueId && filteredIds.includes(r.issueId)
+          ? filteredIds
+          : req.views.siblings.parent.rows.keys();
+      const index = ids.indexOf(r.issueId);
       return {
         ids,
         index,
         total: ids.length,
-        projectId,
+        projectId: r.projectId,
         prevId: index > 0 ? ids[index - 1] : undefined,
         nextId: index >= 0 && index < ids.length - 1 ? ids[index + 1] : undefined,
       };
     };
 
-    // Prefetch immediate prev & next neighbor issues in parallel (microtask-deferred so
-    // rapid history skips never fire throwaway prefetches)
+    // Prefetch immediate prev & next neighbor issues in parallel (microtask-deferred)
     let disposed = false;
     let prefetchQueued = false;
     const scheduleNeighborPrefetch = () => {
@@ -105,69 +74,46 @@ export const IssueDetailPage = defineSurface(
       queueMicrotask(() => {
         prefetchQueued = false;
         if (disposed) return;
-        const { ids, index, projectId } = getSiblingPosition(false);
+        const { ids, index, projectId } = getSiblingPosition();
         if (index < 0 || !projectId) return;
         const targets: string[] = [];
         for (const offset of [-1, 1]) {
           const neighborId = ids[index + offset];
           if (neighborId) {
-            targets.push(
-              req.services.router.ivm.href("issueDetail", { projectId, issueId: neighborId }),
-            );
+            targets.push(req.services.router.href("issueDetail", { projectId, issueId: neighborId }));
           }
         }
-        if (targets.length > 0) req.services.router.ivm.prefetchAll(targets);
+        if (targets.length > 0) req.services.router.prefetchAll(targets);
       });
     };
 
     onCleanup(() => {
       disposed = true;
     });
-    onCleanup(
-      req.views.siblings.rows.subscribe(() => {
-        scheduleNeighborPrefetch();
-      }),
-    );
+    onCleanup(req.views.siblings.rows.subscribe(() => scheduleNeighborPrefetch()));
     scheduleNeighborPrefetch();
 
     const stepSibling = (delta: -1 | 1) => {
-      const { ids, index, projectId } = getSiblingPosition(false);
+      const { ids, index, projectId } = getSiblingPosition();
       if (index < 0) return;
       const targetId = ids[index + delta];
       if (!targetId) return;
       req.state.ui.set({ focusedIssueId: targetId });
-      req.services.router.navigate({
-        page: "issueDetail",
-        projectId,
-        issueId: targetId,
-      });
+      req.services.router.navigate("issueDetail", { projectId, issueId: targetId });
     };
 
-    const commentTx = createTxState({
-      onSuccess: () => req.services.feedback.setPendingDelta(-1),
-      onError: (_err, message) => {
-        req.services.feedback.setPendingDelta(-1);
-        req.services.feedback.notify("error", message);
-      },
+    const commentForm = createDraft(req.state.commentDraft, {
+      onError: (_err, message) => req.services.feedback.notify("error", message),
     });
 
     const editTx = createTxState({
-      onSuccess: () => req.services.feedback.setPendingDelta(-1),
-      onError: (_err, message) => {
-        req.services.feedback.setPendingDelta(-1);
-        req.services.feedback.notify("error", message);
-      },
+      onError: (_err, message) => req.services.feedback.notify("error", message),
     });
 
-    const goBack = () =>
-      req.services.router.navigate({
-        page: "issues",
-        projectId: req.state.route.get().projectId,
-        issueId: "",
-      });
+    const goBack = () => req.services.router.navigate("issues", { projectId: req.state.route().projectId });
 
     const activeIssue = () => {
-      const entry = req.views.detail.one.get();
+      const entry = req.views.detail.one();
       return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
     };
 
@@ -183,25 +129,13 @@ export const IssueDetailPage = defineSurface(
         const cur = activeIssue();
         if (!cur) return;
         const done = !cur.done;
-        req.services.feedback.setPendingDelta(1);
-        editTx.track(
-          req.writes.issues.patch(cur.id, {
-            done,
-            status: done ? "done" : "in_progress",
-          }),
-        );
+        editTx.track(req.writes.issues.patch(cur.id, { done, status: done ? "done" : "in_progress" }));
       },
       s: () => {
         const cur = activeIssue();
         if (!cur) return;
         const next = NEXT_STATUS[cur.status];
-        req.services.feedback.setPendingDelta(1);
-        editTx.track(
-          req.writes.issues.patch(cur.id, {
-            status: next,
-            done: next === "done",
-          }),
-        );
+        editTx.track(req.writes.issues.patch(cur.id, { status: next, done: next === "done" }));
       },
     });
 
@@ -214,11 +148,7 @@ export const IssueDetailPage = defineSurface(
             description: "This issue may have been deleted or moved to another project.",
             testId: "issue-not-found",
             action: h.button(
-              [
-                h.Type("button"),
-                h.Class("btn btn-sm"),
-                h.OnClick(() => goBack()),
-              ],
+              [h.Type("button"), h.Class("btn btn-sm"), h.OnClick(() => goBack())],
               [ChevronLeftIcon(13), h.span([], ["Back to Issues"]), h.span([h.Class("kbd")], ["u"])],
             ),
           }),
@@ -227,8 +157,8 @@ export const IssueDetailPage = defineSurface(
             h.a(
               [
                 h.Class("link-btn"),
-                ...routerLink(req.services.router.ivm, "issues", {
-                  projectId: untrack(() => issue().projectId),
+                ...routerLink(req.services.router, "issues", {
+                  projectId: req.state.route().projectId,
                 }),
               ],
               [ChevronLeftIcon(14), h.span([], ["Issues"]), h.span([h.Class("kbd")], ["u"])],
@@ -282,9 +212,7 @@ export const IssueDetailPage = defineSurface(
             ]),
           ]),
 
-          // Linear-style 2-column split layout (main editor + discussion | properties rail)
           h.div([h.Class("detail-split")], [
-            // Main column
             h.div([h.Class("detail-main")], [
               h.input([
                 h.Type("text"),
@@ -301,7 +229,6 @@ export const IssueDetailPage = defineSurface(
                     return;
                   }
                   editTx.clear();
-                  req.services.feedback.setPendingDelta(1);
                   editTx.track(req.writes.issues.patch(cur.id, { title: trimmed }));
                 }),
               ]),
@@ -319,22 +246,21 @@ export const IssueDetailPage = defineSurface(
                 h.Rows(5),
                 h.Placeholder("Add a description…"),
                 h.Value(() => issue().description),
-                h.OnChange((description) => {
-                  req.services.feedback.setPendingDelta(1);
+                h.OnChange((description) =>
                   editTx.track(
                     req.writes.issues.patch(issue().id, { description: String(description) }),
-                  );
-                }),
+                  ),
+                ),
               ]),
 
               h.div([h.Class("detail-divider")]),
 
-              // Nested live comments thread from IssueDetailFragment.comments
+              // Nested live comments thread — `() => issue().comments` auto-untracks!
               h.div([h.Class("comments-section")], [
                 h.div([h.Class("section-header")], [
                   h.h2([h.Class("section-title")], ["Discussion"]),
                 ]),
-                h.list(untrack(() => issue().comments), {
+                h.list(() => issue().comments, {
                   tag: "ul",
                   attrs: h.Class("comment-list"),
                   empty: () =>
@@ -377,10 +303,7 @@ export const IssueDetailPage = defineSurface(
                                 h.Type("button"),
                                 h.Class("btn-icon danger"),
                                 h.Attr("aria-label", "Delete comment"),
-                                h.OnClick(() => {
-                                  req.services.feedback.setPendingDelta(1);
-                                  commentTx.track(req.writes.comments.delete(cId));
-                                }),
+                                h.OnClick(() => editTx.track(req.writes.comments.delete(cId))),
                               ],
                               [TrashIcon(12)],
                             ),
@@ -396,30 +319,28 @@ export const IssueDetailPage = defineSurface(
                     h.Attr("action", "/api/uivm/form/comment"),
                     h.Class(() => ({
                       "comment-composer": true,
-                      "has-error": Boolean(commentTx.errorMessage()),
+                      "has-error": Boolean(commentForm.errorMessage()),
                     })),
                     h.OnSubmit((e) => {
                       e.preventDefault();
-                      const currentDraft = req.state.commentDraft.get();
-                      const body = (commentInputEl?.value ?? currentDraft.body).trim();
                       const candidate = {
                         id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
                         issueId: issue().id,
-                        author: (authorInputEl?.value ?? currentDraft.author).trim() || "Ada",
-                        body,
+                        author: (authorInputEl?.value ?? commentForm().author).trim() || "Ada",
+                        body: (commentInputEl?.value ?? commentForm().body).trim(),
                         createdAt: new Date().toISOString(),
                       };
-                      const check = validateTableRow(comments, candidate);
-                      if (!check.ok) {
-                        commentTx.setValidationIssues(check.issues, check.message);
+                      const tx = commentForm.submit(
+                        comments,
+                        candidate,
+                        (valid) => req.writes.comments.insert(valid),
+                        { reset: { body: "" } },
+                      );
+                      if (!tx) {
                         commentInputEl?.focus();
                         return;
                       }
-                      commentTx.clear();
-                      req.services.feedback.setPendingDelta(1);
-                      commentTx.track(req.writes.comments.insert(candidate));
                       if (commentInputEl) commentInputEl.value = "";
-                      req.state.commentDraft.set({ body: "" });
                     }),
                   ],
                   [
@@ -435,54 +356,40 @@ export const IssueDetailPage = defineSurface(
                     ]),
                     h.input([
                       h.Type("text"),
-                      h.Name("author"),
                       h.Class("input author-input"),
                       h.Placeholder("Author"),
                       h.ref((el) => {
                         authorInputEl = el as HTMLInputElement;
                       }),
-                      h.bindInput(
-                        () => draft().author,
-                        (author) => req.state.commentDraft.set({ author }),
-                      ),
+                      ...commentForm.field("author"),
                     ]),
                     h.input([
                       h.Type("text"),
-                      h.Name("body"),
                       h.Class("comment-composer-input"),
                       h.Attr("data-comment-input", "true"),
                       h.Placeholder("Leave a comment… (press c)"),
                       h.ref((el) => {
                         commentInputEl = el as HTMLInputElement;
                       }),
-                      h.bindInput(
-                        () => draft().body,
-                        (body) => {
-                          req.state.commentDraft.set({ body });
-                          if (commentTx.errorMessage()) commentTx.clear();
-                        },
-                      ),
+                      ...commentForm.field("body"),
                     ]),
                     h.button(
                       [
                         h.Type("submit"),
                         h.Class("btn btn-primary btn-sm"),
                         h.Attr("data-add-comment", "true"),
-                        h.Attr("aria-busy", () => (commentTx.pending() ? "true" : "false")),
+                        h.Attr("aria-busy", () => (commentForm.pending() ? "true" : "false")),
                       ],
-                      [
-                        () => (commentTx.pending() ? SpinnerIcon(12) : null),
-                        "Comment",
-                      ],
+                      [() => (commentForm.pending() ? SpinnerIcon(12) : null), "Comment"],
                     ),
                   ],
                 ),
                 h.when(
-                  () => Boolean(commentTx.errorMessage()),
+                  () => Boolean(commentForm.errorMessage()),
                   () =>
                     h.div([h.Class("field-error"), h.Role("alert")], [
                       AlertCircleIcon(14),
-                      h.text(() => commentTx.fieldError("body") ?? commentTx.errorMessage() ?? ""),
+                      h.text(() => commentForm.error("body") ?? commentForm.errorMessage() ?? ""),
                     ]),
                 ),
               ]),
@@ -500,17 +407,13 @@ export const IssueDetailPage = defineSurface(
                       [
                         h.Class("select prop-select"),
                         h.Attr("aria-label", "Status"),
-                        h.Value(() => issue().status),
-                        h.OnChange((status) => {
-                          const next = String(status) as "backlog" | "in_progress" | "done";
-                          req.services.feedback.setPendingDelta(1);
-                          editTx.track(
-                            req.writes.issues.patch(issue().id, {
-                              status: next,
-                              done: next === "done",
-                            }),
-                          );
-                        }),
+                        ...h.bindSelect(
+                          () => issue().status,
+                          (status: "backlog" | "in_progress" | "done") =>
+                            editTx.track(
+                              req.writes.issues.patch(issue().id, { status, done: status === "done" }),
+                            ),
+                        ),
                       ],
                       [
                         h.option([h.Value("backlog")], ["Backlog"]),
@@ -528,15 +431,11 @@ export const IssueDetailPage = defineSurface(
                       [
                         h.Class("select prop-select"),
                         h.Attr("aria-label", "Priority"),
-                        h.Value(() => issue().priority),
-                        h.OnChange((priority) => {
-                          req.services.feedback.setPendingDelta(1);
-                          editTx.track(
-                            req.writes.issues.patch(issue().id, {
-                              priority: String(priority) as "low" | "medium" | "high",
-                            }),
-                          );
-                        }),
+                        ...h.bindSelect(
+                          () => issue().priority,
+                          (priority: "low" | "medium" | "high") =>
+                            editTx.track(req.writes.issues.patch(issue().id, { priority })),
+                        ),
                       ],
                       [
                         h.option([h.Value("low")], ["Low"]),

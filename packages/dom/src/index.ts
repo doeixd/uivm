@@ -11,6 +11,7 @@ import {
   createRoot,
   createSignal,
   flush,
+  getObserver,
   getOwner,
   markRaw,
   onCleanup as solidOnCleanup,
@@ -20,7 +21,17 @@ import {
   type Owner,
   type Setter,
 } from "solid-js";
-import { AsyncResult, Cause, Option, type Delta, type Entry, type LiveStream } from "@doeixd/uivm-core";
+import {
+  AsyncResult,
+  Cause,
+  Option,
+  setReactiveBridge,
+  type Delta,
+  type Entry,
+  type LiveStream,
+  type LiveSubscribable,
+  type StreamSubscribable,
+} from "@doeixd/uivm-core";
 import {
   ATTR_BRAND,
   type AttrDescriptor,
@@ -715,13 +726,15 @@ class KeyedListMount<A, E> {
       onCleanup(() => this.dispose());
     }
     this.unsubscribe = stream.subscribe((deltas) => this.onDeltas(deltas));
-    for (const key of stream.keys()) {
-      const entry = stream.get(key);
-      if (entry !== undefined) this.createSlot(key, entry);
-    }
-    this.lastOrderVer = (stream as { orderVersion?: () => number }).orderVersion?.();
-    this.syncOrder(this.desiredKeys());
-    this.syncEmpty();
+    untrack(() => {
+      for (const key of stream.keys()) {
+        const entry = stream.get(key);
+        if (entry !== undefined) this.createSlot(key, entry);
+      }
+      this.lastOrderVer = (stream as { orderVersion?: () => number }).orderVersion?.();
+      this.syncOrder(this.desiredKeys());
+      this.syncEmpty();
+    });
   }
 
   attachOwner(): void {
@@ -938,20 +951,24 @@ class KeyedListMount<A, E> {
 }
 
 function resolveStream<A, E>(source: StreamOrView<A, E>): LiveStream<A, E> {
-  if ("rows" in source && source.rows && typeof source.rows.subscribe === "function") {
-    return source.rows;
+  const unwrapped = typeof source === "function" ? untrack(source) : source;
+  if ("rows" in unwrapped && unwrapped.rows && typeof unwrapped.rows.subscribe === "function") {
+    return unwrapped.rows;
   }
-  return source as LiveStream<A, E>;
+  if ("stream" in unwrapped && unwrapped.stream && typeof unwrapped.stream.subscribe === "function") {
+    return unwrapped.stream;
+  }
+  return unwrapped as LiveStream<A, E>;
 }
 
 function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">(
-  stream: LiveStream<A, E>,
+  stream: StreamOrView<A, E>,
   options: KeyedListOptions<A, E, TTag>,
 ): HTMLElementTagNameMap[TTag] {
   const tag = (options.tag ?? "div") as string;
   const el = document.createElement(tag) as HTMLElementTagNameMap[TTag] & HTMLElement;
   applyAttrs(el, options.attrs);
-  new KeyedListMount(el, stream, options as KeyedListOptions<A, E, any>);
+  new KeyedListMount(el, resolveStream(stream), options as KeyedListOptions<A, E, any>);
   return el;
 }
 
@@ -1240,6 +1257,16 @@ function bindCheckbox(
   ];
 }
 
+function bindSelect<V extends string = string>(
+  value: MaybeAccessor<V>,
+  onChange: (value: V, event: Event) => void,
+): readonly AttrDescriptor[] {
+  return [
+    descriptor("prop", value, "value"),
+    descriptor("event", (v: unknown, e: Event) => onChange(String(v) as V, e), "change"),
+  ];
+}
+
 const hTarget: Record<string, unknown> = {
   keyedList: createKeyedList,
   list: createList,
@@ -1250,6 +1277,7 @@ const hTarget: Record<string, unknown> = {
   ref: createRef,
   bindInput,
   bindCheckbox,
+  bindSelect,
   when,
   text: createText,
 };
@@ -1316,6 +1344,37 @@ export interface MountOptions {
   readonly replace?: boolean;
 }
 
+let unmountDepth = 0;
+let pendingBridgeWrites: Array<() => void> = [];
+let bridgeWriteScheduled = false;
+
+function scheduleBridgeWrite(write: () => void): void {
+  if (unmountDepth > 0) {
+    pendingBridgeWrites.push(write);
+    if (!bridgeWriteScheduled) {
+      bridgeWriteScheduled = true;
+      queueMicrotask(() => {
+        bridgeWriteScheduled = false;
+        const batch = pendingBridgeWrites;
+        pendingBridgeWrites = [];
+        runWithOwner(null, () => {
+          for (const fn of batch) {
+            try {
+              fn();
+            } catch {
+              /* ignore */
+            }
+          }
+        });
+        if (unmountDepth === 0 && getOwner() === null) flush();
+      });
+    }
+    return;
+  }
+  runWithOwner(null, write);
+  if (getOwner() === null) flush();
+}
+
 export function mount(
   container: Element | string,
   root: Node | (() => Node),
@@ -1377,20 +1436,25 @@ export function mount(
     unmount() {
       if (unmounted) return;
       unmounted = true;
+      unmountDepth++;
       try {
-        disposeRoot?.();
-      } catch {
-        /* ignore */
-      }
-      // Fallback for eagerly built keyed lists that were never adopted.
-      const fallbackList = rootNode.nodeType === 1
-        ? mountedLists.get(rootNode as Element)
-        : undefined;
-      fallbackList?.dispose();
-      try {
-        rootNode.parentNode?.removeChild(rootNode);
-      } catch {
-        /* ignore */
+        try {
+          disposeRoot?.();
+        } catch {
+          /* ignore */
+        }
+        // Fallback for eagerly built keyed lists that were never adopted.
+        const fallbackList = rootNode.nodeType === 1
+          ? mountedLists.get(rootNode as Element)
+          : undefined;
+        fallbackList?.dispose();
+        try {
+          rootNode.parentNode?.removeChild(rootNode);
+        } catch {
+          /* ignore */
+        }
+      } finally {
+        unmountDepth--;
       }
     },
     stats: collectStats,
@@ -1419,15 +1483,23 @@ export function hydrate(
  */
 export function useValue<T>(source: LiveValueLike<T>): Accessor<T> {
   const initial = source.get();
+  let disposed = false;
   if (isPlainRecord(initial) && !AsyncResult.isAsyncResult(initial)) {
-    const [raw, setRaw] = createSignal<Record<string, unknown>>(initial, { equals: false });
+    const [raw, setRaw] = createSignal<Record<string, unknown>>(initial, {
+      equals: false,
+      ownedWrite: true,
+    } as any);
     const unsub = source.subscribe((next) => {
-      runWithOwner(null, () => {
-        setRaw(() => next as Record<string, unknown>);
+      scheduleBridgeWrite(() => {
+        if (!disposed) setRaw(() => next as Record<string, unknown>);
       });
-      if (getOwner() === null) flush();
     });
-    if (getOwner()) solidOnCleanup(unsub);
+    if (getOwner()) {
+      solidOnCleanup(() => {
+        disposed = true;
+        unsub();
+      });
+    }
     const store = createProjection<Record<string, unknown>>(
       (draft) => {
         const next = raw();
@@ -1449,14 +1521,19 @@ export function useValue<T>(source: LiveValueLike<T>): Accessor<T> {
 
   const [value, setValue] = createSignal<T>(initial as Exclude<T, Function>, {
     equals: AsyncResult.isAsyncResult(initial) ? false : Object.is,
-  });
+    ownedWrite: true,
+  } as any);
   const unsub = source.subscribe((next) => {
-    runWithOwner(null, () => {
-      setValue((() => next) as any);
+    scheduleBridgeWrite(() => {
+      if (!disposed) setValue((() => next) as any);
     });
-    if (getOwner() === null) flush();
   });
-  if (getOwner()) solidOnCleanup(unsub);
+  if (getOwner()) {
+    solidOnCleanup(() => {
+      disposed = true;
+      unsub();
+    });
+  }
   return value;
 }
 
@@ -1469,14 +1546,19 @@ export function useStream<A, E = unknown>(
   source: StreamOrView<A, E>,
 ): ReactiveStream<A, E> {
   const stream = resolveStream(source);
-  const [version, setVersion] = createSignal(0);
+  let disposed = false;
+  const [version, setVersion] = createSignal(0, { ownedWrite: true } as any);
   const unsub = stream.subscribe(() => {
-    runWithOwner(null, () => {
-      setVersion((n) => n + 1);
+    scheduleBridgeWrite(() => {
+      if (!disposed) setVersion((n) => n + 1);
     });
-    if (getOwner() === null) flush();
   });
-  if (getOwner()) solidOnCleanup(unsub);
+  if (getOwner()) {
+    solidOnCleanup(() => {
+      disposed = true;
+      unsub();
+    });
+  }
 
   return {
     keys: () => {
@@ -1502,6 +1584,178 @@ export function useStream<A, E = unknown>(
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Auto-tracked UIVM reactive bridge (makes SingletonHandle / LiveValue / LiveStream
+// natively reactive inside `@doeixd/uivm/dom` without `useValue` or `useStream`)
+// ---------------------------------------------------------------------------
+
+interface TrackedBridgeEntry {
+  refs: number;
+  detachScheduled: boolean;
+  read: (() => unknown) | undefined;
+  dispose: (() => void) | undefined;
+}
+
+const bridgeValueCache = new WeakMap<object, TrackedBridgeEntry>();
+const bridgeStreamCache = new WeakMap<object, TrackedBridgeEntry>();
+let sharedBridgeOwner: Owner | null = null;
+createRoot(() => {
+  sharedBridgeOwner = getOwner();
+});
+
+function retainBridgeEntry(
+  entry: TrackedBridgeEntry,
+  attach: () => { readonly read: () => unknown; readonly dispose: () => void },
+): () => unknown {
+  entry.refs++;
+  if (!entry.read) {
+    const mounted = untrack(() => runWithOwner(sharedBridgeOwner, () => attach()));
+    entry.read = mounted.read;
+    entry.dispose = mounted.dispose;
+  }
+  solidOnCleanup(() => {
+    entry.refs--;
+    if (entry.refs <= 0 && !entry.detachScheduled) {
+      entry.detachScheduled = true;
+      queueMicrotask(() => {
+        entry.detachScheduled = false;
+        if (entry.refs <= 0 && entry.dispose) {
+          const d = entry.dispose;
+          entry.dispose = undefined;
+          entry.read = undefined;
+          d();
+        }
+      });
+    }
+  });
+  return entry.read!;
+}
+
+function attachTrackedValue<T>(
+  source: LiveSubscribable<T>,
+  granular: boolean,
+): {
+  readonly read: () => T;
+  readonly dispose: () => void;
+} {
+  const initial = source.get();
+  let disposed = false;
+  if (granular && isPlainRecord(initial) && !AsyncResult.isAsyncResult(initial)) {
+    let read!: () => T;
+    let unsub: (() => void) | undefined;
+    const disposeRoot = createRoot((dispose) => {
+      const [raw, setRaw] = createSignal<Record<string, unknown>>(initial, {
+        equals: false,
+        ownedWrite: true,
+      } as any);
+      unsub = source.subscribe((next) => {
+        scheduleBridgeWrite(() => {
+          if (!disposed) setRaw(() => next as Record<string, unknown>);
+        });
+      });
+      const store = createProjection<Record<string, unknown>>(
+        (draft) => {
+          const next = raw();
+          if (!isPlainRecord(next)) return;
+          for (const k of Object.keys(draft)) {
+            if (!(k in next)) delete draft[k];
+          }
+          for (const [k, v] of Object.entries(next)) {
+            const sanitized = sanitizeRowField(v);
+            if (!Object.is(draft[k], sanitized)) {
+              draft[k] = sanitized;
+            }
+          }
+        },
+        shallowSeedRecord(initial),
+      );
+      read = () => store as unknown as T;
+      return dispose;
+    });
+    return {
+      read,
+      dispose() {
+        disposed = true;
+        try {
+          unsub?.();
+        } catch {
+          /* ignore */
+        }
+        disposeRoot();
+      },
+    };
+  }
+
+  const [val, setVal] = createSignal<T>(initial as Exclude<T, Function>, {
+    equals: isPlainRecord(initial) || AsyncResult.isAsyncResult(initial) ? false : Object.is,
+    ownedWrite: true,
+  } as any);
+  const unsub = source.subscribe((next) => {
+    scheduleBridgeWrite(() => {
+      if (!disposed) setVal((() => next) as any);
+    });
+  });
+  return {
+    read: val,
+    dispose() {
+      disposed = true;
+      try {
+        unsub();
+      } catch {
+        /* ignore */
+      }
+    },
+  };
+}
+
+function attachTrackedStream(source: StreamSubscribable): {
+  readonly read: () => number;
+  readonly dispose: () => void;
+} {
+  let disposed = false;
+  const [ver, setVer] = createSignal(0, { ownedWrite: true } as any);
+  const unsub = source.subscribe(() => {
+    scheduleBridgeWrite(() => {
+      if (!disposed) setVer((n) => n + 1);
+    });
+  });
+  return {
+    read: ver,
+    dispose() {
+      disposed = true;
+      try {
+        unsub();
+      } catch {
+        /* ignore */
+      }
+    },
+  };
+}
+
+setReactiveBridge({
+  readValue<T>(source: LiveSubscribable<T>, cacheKey?: object, granular = false): T {
+    if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) return source.get();
+    if (!getObserver()) return source.get();
+    const key = cacheKey ?? source;
+    let entry = bridgeValueCache.get(key);
+    if (!entry) {
+      entry = { refs: 0, detachScheduled: false, read: undefined, dispose: undefined };
+      bridgeValueCache.set(key, entry);
+    }
+    return retainBridgeEntry(entry, () => attachTrackedValue(source, granular))() as T;
+  },
+  trackStream(source: StreamSubscribable): void {
+    if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) return;
+    if (!getObserver()) return;
+    let entry = bridgeStreamCache.get(source);
+    if (!entry) {
+      entry = { refs: 0, detachScheduled: false, read: undefined, dispose: undefined };
+      bridgeStreamCache.set(source, entry);
+    }
+    retainBridgeEntry(entry, () => attachTrackedStream(source))();
+  },
+});
 
 /** Global count of mounted keyed lists (for leak checks in tests). */
 export const activeKeyedListCount = (): number => activeLists.size;
@@ -1558,10 +1812,15 @@ export function mountSurface<Req, Props = void>(
     unmount(disposeOptions?: SurfaceDisposeOptionsLike) {
       if (unmounted) return;
       unmounted = true;
+      unmountDepth++;
       try {
         handle.unmount();
       } finally {
-        resolved.dispose(disposeOptions);
+        try {
+          resolved.dispose(disposeOptions);
+        } finally {
+          unmountDepth--;
+        }
       }
     },
   };

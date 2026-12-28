@@ -12,7 +12,14 @@ import {
   type Accessor,
 } from "solid-js";
 import { isIvmValidationError, type ValidationIssue } from "@doeixd/uivm-core";
-import { mountSurface, runDomEffect, type SurfaceLike, type SurfaceMountHandle } from "./index.js";
+import {
+  h,
+  mountSurface,
+  runDomEffect,
+  type AttrDescriptor,
+  type SurfaceLike,
+  type SurfaceMountHandle,
+} from "./index.js";
 
 // ---------------------------------------------------------------------------
 // 1. createTxState (reactive pending / error / field-level validation tracker)
@@ -151,6 +158,199 @@ export function createTxState(options: TxStateOptions = {}): TxState {
     clear,
     track,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 1b. createDraft (UIVM-backed staged form draft with table validation & field sugar)
+// ---------------------------------------------------------------------------
+
+export interface DraftSingletonLike<State extends object> {
+  (): Readonly<State>;
+  get(): Readonly<State>;
+  set(partial: Partial<State>): unknown;
+  replace?(next: State): unknown;
+}
+
+export interface DraftTableLike<Row extends object = any> {
+  readonly __ivmTable: {
+    readonly name: string;
+    readonly schema?: unknown;
+    readonly validate?: (row: Row) => unknown;
+  };
+}
+
+export interface DraftOptions<State extends object> extends TxStateOptions {
+  /** Initial values used by `reset()` (defaults to snapshot at `createDraft` call time). */
+  readonly initial?: State;
+}
+
+export interface DraftHandle<State extends object> {
+  /** Reactive read of current draft fields (column-granular via UIVM auto-tracking). */
+  (): Readonly<State>;
+  get(): Readonly<State>;
+  set(partial: Partial<State>): void;
+  reset(overrides?: Partial<State>): void;
+  readonly pending: Accessor<boolean>;
+  readonly errorMessage: Accessor<string | undefined>;
+  error(field: string): string | undefined;
+  setValidationIssues(issues: readonly ValidationIssue[], message?: string): void;
+  clearErrors(): void;
+  /** Strictly typed text/textarea binding (`Name`, `Value`, `AriaInvalid`, `OnInput` + error clear). */
+  field<K extends keyof State & string>(name: K): readonly AttrDescriptor[];
+  /** Strictly typed `<select>` binding (`Name`, `Value`, `OnChange`). */
+  select<K extends keyof State & string>(name: K): readonly AttrDescriptor[];
+  /**
+   * Validates `candidate` against the table's Standard Schema & `validate` hook,
+   * populates inline field errors on failure, or runs `commit(valid)` + tracks
+   * transaction errors/pending + optionally resets draft fields!
+   */
+  submit<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    table: DraftTableLike<Row>,
+    candidate: Row,
+    commit: (valid: Row) => T,
+    meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
+  ): T | undefined;
+}
+
+function runStructuralTableValidation<Row extends object>(
+  table: DraftTableLike<Row>,
+  candidate: Row,
+): { readonly ok: true; readonly value: Row } | { readonly ok: false; readonly issues: readonly ValidationIssue[]; readonly message: string } {
+  const meta = table.__ivmTable;
+  let working: unknown = candidate;
+
+  const standard = (meta.schema as { "~standard"?: { validate(v: unknown): any } } | undefined)?.[
+    "~standard"
+  ];
+  if (standard) {
+    try {
+      const res = standard.validate(working);
+      if (res && "issues" in res && res.issues) {
+        const raw = Array.isArray(res.issues) ? res.issues : [res.issues];
+        const issues: ValidationIssue[] = raw.map((issue: any) => {
+          const message = issue && typeof issue.message === "string" ? issue.message : String(issue);
+          const path = Array.isArray(issue?.path)
+            ? issue.path
+                .map((seg: any) =>
+                  seg && typeof seg === "object" && "key" in seg ? String(seg.key) : String(seg),
+                )
+                .filter(Boolean)
+                .join(".")
+            : undefined;
+          return path ? { path, message } : { message };
+        });
+        return { ok: false, issues, message: issues.map((i) => i.message).join("; ") };
+      }
+      if (res && res.value && typeof res.value === "object") working = res.value;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, issues: [{ message }], message };
+    }
+  }
+
+  if (meta.validate) {
+    try {
+      const outcome = meta.validate(working as Row);
+      if (outcome === false) {
+        const message = `Invalid row for table ${meta.name}`;
+        return { ok: false, issues: [{ message }], message };
+      }
+      if (typeof outcome === "string" && outcome.trim().length > 0) {
+        return { ok: false, issues: [{ message: outcome }], message: outcome };
+      }
+      if (Array.isArray(outcome) && outcome.length > 0) {
+        const issues: ValidationIssue[] = outcome.map((i: any) =>
+          typeof i === "string"
+            ? { message: i }
+            : i.path
+              ? { path: String(i.path), message: String(i.message) }
+              : { message: String(i.message) },
+        );
+        return { ok: false, issues, message: issues.map((i) => i.message).join("; ") };
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, issues: [{ message }], message };
+    }
+  }
+
+  return { ok: true, value: working as Row };
+}
+
+/**
+ * Turns any UIVM `SingletonHandle<State>` into a type-safe, schema-validated
+ * staged form draft (`draft()`, `draft.field("title")`, `draft.select("priority")`,
+ * `draft.error("title")`, `draft.submit(table, row, commit)`).
+ */
+export function createDraft<State extends object>(
+  singleton: DraftSingletonLike<State>,
+  options: DraftOptions<State> = {},
+): DraftHandle<State> {
+  const initialSnapshot: State = { ...(options.initial ?? singleton.get()) };
+  const tx = createTxState(options);
+
+  const read = (): Readonly<State> => singleton();
+  const reset = (overrides?: Partial<State>) => {
+    singleton.set({ ...initialSnapshot, ...(overrides ?? {}) });
+  };
+
+  return Object.assign(read, {
+    get: () => singleton.get(),
+    set: (partial: Partial<State>) => {
+      singleton.set(partial);
+    },
+    reset,
+    pending: tx.pending,
+    errorMessage: tx.errorMessage,
+    error: (field: string) => tx.fieldError(field),
+    setValidationIssues: tx.setValidationIssues,
+    clearErrors: tx.clear,
+    field<K extends keyof State & string>(name: K): readonly AttrDescriptor[] {
+      return [
+        h.Name(name),
+        h.Attr("aria-invalid", () => (tx.fieldError(name) ? "true" : "false")),
+        ...h.bindInput(
+          () => (singleton() as Record<string, unknown>)[name] as string | number | null | undefined,
+          (val) => {
+            singleton.set({ [name]: val } as unknown as Partial<State>);
+            if (tx.errorMessage()) tx.clear();
+          },
+        ),
+      ];
+    },
+    select<K extends keyof State & string>(name: K): readonly AttrDescriptor[] {
+      return [
+        h.Name(name),
+        ...h.bindSelect(
+          () => String((singleton() as Record<string, unknown>)[name] ?? ""),
+          (val) => {
+            singleton.set({ [name]: val } as unknown as Partial<State>);
+            if (tx.errorMessage()) tx.clear();
+          },
+        ),
+      ];
+    },
+    submit<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+      table: DraftTableLike<Row>,
+      candidate: Row,
+      commit: (valid: Row) => T,
+      meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
+    ): T | undefined {
+      const check = runStructuralTableValidation(table, candidate);
+      if (!check.ok) {
+        tx.setValidationIssues(check.issues, check.message);
+        return undefined;
+      }
+      tx.clear();
+      const result = tx.track(commit(check.value), meta?.label ? { label: meta.label } : undefined);
+      if (meta?.reset === true) {
+        reset();
+      } else if (meta?.reset && typeof meta.reset === "object") {
+        singleton.set(meta.reset);
+      }
+      return result;
+    },
+  }) as DraftHandle<State>;
 }
 
 // ---------------------------------------------------------------------------

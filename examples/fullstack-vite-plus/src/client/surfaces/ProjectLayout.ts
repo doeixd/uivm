@@ -1,7 +1,6 @@
 import { defineSurface } from "@doeixd/uivm/client";
-import { h, useValue } from "@doeixd/uivm/dom";
+import { h } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { route } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
 import { IssuesIcon, SearchIcon, SettingsIcon } from "../icons.js";
 import { FeedbackService, RouterService } from "../services.js";
@@ -14,15 +13,13 @@ import { FeedbackService, RouterService } from "../services.js";
 export const ProjectLayout = defineSurface(
   {
     views: { project: activeProjectView },
-    state: { route },
     services: {
       router: RouterService,
       feedback: FeedbackService,
     },
   },
   (req, props: { readonly child: HTMLElement; readonly params: Readonly<Record<string, string>> }) => {
-    const routeState = useValue(req.state.route);
-    const projectId = props.params.projectId || req.state.route.get().projectId;
+    const projectId = props.params.projectId || "p-core";
 
     return h.div(
       [
@@ -36,7 +33,7 @@ export const ProjectLayout = defineSurface(
               h.a(
                 [
                   h.Class("header-crumb-link"),
-                  ...routerLink(req.services.router.ivm, "overview"),
+                  ...routerLink(req.services.router, "overview"),
                 ],
                 ["Workspace"],
               ),
@@ -53,24 +50,21 @@ export const ProjectLayout = defineSurface(
               h.nav([h.Class("tabs")], [
                 h.a(
                   [
-                    h.Class(() => ({
-                      tab: true,
-                      active:
-                        routeState().page === "issues" ||
-                        routeState().page === "issueDetail",
-                    })),
-                    ...routerLink(req.services.router.ivm, "issues", { projectId }),
+                    h.Class("tab"),
+                    ...routerLink(req.services.router, "issues", { projectId }, undefined, {
+                      activeClass: "active",
+                      activeIds: ["projectIndex", "issues", "issueDetail"],
+                    }),
                   ],
                   [IssuesIcon(13), h.span([], ["Issues"])],
                 ),
                 h.a(
                   [
-                    h.Class(() => ({
-                      tab: true,
-                      active: routeState().page === "settings",
-                    })),
+                    h.Class("tab"),
                     h.Attr("data-nav-settings", "true"),
-                    ...routerLink(req.services.router.ivm, "settings", { projectId }),
+                    ...routerLink(req.services.router, "settings", { projectId }, undefined, {
+                      activeClass: "active",
+                    }),
                   ],
                   [SettingsIcon(13), h.span([], ["Settings"])],
                 ),

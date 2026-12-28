@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  attachBroadcastSync,
   createOfflineTransport,
   createSseTransport,
   type BroadcastChannelLike,
@@ -228,24 +227,18 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
       const client = pulseDb.createClient({
         transport: offline,
         views: allPulseViews,
+        persist: false,
+        broadcast: {
+          channelName: "pulse:int:local",
+          channelCtor: MockChannel,
+          tabId,
+        },
         cutIdPrefix: `cut-${tabId}`,
       });
-      const sync = attachBroadcastSync(client, {
-        channelName: "pulse:int:local",
-        tables: ["filters"],
-        channelCtor: MockChannel,
-        tabId,
-      });
       const router = createPulseRouter(client, initialPath);
-      offline.onQueueChange((queuedCount) => {
-        client.db.runtime.set({ queuedCount });
-      });
 
       const controls: AppControls = {
-        setOnline(online) {
-          offline.setOnline(online);
-          client.db.runtime.set({ online });
-        },
+        setOnline: (online) => offline.setOnline(online),
         async setRole(role) {
           await fetch(`${baseUrl}/api/uivm/role`, {
             method: "POST",
@@ -265,7 +258,6 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
         sse.close();
         offline.close();
         handle.unmount();
-        sync.close();
         router.dispose();
         client.dispose();
       });
@@ -356,7 +348,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
       eventSourceCtor: HttpES,
       fetch,
     });
-    const client = pulseDb.createClient({ transport: sse, views: allPulseViews });
+    const client = pulseDb.createClient({ transport: sse, views: allPulseViews, persist: false });
     const router = createPulseRouter(client, "/");
     const controls: AppControls = {
       setOnline: () => {},
@@ -393,7 +385,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
 
     // Modal closed, navigated to new project's issues page, and persisted to SQLite!
     expect(document.body.querySelector(".modal-card")).toBeNull();
-    expect(router.current().page).toBe("issues");
+    expect(router.current().id).toBe("issues");
     expect(runtime.repo.counts().projects).toBe(4);
     expect(rootEl.querySelectorAll("[data-nav-project]").length).toBe(4);
 

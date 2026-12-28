@@ -1,17 +1,14 @@
 import {
-  attachBroadcastSync,
   createOfflineTransport,
   createSseTransport,
   hydrateClient,
-  persistLocalTable,
   type ConfirmedSnapshot,
 } from "@doeixd/uivm/client";
 import { hydrate } from "@doeixd/uivm/dom";
 import { mountDevtools } from "@doeixd/uivm/devtools";
-import { pulseDb, theme } from "../shared/tables.js";
-import { allPulseViews } from "../shared/views.js";
+import { pulseDb } from "../shared/tables.js";
 import { createPulseApp } from "./App.js";
-import { createPulseRouter, type AppControls } from "./router.js";
+import { createPulseRouter, pulseClientRouterDef, type AppControls } from "./router.js";
 
 declare global {
   interface Window {
@@ -34,9 +31,12 @@ const offlineTransport = createOfflineTransport(sseTransport, {
   storageKey: "pulse:offline-queue",
 });
 
+// Auto-persists `theme` (`persist: "pulse:theme"`), auto-broadcasts only `filters` & `theme` (`broadcast: true`),
+// and derives the registered view list directly from `pulseClientRouterDef.views`!
 const client = pulseDb.createClient({
   transport: offlineTransport,
-  views: allPulseViews,
+  views: pulseClientRouterDef.views,
+  broadcast: "pulse:local",
   cutIdPrefix: `cut-${Math.random().toString(36).slice(2, 8)}`,
 });
 
@@ -45,44 +45,23 @@ if (window.__UIVM_SSR__?.snapshot) {
   hydrateClient(client, window.__UIVM_SSR__.snapshot);
 }
 
-// Persist & hydrate Dark/Light theme via localStorage (synced with pre-paint script in index.html)
-const initialDomTheme =
-  document.documentElement.dataset.theme === "light" ? "light" : "dark";
-client.db.theme.set({ mode: initialDomTheme });
-persistLocalTable(client, theme, { key: "pulse:theme" });
-
-// Mirror shared local filters and theme across browser tabs (keep ephemeral UI/drafts tab-local)
-attachBroadcastSync(client, {
-  channelName: "pulse:local",
-  tables: ["filters", "theme"],
+// Sync initial pre-paint theme attribute & SSR role
+client.db.theme.set({
+  mode: document.documentElement.dataset.theme === "light" ? "light" : "dark",
 });
+client.db.runtime.set({ role: window.__UIVM_SSR__?.role ?? "admin" });
 
 const router = createPulseRouter(client);
 
-client.db.runtime.set({
-  online: true,
-  queuedCount: offlineTransport.queuedCount(),
-  role: window.__UIVM_SSR__?.role ?? "admin",
-});
-
-offlineTransport.onQueueChange((queuedCount) => {
-  client.db.runtime.set({ queuedCount });
-});
-
 const controls: AppControls = {
-  setOnline(online: boolean) {
-    offlineTransport.setOnline(online);
-    client.db.runtime.set({ online });
-  },
-  async setRole(role: "admin" | "member") {
+  setOnline: (online) => offlineTransport.setOnline(online),
+  async setRole(role) {
     const res = await fetch("/api/uivm/role", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ role }),
     });
-    if (res.ok) {
-      client.db.runtime.set({ role });
-    }
+    if (res.ok) client.db.runtime.set({ role });
   },
 };
 

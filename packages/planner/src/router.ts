@@ -7,8 +7,9 @@
  * - Live Back/Forward Cut Cache (`client.park()`) + per-entry scroll restoration
  * - One-line isomorphic SSR `router.dehydrate(server, url)`
  */
-import { AsyncResult, Cause } from "@doeixd/uivm-core";
+import { AsyncResult, Cause, createLiveValue, type LiveValue } from "@doeixd/uivm-core";
 import type { IvmClient } from "./client.js";
+import { unwrapViewDefs, type AnyViewDef } from "./derived.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
 import type { Params } from "./plan.js";
 import { getSingletonMeta, getTableMeta, type LocalSingleton, type ViewDef } from "./query.js";
@@ -377,8 +378,8 @@ export interface IvmRouter<Routes extends readonly RouteDef<any, any, any, any>[
   readonly __routes?: RouteRegistry<Routes>;
   readonly client: IvmClient;
   readonly cache: Required<RouterCacheOptions>;
-  /** Current matched route (with nested `chain`, `params`, and `query`). */
-  current(): RouteMatch<RouteIdOf<Routes>>;
+  /** Current matched route (with nested `chain`, `params`, and `query` — auto-tracked reactively in DOM!). */
+  readonly current: LiveValue<RouteMatch<RouteIdOf<Routes>>>;
   /** Subscribe to route transitions (fires after `routeTable` has updated). */
   subscribe(listener: (match: RouteMatch<RouteIdOf<Routes>>) => void): () => void;
   /** Subscribe right BEFORE `routeTable` updates on a transition (lets outlets park exiting cuts under original params). */
@@ -436,6 +437,8 @@ export interface IvmRouter<Routes extends readonly RouteDef<any, any, any, any>[
  */
 export interface RouterDefinition<Routes extends readonly RouteDef<any, any, any, any>[]> {
   readonly config: RouterConfig<Routes, any>;
+  /** Deduplicated list of all underlying `ViewDef`s required across every route surface, route `views`, and `globalViews`. */
+  readonly views: readonly ViewDef<any, any>[];
   match(urlOrPath: string): RouteMatch<RouteIdOf<Routes>>;
   href<Id extends RouteIdOf<Routes>>(id: Id, ...args: HrefArgs<Routes, Id>): string;
   dehydrate(
@@ -458,20 +461,22 @@ export interface RouterDefinition<Routes extends readonly RouteDef<any, any, any
 function collectNodeViews(node: CompiledNode, fromLayerIndex = 0): ViewDef<any, any>[] {
   const seen = new Set<string>();
   const out: ViewDef<any, any>[] = [];
-  const add = (v: ViewDef<any, any>) => {
-    if (!seen.has(v.name)) {
-      seen.add(v.name);
-      out.push(v);
+  const add = (v: AnyViewDef<any>) => {
+    for (const base of unwrapViewDefs(v)) {
+      if (!seen.has(base.name)) {
+        seen.add(base.name);
+        out.push(base);
+      }
     }
   };
   for (let i = fromLayerIndex; i < node.chain.length; i++) {
     const layer = node.chain[i]!;
     const surfaceViews = layer.route.surface?.requires?.views;
     if (surfaceViews) {
-      for (const v of Object.values(surfaceViews) as ViewDef<any, any>[]) add(v);
+      for (const v of Object.values(surfaceViews) as AnyViewDef<any>[]) add(v);
     }
     if (layer.route.views) {
-      for (const v of layer.route.views) add(v);
+      for (const v of layer.route.views as AnyViewDef<any>[]) add(v);
     }
   }
   return out;
@@ -710,8 +715,24 @@ export function defineRouter<
     return Object.fromEntries(entries);
   };
 
+  const allViewsSeen = new Set<string>();
+  const allRouterViews: ViewDef<any, any>[] = [];
+  const addRouterView = (v: AnyViewDef<any>) => {
+    for (const base of unwrapViewDefs(v)) {
+      if (!allViewsSeen.has(base.name)) {
+        allViewsSeen.add(base.name);
+        allRouterViews.push(base);
+      }
+    }
+  };
+  for (const v of config.globalViews ?? []) addRouterView(v);
+  for (const node of all) {
+    for (const v of collectNodeViews(node)) addRouterView(v);
+  }
+
   return {
     config,
+    views: allRouterViews,
     match: (urlOrPath) => matchNode(urlOrPath).match,
     href: (id, ...args: any[]) => formatHref(id, args[0], args[1]),
     dehydrate,
@@ -960,14 +981,20 @@ export function defineRouter<
         return Object.fromEntries(pairs);
       };
 
+      const subscribeRouter = (listener: (match: RouteMatch<RouteIdOf<Routes>>) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      };
+      const currentLive = createLiveValue<RouteMatch<RouteIdOf<Routes>>>(
+        () => currentMatch,
+        subscribeRouter,
+      );
+
       return {
         client,
         cache,
-        current: () => currentMatch,
-        subscribe(listener) {
-          listeners.add(listener);
-          return () => listeners.delete(listener);
-        },
+        current: currentLive,
+        subscribe: subscribeRouter,
         onBeforeCommit(listener) {
           beforeCommitListeners.add(listener);
           return () => beforeCommitListeners.delete(listener);
@@ -985,7 +1012,8 @@ export function defineRouter<
           commitUrl(url, false, opts);
         },
         isActive(id, params) {
-          const layer = currentMatch.chain.find((l) => l.id === id);
+          const active = currentLive();
+          const layer = active.chain.find((l) => l.id === id);
           if (!layer) return false;
           if (!params) return true;
           for (const [k, v] of Object.entries(params)) {

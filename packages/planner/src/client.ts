@@ -10,11 +10,15 @@ import {
   Cause,
   Option,
   clock,
+  createLiveValue,
+  trackLiveStream,
+  trackLiveValue,
   type Delta,
   type DeltaFrame,
   type Entry,
   type KeyPath,
   type LiveStream,
+  type LiveValue,
 } from "@doeixd/uivm-core";
 import {
   BaseQueryBuilder,
@@ -31,6 +35,12 @@ import {
   safeCleanupCollection,
   type ManualCollection,
 } from "./collections.js";
+import {
+  isDerivedView,
+  mountDerivedView,
+  type DerivedViewDef,
+  type MountedDerivedView,
+} from "./derived.js";
 import type { CutPlan, IncludeSpec, Params, SideJoinSpec } from "./plan.js";
 import {
   getSingletonMeta,
@@ -106,7 +116,11 @@ export interface ClientTx {
   batch(fn: (tx: BatchTxBuilder) => void): TxResult;
 }
 
+export type { LiveValue };
+
 export interface SingletonHandle<State extends object> {
+  /** Read current state (auto-tracked reactively inside `@doeixd/uivm/dom`). */
+  (): Readonly<State>;
   get(): Readonly<State>;
   set(partial: Partial<State>): TxResult;
   replace(next: State): TxResult;
@@ -114,9 +128,12 @@ export interface SingletonHandle<State extends object> {
   subscribe(listener: (state: Readonly<State>) => void): () => void;
 }
 
-export interface LiveValue<T> {
-  get(): T;
-  subscribe(listener: (value: T) => void): () => void;
+export interface ClientStatus {
+  readonly online: boolean;
+  readonly queuedMutations: number;
+  readonly pendingMutations: number;
+  readonly activeCuts: number;
+  readonly watermark: bigint;
 }
 
 export interface MountStats {
@@ -228,6 +245,12 @@ export interface ClientInspectSnapshot {
 export interface IvmClient {
   readonly tx: ClientTx;
   readonly lastWatermark: bigint;
+  /** Built-in reactive system status (`online`, `queuedMutations`, `pendingMutations`, `activeCuts`, `watermark`). */
+  readonly status: LiveValue<ClientStatus>;
+  mount<BaseRow, OutRow>(
+    view: DerivedViewDef<BaseRow, OutRow, any, any>,
+    options?: { cutId?: string },
+  ): MountedDerivedView<OutRow, BaseRow>;
   mount<TTables extends Record<string, Table<any, any>>, Row>(
     view: ViewDef<TTables, Row>,
     options?: { cutId?: string },
@@ -248,8 +271,14 @@ export interface IvmClient {
   localTable<Row extends object = Record<string, any>>(
     table: Table<Row, "local"> | string,
   ): Collection<Row, string> | undefined;
+  /** Reactive `LiveStream<Row>` directly over a `localTable` (renderable with `h.list` without a view). */
+  localStream<Row extends object = Record<string, any>>(
+    table: Table<Row, "local", any> | string,
+  ): LiveStream<Row>;
   /** Typed ergonomic handle for a `localSingleton` / `localAtom` table. */
   singleton<State extends object>(table: LocalSingleton<State>): SingletonHandle<State>;
+  /** Register a cleanup callback that runs automatically on `client.dispose()`. */
+  onDispose(fn: () => void): void;
   /** Ephemeral presence room multiplexed over the active transport (auto-leaves on `dispose()`). */
   presence<TData extends Record<string, unknown> = Record<string, unknown>>(
     room: string,
@@ -422,19 +451,19 @@ const tableMetaOf = (table: Table<any, any, any> | string): TableMeta | undefine
 // ---------------------------------------------------------------------------
 
 class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E> {
-  readonly path: KeyPath;
+  readonly path?: KeyPath;
   private entriesMap = new Map<string, Entry<A, E>>();
   private listeners = new Set<(deltas: readonly Delta<A, E>[]) => void>();
   private subscription: any;
   private disposed = false;
 
   constructor(
-    private readonly runtime: MountRuntime<any>,
-    private readonly parentKey: string,
-    private readonly field: string,
+    private readonly runtime: MountRuntime<any> | undefined,
+    private readonly parentKey: string | undefined,
+    private readonly field: string | undefined,
     private readonly collection: Collection<any, string>,
   ) {
-    this.path = [parentKey, field];
+    if (parentKey !== undefined && field !== undefined) this.path = [parentKey, field];
     for (const [rawKey, row] of collection.entries()) {
       const key = String(rawKey);
       this.entriesMap.set(
@@ -467,14 +496,17 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
   }
 
   keys(): readonly string[] {
+    trackLiveStream(this);
     return this.disposed ? [] : this.keysFromCollection();
   }
 
   get(key: string): Entry<A, E> | undefined {
+    trackLiveStream(this);
     return this.entriesMap.get(key);
   }
 
   entries(): ReadonlyMap<string, Entry<A, E>> {
+    trackLiveStream(this);
     const out = new Map<string, Entry<A, E>>();
     if (this.disposed) return out;
     for (const key of this.keysFromCollection()) {
@@ -489,17 +521,24 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
     return () => this.listeners.delete(listener);
   }
 
+  private deltaPath(key: string): KeyPath {
+    return this.parentKey !== undefined && this.field !== undefined
+      ? [this.parentKey, this.field, key]
+      : [key];
+  }
+
   private onChanges(changes: any[]): void {
     if (this.disposed) return;
     const deltas: Delta<A, E>[] = [];
-    const clk = clock(this.runtime.watermark, 0);
+    const clk = clock(this.runtime?.watermark ?? 0n, 0);
     for (const change of changes) {
       const key = String(change.key);
       const old = this.entriesMap.get(key);
+      const p = this.deltaPath(key);
       if (change.type === "delete") {
         if (!old) continue;
         this.entriesMap.delete(key);
-        deltas.push({ path: [this.parentKey, this.field, key], value: old, weight: -1, clock: clk });
+        deltas.push({ path: p, value: old, weight: -1, clock: clk });
         continue;
       }
       const raw = change.value as AnyRow | undefined;
@@ -507,8 +546,8 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
       const next = AsyncResult.success(clean(raw) as A, { waiting: raw.$hasPendingWrites === true }) as Entry<A, E>;
       if (old && entryEqual(old, next)) continue;
       this.entriesMap.set(key, next);
-      if (old) deltas.push({ path: [this.parentKey, this.field, key], value: old, weight: -1, clock: clk });
-      deltas.push({ path: [this.parentKey, this.field, key], value: next, weight: 1, clock: clk });
+      if (old) deltas.push({ path: p, value: old, weight: -1, clock: clk });
+      deltas.push({ path: p, value: next, weight: 1, clock: clk });
     }
     if (deltas.length) {
       for (const listener of [...this.listeners]) listener(deltas);
@@ -788,11 +827,18 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     this.orderCols = orderCols;
 
-    this.rows = Object.assign(
+    const rowsStream: LiveStream<RowType> & { dispose(): void; orderVersion(): number } = Object.assign(
       {
-        keys: () => (this.disposed ? [] : this.orderedKeys()),
-        get: (key: string) => (this.disposed ? undefined : this.exposed.get(key)),
+        keys: () => {
+          trackLiveStream(rowsStream);
+          return this.disposed ? [] : this.orderedKeys();
+        },
+        get: (key: string) => {
+          trackLiveStream(rowsStream);
+          return this.disposed ? undefined : this.exposed.get(key);
+        },
         entries: () => {
+          trackLiveStream(rowsStream);
           const out = new Map<string, Entry<RowType, unknown>>();
           if (this.disposed) return out;
           for (const key of this.orderedKeys()) {
@@ -809,22 +855,23 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       },
       { orderVersion: () => this.orderVer },
     );
+    this.rows = rowsStream;
 
-    this.one = {
-      get: () => (this.disposed ? undefined : this.firstEntry()),
-      subscribe: (listener) => {
+    this.one = createLiveValue(
+      () => (this.disposed ? undefined : this.firstEntry()),
+      (listener) => {
         this.oneListeners.add(listener);
         return () => this.oneListeners.delete(listener);
       },
-    };
+    );
 
-    this.count = {
-      get: () => (this.disposed ? 0 : this.exposed.size),
-      subscribe: (listener) => {
+    this.count = createLiveValue(
+      () => (this.disposed ? 0 : this.exposed.size),
+      (listener) => {
         this.countListeners.add(listener);
         return () => this.countListeners.delete(listener);
       },
-    };
+    );
 
     this.tx = client.txFor(this);
     this.currentParams = initialParams ?? client.computeParamsFor(view);
@@ -1442,13 +1489,13 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.remote) sendSafe(this.client.transport, { type: "unsubscribe", cutId: this.cutId });
     this.client.unregisterMount(this);
     this.client.emitEvent({
       type: "cut:dispose",
       cutId: this.cutId,
       view: this.view.name,
     });
-    if (this.remote) sendSafe(this.client.transport, { type: "unsubscribe", cutId: this.cutId });
     unsubscribeOf(this.resultSub);
     unsubscribeOf(this.rootSub);
     this.disposeAllNested();
@@ -1541,11 +1588,17 @@ class ClientRuntime implements IvmClient {
   private readonly clientInstanceId: string;
   private readonly cutIdPrefix: string;
   private readonly eventListeners = new Set<(event: ClientDevEvent) => void>();
+  private readonly statusListeners = new Set<(status: ClientStatus) => void>();
+  private readonly localStreams = new Map<string, CollectionLiveStream>();
+  private readonly disposeHooks: Array<() => void> = [];
   private readonly transportUnsub: () => void;
   private localUnsubs: Array<() => void> = [];
   private disposed = false;
+  private transportOnline = true;
+  private transportQueued = 0;
   activeBatchPromise: Promise<unknown> | undefined;
   readonly tx: ClientTx;
+  readonly status: LiveValue<ClientStatus>;
 
   constructor(config: ClientConfig) {
     this.transport = config.transport;
@@ -1589,6 +1642,40 @@ class ClientRuntime implements IvmClient {
       const singletonSeed = singletonSeeds.get(name);
       this.registerLocal(meta, config.localData?.[name] ?? (singletonSeed ? [singletonSeed] : []), `ivm:local:${clientId}`);
     }
+
+    const obs = config.transport as Transport & {
+      status?: string;
+      queuedCount?: () => number;
+      onStatusChange?: (l: (status: string) => void) => () => void;
+      onQueueChange?: (l: (count: number) => void) => () => void;
+    };
+    this.transportOnline = obs.status !== "reconnecting" && obs.status !== "closed";
+    this.transportQueued = typeof obs.queuedCount === "function" ? obs.queuedCount() : 0;
+    this.status = createLiveValue<ClientStatus>(
+      () => ({
+        online: this.transportOnline,
+        queuedMutations: this.transportQueued,
+        pendingMutations: this.pendingAcks.size,
+        activeCuts: this.mounts.size,
+        watermark: this.lastWatermark,
+      }),
+      (listener) => {
+        this.statusListeners.add(listener);
+        return () => this.statusListeners.delete(listener);
+      },
+      undefined,
+      true,
+    );
+    const unsubTStatus = obs.onStatusChange?.((s) => {
+      this.transportOnline = s !== "reconnecting" && s !== "closed";
+      this.notifyStatus();
+    });
+    if (unsubTStatus) this.disposeHooks.push(unsubTStatus);
+    const unsubTQueue = obs.onQueueChange?.((q) => {
+      this.transportQueued = q;
+      this.notifyStatus();
+    });
+    if (unsubTQueue) this.disposeHooks.push(unsubTQueue);
 
     this.transportUnsub = this.transport.onMessage((message: ServerMessage) => {
       this.onServerMessage(message);
@@ -1644,7 +1731,36 @@ class ClientRuntime implements IvmClient {
   }
 
   noteWatermark(watermark: bigint): void {
-    if (watermark > this.lastWatermarkValue) this.lastWatermarkValue = watermark;
+    if (watermark > this.lastWatermarkValue) {
+      this.lastWatermarkValue = watermark;
+      this.notifyStatus();
+    }
+  }
+
+  notifyStatus(): void {
+    if (this.disposed || this.statusListeners.size === 0) return;
+    const snap: ClientStatus = {
+      online: this.transportOnline,
+      queuedMutations: this.transportQueued,
+      pendingMutations: this.pendingAcks.size,
+      activeCuts: this.mounts.size,
+      watermark: this.lastWatermark,
+    };
+    for (const l of [...this.statusListeners]) {
+      try {
+        l(snap);
+      } catch {
+        /* ignore observer errors */
+      }
+    }
+  }
+
+  onDispose(fn: () => void): void {
+    if (this.disposed) {
+      fn();
+      return;
+    }
+    this.disposeHooks.push(fn);
   }
 
   get lastWatermark(): bigint {
@@ -1723,33 +1839,54 @@ class ClientRuntime implements IvmClient {
     return this.localCollections.get(tableNameOf(table)) as Collection<Row, string> | undefined;
   }
 
+  localStream<Row extends object = Record<string, any>>(
+    table: Table<Row, "local", any> | string,
+  ): LiveStream<Row> {
+    const name = tableNameOf(table);
+    let inner = this.localStreams.get(name);
+    if (!inner) {
+      let coll = this.localCollections.get(name);
+      if (!coll && typeof table !== "string") {
+        coll = this.registerLocal(getTableMeta(table), [], "ivm:local:dyn");
+      }
+      if (!coll) throw new Error(`Unknown local table "${name}"`);
+      inner = new CollectionLiveStream(undefined, undefined, undefined, coll);
+      this.localStreams.set(name, inner);
+    }
+    // Wrap with no-op dispose so mounting/unmounting `h.list(client.db.x)` never kills the client-owned table stream.
+    return Object.create(inner, { dispose: { value() {} } }) as LiveStream<Row>;
+  }
+
   singleton<State extends object>(tableDef: LocalSingleton<State>): SingletonHandle<State> {
     const meta = getTableMeta(tableDef);
     const { key, initial } = getSingletonMeta(tableDef);
     const ensure = () =>
       this.localCollections.get(meta.name) ??
       this.registerLocal(meta, [{ ...initial, [meta.keyColumn]: key }], "ivm:local:dyn");
-    const readCurrent = (): Readonly<State> => {
+    const readRaw = (): Readonly<State> => {
       const row = ensure().get(key) as AnyRow | undefined;
       if (!row) return { ...initial };
       const out = clean({ ...row });
       delete out[meta.keyColumn];
       return out as Readonly<State>;
     };
+    const subscribe = (listener: (state: Readonly<State>) => void) => {
+      const sub = ensure().subscribeChanges(() => listener(readRaw()));
+      return () => unsubscribeOf(sub);
+    };
+    const rawSub = { get: readRaw, subscribe };
+    const read = (): Readonly<State> => trackLiveValue(rawSub, ensure(), true);
     const write = (next: AnyRow) => {
       ensure();
       return this.txUpsert(tableDef, { ...next, [meta.keyColumn]: key });
     };
-    return {
-      get: readCurrent,
-      set: (partial) => write({ ...readCurrent(), ...partial }),
-      replace: (next) => write(next),
-      update: (fn) => write(fn(readCurrent())),
-      subscribe: (listener) => {
-        const sub = ensure().subscribeChanges(() => listener(readCurrent()));
-        return () => unsubscribeOf(sub);
-      },
-    };
+    return Object.assign(read, {
+      get: read,
+      set: (partial: Partial<State>) => write({ ...readRaw(), ...partial }),
+      replace: (next: State) => write(next),
+      update: (fn: (prev: Readonly<State>) => State) => write(fn(readRaw())),
+      subscribe,
+    }) as SingletonHandle<State>;
   }
 
   computeParamsFor(view: ViewDef<any, any>): Params {
@@ -1811,11 +1948,23 @@ class ClientRuntime implements IvmClient {
     }
   }
 
-  mount(
-    viewOrName: ViewDef<any, any> | string,
+  mount<BaseRow, OutRow>(
+    view: DerivedViewDef<BaseRow, OutRow, any, any>,
     options?: { cutId?: string },
-  ): MountedView<any> {
+  ): MountedDerivedView<OutRow, BaseRow>;
+  mount<TTables extends Record<string, Table<any, any>>, Row>(
+    view: ViewDef<TTables, Row>,
+    options?: { cutId?: string },
+  ): MountedView<Row>;
+  mount<Row = unknown>(viewName: string, options?: { cutId?: string }): MountedView<Row>;
+  mount(
+    viewOrName: ViewDef<any, any> | DerivedViewDef<any, any, any, any> | string,
+    options?: { cutId?: string },
+  ): any {
     if (this.disposed) throw new Error("Client is disposed");
+    if (isDerivedView(viewOrName)) {
+      return mountDerivedView(this, viewOrName);
+    }
     const view = this.resolveView(viewOrName);
     const computedParams = this.computeParamsFor(view);
     if (!options?.cutId) {
@@ -1839,6 +1988,7 @@ class ClientRuntime implements IvmClient {
     const cutId = options?.cutId ?? `${this.cutIdPrefix}:${view.name}:${++this.cutCounter}`;
     const runtime = new MountRuntime(this, view, cutId);
     this.mounts.set(cutId, runtime);
+    this.notifyStatus();
     this.emitEvent({
       type: "cut:mount",
       cutId,
@@ -1925,6 +2075,7 @@ class ClientRuntime implements IvmClient {
         this.preloads.delete(key);
       }
     }
+    this.notifyStatus();
   }
 
   nativeCollection(name: string): Collection<any, string> | undefined {
@@ -2175,6 +2326,7 @@ class ClientRuntime implements IvmClient {
         key: wireOps.map((o) => `${o.table}:${o.key}`).join(","),
         op: "batch",
       });
+      this.notifyStatus();
       this.emitEvent({
         type: "mutation:send",
         clientSeq,
@@ -2191,6 +2343,7 @@ class ClientRuntime implements IvmClient {
         });
       } catch (error) {
         this.pendingAcks.delete(clientSeq);
+        this.notifyStatus();
         reject(error);
       }
     });
@@ -2268,6 +2421,7 @@ class ClientRuntime implements IvmClient {
         key: message.key,
         op: message.op,
       });
+      this.notifyStatus();
       this.emitEvent({
         type: "mutation:send",
         clientSeq,
@@ -2287,6 +2441,7 @@ class ClientRuntime implements IvmClient {
         });
       } catch (error) {
         this.pendingAcks.delete(clientSeq);
+        this.notifyStatus();
         reject(error);
       }
     });
@@ -2392,6 +2547,7 @@ class ClientRuntime implements IvmClient {
       const pending = this.pendingAcks.get(seq);
       if (!pending) continue;
       this.pendingAcks.delete(seq);
+      this.notifyStatus();
       const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
       this.emitEvent({
         type: "mutation:ack",
@@ -2460,6 +2616,16 @@ class ClientRuntime implements IvmClient {
     this.mounts.clear();
     unsubscribeOf(this.transportUnsub);
     for (const unsub of this.localUnsubs.splice(0)) unsub();
+    for (const hook of this.disposeHooks.splice(0)) {
+      try {
+        hook();
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const stream of this.localStreams.values()) stream.dispose();
+    this.localStreams.clear();
+    this.statusListeners.clear();
     this.pendingAcks.clear();
     this.eventListeners.clear();
     for (const c of this.localCollections.values()) safeCleanupCollection(c as any);

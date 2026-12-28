@@ -12,14 +12,33 @@ import {
   type LiveStream,
 } from "@doeixd/uivm-core";
 import {
+  count,
   createDb,
   createMemoryHarness,
+  createMemoryUrlAdapter,
+  createOfflineTransport,
+  defineDerivedView,
+  defineSurface,
   defineView,
+  eq,
+  include,
   localSingleton,
   localTable,
   table,
+  type BroadcastChannelLike,
 } from "@doeixd/uivm-planner";
-import { activeKeyedListCount, flush, h, mount, useStream, useValue } from "../src/index.js";
+import { defineRoute, defineRouter } from "@doeixd/uivm-planner/router";
+import {
+  activeKeyedListCount,
+  createDraft,
+  flush,
+  h,
+  mount,
+  mountSurface,
+  useStream,
+  useValue,
+} from "../src/index.js";
+import { routerLink, routerOutlet } from "../src/router.js";
 import { mountDevtools } from "../src/devtools.js";
 
 function makeStream<A>(initial: Record<string, Entry<A, unknown>> = {}) {
@@ -343,6 +362,358 @@ describe("useValue, useStream, and local-only views", () => {
     mounted.dispose();
     expect(activeKeyedListCount()).toBe(0);
     expect(harness.server.stats().subscribeCount).toBe(0);
+    await harness.dispose();
+  });
+
+  it("auto-tracks callable singletons, mounted.count(), nested streams, localTable streams, and client.status() with zero useValue/untrack", async () => {
+    interface Todo {
+      id: string;
+      title: string;
+    }
+    interface Comment {
+      id: string;
+      todoId: string;
+      body: string;
+    }
+    interface Toast {
+      id: string;
+      message: string;
+    }
+    const todos = table<Todo>("todos", { key: "id" });
+    const comments = table<Comment>("comments", { key: "id" });
+    const ui = localSingleton("ui", { chord: "", theme: "dark" });
+    const toasts = localTable<Toast>("toasts", { key: "id" });
+    const db = createDb({ todos, comments, ui, toasts });
+
+    const view = defineView({
+      name: "autoTrackTodos",
+      tables: { todos, comments },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: todo }) => ({
+            id: todo.id,
+            title: todo.title,
+            comments: include(
+              q
+                .from({ comments: t.comments })
+                .where(({ comments: c }) => eq(c.todoId, todo.id))
+                .select(({ comments: c }) => ({ id: c.id, body: c.body })),
+            ),
+          }))
+          .orderBy(({ todos: todo }) => todo.id),
+    });
+
+    const harness = createMemoryHarness({
+      views: [view],
+      tables: db,
+      localTables: db.localTables,
+      initialData: {
+        todos: [{ id: "t1", title: "Ship auto-tracking" }],
+        comments: [{ id: "c1", todoId: "t1", body: "First!" }],
+      },
+    });
+    const bound = db.bind(harness.client);
+    const mounted = harness.client.mount(view);
+    await harness.flush();
+
+    let themeReads = 0;
+    const handle = mount(root, () =>
+      h.div([
+        h.span([h.Id("theme")], [h.text(() => {
+          themeReads++;
+          return bound.ui().theme;
+        })]),
+        h.span([h.Id("chord")], [h.text(() => bound.ui().chord)]),
+        h.span([h.Id("count")], [h.text(() => mounted.count())]),
+        h.span([h.Id("cuts")], [h.text(() => harness.client.status().activeCuts)]),
+        h.list(mounted, {
+          tag: "ul",
+          attrs: h.Id("todos"),
+          render: (entry, key) =>
+            h.li([h.DataKey(key)], [
+              h.matchEntry(entry, {
+                onSuccess: (todo) => [
+                  h.span([h.Class("c-count")], [h.text(() => todo().comments.keys().length)]),
+                  h.list(() => todo().comments, {
+                    tag: "ul",
+                    attrs: h.Class("c-list"),
+                    render: (c) =>
+                      h.li([h.matchEntry(c, { onSuccess: (v) => h.text(() => v().body) })]),
+                  }),
+                ],
+              }),
+            ]),
+        }),
+        h.list(bound.toasts, {
+          tag: "div",
+          attrs: h.Id("toasts"),
+          render: (entry) =>
+            h.span([h.matchEntry(entry, { onSuccess: (t) => h.text(() => t().message) })]),
+        }),
+      ]),
+    );
+
+    expect(root.querySelector("#theme")!.textContent).toBe("dark");
+    expect(root.querySelector("#count")!.textContent).toBe("1");
+    expect(root.querySelector("#cuts")!.textContent).toBe("1");
+    expect(root.querySelector(".c-count")!.textContent).toBe("1");
+    expect(root.querySelectorAll(".c-list li").length).toBe(1);
+
+    // Column-granular auto-tracking: updating chord does NOT re-read theme!
+    const themeReadsBefore = themeReads;
+    bound.ui.set({ chord: "g" });
+    expect(root.querySelector("#chord")!.textContent).toBe("g");
+    expect(themeReads).toBe(themeReadsBefore);
+
+    // Direct localTable stream renders with 0 views & 0 extra server cuts!
+    bound.toasts.insert({ id: "toast-1", message: "Saved!" });
+    expect(root.querySelector("#toasts")!.textContent).toBe("Saved!");
+    expect(harness.server.stats().subscribeCount).toBe(1);
+
+    // Nested include() stream count updates reactively with 0 untrack / 0 useStream!
+    harness.server.insert(comments, { id: "c2", todoId: "t1", body: "Second!" });
+    await harness.flush();
+    expect(root.querySelector(".c-count")!.textContent).toBe("2");
+    expect(root.querySelectorAll(".c-list li").length).toBe(2);
+
+    handle.unmount();
+    mounted.dispose();
+    expect(activeKeyedListCount()).toBe(0);
+    await harness.dispose();
+  });
+
+  it("supports client.status() with offline transport, declarative broadcast/persist traits, defineDerivedView, createDraft, and router upgrades", async () => {
+    interface Project {
+      id: string;
+      name: string;
+    }
+    interface Issue {
+      id: string;
+      projectId: string;
+      title: string;
+      priority: "low" | "high";
+    }
+    const projects = table<Project>("projects", { key: "id" });
+    const issues = table<Issue>("issues", {
+      key: "id",
+      validate: (r) => (r.title.trim().length >= 3 ? true : [{ path: "title", message: "Min 3 chars" }]),
+    });
+    const filters = localSingleton("filters", { search: "" }, { broadcast: true });
+    const modal = localSingleton("modal", { open: false }); // tab-local (broadcast omitted)
+    const draftSingleton = localSingleton("issueDraft", { title: "", priority: "low" as "low" | "high" });
+    const prefs = localSingleton("prefs", { mode: "dark" }, { persist: "test:prefs", broadcast: true });
+    const db = createDb({ projects, issues, filters, modal, draftSingleton, prefs });
+
+    const allProjects = defineView({
+      name: "dProjects",
+      tables: { projects },
+      query: (q, t) =>
+        q.from({ projects: t.projects }).select(({ projects: p }) => ({ id: p.id, name: p.name })).orderBy(({ projects: p }) => p.id),
+    });
+    const projectStats = defineView({
+      name: "dStats",
+      tables: { issues },
+      query: (q, t) =>
+        q.from({ issues: t.issues }).groupBy(({ issues: i }) => i.projectId).select(({ issues: i }) => ({ projectId: i.projectId, total: count(i.id) })),
+    });
+    const allIssues = defineView({
+      name: "dIssues",
+      tables: { issues },
+      query: (q, t) =>
+        q.from({ issues: t.issues }).select(({ issues: i }) => ({ id: i.id, projectId: i.projectId, title: i.title, priority: i.priority })).orderBy(({ issues: i }) => i.id),
+    });
+
+    // Derived views: filter issues locally + enrich projects with grouped counts
+    const filteredIssues = defineDerivedView({
+      name: "dFilteredIssues",
+      from: allIssues,
+      state: { filters },
+      filter: (row, { filters: f }) =>
+        !f.search.trim() || row.title.toLowerCase().includes(f.search.trim().toLowerCase()),
+    });
+    const enrichedProjects = defineDerivedView({
+      name: "dEnrichedProjects",
+      from: allProjects,
+      with: { stats: projectStats },
+      map: (p, { stats }) => ({
+        ...p,
+        issueCount: Number(stats.find((s) => s.projectId === p.id)?.total ?? 0),
+      }),
+    });
+
+    const ListSurface = defineSurface(
+      {
+        views: { projects: enrichedProjects, issues: filteredIssues },
+        writes: { issues },
+        state: { draft: draftSingleton },
+      },
+      (req) => {
+        const draft = createDraft(req.state.draft);
+        return h.div([
+          h.span([h.Id("unfiltered-cnt")], [h.text(() => req.views.issues.parent.count())]),
+          h.span([h.Id("filtered-cnt")], [h.text(() => req.views.issues.count())]),
+          h.list(req.views.projects, {
+            tag: "ul",
+            attrs: h.Id("proj-list"),
+            render: (entry) =>
+              h.li([h.matchEntry(entry, { onSuccess: (p) => h.text(() => `${p().name}:${p().issueCount}`) })]),
+          }),
+          h.form(
+            [
+              h.Id("draft-form"),
+              h.OnSubmit((e) => {
+                e.preventDefault();
+                draft.submit(
+                  issues,
+                  { id: "i-new", projectId: "p1", title: draft().title, priority: draft().priority },
+                  (valid) => req.writes.issues.insert(valid),
+                  { reset: true },
+                );
+              }),
+            ],
+            [
+              h.input([h.Id("draft-title"), ...draft.field("title")]),
+              h.select(
+                [h.Id("draft-prio"), ...draft.select("priority")],
+                [h.option([h.Value("low")], ["Low"]), h.option([h.Value("high")], ["High"])],
+              ),
+              h.span([h.Id("draft-err")], [h.text(() => draft.error("title") ?? "")]),
+            ],
+          ),
+        ]);
+      },
+    );
+
+    const routerDef = defineRouter({
+      routes: [
+        defineRoute({ id: "list", path: "/", surface: ListSurface }),
+        defineRoute({ id: "detail", path: "/issues/:id", surface: ListSurface }),
+      ],
+    });
+    // routerDef.views automatically unwraps derived views into deduplicated base ViewDefs!
+    expect(routerDef.views.map((v) => v.name).sort()).toEqual(["dIssues", "dProjects", "dStats"]);
+
+    const harness = createMemoryHarness({
+      views: routerDef.views,
+      tables: db,
+      localTables: db.localTables,
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }],
+        issues: [
+          { id: "i1", projectId: "p1", title: "Alpha bug", priority: "low" },
+          { id: "i2", projectId: "p1", title: "Beta feat", priority: "high" },
+        ],
+      },
+    });
+
+    // Offline transport + declarative persist/broadcast on db.createClient
+    const store = new Map<string, string>([["test:prefs", JSON.stringify([{ id: "singleton", mode: "light" }])]]);
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+    };
+    const hubs = new Map<string, Set<MockBC>>();
+    class MockBC implements BroadcastChannelLike {
+      readonly ls = new Set<(e: { data: unknown }) => void>();
+      constructor(public readonly name: string) {
+        let s = hubs.get(name);
+        if (!s) hubs.set(name, (s = new Set()));
+        s.add(this);
+      }
+      postMessage(data: unknown) {
+        for (const p of [...(hubs.get(this.name) ?? [])]) {
+          if (p !== this) queueMicrotask(() => p.ls.forEach((l) => l({ data: structuredClone(data) })));
+        }
+      }
+      addEventListener(_t: "message", fn: (e: { data: unknown }) => void) { this.ls.add(fn); }
+      removeEventListener(_t: "message", fn: (e: { data: unknown }) => void) { this.ls.delete(fn); }
+      close() { hubs.get(this.name)?.delete(this); }
+    }
+
+    const offline = createOfflineTransport(harness.transport.client);
+    const clientA = db.createClient({
+      transport: offline,
+      views: routerDef.views,
+      persist: storage,
+      broadcast: { channelName: "bc-traits", channelCtor: MockBC, tabId: "A" },
+    });
+    const clientB = db.createClient({
+      transport: { send() {}, onMessage: () => () => {} },
+      views: routerDef.views,
+      persist: false,
+      broadcast: { channelName: "bc-traits", channelCtor: MockBC, tabId: "B" },
+    });
+
+    // Declarative persist hydrated prefs from storage synchronously
+    expect(clientA.db.prefs().mode).toBe("light");
+
+    // Declarative broadcast mirrors `filters` (broadcast: true) but NOT `modal` (tab-local!)
+    clientA.db.filters.set({ search: "Alpha" });
+    clientA.db.modal.set({ open: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(clientB.db.filters().search).toBe("Alpha");
+    expect(clientB.db.modal().open).toBe(false);
+    clientA.db.filters.set({ search: "" });
+
+    // Mount declarative routerOutlet + reactive routerLink(activeIds) + client.status()
+    const router = routerDef.createClientRouter(clientA, { adapter: createMemoryUrlAdapter("/") });
+    const handle = mount(root, () => {
+      const outlet = routerOutlet(router);
+      return h.div([
+        h.span([h.Id("online")], [h.text(() => String(clientA.status().online))]),
+        h.span([h.Id("queued")], [h.text(() => clientA.status().queuedMutations)]),
+        h.a([h.Id("nav-link"), ...routerLink(router, "list", undefined, undefined, { activeClass: "active", activeIds: ["list", "detail"] })], ["Issues"]),
+        outlet.el,
+      ]);
+    });
+    await harness.flush();
+
+    expect(root.querySelector("#proj-list")!.textContent).toBe("Core:2");
+    expect(root.querySelector("#unfiltered-cnt")!.textContent).toBe("2");
+    expect(root.querySelector("#filtered-cnt")!.textContent).toBe("2");
+    expect(root.querySelector("#nav-link")!.classList.contains("active")).toBe(true);
+
+    // Client-side derived filter updates with 0 extra server subscribes!
+    const subsBefore = harness.server.stats().subscribeCount;
+    clientA.db.filters.set({ search: "Alpha" });
+    expect(root.querySelector("#unfiltered-cnt")!.textContent).toBe("2");
+    expect(root.querySelector("#filtered-cnt")!.textContent).toBe("1");
+    expect(harness.server.stats().subscribeCount).toBe(subsBefore);
+
+    // routerLink stays active on `"detail"` via `activeIds`
+    router.navigate("detail", { id: "i1" });
+    expect(root.querySelector("#nav-link")!.classList.contains("active")).toBe(true);
+
+    // createDraft validates against table schema & shows inline error, then commits & resets!
+    const titleEl = root.querySelector("#draft-title") as HTMLInputElement;
+    titleEl.value = "ab";
+    titleEl.dispatchEvent(new Event("input", { bubbles: true }));
+    (root.querySelector("#draft-form") as HTMLFormElement).dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect(root.querySelector("#draft-err")!.textContent).toBe("Min 3 chars");
+
+    // Offline status flows reactively into client.status()!
+    offline.setOnline(false);
+    expect(root.querySelector("#online")!.textContent).toBe("false");
+    titleEl.value = "Gamma queued";
+    titleEl.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector("#draft-err")!.textContent).toBe("");
+    (root.querySelector("#draft-form") as HTMLFormElement).dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect(root.querySelector("#queued")!.textContent).toBe("1");
+    expect(clientA.db.draftSingleton().title).toBe("");
+
+    offline.setOnline(true);
+    await harness.flush();
+    expect(root.querySelector("#online")!.textContent).toBe("true");
+    expect(root.querySelector("#queued")!.textContent).toBe("0");
+
+    handle.unmount();
+    router.dispose();
+    clientA.dispose();
+    clientB.dispose();
+    offline.close();
+    expect(activeKeyedListCount()).toBe(0);
     await harness.dispose();
   });
 });

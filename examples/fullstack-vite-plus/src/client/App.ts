@@ -1,10 +1,10 @@
 import { AsyncResult } from "@doeixd/uivm/core";
 import type { IvmClient } from "@doeixd/uivm/client";
-import { h, onCleanup, useStream, useValue } from "@doeixd/uivm/dom";
-import { mountRouterOutlet, routerLink } from "@doeixd/uivm/router";
+import { h, onCleanup } from "@doeixd/uivm/dom";
+import { routerLink, routerOutlet } from "@doeixd/uivm/router";
 import { route, runtime, theme, toasts, ui } from "../shared/tables.js";
 import { bindHotkeys } from "./hotkeys.js";
-import { allProjectsView, toastsView } from "../shared/views.js";
+import { allProjectsView } from "../shared/views.js";
 import {
   type AppControls,
   type FeedbackHandle,
@@ -33,7 +33,7 @@ interface PaletteCommand {
 }
 
 /**
- * Root persistent shell + zero-flicker atomic surface outlet:
+ * Root persistent shell + declarative nested router outlet:
  *   /                                      -> OverviewPage
  *   /projects/:projectId/issues            -> IssuesPage
  *   /projects/:projectId/issues/:issueId   -> IssueDetailPage
@@ -45,57 +45,41 @@ export function createPulseApp(
   controls: AppControls,
 ): HTMLElement {
   const sidebarProjects = client.mount(allProjectsView);
-  const toastsMounted = client.mount(toastsView);
-  const themeSingleton = client.singleton(theme);
-  const routeSingleton = client.singleton(route);
-  const runtimeSingleton = client.singleton(runtime);
-  const uiSingleton = client.singleton(ui);
+  const toastsStream = client.localStream(toasts);
+  const themeState = client.singleton(theme);
+  const routeState = client.singleton(route);
+  const runtimeState = client.singleton(runtime);
+  const uiState = client.singleton(ui);
 
   const initialTheme: "dark" | "light" =
-    themeSingleton.get().mode === "light" ||
+    themeState().mode === "light" ||
     (typeof document !== "undefined" && document.documentElement.dataset.theme === "light")
       ? "light"
       : "dark";
-  if (themeSingleton.get().mode !== initialTheme) {
-    themeSingleton.set({ mode: initialTheme });
-  }
-  if (typeof document !== "undefined") {
-    document.documentElement.dataset.theme = initialTheme;
-  }
+  if (themeState().mode !== initialTheme) themeState.set({ mode: initialTheme });
+  if (typeof document !== "undefined") document.documentElement.dataset.theme = initialTheme;
 
-  const themeState = useValue(themeSingleton);
-  const routeState = useValue(routeSingleton);
-  const runtimeState = useValue(runtimeSingleton);
-  const uiState = useValue(uiSingleton);
-  const toastsStream = useStream(toastsMounted);
-
-  const unsubTheme = themeSingleton.subscribe((next) => {
-    const mode = next.mode === "light" ? "light" : "dark";
+  const unsubTheme = themeState.subscribe((next) => {
     if (typeof document !== "undefined") {
-      document.documentElement.dataset.theme = mode;
+      document.documentElement.dataset.theme = next.mode === "light" ? "light" : "dark";
     }
   });
 
   const toggleTheme = () => {
-    const next = themeSingleton.get().mode === "dark" ? "light" : "dark";
-    themeSingleton.set({ mode: next });
-    if (typeof document !== "undefined") {
-      document.documentElement.dataset.theme = next;
-    }
+    const next = themeState().mode === "dark" ? "light" : "dark";
+    themeState.set({ mode: next });
+    if (typeof document !== "undefined") document.documentElement.dataset.theme = next;
   };
 
-  // Global toast notifications stored in UIVM `toasts` localTable + overlays in `ui` localSingleton
   let toastSeq = 0;
   let paletteInputEl: HTMLInputElement | undefined;
 
-  const dismissToast = (id: string) => {
-    client.tx.delete(toasts, id);
-  };
+  const dismissToast = (id: string) => client.tx.delete(toasts, id);
 
   const notify = (kind: "error" | "success" | "info", message: string) => {
     const seq = ++toastSeq;
     const id = `toast-${seq}`;
-    const existing = toastsMounted.rows.keys();
+    const existing = toastsStream.keys();
     for (const stale of existing.slice(0, Math.max(0, existing.length - 2))) {
       client.tx.delete(toasts, stale);
     }
@@ -105,7 +89,7 @@ export function createPulseApp(
   };
 
   const openPalette = () => {
-    uiSingleton.set({
+    uiState.set({
       shortcutsOpen: false,
       paletteQuery: "",
       paletteIndex: 0,
@@ -115,57 +99,48 @@ export function createPulseApp(
   };
 
   const toggleShortcuts = () => {
-    uiSingleton.update((prev) => ({
+    uiState.update((prev) => ({
       ...prev,
       paletteOpen: false,
       shortcutsOpen: !prev.shortcutsOpen,
     }));
   };
 
-  const feedback: FeedbackHandle = {
-    notify,
-    setPendingDelta(delta: number) {
-      uiSingleton.update((prev) => ({
-        ...prev,
-        pendingOps: Math.max(0, prev.pendingOps + delta),
-      }));
-    },
-    openPalette,
-    toggleShortcuts,
-  };
+  const feedback: FeedbackHandle = { notify, openPalette, toggleShortcuts };
 
   const closeOverlays = () => {
-    const cur = uiSingleton.get();
+    const cur = uiState();
     if (!cur.paletteOpen && !cur.shortcutsOpen) return false;
-    uiSingleton.set({ paletteOpen: false, shortcutsOpen: false });
+    uiState.set({ paletteOpen: false, shortcutsOpen: false });
     return true;
   };
 
   const buildCommands = (): PaletteCommand[] => {
     const mode = themeState().mode;
-    const online = runtimeState().online;
+    const online = client.status().online;
     const role = runtimeState().role;
+    const projectId = routeState().projectId;
     const list: PaletteCommand[] = [
       {
         id: "nav-overview",
         label: "Go to Workspace Overview",
         group: "Navigation",
         shortcut: "g o",
-        run: () => router.navigate({ page: "overview", projectId: router.current().projectId, issueId: "" }),
+        run: () => router.navigate("overview"),
       },
       {
         id: "nav-issues",
         label: "Go to Active Project Issues",
         group: "Navigation",
         shortcut: "g i",
-        run: () => router.navigate({ page: "issues", projectId: router.current().projectId, issueId: "" }),
+        run: () => router.navigate("issues", { projectId }),
       },
       {
         id: "nav-settings",
         label: "Go to Active Project Settings",
         group: "Navigation",
         shortcut: "g s",
-        run: () => router.navigate({ page: "settings", projectId: router.current().projectId, issueId: "" }),
+        run: () => router.navigate("settings", { projectId }),
       },
       {
         id: "toggle-theme",
@@ -174,7 +149,7 @@ export function createPulseApp(
         shortcut: "t",
         run: () => {
           toggleTheme();
-          notify("info", `Switched to ${themeSingleton.get().mode} theme`);
+          notify("info", `Switched to ${themeState().mode} theme`);
         },
       },
       {
@@ -182,7 +157,7 @@ export function createPulseApp(
         label: online ? "Simulate Offline Queue Mode" : "Reconnect Online & Replay Queue",
         group: "Runtime",
         run: () => {
-          const next = !runtimeSingleton.get().online;
+          const next = !client.status().online;
           controls.setOnline(next);
           notify("info", next ? "Back online — replaying queued writes" : "Offline mode — writes will queue");
         },
@@ -192,7 +167,7 @@ export function createPulseApp(
         label: `Switch RBAC Role to ${role === "admin" ? "Member (Read/Write, No Delete)" : "Admin (Full Access)"}`,
         group: "Security",
         run: () => {
-          const next = runtimeSingleton.get().role === "admin" ? "member" : "admin";
+          const next = runtimeState().role === "admin" ? "member" : "admin";
           void controls.setRole(next).then(() => notify("info", `RBAC role set to ${next}`));
         },
       },
@@ -201,9 +176,7 @@ export function createPulseApp(
         label: "Show Keyboard & Vim Shortcuts",
         group: "Help",
         shortcut: "?",
-        run: () => {
-          uiSingleton.set({ shortcutsOpen: true });
-        },
+        run: () => uiState.set({ shortcutsOpen: true }),
       },
     ];
 
@@ -215,7 +188,7 @@ export function createPulseApp(
           id: `proj-${proj.id}`,
           label: `Open project: ${proj.name}`,
           group: "Projects",
-          run: () => router.navigate({ page: "issues", projectId: proj.id, issueId: "" }),
+          run: () => router.navigate("issues", { projectId: proj.id }),
         });
       }
     }
@@ -227,42 +200,34 @@ export function createPulseApp(
     );
   };
 
-  // Global keyboard & Vim navigation chords (automatically torn down on owner cleanup!)
+  // Global keyboard & Vim navigation chords (auto-cleaned on unmount!)
   bindHotkeys(
     {
-      "g o": () =>
-        router.navigate({ page: "overview", projectId: router.current().projectId, issueId: "" }),
-      "g i": () =>
-        router.navigate({ page: "issues", projectId: router.current().projectId, issueId: "" }),
-      "g s": () =>
-        router.navigate({ page: "settings", projectId: router.current().projectId, issueId: "" }),
+      "g o": () => router.navigate("overview"),
+      "g i": () => router.navigate("issues", { projectId: routeState().projectId }),
+      "g s": () => router.navigate("settings", { projectId: routeState().projectId }),
       "1": () => {
         const id = sidebarProjects.rows.keys()[0];
-        if (id) router.navigate({ page: "issues", projectId: id, issueId: "" });
+        if (id) router.navigate("issues", { projectId: id });
       },
       "2": () => {
         const id = sidebarProjects.rows.keys()[1];
-        if (id) router.navigate({ page: "issues", projectId: id, issueId: "" });
+        if (id) router.navigate("issues", { projectId: id });
       },
       "3": () => {
         const id = sidebarProjects.rows.keys()[2];
-        if (id) router.navigate({ page: "issues", projectId: id, issueId: "" });
+        if (id) router.navigate("issues", { projectId: id });
       },
       t: () => {
         toggleTheme();
-        notify("info", `Switched to ${themeSingleton.get().mode} theme`);
+        notify("info", `Switched to ${themeState().mode} theme`);
       },
-      "?": () => {
-        toggleShortcuts();
-      },
+      "?": () => toggleShortcuts(),
       "mod+k": {
         allowInInputs: true,
         handler: () => {
-          if (uiSingleton.get().paletteOpen) {
-            uiSingleton.set({ paletteOpen: false });
-          } else {
-            openPalette();
-          }
+          if (uiState().paletteOpen) uiState.set({ paletteOpen: false });
+          else openPalette();
         },
       },
       Escape: {
@@ -280,31 +245,27 @@ export function createPulseApp(
       },
     },
     {
-      onChordChange: (prefix) => {
-        uiSingleton.set({ chord: prefix ?? "" });
-      },
+      onChordChange: (prefix) => uiState.set({ chord: prefix ?? "" }),
     },
   );
 
-  // Nested zero-flicker router outlet with persistent ProjectLayout + live BFCache
-  const outlet = h.div([h.Class("route-outlet")]);
-  const services = { router, controls, feedback };
-  const outletHandle = mountRouterOutlet(outlet, router.ivm, { services });
+  // Declarative zero-flicker nested router outlet (auto-disposes on owner cleanup!)
+  const outlet = routerOutlet(router, {
+    services: { client, router, controls, feedback },
+  });
 
   onCleanup(() => {
     unsubTheme();
-    outletHandle.dispose();
     sidebarProjects.dispose();
-    toastsMounted.dispose();
   });
 
   return h.div([h.Class("shell")], [
-    // 2px indeterminate top progress hairline during cut transitions or pending writes
+    // 2px indeterminate top progress hairline driven automatically by `client.status().pendingMutations`!
     h.div(
       [
         h.Class(() => ({
           "top-progress": true,
-          active: outletHandle.isTransitioning() || uiState().pendingOps > 0,
+          active: outlet.isTransitioning() || client.status().pendingMutations > 0,
         })),
         h.Attr("aria-hidden", "true"),
       ],
@@ -314,17 +275,11 @@ export function createPulseApp(
     // Persistent left sidebar
     h.aside([h.Class("sidebar")], [
       h.div([h.Class("sidebar-header")], [
-        h.a(
-          [
-            h.Class("brand"),
-            ...routerLink(router.ivm, "overview"),
-          ],
-          [
-            h.span([h.Class("brand-mark")], [PulseMarkIcon(13)]),
-            h.span([], ["Pulse"]),
-            h.span([h.Class("brand-tag")], ["uivm"]),
-          ],
-        ),
+        h.a([h.Class("brand"), ...routerLink(router, "overview")], [
+          h.span([h.Class("brand-mark")], [PulseMarkIcon(13)]),
+          h.span([], ["Pulse"]),
+          h.span([h.Class("brand-tag")], ["uivm"]),
+        ]),
       ]),
 
       h.div([h.Class("sidebar-body")], [
@@ -332,11 +287,8 @@ export function createPulseApp(
           h.div([h.Class("nav-heading")], ["Workspace"]),
           h.a(
             [
-              h.Class(() => ({
-                "nav-item": true,
-                active: routeState().page === "overview",
-              })),
-              ...routerLink(router.ivm, "overview"),
+              h.Class("nav-item"),
+              ...routerLink(router, "overview", undefined, undefined, { activeClass: "active" }),
             ],
             [
               OverviewGridIcon(14),
@@ -355,19 +307,16 @@ export function createPulseApp(
               h.a(
                 [
                   h.Attr("data-nav-project", id),
-                  h.Class(() => ({
-                    "nav-item": true,
-                    active: routeState().page !== "overview" && routeState().projectId === id,
-                  })),
-                  ...routerLink(router.ivm, "issues", { projectId: id }),
+                  h.Class("nav-item"),
+                  ...routerLink(router, "issues", { projectId: id }, undefined, {
+                    activeClass: "active",
+                    activeIds: ["project"],
+                  }),
                 ],
                 [
                   h.matchEntry(entry, {
                     onSuccess: (p) => [
-                      h.span([
-                        h.Class("dot"),
-                        h.Style(() => ({ background: p().color })),
-                      ]),
+                      h.span([h.Class("dot"), h.Style(() => ({ background: p().color }))]),
                       h.span([h.Class("nav-item-label")], [h.text(() => p().name)]),
                     ],
                   }),
@@ -385,26 +334,26 @@ export function createPulseApp(
               [
                 h.Class(() => ({
                   "conn-icon": true,
-                  online: runtimeState().online,
-                  offline: !runtimeState().online,
+                  online: client.status().online,
+                  offline: !client.status().online,
                 })),
-                h.Attr("data-connection-state", () => (runtimeState().online ? "online" : "offline")),
+                h.Attr("data-connection-state", () => (client.status().online ? "online" : "offline")),
               ],
-              [() => (runtimeState().online ? WifiIcon(13) : WifiOffIcon(13))],
+              [() => (client.status().online ? WifiIcon(13) : WifiOffIcon(13))],
             ),
             h.span(
               [
                 h.Class(() => ({
                   "status-indicator-text": true,
-                  online: runtimeState().online,
-                  offline: !runtimeState().online,
+                  online: client.status().online,
+                  offline: !client.status().online,
                 })),
               ],
               [
                 h.text(() =>
-                  runtimeState().online
+                  client.status().online
                     ? "Live · SSE"
-                    : `Offline · ${runtimeState().queuedCount}`,
+                    : `Offline · ${client.status().queuedMutations}`,
                 ),
               ],
             ),
@@ -456,8 +405,8 @@ export function createPulseApp(
       ]),
     ]),
 
-    // Main content column hosting nested router outlet (OverviewPage | ProjectLayout -> Issues/Detail/Settings)
-    h.main([h.Class("main")], [outlet]),
+    // Main content column hosting declarative nested router outlet
+    h.main([h.Class("main")], [outlet.el]),
 
     // Command Palette Modal (Cmd/Ctrl + K) via h.portal
     h.when(
@@ -469,9 +418,7 @@ export function createPulseApp(
               h.Class("modal-backdrop"),
               h.Attr("data-command-palette", "true"),
               h.OnClick((e) => {
-                if (e.target === e.currentTarget) {
-                  uiSingleton.set({ paletteOpen: false });
-                }
+                if (e.target === e.currentTarget) uiState.set({ paletteOpen: false });
               }),
             ],
             [
@@ -488,16 +435,14 @@ export function createPulseApp(
                     }),
                     h.bindInput(
                       () => uiState().paletteQuery,
-                      (paletteQuery) => {
-                        uiSingleton.set({ paletteQuery, paletteIndex: 0 });
-                      },
+                      (paletteQuery) => uiState.set({ paletteQuery, paletteIndex: 0 }),
                     ),
                     h.OnKeyDown((e) => {
                       const items = buildCommands();
                       if (e.key === "ArrowDown") {
                         e.preventDefault();
                         if (items.length > 0) {
-                          uiSingleton.update((prev) => ({
+                          uiState.update((prev) => ({
                             ...prev,
                             paletteIndex: (prev.paletteIndex + 1) % items.length,
                           }));
@@ -505,16 +450,16 @@ export function createPulseApp(
                       } else if (e.key === "ArrowUp") {
                         e.preventDefault();
                         if (items.length > 0) {
-                          uiSingleton.update((prev) => ({
+                          uiState.update((prev) => ({
                             ...prev,
                             paletteIndex: (prev.paletteIndex - 1 + items.length) % items.length,
                           }));
                         }
                       } else if (e.key === "Enter") {
                         e.preventDefault();
-                        const chosen = items[uiSingleton.get().paletteIndex];
+                        const chosen = items[uiState().paletteIndex];
                         if (chosen) {
-                          uiSingleton.set({ paletteOpen: false });
+                          uiState.set({ paletteOpen: false });
                           chosen.run();
                         }
                       }
@@ -537,11 +482,9 @@ export function createPulseApp(
                               "palette-item": true,
                               active: uiState().paletteIndex === idx,
                             })),
-                            h.OnMouseEnter(() => {
-                              uiSingleton.set({ paletteIndex: idx });
-                            }),
+                            h.OnMouseEnter(() => uiState.set({ paletteIndex: idx })),
                             h.OnClick(() => {
-                              uiSingleton.set({ paletteOpen: false });
+                              uiState.set({ paletteOpen: false });
                               cmd.run();
                             }),
                           ],
@@ -571,9 +514,7 @@ export function createPulseApp(
               h.Class("modal-backdrop"),
               h.Attr("data-shortcuts-modal", "true"),
               h.OnClick((e) => {
-                if (e.target === e.currentTarget) {
-                  uiSingleton.set({ shortcutsOpen: false });
-                }
+                if (e.target === e.currentTarget) uiState.set({ shortcutsOpen: false });
               }),
             ],
             [
@@ -585,9 +526,7 @@ export function createPulseApp(
                       h.Type("button"),
                       h.Class("btn-icon"),
                       h.Attr("aria-label", "Close shortcuts"),
-                      h.OnClick(() => {
-                        uiSingleton.set({ shortcutsOpen: false });
-                      }),
+                      h.OnClick(() => uiState.set({ shortcutsOpen: false })),
                     ],
                     [CloseIcon(14)],
                   ),
@@ -651,14 +590,13 @@ export function createPulseApp(
         ]),
     ),
 
-    // Bottom-left Toast notification stack powered by local-only `toastsView`
+    // Bottom-left Toast stack rendered directly from the `toasts` localTable stream (0 views!)
     h.when(
-      () => toastsStream.count() > 0 && uiState().chord === "",
+      () => toastsStream.keys().length > 0 && uiState().chord === "",
       () =>
-        h.list(toastsMounted, {
+        h.list(toastsStream, {
           tag: "div",
           attrs: [h.Class("toast-stack"), h.Role("status")],
-          disposeStream: false,
           render: (entry, id) =>
             h.matchEntry(entry, {
               onSuccess: (t) =>

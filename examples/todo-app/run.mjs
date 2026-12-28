@@ -36,7 +36,7 @@ const {
   table,
 } = await import("@doeixd/uivm/client");
 const { createServer, dehydrateCut } = await import("@doeixd/uivm/server");
-const { activeKeyedListCount, h, mount, untrack } = await import("@doeixd/uivm/dom");
+const { activeKeyedListCount, h, mount } = await import("@doeixd/uivm/dom");
 
 // 1. Declare server-owned and browser-owned tables
 const todos = table("todos", {
@@ -136,7 +136,7 @@ const handle = mount(root, () =>
             onSuccess: (todo, res) => [
               h.span([h.Class("title")], [h.text(() => todo().title)]),
               h.small([h.Class("state")], [h.text(() => (res().waiting ? "saving…" : "saved"))]),
-              h.keyedList(untrack(() => todo().comments), {
+              h.list(() => todo().comments, {
                 tag: "ul",
                 attrs: h.Class("comments"),
                 render: (comment) =>

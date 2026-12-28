@@ -3,6 +3,8 @@ export * from "@doeixd/uivm-planner";
 export {
   ATTR_BRAND,
   activeKeyedListCount,
+  createDraft,
+  createTxState,
   flush,
   h,
   isAttrDescriptor,
@@ -19,6 +21,8 @@ export {
   type DomChild,
   type DomChildren,
   type DomPrimitive,
+  type DraftHandle,
+  type DraftOptions,
   type DynamicPrefixedHelpers,
   type Html,
   type HtmlTagBuilders,
@@ -40,4 +44,6 @@ export {
   type SvgOnlyTagName,
   type SvgTagBuilders,
   type TagBuilder,
+  type TxState,
+  type TxStateOptions,
 } from "@doeixd/uivm-dom";

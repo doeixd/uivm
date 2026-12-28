@@ -34,6 +34,7 @@ export {
 } from "./transport.js";
 export * from "./client.js";
 export * from "./db.js";
+export * from "./derived.js";
 export * from "./surface.js";
 export * from "./sync.js";
 export * from "./url.js";
