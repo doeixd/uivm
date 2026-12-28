@@ -11,8 +11,15 @@ import {
   type Entry,
   type LiveStream,
 } from "@doeixd/uivm-core";
-import { createMemoryHarness, defineView, localSingleton, table } from "@doeixd/uivm-planner";
-import { activeKeyedListCount, flush, h, mount } from "../src/index.js";
+import {
+  createDb,
+  createMemoryHarness,
+  defineView,
+  localSingleton,
+  localTable,
+  table,
+} from "@doeixd/uivm-planner";
+import { activeKeyedListCount, flush, h, mount, useStream, useValue } from "../src/index.js";
 import { mountDevtools } from "../src/devtools.js";
 
 function makeStream<A>(initial: Record<string, Entry<A, unknown>> = {}) {
@@ -228,6 +235,114 @@ describe("Mountable DevTools overlay (@doeixd/uivm/devtools, #8)", () => {
     expect(root.querySelector("[data-uivm-devtools]")).toBeNull();
 
     mounted.dispose();
+    await harness.dispose();
+  });
+});
+
+describe("useValue, useStream, and local-only views", () => {
+  it("reads localSingleton column-granularly via useValue without touching unrelated bindings", async () => {
+    const ui = localSingleton("ui", { theme: "dark", chord: "", open: false });
+    const db = createDb({ ui });
+    const harness = createMemoryHarness({
+      views: [],
+      tables: [],
+      localTables: db.localTables,
+    });
+    const bound = db.bind(harness.client);
+
+    let themeReads = 0;
+    let chordReads = 0;
+
+    const handle = mount(root, () => {
+      const uiState = useValue(bound.ui);
+      return h.div([
+        h.span([h.Id("theme")], [h.text(() => {
+          themeReads++;
+          return uiState().theme;
+        })]),
+        h.span([h.Id("chord")], [h.text(() => {
+          chordReads++;
+          return uiState().chord;
+        })]),
+      ]);
+    });
+
+    expect(root.querySelector("#theme")!.textContent).toBe("dark");
+    expect(root.querySelector("#chord")!.textContent).toBe("");
+    const initialThemeReads = themeReads;
+
+    // Updating `chord` updates #chord synchronously and does NOT re-run #theme!
+    bound.ui.set({ chord: "g" });
+    expect(root.querySelector("#chord")!.textContent).toBe("g");
+    expect(themeReads).toBe(initialThemeReads);
+
+    const chordReadsBefore = chordReads;
+    bound.ui.set({ theme: "light" });
+    expect(root.querySelector("#theme")!.textContent).toBe("light");
+    expect(chordReads).toBe(chordReadsBefore);
+
+    handle.unmount();
+    // Subsequent updates after unmount do not throw or leak
+    bound.ui.set({ chord: "x" });
+    await harness.dispose();
+  });
+
+  it("mounts local-only views with 0 server cuts and observes them via useStream & useValue(count)", async () => {
+    interface Toast {
+      id: string;
+      message: string;
+    }
+    const toasts = localTable<Toast>("toasts", { key: "id" });
+    const toastsView = defineView({
+      name: "localToasts",
+      tables: { toasts },
+      query: (q, t) =>
+        q
+          .from({ toasts: t.toasts })
+          .select(({ toasts: item }) => ({ id: item.id, message: item.message }))
+          .orderBy(({ toasts: item }) => item.id),
+    });
+
+    const harness = createMemoryHarness({
+      views: [],
+      tables: [],
+      localTables: [toasts],
+    });
+
+    const mounted = harness.client.mount(toastsView);
+    expect(harness.server.stats().subscribeCount).toBe(0);
+    expect(harness.server.stats().activeCuts).toBe(0);
+
+    const handle = mount(root, () => {
+      const count = useValue(mounted.count);
+      const stream = useStream(mounted);
+      return h.div([
+        h.span([h.Id("cnt")], [h.text(() => count())]),
+        h.span([h.Id("rows")], [h.text(() => stream.rows().map((r) => r.message).join(","))]),
+        h.list(mounted, {
+          tag: "ul",
+          disposeStream: false,
+          render: (entry) =>
+            h.li([h.matchEntry(entry, { onSuccess: (t) => h.text(() => t().message) })]),
+        }),
+      ]);
+    });
+
+    expect(root.querySelector("#cnt")!.textContent).toBe("0");
+    harness.client.tx.insert(toasts, { id: "t1", message: "Saved" });
+    harness.client.tx.insert(toasts, { id: "t2", message: "Synced" });
+    expect(root.querySelector("#cnt")!.textContent).toBe("2");
+    expect(root.querySelector("#rows")!.textContent).toBe("Saved,Synced");
+    expect(root.querySelectorAll("li").length).toBe(2);
+
+    harness.client.tx.delete(toasts, "t1");
+    expect(root.querySelector("#cnt")!.textContent).toBe("1");
+    expect(root.querySelector("#rows")!.textContent).toBe("Synced");
+
+    handle.unmount();
+    mounted.dispose();
+    expect(activeKeyedListCount()).toBe(0);
+    expect(harness.server.stats().subscribeCount).toBe(0);
     await harness.dispose();
   });
 });

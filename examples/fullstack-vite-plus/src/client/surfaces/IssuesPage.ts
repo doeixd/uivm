@@ -1,9 +1,8 @@
-import { createSignal, onCleanup, untrack } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { createTxState, flush, h } from "@doeixd/uivm/dom";
+import { createTxState, h, untrack, useStream, useValue } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { comments, filters, issues, route, ui } from "../../shared/tables.js";
+import { comments, filters, issueDraft, issues, route, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
 import { activeProjectView, projectIssuesView } from "../../shared/views.js";
 import {
@@ -40,31 +39,23 @@ export const IssuesPage = defineSurface(
       issues: projectIssuesView,
     },
     writes: { issues, comments },
-    state: { filters, route, ui },
+    state: { filters, route, ui, issueDraft },
     services: {
       router: RouterService,
       feedback: FeedbackService,
     },
   },
   (req) => {
-    const [draftTitle, setDraftTitle] = createSignal("");
-    const [draftPriority, setDraftPriority] = createSignal<"low" | "medium" | "high">("medium");
-    const [filterState, setFilterState] = createSignal(req.state.filters.get());
-    const [focusedId, setFocusedId] = createSignal<string | null>(
-      req.state.ui.get().focusedIssueId || null,
-    );
-    const [listVersion, setListVersion] = createSignal(0);
+    const draft = useValue(req.state.issueDraft);
+    const filterState = useValue(req.state.filters);
+    const uiState = useValue(req.state.ui);
+    const routeState = useValue(req.state.route);
+    const issueStream = useStream(req.views.issues);
+    const issueCount = useValue(req.views.issues.count);
     let titleInputEl: HTMLInputElement | undefined;
     let searchInputEl: HTMLInputElement | undefined;
     let formEl: HTMLFormElement | undefined;
     let listEl: HTMLUListElement | undefined;
-
-    onCleanup(
-      req.views.issues.rows.subscribe(() => {
-        setListVersion((v) => v + 1);
-        flush();
-      }),
-    );
 
     const createTx = createTxState({
       onSuccess: (label) => {
@@ -85,15 +76,10 @@ export const IssuesPage = defineSurface(
       },
     });
 
-    onCleanup(
-      req.state.filters.subscribe((next) => {
-        setFilterState({ ...next });
-        flush();
-      }),
-    );
-
-    const matchesFilters = (row: { status: string; priority: string; title: string; key: string }) => {
-      const f = filterState();
+    const matchesFilters = (
+      row: { status: string; priority: string; title: string; key: string },
+      f = filterState(),
+    ) => {
       if (f.status !== "all" && row.status !== f.status) return false;
       if (f.priority !== "all" && row.priority !== f.priority) return false;
       if (f.search.trim()) {
@@ -105,12 +91,14 @@ export const IssuesPage = defineSurface(
       return true;
     };
 
-    const visibleIssueIds = (): string[] => {
+    const visibleIssueIds = (reactive = true): string[] => {
+      const f = reactive ? filterState() : req.state.filters.get();
+      const keys = reactive ? issueStream.keys() : req.views.issues.rows.keys();
       const out: string[] = [];
-      for (const id of req.views.issues.rows.keys()) {
-        const entry = req.views.issues.rows.get(id);
+      for (const id of keys) {
+        const entry = reactive ? issueStream.get(id) : req.views.issues.rows.get(id);
         if (!entry) continue;
-        if (!AsyncResult.isSuccess(entry) || matchesFilters(entry.value)) {
+        if (!AsyncResult.isSuccess(entry) || matchesFilters(entry.value, f)) {
           out.push(id);
         }
       }
@@ -118,9 +106,7 @@ export const IssuesPage = defineSurface(
     };
 
     const focusRowById = (id: string | null) => {
-      setFocusedId(id);
       req.state.ui.set({ focusedIssueId: id ?? "" });
-      flush();
       if (id) {
         req.services.router.preloadIssue(id);
         const rowEl = listEl?.querySelector(`[data-issue-row="${id}"]`);
@@ -131,12 +117,12 @@ export const IssuesPage = defineSurface(
     };
 
     const moveFocus = (delta: number) => {
-      const ids = visibleIssueIds();
+      const ids = visibleIssueIds(false);
       if (ids.length === 0) {
         focusRowById(null);
         return;
       }
-      const cur = focusedId();
+      const cur = req.state.ui.get().focusedIssueId || null;
       const idx = cur ? ids.indexOf(cur) : -1;
       const nextIdx =
         idx === -1
@@ -148,7 +134,7 @@ export const IssuesPage = defineSurface(
     };
 
     const getFocusedRow = () => {
-      const id = focusedId() ?? visibleIssueIds()[0] ?? null;
+      const id = (req.state.ui.get().focusedIssueId || null) ?? visibleIssueIds(false)[0] ?? null;
       if (!id) return undefined;
       const entry = req.views.issues.rows.get(id);
       if (!entry || !AsyncResult.isSuccess(entry)) return undefined;
@@ -163,18 +149,18 @@ export const IssuesPage = defineSurface(
       return rowTx.track(tx, label ? { label } : undefined);
     };
 
-    // Page-scoped Vim & keyboard navigation (auto-disposed on route exit via Solid 2.0 onCleanup!)
+    // Page-scoped Vim & keyboard navigation (auto-disposed on route exit via owner cleanup!)
     bindHotkeys({
       j: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
       ArrowDown: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
       k: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
       ArrowUp: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
       "g g": () => {
-        const ids = visibleIssueIds();
+        const ids = visibleIssueIds(false);
         if (ids[0]) focusRowById(ids[0]);
       },
       G: () => {
-        const ids = visibleIssueIds();
+        const ids = visibleIssueIds(false);
         if (ids.length > 0) focusRowById(ids[ids.length - 1]!);
       },
       o: () => {
@@ -241,7 +227,7 @@ export const IssuesPage = defineSurface(
         title,
         description: "Created live from Pulse full-stack template.",
         status: "backlog" as const,
-        priority: draftPriority(),
+        priority: req.state.issueDraft.get().priority,
         assignee: "Ada",
         done: false,
         createdAt: new Date().toISOString(),
@@ -259,8 +245,7 @@ export const IssuesPage = defineSurface(
     };
 
     const handleCreate = (withWelcomeComment: boolean) => {
-      // Read live input value directly so instant submit/Enter never sees a stale Solid 2.0 microtask signal.
-      const title = (titleInputEl?.value ?? draftTitle()).trim();
+      const title = (titleInputEl?.value ?? req.state.issueDraft.get().title).trim();
       if (!title) {
         createTx.setValidationIssues(
           [{ path: "title", message: "Enter an issue title (at least 3 characters)." }],
@@ -285,7 +270,7 @@ export const IssuesPage = defineSurface(
       const currentFilters = req.state.filters.get();
       if (
         (currentFilters.status !== "all" && currentFilters.status !== "backlog") ||
-        (currentFilters.priority !== "all" && currentFilters.priority !== draftPriority()) ||
+        (currentFilters.priority !== "all" && currentFilters.priority !== newIssue.priority) ||
         (currentFilters.search.trim() !== "" &&
           !title.toLowerCase().includes(currentFilters.search.trim().toLowerCase()))
       ) {
@@ -314,8 +299,7 @@ export const IssuesPage = defineSurface(
         });
       }
       if (titleInputEl) titleInputEl.value = "";
-      setDraftTitle("");
-      flush();
+      req.state.issueDraft.set({ title: "" });
     };
 
     return h.div([h.Class("page")], [
@@ -328,8 +312,7 @@ export const IssuesPage = defineSurface(
               h.h1([], [h.text(() => p().name)]),
               h.span([h.Class("issues-count-badge")], [
                 h.text(() => {
-                  listVersion();
-                  const total = req.views.issues.rows.keys().length;
+                  const total = issueCount();
                   return `${total} ${total === 1 ? "issue" : "issues"}`;
                 }),
               ]),
@@ -359,7 +342,7 @@ export const IssuesPage = defineSurface(
             h.input([
               h.Type("hidden"),
               h.Name("projectId"),
-              h.Value(() => req.state.route.get().projectId),
+              h.Value(() => routeState().projectId),
             ]),
             h.span([h.Class("create-bar-icon")], [PlusIcon(14)]),
             h.input([
@@ -373,9 +356,9 @@ export const IssuesPage = defineSurface(
                 titleInputEl = el as HTMLInputElement;
               }),
               h.bindInput(
-                () => draftTitle(),
-                (v) => {
-                  setDraftTitle(v);
+                () => draft().title,
+                (title) => {
+                  req.state.issueDraft.set({ title });
                   if (createTx.errorMessage()) createTx.clear();
                 },
               ),
@@ -386,10 +369,11 @@ export const IssuesPage = defineSurface(
                 h.Name("priority"),
                 h.Class("select create-bar-select"),
                 h.Attr("aria-label", "Priority"),
-                h.Value(() => draftPriority()),
+                h.Value(() => draft().priority),
                 h.OnChange((v) => {
-                  setDraftPriority(String(v) as "low" | "medium" | "high");
-                  flush();
+                  req.state.issueDraft.set({
+                    priority: String(v) as "low" | "medium" | "high",
+                  });
                 }),
               ],
               [
@@ -478,15 +462,10 @@ export const IssuesPage = defineSurface(
       h.list(req.views.issues, {
         tag: "ul",
         attrs: [
-          h.Class(() => {
-            listVersion();
-            filterState();
-            const total = req.views.issues.rows.keys().length;
-            return {
-              "issue-list": true,
-              hidden: total > 0 && visibleIssueIds().length === 0,
-            };
-          }),
+          h.Class(() => ({
+            "issue-list": true,
+            hidden: issueCount() > 0 && visibleIssueIds(true).length === 0,
+          })),
           h.ref((el) => {
             listEl = el as HTMLUListElement;
           }),
@@ -516,11 +495,10 @@ export const IssuesPage = defineSurface(
           h.li(
             [
               h.Attr("data-issue-row", id),
-              h.Attr("data-kb-focused", () => (focusedId() === id ? "true" : "false")),
+              h.Attr("data-kb-focused", () => (uiState().focusedIssueId === id ? "true" : "false")),
               h.OnMouseEnter(() => {
-                if (focusedId() !== id) {
-                  setFocusedId(id);
-                  flush();
+                if (req.state.ui.get().focusedIssueId !== id) {
+                  req.state.ui.set({ focusedIssueId: id });
                 }
                 req.services.router.preloadIssue(id);
               }),
@@ -550,7 +528,7 @@ export const IssuesPage = defineSurface(
                 const visible = !AsyncResult.isSuccess(e) || matchesFilters(e.value);
                 return {
                   "issue-row": true,
-                  "kb-focus": focusedId() === id,
+                  "kb-focus": uiState().focusedIssueId === id,
                   done: AsyncResult.isSuccess(e) && e.value.done,
                   waiting: e.waiting,
                   hidden: !visible,
@@ -578,16 +556,7 @@ export const IssuesPage = defineSurface(
                     ]),
                   ]),
                 onSuccess: (issue, res) => {
-                  const [commentCount, setCommentCount] = createSignal(
-                    untrack(() => issue().comments.keys().length),
-                  );
-                  const childStream = untrack(() => issue().comments);
-                  onCleanup(
-                    childStream.subscribe(() => {
-                      setCommentCount(childStream.keys().length);
-                      flush();
-                    }),
-                  );
+                  const commentsStream = useStream(untrack(() => issue().comments));
 
                   return [
                     h.input([
@@ -646,7 +615,7 @@ export const IssuesPage = defineSurface(
                         [
                           CommentIcon(12),
                           h.span([h.Attr("data-comment-count", "true")], [
-                            h.text(() => commentCount()),
+                            h.text(() => commentsStream.count()),
                           ]),
                         ],
                       ),
@@ -683,12 +652,7 @@ export const IssuesPage = defineSurface(
 
       // Filtered-to-zero empty state (when project has issues, but active status/search filter hides all of them)
       h.when(
-        () => {
-          listVersion();
-          filterState();
-          const total = req.views.issues.rows.keys().length;
-          return total > 0 && visibleIssueIds().length === 0;
-        },
+        () => issueCount() > 0 && visibleIssueIds(true).length === 0,
         () =>
           EmptyState({
             icon: SearchIcon(16),

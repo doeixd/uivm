@@ -24,7 +24,6 @@ Object.assign(globalThis, {
   MouseEvent: win.MouseEvent,
 });
 
-const { untrack } = await import("solid-js");
 const { AsyncResult, Cause, Option, isIvmAuthError } = await import("@doeixd/uivm/core");
 const {
   createClient,
@@ -37,7 +36,7 @@ const {
   table,
 } = await import("@doeixd/uivm/client");
 const { createServer, dehydrateCut } = await import("@doeixd/uivm/server");
-const { activeKeyedListCount, h, mount } = await import("@doeixd/uivm/dom");
+const { activeKeyedListCount, h, mount, untrack } = await import("@doeixd/uivm/dom");
 
 // 1. Declare server-owned and browser-owned tables
 const todos = table("todos", {

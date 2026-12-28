@@ -4,7 +4,7 @@ import {
   IssueRowFragment,
   ProjectCardFragment,
 } from "./fragments.js";
-import { comments, issues, projects, route } from "./tables.js";
+import { comments, issues, projects, route, toasts } from "./tables.js";
 
 /** All projects in the workspace (drives the sidebar + overview grid). */
 export const allProjectsView = defineView({
@@ -65,6 +65,22 @@ export const issueDetailView = defineView({
       .from({ issues: t.issues })
       .innerJoin({ route: t.route }, ({ issues: i, route: r }) => eq(i.id, r.issueId))
       .select(({ issues: i }) => IssueDetailFragment.select(q, i, t)),
+});
+
+/** Local-only view over the `toasts` localTable (0 server cuts, synchronous instant updates). */
+export const toastsView = defineView({
+  name: "toasts",
+  tables: { toasts },
+  query: (q, t) =>
+    q
+      .from({ toasts: t.toasts })
+      .select(({ toasts: item }) => ({
+        id: item.id,
+        seq: item.seq,
+        kind: item.kind,
+        message: item.message,
+      }))
+      .orderBy(({ toasts: item }) => item.seq),
 });
 
 export const allPulseViews = [

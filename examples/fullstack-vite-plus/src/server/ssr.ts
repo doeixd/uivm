@@ -5,7 +5,6 @@
  *   `IssuesPage` / `IssueDetailPage` / `OverviewPage` / `SettingsPage` to XSS-escaped HTML
  * - Leaves zero leaked clients, routers, or Solid owners after each request
  */
-import { createSignal } from "solid-js";
 import { hydrateClient, type ConfirmedSnapshot } from "@doeixd/uivm/client";
 import { renderToHtml, renderToHtmlStream } from "@doeixd/uivm/ssr";
 import { pulseDb } from "../shared/tables.js";
@@ -36,13 +35,8 @@ function buildSsrApp(runtime: PulseServerRuntime, urlOrPath: string) {
   hydrateClient(ssrClient, snapshot);
   const ssrRouter = createPulseRouter(ssrClient, fullPath);
 
-  const [online] = createSignal(true);
-  const [queuedCount] = createSignal(0);
-  const [roleSig] = createSignal<DemoRole>(role);
+  ssrClient.db.runtime.set({ online: true, queuedCount: 0, role });
   const controls: AppControls = {
-    online,
-    queuedCount,
-    role: roleSig,
     setOnline() {},
     async setRole() {},
   };

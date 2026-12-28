@@ -209,6 +209,22 @@ export type StreamOrView<A, E = unknown> =
   | LiveStream<A, E>
   | { readonly rows: LiveStream<A, E> };
 
+export interface LiveValueLike<T> {
+  get(): T;
+  subscribe(listener: (value: T) => void): () => void;
+}
+
+export interface ReactiveStream<A, E = unknown> {
+  /** Reactive list of visible keys in stream order. */
+  readonly keys: Accessor<readonly string[]>;
+  /** Reactive count of visible keys. */
+  readonly count: Accessor<number>;
+  /** Reactive list of current `Success` row values in stream order. */
+  readonly rows: Accessor<readonly A[]>;
+  /** Reactive lookup of an entry by key. */
+  get(key: string): Entry<A, E> | undefined;
+}
+
 export interface MatchEntryOptions<A, E> {
   /** Called ONCE when entry enters `Success`; `value` updates reactively without remounting! */
   readonly onSuccess: (value: Accessor<A>, entry: Accessor<Entry<A, E>>) => DomChild;

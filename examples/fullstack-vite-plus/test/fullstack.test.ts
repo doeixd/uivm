@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createMemoryUrlAdapter,
@@ -124,27 +123,18 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
 
     const urlAdapter = createMemoryUrlAdapter("/");
     const router = createPulseRouter(client, undefined, urlAdapter);
-    const [online, setOnlineSig] = createSignal(true);
-    const [queuedCount, setQueuedSig] = createSignal(0);
-    const [role, setRoleSig] = createSignal<"admin" | "member">("admin");
-    offline.onQueueChange((n) => {
-      setQueuedSig(n);
-      flush();
+    offline.onQueueChange((queuedCount) => {
+      client.db.runtime.set({ queuedCount });
     });
 
     const controls: AppControls = {
-      online,
-      queuedCount,
-      role,
-      setOnline(next) {
-        offline.setOnline(next);
-        setOnlineSig(next);
-        flush();
+      setOnline(online) {
+        offline.setOnline(online);
+        client.db.runtime.set({ online });
       },
-      async setRole(next) {
-        runtime1.setRole(next);
-        setRoleSig(next);
-        flush();
+      async setRole(role) {
+        runtime1.setRole(role);
+        client.db.runtime.set({ role });
       },
     };
 
@@ -283,7 +273,7 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
 
     // Go offline -> edit project name -> buffered in offline queue -> reconnect & replay!
     (container.querySelector("[data-toggle-offline]") as HTMLButtonElement).click();
-    expect(online()).toBe(false);
+    expect(client.db.runtime.get().online).toBe(false);
     settingsName.value = "Core Runtime v2";
     settingsName.dispatchEvent(new Event("change", { bubbles: true }));
     flush();

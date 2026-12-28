@@ -3,7 +3,6 @@ import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   attachBroadcastSync,
@@ -238,31 +237,22 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
         tabId,
       });
       const router = createPulseRouter(client, initialPath);
-      const [online, setOnlineSig] = createSignal(true);
-      const [queuedCount, setQueuedSig] = createSignal(0);
-      const [role, setRoleSig] = createSignal<"admin" | "member">("admin");
-      offline.onQueueChange((n) => {
-        setQueuedSig(n);
-        flush();
+      offline.onQueueChange((queuedCount) => {
+        client.db.runtime.set({ queuedCount });
       });
 
       const controls: AppControls = {
-        online,
-        queuedCount,
-        role,
-        setOnline(next) {
-          offline.setOnline(next);
-          setOnlineSig(next);
-          flush();
+        setOnline(online) {
+          offline.setOnline(online);
+          client.db.runtime.set({ online });
         },
-        async setRole(next) {
+        async setRole(role) {
           await fetch(`${baseUrl}/api/uivm/role`, {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ role: next }),
+            body: JSON.stringify({ role }),
           });
-          setRoleSig(next);
-          flush();
+          client.db.runtime.set({ role });
         },
       };
 
@@ -368,13 +358,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     });
     const client = pulseDb.createClient({ transport: sse, views: allPulseViews });
     const router = createPulseRouter(client, "/");
-    const [online] = createSignal(true);
-    const [queuedCount] = createSignal(0);
-    const [role] = createSignal<"admin" | "member">("admin");
     const controls: AppControls = {
-      online,
-      queuedCount,
-      role,
       setOnline: () => {},
       setRole: async () => {},
     };

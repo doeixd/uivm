@@ -13,14 +13,14 @@ import {
   flush,
   getOwner,
   markRaw,
-  onCleanup,
+  onCleanup as solidOnCleanup,
   runWithOwner,
   untrack,
   type Accessor,
   type Owner,
   type Setter,
 } from "solid-js";
-import { Cause, Option, type Delta, type Entry, type LiveStream } from "@doeixd/uivm-core";
+import { AsyncResult, Cause, Option, type Delta, type Entry, type LiveStream } from "@doeixd/uivm-core";
 import {
   ATTR_BRAND,
   type AttrDescriptor,
@@ -29,10 +29,12 @@ import {
   type DomChild,
   type Html,
   type KeyedListOptions,
+  type LiveValueLike,
   type MatchEntryOptions,
   type MatchErrorHandlers,
   type MatchOneOptions,
   type MaybeAccessor,
+  type ReactiveStream,
   type StreamOrView,
   type StyleObject,
   type TagBuilder,
@@ -40,7 +42,12 @@ import {
 
 export * from "./types.js";
 export * from "./ux.js";
-export { flush };
+export { flush, untrack };
+
+/** Registers a cleanup callback on the active Solid owner (no-op if called outside an owner). */
+export function onCleanup(fn: () => void): void {
+  if (getOwner()) solidOnCleanup(fn);
+}
 
 // ---------------------------------------------------------------------------
 // Attribute descriptors and helpers
@@ -1400,6 +1407,100 @@ export function hydrate(
   root: Node | (() => Node),
 ): MountHandle {
   return mount(container, root, { replace: true });
+}
+
+/**
+ * Bridges any UIVM `LiveValue<T>` (`SingletonHandle<State>`, `mounted.count`,
+ * `mounted.one`) into a fine-grained reactive SolidJS 2.0 accessor.
+ *
+ * Plain object states (such as `localSingleton` handles) are backed by a
+ * column-granular `createProjection` store so updating one field only notifies
+ * bindings that read that field. Subscriptions auto-dispose via `onCleanup`.
+ */
+export function useValue<T>(source: LiveValueLike<T>): Accessor<T> {
+  const initial = source.get();
+  if (isPlainRecord(initial) && !AsyncResult.isAsyncResult(initial)) {
+    const [raw, setRaw] = createSignal<Record<string, unknown>>(initial, { equals: false });
+    const unsub = source.subscribe((next) => {
+      runWithOwner(null, () => {
+        setRaw(() => next as Record<string, unknown>);
+      });
+      if (getOwner() === null) flush();
+    });
+    if (getOwner()) solidOnCleanup(unsub);
+    const store = createProjection<Record<string, unknown>>(
+      (draft) => {
+        const next = raw();
+        if (!isPlainRecord(next)) return;
+        for (const k of Object.keys(draft)) {
+          if (!(k in next)) delete draft[k];
+        }
+        for (const [k, v] of Object.entries(next)) {
+          const sanitized = sanitizeRowField(v);
+          if (!Object.is(draft[k], sanitized)) {
+            draft[k] = sanitized;
+          }
+        }
+      },
+      shallowSeedRecord(initial),
+    );
+    return () => store as unknown as T;
+  }
+
+  const [value, setValue] = createSignal<T>(initial as Exclude<T, Function>, {
+    equals: AsyncResult.isAsyncResult(initial) ? false : Object.is,
+  });
+  const unsub = source.subscribe((next) => {
+    runWithOwner(null, () => {
+      setValue((() => next) as any);
+    });
+    if (getOwner() === null) flush();
+  });
+  if (getOwner()) solidOnCleanup(unsub);
+  return value;
+}
+
+/**
+ * Bridges any UIVM `MountedView` or `LiveStream` (including nested `include()`
+ * child streams) into reactive `keys`, `count`, `rows`, and `get(key)` readers
+ * that auto-dispose via `onCleanup` when the enclosing owner tears down.
+ */
+export function useStream<A, E = unknown>(
+  source: StreamOrView<A, E>,
+): ReactiveStream<A, E> {
+  const stream = resolveStream(source);
+  const [version, setVersion] = createSignal(0);
+  const unsub = stream.subscribe(() => {
+    runWithOwner(null, () => {
+      setVersion((n) => n + 1);
+    });
+    if (getOwner() === null) flush();
+  });
+  if (getOwner()) solidOnCleanup(unsub);
+
+  return {
+    keys: () => {
+      version();
+      return stream.keys();
+    },
+    count: () => {
+      version();
+      return stream.keys().length;
+    },
+    rows: () => {
+      version();
+      const out: A[] = [];
+      for (const k of stream.keys()) {
+        const entry = stream.get(k);
+        if (entry && AsyncResult.isSuccess(entry)) out.push(entry.value);
+      }
+      return out;
+    },
+    get: (key: string) => {
+      version();
+      return stream.get(key);
+    },
+  };
 }
 
 /** Global count of mounted keyed lists (for leak checks in tests). */

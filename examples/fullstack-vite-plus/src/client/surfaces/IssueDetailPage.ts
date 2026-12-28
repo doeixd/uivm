@@ -1,9 +1,15 @@
-import { createSignal, onCleanup, untrack } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { createTxState, flush, h } from "@doeixd/uivm/dom";
+import {
+  createTxState,
+  h,
+  onCleanup,
+  untrack,
+  useStream,
+  useValue,
+} from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { comments, filters, issues, ui } from "../../shared/tables.js";
+import { commentDraft, comments, filters, issues, route, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
 import { issueDetailView, projectIssuesView } from "../../shared/views.js";
 import {
@@ -38,25 +44,25 @@ export const IssueDetailPage = defineSurface(
       siblings: projectIssuesView,
     },
     writes: { issues, comments },
-    state: { filters, ui },
+    state: { filters, route, ui, commentDraft },
     services: {
       router: RouterService,
       feedback: FeedbackService,
     },
   },
   (req) => {
-    const [commentBody, setCommentBody] = createSignal("");
-    const [commentAuthor, setCommentAuthor] = createSignal("Ada");
-    const [siblingVersion, setSiblingVersion] = createSignal(0);
+    const draft = useValue(req.state.commentDraft);
+    const routeState = useValue(req.state.route);
+    const filterState = useValue(req.state.filters);
+    const siblings = useStream(req.views.siblings);
     let commentInputEl: HTMLInputElement | undefined;
     let authorInputEl: HTMLInputElement | undefined;
 
-    const getOrderedSiblingIds = (): string[] => {
-      siblingVersion();
-      const allIds = [...req.views.siblings.rows.keys()];
-      const f = req.state.filters.get();
+    const getOrderedSiblingIds = (reactive = true): string[] => {
+      const allIds = [...(reactive ? siblings.keys() : req.views.siblings.rows.keys())];
+      const f = reactive ? filterState() : req.state.filters.get();
       const filtered = allIds.filter((id) => {
-        const entry = req.views.siblings.rows.get(id);
+        const entry = reactive ? siblings.get(id) : req.views.siblings.rows.get(id);
         if (!entry || !AsyncResult.isSuccess(entry)) return true;
         const row = entry.value;
         if (f.status !== "all" && row.status !== f.status) return false;
@@ -69,15 +75,16 @@ export const IssueDetailPage = defineSurface(
         }
         return true;
       });
-      const currentId = req.services.router.current().issueId;
+      const currentId = reactive ? routeState().issueId : req.state.route.get().issueId;
       return currentId && filtered.includes(currentId) ? filtered : allIds;
     };
 
-    const getSiblingPosition = () => {
-      const ids = getOrderedSiblingIds();
-      const currentId = req.services.router.current().issueId;
+    const getSiblingPosition = (reactive = true) => {
+      const ids = getOrderedSiblingIds(reactive);
+      const r = reactive ? routeState() : req.state.route.get();
+      const currentId = r.issueId;
       const index = ids.indexOf(currentId);
-      const projectId = req.services.router.current().projectId;
+      const projectId = r.projectId;
       return {
         ids,
         index,
@@ -89,7 +96,7 @@ export const IssueDetailPage = defineSurface(
     };
 
     // Prefetch immediate prev & next neighbor issues in parallel (microtask-deferred so
-    // rapid history skips never fire throwaway prefetches, and wrapped in untrack for Solid 2.0!)
+    // rapid history skips never fire throwaway prefetches)
     let disposed = false;
     let prefetchQueued = false;
     const scheduleNeighborPrefetch = () => {
@@ -98,7 +105,7 @@ export const IssueDetailPage = defineSurface(
       queueMicrotask(() => {
         prefetchQueued = false;
         if (disposed) return;
-        const { ids, index, projectId } = untrack(() => getSiblingPosition());
+        const { ids, index, projectId } = getSiblingPosition(false);
         if (index < 0 || !projectId) return;
         const targets: string[] = [];
         for (const offset of [-1, 1]) {
@@ -118,15 +125,13 @@ export const IssueDetailPage = defineSurface(
     });
     onCleanup(
       req.views.siblings.rows.subscribe(() => {
-        setSiblingVersion((v) => v + 1);
         scheduleNeighborPrefetch();
-        flush();
       }),
     );
     scheduleNeighborPrefetch();
 
     const stepSibling = (delta: -1 | 1) => {
-      const { ids, index, projectId } = untrack(() => getSiblingPosition());
+      const { ids, index, projectId } = getSiblingPosition(false);
       if (index < 0) return;
       const targetId = ids[index + delta];
       if (!targetId) return;
@@ -157,7 +162,7 @@ export const IssueDetailPage = defineSurface(
     const goBack = () =>
       req.services.router.navigate({
         page: "issues",
-        projectId: req.services.router.current().projectId,
+        projectId: req.state.route.get().projectId,
         issueId: "",
       });
 
@@ -395,11 +400,12 @@ export const IssueDetailPage = defineSurface(
                     })),
                     h.OnSubmit((e) => {
                       e.preventDefault();
-                      const body = (commentInputEl?.value ?? commentBody()).trim();
+                      const currentDraft = req.state.commentDraft.get();
+                      const body = (commentInputEl?.value ?? currentDraft.body).trim();
                       const candidate = {
                         id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
                         issueId: issue().id,
-                        author: (authorInputEl?.value ?? commentAuthor()).trim() || "Ada",
+                        author: (authorInputEl?.value ?? currentDraft.author).trim() || "Ada",
                         body,
                         createdAt: new Date().toISOString(),
                       };
@@ -413,8 +419,7 @@ export const IssueDetailPage = defineSurface(
                       req.services.feedback.setPendingDelta(1);
                       commentTx.track(req.writes.comments.insert(candidate));
                       if (commentInputEl) commentInputEl.value = "";
-                      setCommentBody("");
-                      flush();
+                      req.state.commentDraft.set({ body: "" });
                     }),
                   ],
                   [
@@ -436,7 +441,10 @@ export const IssueDetailPage = defineSurface(
                       h.ref((el) => {
                         authorInputEl = el as HTMLInputElement;
                       }),
-                      h.bindInput(() => commentAuthor(), (v) => setCommentAuthor(v)),
+                      h.bindInput(
+                        () => draft().author,
+                        (author) => req.state.commentDraft.set({ author }),
+                      ),
                     ]),
                     h.input([
                       h.Type("text"),
@@ -448,9 +456,9 @@ export const IssueDetailPage = defineSurface(
                         commentInputEl = el as HTMLInputElement;
                       }),
                       h.bindInput(
-                        () => commentBody(),
-                        (v) => {
-                          setCommentBody(v);
+                        () => draft().body,
+                        (body) => {
+                          req.state.commentDraft.set({ body });
                           if (commentTx.errorMessage()) commentTx.clear();
                         },
                       ),

@@ -1,11 +1,10 @@
-import { createSignal, onCleanup } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import type { IvmClient } from "@doeixd/uivm/client";
-import { flush, h } from "@doeixd/uivm/dom";
+import { h, onCleanup, useStream, useValue } from "@doeixd/uivm/dom";
 import { mountRouterOutlet, routerLink } from "@doeixd/uivm/router";
-import { theme, ui } from "../shared/tables.js";
+import { route, runtime, theme, toasts, ui } from "../shared/tables.js";
 import { bindHotkeys } from "./hotkeys.js";
-import { allProjectsView } from "../shared/views.js";
+import { allProjectsView, toastsView } from "../shared/views.js";
 import {
   type AppControls,
   type FeedbackHandle,
@@ -24,12 +23,6 @@ import {
   WifiIcon,
   WifiOffIcon,
 } from "./icons.js";
-
-interface ToastItem {
-  readonly id: number;
-  readonly kind: "error" | "success" | "info";
-  readonly message: string;
-}
 
 interface PaletteCommand {
   readonly id: string;
@@ -52,7 +45,10 @@ export function createPulseApp(
   controls: AppControls,
 ): HTMLElement {
   const sidebarProjects = client.mount(allProjectsView);
+  const toastsMounted = client.mount(toastsView);
   const themeSingleton = client.singleton(theme);
+  const routeSingleton = client.singleton(route);
+  const runtimeSingleton = client.singleton(runtime);
   const uiSingleton = client.singleton(ui);
 
   const initialTheme: "dark" | "light" =
@@ -60,94 +56,95 @@ export function createPulseApp(
     (typeof document !== "undefined" && document.documentElement.dataset.theme === "light")
       ? "light"
       : "dark";
-  const [themeMode, setThemeMode] = createSignal<"dark" | "light">(initialTheme);
+  if (themeSingleton.get().mode !== initialTheme) {
+    themeSingleton.set({ mode: initialTheme });
+  }
   if (typeof document !== "undefined") {
     document.documentElement.dataset.theme = initialTheme;
   }
 
+  const themeState = useValue(themeSingleton);
+  const routeState = useValue(routeSingleton);
+  const runtimeState = useValue(runtimeSingleton);
+  const uiState = useValue(uiSingleton);
+  const toastsStream = useStream(toastsMounted);
+
   const unsubTheme = themeSingleton.subscribe((next) => {
     const mode = next.mode === "light" ? "light" : "dark";
-    setThemeMode(mode);
     if (typeof document !== "undefined") {
       document.documentElement.dataset.theme = mode;
     }
-    flush();
   });
 
   const toggleTheme = () => {
-    const next = themeMode() === "dark" ? "light" : "dark";
+    const next = themeSingleton.get().mode === "dark" ? "light" : "dark";
     themeSingleton.set({ mode: next });
     if (typeof document !== "undefined") {
       document.documentElement.dataset.theme = next;
     }
-    setThemeMode(next);
-    flush();
   };
 
-  // Global toast notifications + pending mutation counter (drives top progress bar)
+  // Global toast notifications stored in UIVM `toasts` localTable + overlays in `ui` localSingleton
   let toastSeq = 0;
-  const [toasts, setToasts] = createSignal<readonly ToastItem[]>([]);
-  const [pendingOps, setPendingOps] = createSignal(0);
-  const [chordPrefix, setChordPrefix] = createSignal<string | null>(null);
-  const [paletteOpen, setPaletteOpen] = createSignal(false);
-  const [paletteQuery, setPaletteQuery] = createSignal("");
-  const [paletteIndex, setPaletteIndex] = createSignal(0);
-  const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
   let paletteInputEl: HTMLInputElement | undefined;
 
-  const dismissToast = (id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-    flush();
+  const dismissToast = (id: string) => {
+    client.tx.delete(toasts, id);
   };
 
   const notify = (kind: "error" | "success" | "info", message: string) => {
-    const id = ++toastSeq;
-    setToasts((prev) => [...prev.slice(-2), { id, kind, message }]);
-    flush();
+    const seq = ++toastSeq;
+    const id = `toast-${seq}`;
+    const existing = toastsMounted.rows.keys();
+    for (const stale of existing.slice(0, Math.max(0, existing.length - 2))) {
+      client.tx.delete(toasts, stale);
+    }
+    client.tx.insert(toasts, { id, seq, kind, message });
     const timer = setTimeout(() => dismissToast(id), kind === "error" ? 5000 : 3200);
     (timer as { unref?: () => void }).unref?.();
   };
 
   const openPalette = () => {
-    setShortcutsOpen(false);
-    setPaletteQuery("");
-    setPaletteIndex(0);
-    setPaletteOpen(true);
-    flush();
+    uiSingleton.set({
+      shortcutsOpen: false,
+      paletteQuery: "",
+      paletteIndex: 0,
+      paletteOpen: true,
+    });
     queueMicrotask(() => paletteInputEl?.focus());
   };
 
   const toggleShortcuts = () => {
-    setPaletteOpen(false);
-    setShortcutsOpen((v) => !v);
-    flush();
+    uiSingleton.update((prev) => ({
+      ...prev,
+      paletteOpen: false,
+      shortcutsOpen: !prev.shortcutsOpen,
+    }));
   };
 
   const feedback: FeedbackHandle = {
     notify,
     setPendingDelta(delta: number) {
-      setPendingOps((n) => Math.max(0, n + delta));
-      flush();
+      uiSingleton.update((prev) => ({
+        ...prev,
+        pendingOps: Math.max(0, prev.pendingOps + delta),
+      }));
     },
     openPalette,
     toggleShortcuts,
   };
 
   const closeOverlays = () => {
-    let closedAny = false;
-    if (paletteOpen()) {
-      setPaletteOpen(false);
-      closedAny = true;
-    }
-    if (shortcutsOpen()) {
-      setShortcutsOpen(false);
-      closedAny = true;
-    }
-    if (closedAny) flush();
-    return closedAny;
+    const cur = uiSingleton.get();
+    if (!cur.paletteOpen && !cur.shortcutsOpen) return false;
+    uiSingleton.set({ paletteOpen: false, shortcutsOpen: false });
+    return true;
   };
 
   const buildCommands = (): PaletteCommand[] => {
+    const mode = themeState().mode;
+    const online = runtimeState().online;
+    const role = runtimeState().role;
     const list: PaletteCommand[] = [
       {
         id: "nav-overview",
@@ -172,30 +169,30 @@ export function createPulseApp(
       },
       {
         id: "toggle-theme",
-        label: `Switch to ${themeMode() === "dark" ? "Light" : "Dark"} Theme`,
+        label: `Switch to ${mode === "dark" ? "Light" : "Dark"} Theme`,
         group: "Appearance",
         shortcut: "t",
         run: () => {
           toggleTheme();
-          notify("info", `Switched to ${themeMode()} theme`);
+          notify("info", `Switched to ${themeSingleton.get().mode} theme`);
         },
       },
       {
         id: "toggle-offline",
-        label: controls.online() ? "Simulate Offline Queue Mode" : "Reconnect Online & Replay Queue",
+        label: online ? "Simulate Offline Queue Mode" : "Reconnect Online & Replay Queue",
         group: "Runtime",
         run: () => {
-          const next = !controls.online();
+          const next = !runtimeSingleton.get().online;
           controls.setOnline(next);
           notify("info", next ? "Back online — replaying queued writes" : "Offline mode — writes will queue");
         },
       },
       {
         id: "toggle-role",
-        label: `Switch RBAC Role to ${controls.role() === "admin" ? "Member (Read/Write, No Delete)" : "Admin (Full Access)"}`,
+        label: `Switch RBAC Role to ${role === "admin" ? "Member (Read/Write, No Delete)" : "Admin (Full Access)"}`,
         group: "Security",
         run: () => {
-          const next = controls.role() === "admin" ? "member" : "admin";
+          const next = runtimeSingleton.get().role === "admin" ? "member" : "admin";
           void controls.setRole(next).then(() => notify("info", `RBAC role set to ${next}`));
         },
       },
@@ -205,8 +202,7 @@ export function createPulseApp(
         group: "Help",
         shortcut: "?",
         run: () => {
-          setShortcutsOpen(true);
-          flush();
+          uiSingleton.set({ shortcutsOpen: true });
         },
       },
     ];
@@ -224,14 +220,14 @@ export function createPulseApp(
       }
     }
 
-    const q = paletteQuery().trim().toLowerCase();
+    const q = uiState().paletteQuery.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
       (c) => c.label.toLowerCase().includes(q) || c.group.toLowerCase().includes(q),
     );
   };
 
-  // Global keyboard & Vim navigation chords (automatically torn down on Solid 2.0 onCleanup!)
+  // Global keyboard & Vim navigation chords (automatically torn down on owner cleanup!)
   bindHotkeys(
     {
       "g o": () =>
@@ -254,19 +250,16 @@ export function createPulseApp(
       },
       t: () => {
         toggleTheme();
-        notify("info", `Switched to ${themeMode()} theme`);
+        notify("info", `Switched to ${themeSingleton.get().mode} theme`);
       },
       "?": () => {
-        setPaletteOpen(false);
-        setShortcutsOpen((v) => !v);
-        flush();
+        toggleShortcuts();
       },
       "mod+k": {
         allowInInputs: true,
         handler: () => {
-          if (paletteOpen()) {
-            setPaletteOpen(false);
-            flush();
+          if (uiSingleton.get().paletteOpen) {
+            uiSingleton.set({ paletteOpen: false });
           } else {
             openPalette();
           }
@@ -288,9 +281,7 @@ export function createPulseApp(
     },
     {
       onChordChange: (prefix) => {
-        setChordPrefix(prefix);
         uiSingleton.set({ chord: prefix ?? "" });
-        flush();
       },
     },
   );
@@ -304,6 +295,7 @@ export function createPulseApp(
     unsubTheme();
     outletHandle.dispose();
     sidebarProjects.dispose();
+    toastsMounted.dispose();
   });
 
   return h.div([h.Class("shell")], [
@@ -312,7 +304,7 @@ export function createPulseApp(
       [
         h.Class(() => ({
           "top-progress": true,
-          active: outletHandle.isTransitioning() || pendingOps() > 0,
+          active: outletHandle.isTransitioning() || uiState().pendingOps > 0,
         })),
         h.Attr("aria-hidden", "true"),
       ],
@@ -342,7 +334,7 @@ export function createPulseApp(
             [
               h.Class(() => ({
                 "nav-item": true,
-                active: router.current().page === "overview",
+                active: routeState().page === "overview",
               })),
               ...routerLink(router.ivm, "overview"),
             ],
@@ -365,7 +357,7 @@ export function createPulseApp(
                   h.Attr("data-nav-project", id),
                   h.Class(() => ({
                     "nav-item": true,
-                    active: router.current().page !== "overview" && router.current().projectId === id,
+                    active: routeState().page !== "overview" && routeState().projectId === id,
                   })),
                   ...routerLink(router.ivm, "issues", { projectId: id }),
                 ],
@@ -393,26 +385,26 @@ export function createPulseApp(
               [
                 h.Class(() => ({
                   "conn-icon": true,
-                  online: controls.online(),
-                  offline: !controls.online(),
+                  online: runtimeState().online,
+                  offline: !runtimeState().online,
                 })),
-                h.Attr("data-connection-state", () => (controls.online() ? "online" : "offline")),
+                h.Attr("data-connection-state", () => (runtimeState().online ? "online" : "offline")),
               ],
-              [() => (controls.online() ? WifiIcon(13) : WifiOffIcon(13))],
+              [() => (runtimeState().online ? WifiIcon(13) : WifiOffIcon(13))],
             ),
             h.span(
               [
                 h.Class(() => ({
                   "status-indicator-text": true,
-                  online: controls.online(),
-                  offline: !controls.online(),
+                  online: runtimeState().online,
+                  offline: !runtimeState().online,
                 })),
               ],
               [
                 h.text(() =>
-                  controls.online()
+                  runtimeState().online
                     ? "Live · SSE"
-                    : `Offline · ${controls.queuedCount()}`,
+                    : `Offline · ${runtimeState().queuedCount}`,
                 ),
               ],
             ),
@@ -429,8 +421,8 @@ export function createPulseApp(
               h.OnClick(() => toggleTheme()),
             ],
             [
-              () => (themeMode() === "dark" ? SunIcon(12) : MoonIcon(12)),
-              h.span([], [h.text(() => (themeMode() === "dark" ? "Light" : "Dark"))]),
+              () => (themeState().mode === "dark" ? SunIcon(12) : MoonIcon(12)),
+              h.span([], [h.text(() => (themeState().mode === "dark" ? "Light" : "Dark"))]),
             ],
           ),
         ]),
@@ -442,7 +434,7 @@ export function createPulseApp(
                 h.Type("button"),
                 h.Class(() => ({
                   "role-seg-btn": true,
-                  active: controls.role() === "admin",
+                  active: runtimeState().role === "admin",
                 })),
                 h.OnClick(() => void controls.setRole("admin")),
               ],
@@ -453,7 +445,7 @@ export function createPulseApp(
                 h.Type("button"),
                 h.Class(() => ({
                   "role-seg-btn": true,
-                  active: controls.role() === "member",
+                  active: runtimeState().role === "member",
                 })),
                 h.OnClick(() => void controls.setRole("member")),
               ],
@@ -469,7 +461,7 @@ export function createPulseApp(
 
     // Command Palette Modal (Cmd/Ctrl + K) via h.portal
     h.when(
-      () => paletteOpen(),
+      () => uiState().paletteOpen,
       () =>
         h.portal(document.body, () =>
           h.div(
@@ -478,8 +470,7 @@ export function createPulseApp(
               h.Attr("data-command-palette", "true"),
               h.OnClick((e) => {
                 if (e.target === e.currentTarget) {
-                  setPaletteOpen(false);
-                  flush();
+                  uiSingleton.set({ paletteOpen: false });
                 }
               }),
             ],
@@ -496,30 +487,34 @@ export function createPulseApp(
                       paletteInputEl = el as HTMLInputElement;
                     }),
                     h.bindInput(
-                      () => paletteQuery(),
-                      (v) => {
-                        setPaletteQuery(v);
-                        setPaletteIndex(0);
-                        flush();
+                      () => uiState().paletteQuery,
+                      (paletteQuery) => {
+                        uiSingleton.set({ paletteQuery, paletteIndex: 0 });
                       },
                     ),
                     h.OnKeyDown((e) => {
                       const items = buildCommands();
                       if (e.key === "ArrowDown") {
                         e.preventDefault();
-                        if (items.length > 0) setPaletteIndex((i) => (i + 1) % items.length);
-                        flush();
+                        if (items.length > 0) {
+                          uiSingleton.update((prev) => ({
+                            ...prev,
+                            paletteIndex: (prev.paletteIndex + 1) % items.length,
+                          }));
+                        }
                       } else if (e.key === "ArrowUp") {
                         e.preventDefault();
-                        if (items.length > 0)
-                          setPaletteIndex((i) => (i - 1 + items.length) % items.length);
-                        flush();
+                        if (items.length > 0) {
+                          uiSingleton.update((prev) => ({
+                            ...prev,
+                            paletteIndex: (prev.paletteIndex - 1 + items.length) % items.length,
+                          }));
+                        }
                       } else if (e.key === "Enter") {
                         e.preventDefault();
-                        const chosen = items[paletteIndex()];
+                        const chosen = items[uiSingleton.get().paletteIndex];
                         if (chosen) {
-                          setPaletteOpen(false);
-                          flush();
+                          uiSingleton.set({ paletteOpen: false });
                           chosen.run();
                         }
                       }
@@ -540,15 +535,13 @@ export function createPulseApp(
                             h.Type("button"),
                             h.Class(() => ({
                               "palette-item": true,
-                              active: paletteIndex() === idx,
+                              active: uiState().paletteIndex === idx,
                             })),
                             h.OnMouseEnter(() => {
-                              setPaletteIndex(idx);
-                              flush();
+                              uiSingleton.set({ paletteIndex: idx });
                             }),
                             h.OnClick(() => {
-                              setPaletteOpen(false);
-                              flush();
+                              uiSingleton.set({ paletteOpen: false });
                               cmd.run();
                             }),
                           ],
@@ -570,7 +563,7 @@ export function createPulseApp(
 
     // Keyboard & Vim Shortcuts Cheat-Sheet Modal (?) via h.portal
     h.when(
-      () => shortcutsOpen(),
+      () => uiState().shortcutsOpen,
       () =>
         h.portal(document.body, () =>
           h.div(
@@ -579,8 +572,7 @@ export function createPulseApp(
               h.Attr("data-shortcuts-modal", "true"),
               h.OnClick((e) => {
                 if (e.target === e.currentTarget) {
-                  setShortcutsOpen(false);
-                  flush();
+                  uiSingleton.set({ shortcutsOpen: false });
                 }
               }),
             ],
@@ -594,8 +586,7 @@ export function createPulseApp(
                       h.Class("btn-icon"),
                       h.Attr("aria-label", "Close shortcuts"),
                       h.OnClick(() => {
-                        setShortcutsOpen(false);
-                        flush();
+                        uiSingleton.set({ shortcutsOpen: false });
                       }),
                     ],
                     [CloseIcon(14)],
@@ -652,40 +643,45 @@ export function createPulseApp(
 
     // Pending Vim chord indicator (`g …`)
     h.when(
-      () => chordPrefix() !== null,
+      () => uiState().chord !== "",
       () =>
         h.div([h.Class("chord-pill"), h.Attr("data-chord-pill", "true")], [
-          h.span([h.Class("kbd")], [h.text(() => chordPrefix() ?? "")]),
+          h.span([h.Class("kbd")], [h.text(() => uiState().chord)]),
           h.span([h.Class("subtle")], ["awaiting next key… (o / i / s / g)"]),
         ]),
     ),
 
-    // Bottom-left Toast notification stack
+    // Bottom-left Toast notification stack powered by local-only `toastsView`
     h.when(
-      () => toasts().length > 0 && chordPrefix() === null,
+      () => toastsStream.count() > 0 && uiState().chord === "",
       () =>
-        h.div([h.Class("toast-stack"), h.Role("status")], [
-          () =>
-            toasts().map((t) =>
-              h.div([h.Class(`toast ${t.kind}`), h.Attr("data-toast", t.kind)], [
-                t.kind === "error"
-                  ? AlertCircleIcon(14)
-                  : t.kind === "success"
-                    ? CheckCircleIcon(14)
-                    : CommandIcon(13),
-                h.span([], [t.message]),
-                h.button(
-                  [
-                    h.Type("button"),
-                    h.Class("toast-dismiss"),
-                    h.Attr("aria-label", "Dismiss notification"),
-                    h.OnClick(() => dismissToast(t.id)),
-                  ],
-                  [CloseIcon(12)],
-                ),
-              ]),
-            ),
-        ]),
+        h.list(toastsMounted, {
+          tag: "div",
+          attrs: [h.Class("toast-stack"), h.Role("status")],
+          disposeStream: false,
+          render: (entry, id) =>
+            h.matchEntry(entry, {
+              onSuccess: (t) =>
+                h.div([h.Class(() => `toast ${t().kind}`), h.Attr("data-toast", () => t().kind)], [
+                  () =>
+                    t().kind === "error"
+                      ? AlertCircleIcon(14)
+                      : t().kind === "success"
+                        ? CheckCircleIcon(14)
+                        : CommandIcon(13),
+                  h.span([], [h.text(() => t().message)]),
+                  h.button(
+                    [
+                      h.Type("button"),
+                      h.Class("toast-dismiss"),
+                      h.Attr("aria-label", "Dismiss notification"),
+                      h.OnClick(() => dismissToast(id)),
+                    ],
+                    [CloseIcon(12)],
+                  ),
+                ]),
+            }),
+        }),
     ),
   ]);
 }

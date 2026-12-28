@@ -1,9 +1,7 @@
-import { createSignal, onCleanup } from "solid-js";
-import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { createTxState, flush, h } from "@doeixd/uivm/dom";
+import { createTxState, h, useStream, useValue } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { projects } from "../../shared/tables.js";
+import { projectModal, projects } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
 import { allProjectsView, projectStatsView } from "../../shared/views.js";
 import {
@@ -27,17 +25,16 @@ export const OverviewPage = defineSurface(
       stats: projectStatsView,
     },
     writes: { projects },
+    state: { projectModal },
     services: {
       router: RouterService,
       feedback: FeedbackService,
     },
   },
   (req) => {
-    const [modalOpen, setModalOpen] = createSignal(false);
-    const [newName, setNewName] = createSignal("");
-    const [newDesc, setNewDesc] = createSignal("");
-    const [newColor, setNewColor] = createSignal<string>(COLORS[0]);
-    const [statsVersion, setStatsVersion] = createSignal(0);
+    const modal = useValue(req.state.projectModal);
+    const projectCount = useValue(req.views.projects.count);
+    const stats = useStream(req.views.stats);
     let nameInputEl: HTMLInputElement | undefined;
     let descInputEl: HTMLInputElement | undefined;
 
@@ -54,8 +51,7 @@ export const OverviewPage = defineSurface(
 
     const openModal = () => {
       projectTx.clear();
-      setModalOpen(true);
-      flush();
+      req.state.projectModal.set({ open: true });
       queueMicrotask(() => nameInputEl?.focus());
     };
 
@@ -66,46 +62,25 @@ export const OverviewPage = defineSurface(
         allowInInputs: true,
         preventDefault: false,
         handler: () => {
-          if (modalOpen()) {
-            setModalOpen(false);
-            flush();
+          if (req.state.projectModal.get().open) {
+            req.state.projectModal.set({ open: false });
           }
         },
       },
     });
 
-    // Trigger lightweight stats re-read whenever grouped aggregate deltas arrive
-    onCleanup(
-      req.views.stats.rows.subscribe(() => {
-        setStatsVersion((v) => v + 1);
-        flush();
-      }),
-    );
-
     const countForProject = (projectId: string): number => {
-      statsVersion();
-      for (const key of req.views.stats.rows.keys()) {
-        const entry = req.views.stats.rows.get(key);
-        if (entry && AsyncResult.isSuccess(entry) && entry.value.projectId === projectId) {
-          return Number(entry.value.total);
-        }
-      }
-      return 0;
+      const row = stats.rows().find((r) => r.projectId === projectId);
+      return row ? Number(row.total) : 0;
     };
 
-    const totalIssues = (): number => {
-      statsVersion();
-      let sum = 0;
-      for (const key of req.views.stats.rows.keys()) {
-        const entry = req.views.stats.rows.get(key);
-        if (entry && AsyncResult.isSuccess(entry)) sum += Number(entry.value.total);
-      }
-      return sum;
-    };
+    const totalIssues = (): number =>
+      stats.rows().reduce((sum, r) => sum + Number(r.total), 0);
 
     const createProject = (e: Event) => {
       e.preventDefault();
-      const name = (nameInputEl?.value ?? newName()).trim();
+      const draft = req.state.projectModal.get();
+      const name = (nameInputEl?.value ?? draft.name).trim();
       const slug =
         name
           .toLowerCase()
@@ -116,8 +91,9 @@ export const OverviewPage = defineSurface(
         id,
         slug: slug || `project-${Date.now()}`,
         name,
-        description: (descInputEl?.value ?? newDesc()).trim() || "New @doeixd/uivm project workspace.",
-        color: newColor(),
+        description:
+          (descInputEl?.value ?? draft.description).trim() || "New @doeixd/uivm project workspace.",
+        color: draft.color || COLORS[0],
         createdAt: new Date().toISOString(),
       };
       const check = validateTableRow(projects, candidate);
@@ -131,10 +107,7 @@ export const OverviewPage = defineSurface(
       projectTx.track(req.writes.projects.insert(candidate), {
         label: `Created project "${name}"`,
       });
-      setNewName("");
-      setNewDesc("");
-      setModalOpen(false);
-      flush();
+      req.state.projectModal.set({ open: false, name: "", description: "" });
       req.services.router.navigate({ page: "issues", projectId: id, issueId: "" });
     };
 
@@ -201,10 +174,7 @@ export const OverviewPage = defineSurface(
         h.div([h.Class("kpi-cell")], [
           h.span([h.Class("kpi-label")], ["Projects"]),
           h.strong([h.Class("kpi-value")], [
-            h.text(() => {
-              statsVersion();
-              return req.views.projects.rows.keys().length;
-            }),
+            h.text(() => projectCount()),
           ]),
         ]),
         h.div([h.Class("kpi-cell")], [
@@ -275,7 +245,7 @@ export const OverviewPage = defineSurface(
 
       // Create Project Modal rendered into document.body via h.portal
       h.when(
-        () => modalOpen(),
+        () => modal().open,
         () =>
           h.portal(document.body, () =>
             h.div(
@@ -283,8 +253,7 @@ export const OverviewPage = defineSurface(
                 h.Class("modal-backdrop"),
                 h.OnClick((e) => {
                   if (e.target === e.currentTarget) {
-                    setModalOpen(false);
-                    flush();
+                    req.state.projectModal.set({ open: false });
                   }
                 }),
               ],
@@ -300,8 +269,7 @@ export const OverviewPage = defineSurface(
                           h.Class("btn-icon"),
                           h.Attr("aria-label", "Close modal"),
                           h.OnClick(() => {
-                            setModalOpen(false);
-                            flush();
+                            req.state.projectModal.set({ open: false });
                           }),
                         ],
                         [CloseIcon(14)],
@@ -324,9 +292,9 @@ export const OverviewPage = defineSurface(
                             nameInputEl = el as HTMLInputElement;
                           }),
                           h.bindInput(
-                            () => newName(),
-                            (v) => {
-                              setNewName(v);
+                            () => modal().name,
+                            (name) => {
+                              req.state.projectModal.set({ name });
                               if (projectTx.errorMessage()) projectTx.clear();
                             },
                           ),
@@ -349,7 +317,10 @@ export const OverviewPage = defineSurface(
                           h.ref((el) => {
                             descInputEl = el as HTMLInputElement;
                           }),
-                          h.bindInput(() => newDesc(), (v) => setNewDesc(v)),
+                          h.bindInput(
+                            () => modal().description,
+                            (description) => req.state.projectModal.set({ description }),
+                          ),
                         ]),
                       ]),
                       h.div([h.Class("field")], [
@@ -361,12 +332,11 @@ export const OverviewPage = defineSurface(
                                 h.Type("button"),
                                 h.Class(() => ({
                                   "color-swatch": true,
-                                  active: newColor() === color,
+                                  active: modal().color === color,
                                 })),
                                 h.Style({ background: color }),
                                 h.OnClick(() => {
-                                  setNewColor(color);
-                                  flush();
+                                  req.state.projectModal.set({ color });
                                 }),
                               ],
                               [],
@@ -381,8 +351,7 @@ export const OverviewPage = defineSurface(
                           h.Type("button"),
                           h.Class("btn btn-ghost"),
                           h.OnClick(() => {
-                            setModalOpen(false);
-                            flush();
+                            req.state.projectModal.set({ open: false });
                           }),
                         ],
                         ["Cancel"],

@@ -279,7 +279,7 @@ export interface ClientConfig {
 // Helpers
 // ---------------------------------------------------------------------------
 
-const clean = <T extends object>(row: T): T => cleanRow(row);
+const clean = cleanRow;
 
 const unsubscribeOf = (sub: any): void => {
   if (!sub) return;
@@ -566,6 +566,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   readonly cutId: string;
   readonly view: ViewDef<any, any>;
   readonly plan: CutPlan;
+  readonly remote: boolean;
   readonly rootMeta: TableMeta;
   readonly rootMirror: ManualCollection;
   readonly sideMirrors = new Map<string, ManualCollection>();
@@ -624,9 +625,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.lastWatermarkValue = client.getHydratedWatermark();
 
     const baseRootMeta = client.tableMeta(view, this.plan.root);
-    if (!baseRootMeta) {
-      throw new Error(`View "${view.name}" is missing metadata for root table "${this.plan.root}"`);
-    }
+    if (!baseRootMeta) throw new Error(`Unknown table "${this.plan.root}"`);
     const rootMeta: TableMeta = this.plan.serverAggregate
       ? {
           ...baseRootMeta,
@@ -681,6 +680,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         this.extraMirrors.set(meta.name, this.createServerMirror(meta, `ivm:${cutId}:extra:${meta.name}`));
       }
     }
+
+    this.remote =
+      this.plan.placement !== "local" ||
+      !!(this.sideMirrors.size + this.includeMirrors.size + this.extraMirrors.size);
 
     const bound: Record<string, Collection<any, string>> = {};
     for (const [key, tableDef] of Object.entries(view.tables) as Array<[string, unknown]>) {
@@ -859,13 +862,15 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       { includeInitialState: true },
     );
 
-    sendSafe(client.transport, {
-      type: "subscribe",
-      cutId: this.cutId,
-      view: this.view.name,
-      params: this.currentParams,
-      paramEpoch: this.paramEpoch,
-    });
+    if (this.remote) {
+      sendSafe(client.transport, {
+        type: "subscribe",
+        cutId: this.cutId,
+        view: this.view.name,
+        params: this.currentParams,
+        paramEpoch: this.paramEpoch,
+      });
+    }
   }
 
   get watermark(): bigint {
@@ -1183,12 +1188,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       if (AsyncResult.isSuccess(entry) && !entry.waiting) {
         const next = AsyncResult.success(entry.value, { waiting: true }) as Entry<RowType, unknown>;
         this.exposed.set(key, next);
-        deltas.push({
-          path: [key],
-          value: next,
-          weight: 1,
-          clock: clock(this.lastWatermarkValue, 0),
-        });
+        deltas.push({ path: [key], value: next, weight: 1, clock: clock(this.lastWatermarkValue, 0) });
       }
     }
     this.emitDeltas(deltas);
@@ -1212,7 +1212,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   applyLocalParams(): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.remote) return;
     const next = this.computeParams();
     if (canonicalParams(next) === canonicalParams(this.currentParams)) return;
     this.markWaiting();
@@ -1220,7 +1220,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   updateParams(params: Params): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.remote) return;
     this.markWaiting();
     this.sendParams(params);
   }
@@ -1342,8 +1342,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   // ---- confirmation snapshot ---------------------------------------------
 
-  private allMirrors(): ManualCollection[] {
-    return [this.rootMirror, ...this.sideMirrors.values(), ...this.includeMirrors.values()];
+  allMirrors(): ManualCollection[] {
+    return this.remote ? [this.rootMirror, ...this.sideMirrors.values(), ...this.includeMirrors.values()] : [];
   }
 
   snapshotConfirmedTables(): Record<string, ReadonlyArray<AnyRow>> {
@@ -1386,7 +1386,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   loadMore(delta: number): void {
-    if (this.disposed || !Number.isFinite(delta) || delta <= 0) return;
+    if (this.disposed || !this.remote || !Number.isFinite(delta) || delta <= 0) return;
     const base = this.currentLimit ?? this.exposed.size;
     this.currentLimit = base + Math.floor(delta);
     sendSafe(this.client.transport, {
@@ -1401,7 +1401,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   resubscribe(): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.remote) return;
     this.paramEpoch += 1;
     this.awaitingParamFrame = true;
     sendSafe(this.client.transport, {
@@ -1448,7 +1448,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       cutId: this.cutId,
       view: this.view.name,
     });
-    sendSafe(this.client.transport, { type: "unsubscribe", cutId: this.cutId });
+    if (this.remote) sendSafe(this.client.transport, { type: "unsubscribe", cutId: this.cutId });
     unsubscribeOf(this.resultSub);
     unsubscribeOf(this.rootSub);
     this.disposeAllNested();
@@ -1471,6 +1471,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         /* ignore */
       }
     }
+    this.rootMirror.cleanup();
     for (const mirror of [...this.allMirrors(), ...this.extraMirrors.values()]) mirror.cleanup();
     this.sideMirrors.clear();
     this.includeMirrors.clear();
@@ -1616,13 +1617,10 @@ class ClientRuntime implements IvmClient {
     // Plans also know server table names even if a view's tables object is
     // unusually shaped; register those too.
     if (view.plan) {
-      this.knownServerTables.add(view.plan.root);
+      if (view.plan.placement === "server") this.knownServerTables.add(view.plan.root);
       if (view.plan.serverAggregate) this.knownServerTables.add(`__agg:${view.name}`);
-      for (const join of view.plan.server.joins) {
-        if (join.kind === "server") this.knownServerTables.add(join.table);
-      }
-      for (const inc of view.plan.server.includes) {
-        if (inc.kind === "server") this.knownServerTables.add(inc.table);
+      for (const s of [...view.plan.server.joins, ...view.plan.server.includes]) {
+        if (s.kind === "server") this.knownServerTables.add(s.table);
       }
     }
   }
@@ -1661,9 +1659,7 @@ class ClientRuntime implements IvmClient {
     this.hydratedWatermark = watermark;
     this.lastWatermarkValue = watermark;
     for (const [name, rows] of Object.entries(tables)) {
-      if (!this.knownServerTables.has(name)) continue;
-      const cleaned = rows.map((row) => cleanRow(row));
-      this.hydratedTables.set(name, cleaned);
+      if (this.knownServerTables.has(name)) this.hydratedTables.set(name, rows.map(clean));
     }
     // If runtimes are already mounted, seed their matching mirrors too.
     for (const runtime of this.mounts.values()) {
@@ -1699,11 +1695,7 @@ class ClientRuntime implements IvmClient {
     if (Object.keys(out).length === 0) {
       for (const [name, rows] of this.hydratedTables) out[name] = [...rows];
     }
-    let watermark = this.lastWatermarkValue;
-    for (const runtime of this.mounts.values()) {
-      if (runtime.watermark > watermark) watermark = runtime.watermark;
-    }
-    return { watermark, tables: out };
+    return { watermark: this.lastWatermark, tables: out };
   }
 
   // ---- local tables -------------------------------------------------------
@@ -1722,16 +1714,13 @@ class ClientRuntime implements IvmClient {
   }
 
   localRows(name: string): readonly AnyRow[] {
-    const coll = this.localCollections.get(name);
-    if (!coll) return [];
-    return coll.toArray.map((row) => clean(row as AnyRow));
+    return this.localCollections.get(name)?.toArray.map(clean) ?? [];
   }
 
   localTable<Row extends object = Record<string, any>>(
     table: Table<Row, "local"> | string,
   ): Collection<Row, string> | undefined {
-    const name = tableNameOf(table);
-    return this.localCollections.get(name) as Collection<Row, string> | undefined;
+    return this.localCollections.get(tableNameOf(table)) as Collection<Row, string> | undefined;
   }
 
   singleton<State extends object>(tableDef: LocalSingleton<State>): SingletonHandle<State> {
@@ -1866,7 +1855,7 @@ class ClientRuntime implements IvmClient {
   }
 
   private makePreloadTimer(key: string, ttlMs: number): ReturnType<typeof setTimeout> {
-    const timer = setTimeout(() => this.expirePreload(key), ttlMs);
+    const timer = setTimeout(() => this.cancelPreload(key), ttlMs);
     (timer as { unref?: () => void }).unref?.();
     return timer;
   }
@@ -1915,16 +1904,9 @@ class ClientRuntime implements IvmClient {
     while (this.preloads.size >= maxParked) {
       const oldestKey = this.preloads.keys().next().value;
       if (oldestKey === undefined) break;
-      this.expirePreload(oldestKey);
+      this.cancelPreload(oldestKey);
     }
     this.preloads.set(key, { runtime, timer: this.makePreloadTimer(key, ttlMs), adopted: false });
-  }
-
-  private expirePreload(key: string): void {
-    const entry = this.preloads.get(key);
-    if (!entry) return;
-    this.preloads.delete(key);
-    if (!entry.adopted) entry.runtime.dispose();
   }
 
   private cancelPreload(key: string): void {
@@ -1967,15 +1949,8 @@ class ClientRuntime implements IvmClient {
   }
 
   private runtimeMirrorFor(runtime: MountRuntime, tableName: string): ManualCollection | undefined {
-    if (runtime.plan.serverAggregate) return undefined;
-    if (runtime.rootMeta.name === tableName) return runtime.rootMirror;
-    for (const mirror of runtime.sideMirrors.values()) {
-      if (mirror.meta.name === tableName) return mirror;
-    }
-    for (const mirror of runtime.includeMirrors.values()) {
-      if (mirror.meta.name === tableName) return mirror;
-    }
-    return undefined;
+    if (!runtime.remote || runtime.plan.serverAggregate) return undefined;
+    return runtime.allMirrors().find((m) => m.meta.name === tableName);
   }
 
   private findServerTarget(tableName: string): {
@@ -2475,11 +2450,7 @@ class ClientRuntime implements IvmClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const [key, entry] of [...this.preloads]) {
-      clearTimeout(entry.timer);
-      this.preloads.delete(key);
-      if (!entry.adopted) entry.runtime.dispose();
-    }
+    for (const key of [...this.preloads.keys()]) this.cancelPreload(key);
     for (const runtime of [...this.mounts.values()]) runtime.dispose();
     for (const [room, state] of [...this.presenceRooms]) {
       if (state.joined) this.sendPresence(room, "leave");

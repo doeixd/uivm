@@ -1,6 +1,7 @@
 import { defineSurface } from "@doeixd/uivm/client";
-import { h } from "@doeixd/uivm/dom";
+import { h, useValue } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
+import { route } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
 import { IssuesIcon, SearchIcon, SettingsIcon } from "../icons.js";
 import { FeedbackService, RouterService } from "../services.js";
@@ -13,13 +14,15 @@ import { FeedbackService, RouterService } from "../services.js";
 export const ProjectLayout = defineSurface(
   {
     views: { project: activeProjectView },
+    state: { route },
     services: {
       router: RouterService,
       feedback: FeedbackService,
     },
   },
   (req, props: { readonly child: HTMLElement; readonly params: Readonly<Record<string, string>> }) => {
-    const projectId = props.params.projectId || req.services.router.current().projectId;
+    const routeState = useValue(req.state.route);
+    const projectId = props.params.projectId || req.state.route.get().projectId;
 
     return h.div(
       [
@@ -53,8 +56,8 @@ export const ProjectLayout = defineSurface(
                     h.Class(() => ({
                       tab: true,
                       active:
-                        req.services.router.current().page === "issues" ||
-                        req.services.router.current().page === "issueDetail",
+                        routeState().page === "issues" ||
+                        routeState().page === "issueDetail",
                     })),
                     ...routerLink(req.services.router.ivm, "issues", { projectId }),
                   ],
@@ -64,7 +67,7 @@ export const ProjectLayout = defineSurface(
                   [
                     h.Class(() => ({
                       tab: true,
-                      active: req.services.router.current().page === "settings",
+                      active: routeState().page === "settings",
                     })),
                     h.Attr("data-nav-settings", "true"),
                     ...routerLink(req.services.router.ivm, "settings", { projectId }),

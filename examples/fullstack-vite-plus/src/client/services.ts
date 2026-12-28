@@ -1,4 +1,3 @@
-import type { Accessor } from "solid-js";
 import { service } from "@doeixd/uivm/client";
 import type { IvmRouter } from "@doeixd/uivm/router";
 import type { RouteState } from "../shared/tables.js";
@@ -9,7 +8,7 @@ export type PulseIvmRouter = IvmRouter<typeof pulseRoutes>;
 export interface PulseRouter {
   /** Underlying strictly typed `@doeixd/uivm/router` instance (used by `mountRouterOutlet` & `routerLink`). */
   readonly ivm: PulseIvmRouter;
-  readonly current: Accessor<RouteState>;
+  current(): RouteState;
   href(next: Partial<RouteState>): string;
   navigate(next: RouteState): void;
   back(): void;
@@ -20,9 +19,6 @@ export interface PulseRouter {
 }
 
 export interface AppControls {
-  readonly online: Accessor<boolean>;
-  readonly queuedCount: Accessor<number>;
-  readonly role: Accessor<"admin" | "member">;
   setOnline(online: boolean): void;
   setRole(role: "admin" | "member"): Promise<void>;
 }

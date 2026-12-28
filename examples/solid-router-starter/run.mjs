@@ -3,7 +3,7 @@
  * exercises `bridge.route`, `intentPreload`, `bridge.sync`, `bridge.useView` + live
  * BFCache, `mounted.loadMore()`, presence, undo/redo, and one-line SSR `bridge.dehydrate()`.
  */
-import { createRoot, createSignal, flush } from "solid-js";
+import { createRoot, flush } from "solid-js";
 import {
   createMemoryHarness,
   createUndoHistory,
@@ -78,13 +78,13 @@ const ssr = await bridge.dehydrate(
 hydrateClient(harness.client, ssr);
 
 // 2. Reactive @solidjs/router sync + intentPreload + useView + loadMore + undo
-const [pathname] = createSignal("/projects/p1/issues");
-const [search] = createSignal("?status=open");
-const [projectId] = createSignal("p1");
+const pathname = "/projects/p1/issues";
+const search = "?status=open";
+const projectId = "p1";
 
 issuesRoute.preload?.({
   params: { projectId: "p1" },
-  location: { pathname: pathname(), search: search() },
+  location: { pathname, search },
   intent: "preload",
 });
 await harness.flush();
@@ -92,8 +92,8 @@ await harness.flush();
 let viewHandle;
 const dispose = createRoot((d) => {
   bridge.sync({
-    location: { get pathname() { return pathname(); }, get search() { return search(); } },
-    params: { get projectId() { return projectId(); } },
+    location: { get pathname() { return pathname; }, get search() { return search; } },
+    params: { get projectId() { return projectId; } },
   });
   viewHandle = bridge.useView(projectIssues);
   return d;

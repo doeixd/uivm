@@ -3,7 +3,7 @@
  * Kept in application code (not core `@doeixd/uivm`) while driving local
  * `@doeixd/uivm` singleton tables cleanly.
  */
-import { getOwner, onCleanup, type Accessor } from "solid-js";
+import { onCleanup } from "@doeixd/uivm/dom";
 
 export interface HotkeyBindingOptions {
   readonly handler: (event: KeyboardEvent) => void;
@@ -20,7 +20,7 @@ export type HotkeyBinding = ((event: KeyboardEvent) => void) | HotkeyBindingOpti
 export interface BindHotkeysOptions {
   readonly target?: EventTarget;
   readonly chordTimeoutMs?: number;
-  readonly enabled?: Accessor<boolean>;
+  readonly enabled?: () => boolean;
   readonly onChordChange?: (prefix: string | null) => void;
 }
 
@@ -162,6 +162,6 @@ export function bindHotkeys(
     target.removeEventListener("keydown", listener);
   };
 
-  if (getOwner()) onCleanup(dispose);
+  onCleanup(dispose);
   return dispose;
 }

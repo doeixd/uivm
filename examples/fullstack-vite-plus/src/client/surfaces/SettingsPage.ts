@@ -1,6 +1,6 @@
 import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { createTxState, h } from "@doeixd/uivm/dom";
-import { projects, theme } from "../../shared/tables.js";
+import { createTxState, h, useValue } from "@doeixd/uivm/dom";
+import { projects, runtime, theme } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
 import { AlertCircleIcon, WifiIcon, WifiOffIcon } from "../icons.js";
 import { AppControlsService, FeedbackService, RouterService } from "../services.js";
@@ -9,7 +9,7 @@ export const SettingsPage = defineSurface(
   {
     views: { project: activeProjectView },
     writes: { projects },
-    state: { theme },
+    state: { theme, runtime },
     services: {
       router: RouterService,
       controls: AppControlsService,
@@ -17,6 +17,7 @@ export const SettingsPage = defineSurface(
     },
   },
   (req) => {
+    const runtimeState = useValue(req.state.runtime);
     const saveTx = createTxState({
       onSuccess: () => req.services.feedback.setPendingDelta(-1),
       onError: (_err, message) => {
@@ -130,11 +131,11 @@ export const SettingsPage = defineSurface(
                   h.Type("button"),
                   h.Class(() => ({
                     btn: true,
-                    "btn-warn": !req.services.controls.online(),
+                    "btn-warn": !runtimeState().online,
                   })),
                   h.Attr("data-toggle-offline", "true"),
                   h.OnClick(() =>
-                    req.services.controls.setOnline(!req.services.controls.online()),
+                    req.services.controls.setOnline(!req.state.runtime.get().online),
                   ),
                 ],
                 [
@@ -142,16 +143,16 @@ export const SettingsPage = defineSurface(
                     [
                       h.Class(() => ({
                         "conn-icon": true,
-                        online: req.services.controls.online(),
-                        offline: !req.services.controls.online(),
+                        online: runtimeState().online,
+                        offline: !runtimeState().online,
                       })),
                     ],
-                    [() => (req.services.controls.online() ? WifiIcon(13) : WifiOffIcon(13))],
+                    [() => (runtimeState().online ? WifiIcon(13) : WifiOffIcon(13))],
                   ),
                   h.text(() =>
-                    req.services.controls.online()
+                    runtimeState().online
                       ? "Go Offline"
-                      : `Reconnect (${req.services.controls.queuedCount()} queued)`,
+                      : `Reconnect (${runtimeState().queuedCount} queued)`,
                   ),
                 ],
               ),
@@ -170,14 +171,14 @@ export const SettingsPage = defineSurface(
                   h.Attr("data-toggle-role", "true"),
                   h.OnClick(() =>
                     void req.services.controls.setRole(
-                      req.services.controls.role() === "admin" ? "member" : "admin",
+                      req.state.runtime.get().role === "admin" ? "member" : "admin",
                     ),
                   ),
                 ],
                 [
                   h.text(
                     () =>
-                      `Role: ${req.services.controls.role()} → ${req.services.controls.role() === "admin" ? "member" : "admin"}`,
+                      `Role: ${runtimeState().role} → ${runtimeState().role === "admin" ? "member" : "admin"}`,
                   ),
                 ],
               ),

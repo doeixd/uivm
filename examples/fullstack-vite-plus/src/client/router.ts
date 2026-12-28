@@ -1,10 +1,8 @@
-import { createSignal } from "solid-js";
 import {
   createMemoryUrlAdapter,
   type IvmClient,
   type UrlAdapter,
 } from "@doeixd/uivm/client";
-import { flush } from "@doeixd/uivm/dom";
 import { defineRoute, defineRouter } from "@doeixd/uivm/router";
 import { route, type RouteState } from "../shared/tables.js";
 import {
@@ -108,11 +106,7 @@ export function createPulseRouter(
     adapter ? { adapter } : undefined,
   );
 
-  const [current, setCurrent] = createSignal<RouteState>(toPulseRouteState(ivm.current()));
-  const unsub = ivm.subscribe((match) => {
-    setCurrent(toPulseRouteState(match));
-    flush();
-  });
+  const current = (): RouteState => toPulseRouteState(ivm.current());
 
   const navigate = (next: RouteState) => {
     if (next.page === "overview") {
@@ -153,7 +147,6 @@ export function createPulseRouter(
       ivm.prefetch("issueDetail", { projectId, issueId });
     },
     dispose() {
-      unsub();
       ivm.dispose();
     },
   };

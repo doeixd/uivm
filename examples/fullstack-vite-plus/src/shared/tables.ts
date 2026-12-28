@@ -1,5 +1,5 @@
 import { Schema } from "@doeixd/uivm/core";
-import { createDb, localSingleton } from "@doeixd/uivm/client";
+import { createDb, localSingleton, localTable } from "@doeixd/uivm/client";
 import { tableFromDrizzle } from "@doeixd/uivm/drizzle";
 import { commentsTable, issuesTable, projectsTable } from "../db/schema.js";
 
@@ -121,15 +121,80 @@ export const theme = localSingleton<ThemeState>("theme", {
   mode: "dark",
 });
 
-/** Local application UI state (keyboard focus cursor, pending Vim chord, etc.) stored as a genuine TanStack DB table. */
+export interface RuntimeState {
+  online: boolean;
+  queuedCount: number;
+  role: "admin" | "member";
+}
+
+export const runtime = localSingleton<RuntimeState>("runtime", {
+  online: true,
+  queuedCount: 0,
+  role: "admin",
+});
+
+/** Local application UI state (keyboard focus cursor, Vim chord, overlays, pending ops) stored in UIVM. */
 export interface UiState {
   focusedIssueId: string;
   chord: string;
+  pendingOps: number;
+  paletteOpen: boolean;
+  paletteQuery: string;
+  paletteIndex: number;
+  shortcutsOpen: boolean;
 }
 
 export const ui = localSingleton<UiState>("ui", {
   focusedIssueId: "",
   chord: "",
+  pendingOps: 0,
+  paletteOpen: false,
+  paletteQuery: "",
+  paletteIndex: 0,
+  shortcutsOpen: false,
+});
+
+export interface ToastItem {
+  id: string;
+  seq: number;
+  kind: "error" | "success" | "info";
+  message: string;
+}
+
+export const toasts = localTable<ToastItem>("toasts", { key: "id" });
+
+export interface ProjectModalState {
+  open: boolean;
+  name: string;
+  description: string;
+  color: string;
+}
+
+export const projectModal = localSingleton<ProjectModalState>("projectModal", {
+  open: false,
+  name: "",
+  description: "",
+  color: "#38bdf8",
+});
+
+export interface IssueDraftState {
+  title: string;
+  priority: "low" | "medium" | "high";
+}
+
+export const issueDraft = localSingleton<IssueDraftState>("issueDraft", {
+  title: "",
+  priority: "medium",
+});
+
+export interface CommentDraftState {
+  body: string;
+  author: string;
+}
+
+export const commentDraft = localSingleton<CommentDraftState>("commentDraft", {
+  body: "",
+  author: "Ada",
 });
 
 export const pulseDb = createDb({
@@ -139,5 +204,10 @@ export const pulseDb = createDb({
   route,
   filters,
   theme,
+  runtime,
   ui,
+  toasts,
+  projectModal,
+  issueDraft,
+  commentDraft,
 });

@@ -1,4 +1,3 @@
-import { createSignal } from "solid-js";
 import {
   attachBroadcastSync,
   createOfflineTransport,
@@ -7,7 +6,7 @@ import {
   persistLocalTable,
   type ConfirmedSnapshot,
 } from "@doeixd/uivm/client";
-import { flush, hydrate } from "@doeixd/uivm/dom";
+import { hydrate } from "@doeixd/uivm/dom";
 import { mountDevtools } from "@doeixd/uivm/devtools";
 import { pulseDb, theme } from "../shared/tables.js";
 import { allPulseViews } from "../shared/views.js";
@@ -49,43 +48,40 @@ if (window.__UIVM_SSR__?.snapshot) {
 // Persist & hydrate Dark/Light theme via localStorage (synced with pre-paint script in index.html)
 const initialDomTheme =
   document.documentElement.dataset.theme === "light" ? "light" : "dark";
-client.singleton(theme).set({ mode: initialDomTheme });
+client.db.theme.set({ mode: initialDomTheme });
 persistLocalTable(client, theme, { key: "pulse:theme" });
 
-// Mirror local filters, theme, and route seamlessly across browser tabs
-attachBroadcastSync(client, { channelName: "pulse:local" });
+// Mirror shared local filters and theme across browser tabs (keep ephemeral UI/drafts tab-local)
+attachBroadcastSync(client, {
+  channelName: "pulse:local",
+  tables: ["filters", "theme"],
+});
 
 const router = createPulseRouter(client);
 
-const [online, setOnlineSignal] = createSignal(true);
-const [queuedCount, setQueuedCount] = createSignal(offlineTransport.queuedCount());
-const [role, setRoleSignal] = createSignal<"admin" | "member">(
-  window.__UIVM_SSR__?.role ?? "admin",
-);
+client.db.runtime.set({
+  online: true,
+  queuedCount: offlineTransport.queuedCount(),
+  role: window.__UIVM_SSR__?.role ?? "admin",
+});
 
-offlineTransport.onQueueChange((count) => {
-  setQueuedCount(count);
-  flush();
+offlineTransport.onQueueChange((queuedCount) => {
+  client.db.runtime.set({ queuedCount });
 });
 
 const controls: AppControls = {
-  online,
-  queuedCount,
-  role,
-  setOnline(next: boolean) {
-    offlineTransport.setOnline(next);
-    setOnlineSignal(next);
-    flush();
+  setOnline(online: boolean) {
+    offlineTransport.setOnline(online);
+    client.db.runtime.set({ online });
   },
-  async setRole(next: "admin" | "member") {
+  async setRole(role: "admin" | "member") {
     const res = await fetch("/api/uivm/role", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ role: next }),
+      body: JSON.stringify({ role }),
     });
     if (res.ok) {
-      setRoleSignal(next);
-      flush();
+      client.db.runtime.set({ role });
     }
   },
 };
