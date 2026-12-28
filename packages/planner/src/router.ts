@@ -9,10 +9,21 @@
  */
 import { AsyncResult, Cause, createLiveValue, type LiveValue } from "@doeixd/uivm-core";
 import type { IvmClient } from "./client.js";
-import { unwrapViewDefs, type AnyViewDef } from "./derived.js";
+import {
+  unwrapDerivedValueViews,
+  unwrapViewDefs,
+  type AnyViewDef,
+  type DerivedValueDef,
+} from "./derived.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
 import type { Params } from "./plan.js";
-import { getSingletonMeta, getTableMeta, type LocalSingleton, type ViewDef } from "./query.js";
+import {
+  getSingletonMeta,
+  getTableMeta,
+  localSingleton,
+  type LocalSingleton,
+  type ViewDef,
+} from "./query.js";
 import type { IvmServer } from "./server.js";
 import type { Surface } from "./surface.js";
 import {
@@ -338,8 +349,10 @@ export interface RouterConfig<
   RouteTableState extends object = any,
 > {
   readonly routes: Routes;
-  /** Optional `localSingleton` automatically kept in sync with the matched route (powers parameterized server cuts!). */
+  /** Optional `localSingleton` automatically kept in sync with the matched route (powers parameterized server cuts!). When omitted, `defineRouter` creates and owns one automatically (`routerDef.routeTable`). */
   readonly routeTable?: LocalSingleton<RouteTableState>;
+  /** Default param values merged into `router.params()` and the auto-created `routeTable` when absent from the URL. */
+  readonly defaultParams?: Readonly<Record<string, string>>;
   /** Map a `RouteMatch` into `routeTable`'s state (defaults to `{ page: match.id, ...match.params }`). */
   readonly toRouteTable?: (match: RouteMatch) => RouteTableState;
   /** Optional additional `UrlStateDef` tables (e.g. `filtersUrl`) synced automatically on the same URL adapter. */
@@ -380,6 +393,12 @@ export interface IvmRouter<Routes extends readonly RouteDef<any, any, any, any>[
   readonly cache: Required<RouterCacheOptions>;
   /** Current matched route (with nested `chain`, `params`, and `query` — auto-tracked reactively in DOM!). */
   readonly current: LiveValue<RouteMatch<RouteIdOf<Routes>>>;
+  /** Auto-tracked reactive route params (`router.params().projectId`), merged with `defaultParams`. */
+  readonly params: LiveValue<Readonly<Record<string, string>>>;
+  /** Auto-tracked reactive route query params (`router.query()`). */
+  readonly query: LiveValue<Readonly<Record<string, unknown>>>;
+  /** The router's backing `localSingleton` (user-provided `routeTable` or router-owned default). */
+  readonly routeTable: LocalSingleton<any>;
   /** Subscribe to route transitions (fires after `routeTable` has updated). */
   subscribe(listener: (match: RouteMatch<RouteIdOf<Routes>>) => void): () => void;
   /** Subscribe right BEFORE `routeTable` updates on a transition (lets outlets park exiting cuts under original params). */
@@ -437,6 +456,8 @@ export interface IvmRouter<Routes extends readonly RouteDef<any, any, any, any>[
  */
 export interface RouterDefinition<Routes extends readonly RouteDef<any, any, any, any>[]> {
   readonly config: RouterConfig<Routes, any>;
+  /** Router-owned (or caller-provided) `localSingleton` kept in sync with every navigation — usable directly in `defineView` joins! */
+  readonly routeTable: LocalSingleton<any>;
   /** Deduplicated list of all underlying `ViewDef`s required across every route surface, route `views`, and `globalViews`. */
   readonly views: readonly ViewDef<any, any>[];
   match(urlOrPath: string): RouteMatch<RouteIdOf<Routes>>;
@@ -475,6 +496,12 @@ function collectNodeViews(node: CompiledNode, fromLayerIndex = 0): ViewDef<any, 
     if (surfaceViews) {
       for (const v of Object.values(surfaceViews) as AnyViewDef<any>[]) add(v);
     }
+    const surfaceValues = layer.route.surface?.requires?.values;
+    if (surfaceValues) {
+      for (const dv of Object.values(surfaceValues) as DerivedValueDef<any, any, any>[]) {
+        for (const base of unwrapDerivedValueViews(dv)) add(base);
+      }
+    }
     if (layer.route.views) {
       for (const v of layer.route.views as AnyViewDef<any>[]) add(v);
     }
@@ -493,10 +520,15 @@ export function defineRouter<
 >(config: RouterConfig<Routes, RouteTableState>): RouterDefinition<Routes> {
   const { all, byId } = compileTree(config.routes);
   const basePath = config.basePath ? normalizePath(config.basePath) : "";
-  const routeTableName = config.routeTable ? getTableMeta(config.routeTable).name : undefined;
-  const routeTableInitial = config.routeTable
-    ? (getSingletonMeta(config.routeTable).initial as Record<string, unknown>)
-    : {};
+  const defaultParams: Readonly<Record<string, string>> = config.defaultParams ?? {};
+  const ownedRouteTable: LocalSingleton<any> =
+    config.routeTable ??
+    localSingleton<Record<string, string>>("__uivm_route", {
+      page: "",
+      ...defaultParams,
+    });
+  const routeTableName = getTableMeta(ownedRouteTable).name;
+  const routeTableInitial = getSingletonMeta(ownedRouteTable).initial as Record<string, unknown>;
 
   const stripBase = (p: string): string => {
     if (!basePath || basePath === "/") return p;
@@ -627,6 +659,7 @@ export function defineRouter<
     }
     return {
       ...routeTableInitial,
+      ...defaultParams,
       page: match.id,
       ...match.params,
     };
@@ -732,6 +765,7 @@ export function defineRouter<
 
   return {
     config,
+    routeTable: ownedRouteTable,
     views: allRouterViews,
     match: (urlOrPath) => matchNode(urlOrPath).match,
     href: (id, ...args: any[]) => formatHref(id, args[0], args[1]),
@@ -746,7 +780,10 @@ export function defineRouter<
         restoreScroll: config.cache?.restoreScroll ?? true,
       };
 
-      const routeSingleton = config.routeTable ? client.singleton(config.routeTable) : undefined;
+      const routeSingleton =
+        config.routeTable || client.localTable(ownedRouteTable)
+          ? client.singleton(ownedRouteTable)
+          : undefined;
       const querySyncs: UrlTableSyncHandle<any>[] = (config.queryTables ?? []).map((def) =>
         syncUrlTable(client, def, { adapter }),
       );
@@ -989,11 +1026,30 @@ export function defineRouter<
         () => currentMatch,
         subscribeRouter,
       );
+      const readMergedParams = (): Readonly<Record<string, string>> => ({
+        ...defaultParams,
+        ...currentMatch.params,
+      });
+      const paramsLive = createLiveValue<Readonly<Record<string, string>>>(
+        readMergedParams,
+        (l) => subscribeRouter(() => l(readMergedParams())),
+        undefined,
+        true,
+      );
+      const queryLive = createLiveValue<Readonly<Record<string, unknown>>>(
+        () => currentMatch.query,
+        (l) => subscribeRouter((m) => l(m.query)),
+        undefined,
+        true,
+      );
 
       return {
         client,
         cache,
         current: currentLive,
+        params: paramsLive,
+        query: queryLive,
+        routeTable: ownedRouteTable,
         subscribe: subscribeRouter,
         onBeforeCommit(listener) {
           beforeCommitListeners.add(listener);

@@ -47,6 +47,26 @@ export interface TxState {
     tx: T,
     meta?: { readonly label?: string },
   ): T;
+  /**
+   * Validates `row` against `target.table`'s schema & validator, sets inline field
+   * errors on failure, or clears errors and tracks `target.insert(valid)` on success.
+   */
+  insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    target: BoundWriteHandleLike<Row, T>,
+    row: Row,
+    meta?: { readonly label?: string },
+  ): T | undefined;
+  /**
+   * Validates `{ ...currentRow, ...partial }` against `target.table`'s schema &
+   * validator, sets inline field errors on failure, or clears errors and tracks
+   * `target.patch(key, partial)` on success.
+   */
+  patch<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    target: BoundWriteHandleLike<Row, T>,
+    currentRow: Readonly<Row>,
+    partial: Partial<Row>,
+    meta?: { readonly label?: string; readonly key?: string },
+  ): T | undefined;
 }
 
 function issuesToFieldMap(issues: readonly ValidationIssue[]): Record<string, string> {
@@ -157,6 +177,39 @@ export function createTxState(options: TxStateOptions = {}): TxState {
     setValidationIssues,
     clear,
     track,
+    insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+      target: BoundWriteHandleLike<Row, T>,
+      row: Row,
+      meta?: { readonly label?: string },
+    ): T | undefined {
+      const check = runStructuralTableValidation(target.table, row);
+      if (!check.ok) {
+        setValidationIssues(check.issues, check.message);
+        return undefined;
+      }
+      clear();
+      return track(target.insert(check.value), meta);
+    },
+    patch<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+      target: BoundWriteHandleLike<Row, T>,
+      currentRow: Readonly<Row>,
+      partial: Partial<Row>,
+      meta?: { readonly label?: string; readonly key?: string },
+    ): T | undefined {
+      const merged = { ...currentRow, ...partial } as Row;
+      const check = runStructuralTableValidation(target.table, merged);
+      if (!check.ok) {
+        setValidationIssues(check.issues, check.message);
+        return undefined;
+      }
+      clear();
+      const key =
+        meta?.key ??
+        (target.table.__ivmTable.getKey
+          ? String(target.table.__ivmTable.getKey(currentRow as Row))
+          : String((currentRow as { id?: unknown }).id ?? ""));
+      return track(target.patch(key, partial), meta?.label ? { label: meta.label } : undefined);
+    },
   };
 }
 
@@ -174,9 +227,19 @@ export interface DraftSingletonLike<State extends object> {
 export interface DraftTableLike<Row extends object = any> {
   readonly __ivmTable: {
     readonly name: string;
+    readonly getKey?: (row: Row) => string;
     readonly schema?: unknown;
     readonly validate?: (row: Row) => unknown;
   };
+}
+
+export interface BoundWriteHandleLike<
+  Row extends object = any,
+  T extends { readonly settled: Promise<unknown> } = { readonly settled: Promise<unknown> },
+> {
+  readonly table: DraftTableLike<Row>;
+  insert(row: Row): T;
+  patch(key: string, partial: Partial<Row>): T;
 }
 
 export interface DraftOptions<State extends object> extends TxStateOptions {
@@ -208,6 +271,14 @@ export interface DraftHandle<State extends object> {
     table: DraftTableLike<Row>,
     candidate: Row,
     commit: (valid: Row) => T,
+    meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
+  ): T | undefined;
+  /**
+   * Shorthand for `submit(target.table, candidate, (valid) => target.insert(valid), meta)`.
+   */
+  insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    target: BoundWriteHandleLike<Row, T>,
+    candidate: Row,
     meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
   ): T | undefined;
 }
@@ -343,6 +414,28 @@ export function createDraft<State extends object>(
       }
       tx.clear();
       const result = tx.track(commit(check.value), meta?.label ? { label: meta.label } : undefined);
+      if (meta?.reset === true) {
+        reset();
+      } else if (meta?.reset && typeof meta.reset === "object") {
+        singleton.set(meta.reset);
+      }
+      return result;
+    },
+    insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+      target: BoundWriteHandleLike<Row, T>,
+      candidate: Row,
+      meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
+    ): T | undefined {
+      const check = runStructuralTableValidation(target.table, candidate);
+      if (!check.ok) {
+        tx.setValidationIssues(check.issues, check.message);
+        return undefined;
+      }
+      tx.clear();
+      const result = tx.track(
+        target.insert(check.value),
+        meta?.label ? { label: meta.label } : undefined,
+      );
       if (meta?.reset === true) {
         reset();
       } else if (meta?.reset && typeof meta.reset === "object") {

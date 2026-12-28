@@ -192,6 +192,78 @@ export function runDomEffect<T>(
   }
 }
 
+/**
+ * Runs an auto-tracked reactive side effect over UIVM values (`SingletonHandle`,
+ * `LiveValue`, `LiveStream`, `client.status`, `router.current`) and SolidJS 2.0
+ * signals. Automatically re-runs when tracked dependencies change, runs any
+ * returned cleanup before the next execution or on owner disposal, and skips
+ * execution during Node SSR.
+ */
+export function effect(fn: () => void | (() => void)): () => void {
+  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) return () => {};
+  let userCleanup: (() => void) | undefined;
+  let disposed = false;
+
+  const runCleanup = () => {
+    const c = userCleanup;
+    userCleanup = undefined;
+    if (typeof c === "function") {
+      try {
+        c();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const attach = () => {
+    solidOnCleanup(() => {
+      disposed = true;
+      runCleanup();
+    });
+    createEffect(
+      () => {
+        runCleanup();
+        if (disposed) return undefined;
+        return fn();
+      },
+      (cleanup) => {
+        if (disposed) {
+          if (typeof cleanup === "function") {
+            try {
+              cleanup();
+            } catch {
+              /* ignore */
+            }
+          }
+          return;
+        }
+        userCleanup = typeof cleanup === "function" ? cleanup : undefined;
+      },
+    );
+  };
+
+  if (getOwner()) {
+    attach();
+    return () => {
+      disposed = true;
+      runCleanup();
+    };
+  }
+
+  const disposeRoot = createRoot((dispose) => {
+    attach();
+    return dispose;
+  });
+  flush();
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    runCleanup();
+    disposeRoot();
+  };
+}
+
 function createManagedEffect(
   target: Node,
   compute: () => unknown,

@@ -50,9 +50,34 @@ export interface DevtoolsCutSnapshot {
   };
 }
 
+export interface DevtoolsDerivedSnapshot {
+  readonly name: string;
+  readonly kind: "view" | "value";
+  readonly sources: readonly string[];
+  readonly visible?: number;
+}
+
+export interface DevtoolsStatusSnapshot {
+  readonly online: boolean;
+  readonly queuedMutations: number;
+  readonly pendingMutations: number;
+  readonly activeCuts: number;
+  readonly watermark: bigint;
+}
+
+export interface DevtoolsLocalTableDetail {
+  readonly name: string;
+  readonly rows: number;
+  readonly persist: boolean | string;
+  readonly broadcast: boolean;
+  readonly singleton: boolean;
+}
+
 export interface DevtoolsInspectSnapshot {
   readonly lastWatermark: bigint;
+  readonly status?: DevtoolsStatusSnapshot;
   readonly activeCuts: readonly DevtoolsCutSnapshot[];
+  readonly derivedViews?: readonly DevtoolsDerivedSnapshot[];
   readonly pendingMutations: readonly {
     readonly clientSeq: number;
     readonly table: string;
@@ -60,12 +85,16 @@ export interface DevtoolsInspectSnapshot {
     readonly key: string;
   }[];
   readonly localTables: Readonly<Record<string, number>>;
+  readonly localTableDetails?: readonly DevtoolsLocalTableDetail[];
   readonly preloadCount: number;
 }
 
 export interface DevtoolsClientLike {
   inspect(): DevtoolsInspectSnapshot;
   subscribeEvents?(listener: (event: DevtoolsClientEvent) => void): () => void;
+  readonly status?: {
+    subscribe(listener: (status: DevtoolsStatusSnapshot) => void): () => void;
+  };
 }
 
 export interface MountDevtoolsOptions {
@@ -136,6 +165,7 @@ export function mountDevtools(
   };
 
   let unsubEvents: (() => void) | undefined;
+  let unsubStatus: (() => void) | undefined;
   const mountHandle: MountHandle = mount(target, () => {
     const [open, _setOpen] = createSignal(Boolean(options.initiallyOpen));
     const [tab, _setTab] = createSignal<"cuts" | "events" | "state">("cuts");
@@ -193,7 +223,10 @@ export function mountDevtools(
               [
                 h.text(() => {
                   const s = snapshot();
-                  return `uivm • wm:${s.lastWatermark.toString()} • ${s.activeCuts.length} cuts • ${s.pendingMutations.length} pending`;
+                  const st = s.status;
+                  const conn = st && !st.online ? `OFFLINE (${st.queuedMutations}q) • ` : "";
+                  const derived = (s.derivedViews?.length ?? 0) > 0 ? ` +${s.derivedViews!.length} derived` : "";
+                  return `uivm • ${conn}wm:${s.lastWatermark.toString()} • ${s.activeCuts.length} cuts${derived} • ${s.pendingMutations.length} pending`;
                 }),
               ],
             ),
@@ -304,7 +337,12 @@ export function mountDevtools(
                       ],
                       [
                         h.text(() => {
-                          if (tabKey === "cuts") return `Cuts (${snapshot().activeCuts.length})`;
+                          if (tabKey === "cuts") {
+                            const d = snapshot().derivedViews?.length ?? 0;
+                            return d > 0
+                              ? `Cuts (${snapshot().activeCuts.length}+${d})`
+                              : `Cuts (${snapshot().activeCuts.length})`;
+                          }
                           if (tabKey === "events") return `Events (${events().length})`;
                           return `State (${snapshot().pendingMutations.length} pending)`;
                         }),
@@ -327,34 +365,75 @@ export function mountDevtools(
                       const activeTab = tab();
                       const snap = snapshot();
                       if (activeTab === "cuts") {
-                        if (snap.activeCuts.length === 0) {
+                        const derived = snap.derivedViews ?? [];
+                        if (snap.activeCuts.length === 0 && derived.length === 0) {
                           return h.div([h.Style({ color: "#94a3b8" })], ["No active cuts."]);
                         }
-                        return snap.activeCuts.map((cut) =>
-                          h.div(
-                            [
-                              h.Attr("data-uivm-cut", cut.cutId),
-                              h.Style({
-                                padding: "6px 8px",
-                                marginBottom: "6px",
-                                background: "#1e293b",
-                                borderRadius: "6px",
-                                border: "1px solid #334155",
-                              }),
-                            ],
-                            [
-                              h.div([h.Style({ fontWeight: "700", color: "#f8fafc" })], [
-                                `${cut.view} (${cut.cutId})`,
-                              ]),
-                              h.div([h.Style({ color: "#94a3b8", fontSize: "11px" })], [
-                                `root=${cut.plan.root} • placement=${cut.plan.placement} • wm=${cut.watermark.toString()} • rows=${cut.stats.visible} • nested=${cut.stats.nestedStreams}`,
-                              ]),
-                              h.div([h.Style({ color: "#7dd3fc", fontSize: "11px" })], [
-                                `server[joins:${cut.plan.server.joins.length}, inc:${cut.plan.server.includes.length}${cut.plan.server.limit ? `, limit:${cut.plan.server.limit.count}+${cut.plan.server.limit.overscan}` : ""}] | client[joins:${cut.plan.client.joins.length}, inc:${cut.plan.client.includes.length}]`,
-                              ]),
-                            ],
+                        return [
+                          ...snap.activeCuts.map((cut) =>
+                            h.div(
+                              [
+                                h.Attr("data-uivm-cut", cut.cutId),
+                                h.Style({
+                                  padding: "6px 8px",
+                                  marginBottom: "6px",
+                                  background: "#1e293b",
+                                  borderRadius: "6px",
+                                  border: "1px solid #334155",
+                                }),
+                              ],
+                              [
+                                h.div([h.Style({ fontWeight: "700", color: "#f8fafc" })], [
+                                  `${cut.view} (${cut.cutId})`,
+                                ]),
+                                h.div([h.Style({ color: "#94a3b8", fontSize: "11px" })], [
+                                  `root=${cut.plan.root} • placement=${cut.plan.placement} • wm=${cut.watermark.toString()} • rows=${cut.stats.visible} • nested=${cut.stats.nestedStreams}`,
+                                ]),
+                                h.div([h.Style({ color: "#7dd3fc", fontSize: "11px" })], [
+                                  `server[joins:${cut.plan.server.joins.length}, inc:${cut.plan.server.includes.length}${cut.plan.server.limit ? `, limit:${cut.plan.server.limit.count}+${cut.plan.server.limit.overscan}` : ""}] | client[joins:${cut.plan.client.joins.length}, inc:${cut.plan.client.includes.length}]`,
+                                ]),
+                              ],
+                            ),
                           ),
-                        );
+                          ...(derived.length > 0
+                            ? [
+                                h.div(
+                                  [
+                                    h.Style({
+                                      fontWeight: "700",
+                                      color: "#c084fc",
+                                      marginTop: "6px",
+                                      marginBottom: "4px",
+                                      fontSize: "11px",
+                                    }),
+                                  ],
+                                  [`Derived (${derived.length} • 0 server cuts)`],
+                                ),
+                                ...derived.map((d) =>
+                                  h.div(
+                                    [
+                                      h.Attr("data-uivm-derived", d.name),
+                                      h.Style({
+                                        padding: "5px 8px",
+                                        marginBottom: "5px",
+                                        background: "#1e1b4b",
+                                        borderRadius: "6px",
+                                        border: "1px solid #4c1d95",
+                                      }),
+                                    ],
+                                    [
+                                      h.div([h.Style({ fontWeight: "700", color: "#e9d5ff" })], [
+                                        `${d.name} [${d.kind === "value" ? "derived value" : "derived view"}]`,
+                                      ]),
+                                      h.div([h.Style({ color: "#c4b5fd", fontSize: "11px" })], [
+                                        `from: ${d.sources.join(", ") || "local"}${d.visible !== undefined ? ` • rows=${d.visible}` : ""}`,
+                                      ]),
+                                    ],
+                                  ),
+                                ),
+                              ]
+                            : []),
+                        ];
                       }
                       if (activeTab === "events") {
                         const list = events();
@@ -381,7 +460,30 @@ export function mountDevtools(
                           ),
                         );
                       }
+                      const st = snap.status;
+                      const localDetails = snap.localTableDetails;
                       return h.div([], [
+                        ...(st
+                          ? [
+                              h.div(
+                                [
+                                  h.Attr("data-uivm-devtools-status", st.online ? "online" : "offline"),
+                                  h.Style({
+                                    padding: "5px 8px",
+                                    marginBottom: "8px",
+                                    borderRadius: "6px",
+                                    background: st.online ? "#052e16" : "#451a03",
+                                    border: `1px solid ${st.online ? "#166534" : "#92400e"}`,
+                                    color: st.online ? "#86efac" : "#fcd34d",
+                                    fontSize: "11px",
+                                  }),
+                                ],
+                                [
+                                  `${st.online ? "ONLINE" : "OFFLINE"} • queued=${st.queuedMutations} • pending=${st.pendingMutations} • cuts=${st.activeCuts} • preloads=${snap.preloadCount}`,
+                                ],
+                              ),
+                            ]
+                          : []),
                         h.div([h.Style({ fontWeight: "700", marginBottom: "4px" })], [
                           `Pending mutations (${snap.pendingMutations.length})`,
                         ]),
@@ -395,11 +497,28 @@ export function mountDevtools(
                         h.div([h.Style({ fontWeight: "700", marginTop: "8px", marginBottom: "4px" })], [
                           "Local tables",
                         ]),
-                        ...Object.entries(snap.localTables).map(([name, count]) =>
-                          h.div([h.Style({ fontSize: "11px", color: "#a7f3d0" })], [
-                            `${name}: ${count} row(s)`,
-                          ]),
-                        ),
+                        ...(localDetails
+                          ? localDetails.map((t) => {
+                              const tags = [
+                                t.singleton ? "singleton" : "",
+                                t.persist ? (typeof t.persist === "string" ? `persist:${t.persist}` : "persist") : "",
+                                t.broadcast ? "broadcast" : "",
+                              ].filter(Boolean);
+                              return h.div(
+                                [
+                                  h.Attr("data-uivm-local-table", t.name),
+                                  h.Style({ fontSize: "11px", color: "#a7f3d0" }),
+                                ],
+                                [
+                                  `${t.name}: ${t.rows} row(s)${tags.length > 0 ? ` [${tags.join(", ")}]` : ""}`,
+                                ],
+                              );
+                            })
+                          : Object.entries(snap.localTables).map(([name, count]) =>
+                              h.div([h.Style({ fontSize: "11px", color: "#a7f3d0" })], [
+                                `${name}: ${count} row(s)`,
+                              ]),
+                            )),
                       ]);
                     },
                   ],
@@ -445,6 +564,25 @@ export function mountDevtools(
     };
   }
 
+  if (client.status && typeof client.status.subscribe === "function") {
+    let statusScheduled = false;
+    let statusDisposed = false;
+    const rawUnsub = client.status.subscribe(() => {
+      if (statusScheduled || statusDisposed) return;
+      statusScheduled = true;
+      queueMicrotask(() => {
+        statusScheduled = false;
+        if (statusDisposed) return;
+        setSnapshot(client.inspect());
+        flush();
+      });
+    });
+    unsubStatus = () => {
+      statusDisposed = true;
+      rawUnsub();
+    };
+  }
+
   return {
     refresh,
     setOpen(next: boolean) {
@@ -459,7 +597,13 @@ export function mountDevtools(
       } catch {
         /* ignore */
       }
+      try {
+        unsubStatus?.();
+      } catch {
+        /* ignore */
+      }
       unsubEvents = undefined;
+      unsubStatus = undefined;
       mountHandle.unmount();
     },
   };

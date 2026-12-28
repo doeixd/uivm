@@ -11,10 +11,14 @@ import type { IvmClient, MountedView, SingletonHandle, ClientTx } from "./client
 import { bindTableHandle, type BoundTableHandle } from "./db.js";
 import {
   isDerivedView,
+  mountDerivedValue,
   mountDerivedView,
+  unwrapDerivedValueViews,
   unwrapViewDefs,
   type AnyViewDef,
+  type DerivedValueDef,
   type DerivedViewDef,
+  type MountedDerivedValue,
   type MountedDerivedView,
 } from "./derived.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
@@ -52,13 +56,17 @@ export type ViewRowOf<V> = V extends DerivedViewDef<any, infer Out, any, any>
     ? Row
     : never;
 
+export type DerivedValueOutputOf<V> = V extends DerivedValueDef<infer Out, any, any> ? Out : never;
+
 export interface RequirementsSpec<
   TViews extends Record<string, AnyViewDef<any>> = Record<string, never>,
   TWrites extends Record<string, Table<any, any, any>> = Record<string, never>,
   TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
   TServices extends Record<string, ServiceTag<any>> = Record<string, never>,
+  TValues extends Record<string, DerivedValueDef<any, any, any>> = Record<string, never>,
 > {
   readonly views?: TViews;
+  readonly values?: TValues;
   readonly writes?: TWrites;
   readonly state?: TState;
   readonly services?: TServices;
@@ -77,6 +85,10 @@ type ResolvedViews<T> = {
     : MountedView<ViewRowOf<NonEmptyRecord<T>[K]>>;
 };
 
+type ResolvedValues<T> = {
+  readonly [K in keyof NonEmptyRecord<T>]: MountedDerivedValue<DerivedValueOutputOf<NonEmptyRecord<T>[K]>>;
+};
+
 type ResolvedWrites<T> = {
   readonly [K in keyof NonEmptyRecord<T>]: BoundTableHandle<TableOutput<NonEmptyRecord<T>[K]>>;
 };
@@ -89,60 +101,64 @@ type ResolvedServices<T> = {
   readonly [K in keyof NonEmptyRecord<T>]: ServiceType<NonEmptyRecord<T>[K]>;
 };
 
-export interface ResolvedRequirements<Spec extends RequirementsSpec<any, any, any, any>> {
+export interface ResolvedRequirements<Spec extends RequirementsSpec<any, any, any, any, any>> {
   readonly views: ResolvedViews<Spec["views"]>;
+  readonly values: ResolvedValues<Spec["values"]>;
   readonly writes: ResolvedWrites<Spec["writes"]>;
   readonly state: ResolvedState<Spec["state"]>;
   readonly services: ResolvedServices<Spec["services"]>;
   readonly tx: ClientTx;
 }
 
-export type ServiceInputs<Spec extends RequirementsSpec<any, any, any, any>> =
+export type ServiceInputs<Spec extends RequirementsSpec<any, any, any, any, any>> =
   keyof NonEmptyRecord<Spec["services"]> extends never
     ? { readonly services?: Record<string, never> }
     : { readonly services: ResolvedServices<Spec["services"]> };
 
-type MergeField<A, B, K extends keyof RequirementsSpec<any, any, any, any>> =
+type MergeField<A, B, K extends keyof RequirementsSpec<any, any, any, any, any>> =
   NonEmptyRecord<A extends Record<K, infer V> ? V : {}> &
   NonEmptyRecord<B extends Record<K, infer V> ? V : {}>;
 
 export type MergedSpec<A, B> = {
   readonly views: MergeField<A, B, "views">;
+  readonly values: MergeField<A, B, "values">;
   readonly writes: MergeField<A, B, "writes">;
   readonly state: MergeField<A, B, "state">;
   readonly services: MergeField<A, B, "services">;
 };
 
 export function mergeRequirements<
-  A extends RequirementsSpec<any, any, any, any>,
-  B extends RequirementsSpec<any, any, any, any>,
+  A extends RequirementsSpec<any, any, any, any, any>,
+  B extends RequirementsSpec<any, any, any, any, any>,
 >(a: A, b: B): MergedSpec<A, B>;
 export function mergeRequirements<
-  A extends RequirementsSpec<any, any, any, any>,
-  B extends RequirementsSpec<any, any, any, any>,
-  C extends RequirementsSpec<any, any, any, any>,
+  A extends RequirementsSpec<any, any, any, any, any>,
+  B extends RequirementsSpec<any, any, any, any, any>,
+  C extends RequirementsSpec<any, any, any, any, any>,
 >(a: A, b: B, c: C): MergedSpec<MergedSpec<A, B>, C>;
 export function mergeRequirements<
-  A extends RequirementsSpec<any, any, any, any>,
-  B extends RequirementsSpec<any, any, any, any>,
-  C extends RequirementsSpec<any, any, any, any>,
-  D extends RequirementsSpec<any, any, any, any>,
+  A extends RequirementsSpec<any, any, any, any, any>,
+  B extends RequirementsSpec<any, any, any, any, any>,
+  C extends RequirementsSpec<any, any, any, any, any>,
+  D extends RequirementsSpec<any, any, any, any, any>,
 >(a: A, b: B, c: C, d: D): MergedSpec<MergedSpec<MergedSpec<A, B>, C>, D>;
 export function mergeRequirements(
-  ...specs: readonly RequirementsSpec<any, any, any, any>[]
-): RequirementsSpec<any, any, any, any> {
-  const views: Record<string, ViewDef<any, any>> = {};
+  ...specs: readonly RequirementsSpec<any, any, any, any, any>[]
+): RequirementsSpec<any, any, any, any, any> {
+  const views: Record<string, AnyViewDef<any>> = {};
+  const values: Record<string, DerivedValueDef<any, any, any>> = {};
   const writes: Record<string, Table<any, any, any>> = {};
   const state: Record<string, LocalSingleton<any>> = {};
   const services: Record<string, ServiceTag<any>> = {};
   for (const spec of specs) {
     if (!spec) continue;
     if (spec.views) Object.assign(views, spec.views);
+    if (spec.values) Object.assign(values, spec.values);
     if (spec.writes) Object.assign(writes, spec.writes);
     if (spec.state) Object.assign(state, spec.state);
     if (spec.services) Object.assign(services, spec.services);
   }
-  return { views, writes, state, services };
+  return { views, values, writes, state, services };
 }
 
 export interface SurfaceDisposeOptions {
@@ -152,13 +168,13 @@ export interface SurfaceDisposeOptions {
   readonly maxParked?: number;
 }
 
-export interface ResolvedSurfaceHandle<Spec extends RequirementsSpec<any, any, any, any>> {
+export interface ResolvedSurfaceHandle<Spec extends RequirementsSpec<any, any, any, any, any>> {
   readonly req: ResolvedRequirements<Spec>;
   dispose(options?: SurfaceDisposeOptions): void;
 }
 
 export interface Surface<
-  Spec extends RequirementsSpec<any, any, any, any>,
+  Spec extends RequirementsSpec<any, any, any, any, any>,
   Props = void,
   Out = unknown,
 > {
@@ -170,7 +186,7 @@ export interface Surface<
     client: IvmClient,
     options?: ServiceInputs<Spec>,
   ): ResolvedSurfaceHandle<Spec>;
-  /** Preloads every view declared in `requires.views` (e.g. on link hover / router intent). */
+  /** Preloads every view declared in `requires.views` & `requires.values` (e.g. on link hover / router intent). */
   preload(
     client: IvmClient,
     options?: {
@@ -178,7 +194,7 @@ export interface Surface<
       readonly ttlMs?: number;
     },
   ): () => void;
-  /** SSR-dehydrates every view declared in `requires.views` into one merged `ConfirmedSnapshot`. */
+  /** SSR-dehydrates every view declared in `requires.views` & `requires.values` into one merged `ConfirmedSnapshot`. */
   dehydrate(
     server: IvmServer,
     params?: Partial<Record<keyof NonEmptyRecord<Spec["views"]>, Params>>,
@@ -188,10 +204,10 @@ export interface Surface<
 
 /**
  * Defines a typed UI surface / component with explicit upward-composable
- * requirements (`views`, `writes`, `state`, `services`).
+ * requirements (`views`, `values`, `writes`, `state`, `services`).
  */
 export function defineSurface<
-  const Spec extends RequirementsSpec<any, any, any, any>,
+  const Spec extends RequirementsSpec<any, any, any, any, any>,
   Props = void,
   Out = unknown,
 >(
@@ -220,8 +236,10 @@ export function defineSurface<
       }
 
       const mountedViews: Record<string, MountedView<any>> = {};
+      const mountedValues: Record<string, MountedDerivedValue<any>> = {};
       const mountedList: MountedView<any>[] = [];
       const derivedList: MountedDerivedView<any, any>[] = [];
+      const derivedValuesList: MountedDerivedValue<any>[] = [];
 
       // Deduplicate identical ViewDef references if two keys share the same view name (or derived views share parents).
       // Wrap `rows` with a no-op `dispose` so `h.list(req.views.x)` unsubscribes on DOM unmount
@@ -245,7 +263,7 @@ export function defineSurface<
         });
       try {
         const entries = Object.entries(requires.views ?? {}) as Array<[string, AnyViewDef<any>]>;
-        // Mount underlying base ViewDefs first so derived views reuse shared server cuts cleanly.
+        // Mount underlying base ViewDefs first so derived views & values reuse shared server cuts cleanly.
         for (const [alias, viewDef] of entries) {
           if (!isDerivedView(viewDef)) {
             mountedViews[alias] = wrapNoopDispose(acquireBase(viewDef));
@@ -262,7 +280,19 @@ export function defineSurface<
             mountedViews[alias] = wrapNoopDispose(derived);
           }
         }
+        for (const [alias, valDef] of Object.entries(requires.values ?? {}) as Array<
+          [string, DerivedValueDef<any, any, any>]
+        >) {
+          for (const base of unwrapDerivedValueViews(valDef)) acquireBase(base);
+          const derivedVal = mountDerivedValue(client, valDef, {
+            reuse: byViewName,
+            owned: false,
+          });
+          derivedValuesList.push(derivedVal);
+          mountedValues[alias] = derivedVal;
+        }
       } catch (error) {
+        for (const dv of derivedValuesList) dv.dispose();
         for (const d of derivedList) d.dispose();
         for (const mounted of mountedList) mounted.dispose();
         throw error;
@@ -284,6 +314,7 @@ export function defineSurface<
 
       const req = {
         views: mountedViews,
+        values: mountedValues,
         writes,
         state,
         services,
@@ -296,6 +327,7 @@ export function defineSurface<
         dispose(disposeOpts) {
           if (disposed) return;
           disposed = true;
+          for (const dv of derivedValuesList) dv.dispose();
           for (const d of derivedList) d.dispose();
           const parkMs = disposeOpts?.parkMs ?? 0;
           for (const mounted of mountedList) {
@@ -331,6 +363,19 @@ export function defineSurface<
           );
         }
       }
+      for (const valDef of Object.values(requires.values ?? {}) as DerivedValueDef<any, any, any>[]) {
+        for (const base of unwrapDerivedValueViews(valDef)) {
+          if (seen.has(base.name)) continue;
+          seen.add(base.name);
+          cancels.push(
+            client.preload(
+              base,
+              undefined,
+              options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : undefined,
+            ),
+          );
+        }
+      }
       return () => {
         for (const cancel of cancels) cancel();
       };
@@ -341,43 +386,49 @@ export function defineSurface<
       const tableMetas = new Map<string, TableMeta>();
       let watermark = server.stats().lsn;
       const seen = new Set<string>();
+      const dehydrateBase = (base: ViewDef<any, any>, viewParams?: Params) => {
+        if (seen.has(base.name)) return;
+        seen.add(base.name);
+        for (const tbl of Object.values(base.tables ?? {}) as Array<Table<any, any, any>>) {
+          try {
+            const meta = getTableMeta(tbl);
+            tableMetas.set(meta.name, meta);
+          } catch {
+            /* ignore */
+          }
+        }
+        const snap = dehydrateCut(server, base, viewParams, options);
+        const snapWm = BigInt(snap.watermark);
+        if (snapWm > watermark) watermark = snapWm;
+        for (const [tableName, rows] of Object.entries(snap.tables)) {
+          let map = mergedTables[tableName];
+          if (!map) mergedTables[tableName] = map = new Map();
+          const meta = tableMetas.get(tableName);
+          for (const row of rows) {
+            let key: string;
+            try {
+              key = meta ? String(meta.getKey(row)) : String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
+            } catch {
+              key = String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
+            }
+            map.set(key, row);
+          }
+        }
+      };
       for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
         [string, AnyViewDef<any>]
       >) {
         const viewParams = (params as Record<string, Params> | undefined)?.[alias];
         for (const base of unwrapViewDefs(viewDef)) {
-          if (seen.has(base.name)) continue;
-          seen.add(base.name);
-          for (const tbl of Object.values(base.tables ?? {}) as Array<Table<any, any, any>>) {
-            try {
-              const meta = getTableMeta(tbl);
-              tableMetas.set(meta.name, meta);
-            } catch {
-              /* ignore */
-            }
-          }
-          const snap = dehydrateCut(
-            server,
+          dehydrateBase(
             base,
             base === (isDerivedView(viewDef) ? viewDef.from : viewDef) ? viewParams : undefined,
-            options,
           );
-          const snapWm = BigInt(snap.watermark);
-          if (snapWm > watermark) watermark = snapWm;
-          for (const [tableName, rows] of Object.entries(snap.tables)) {
-            let map = mergedTables[tableName];
-            if (!map) mergedTables[tableName] = map = new Map();
-            const meta = tableMetas.get(tableName);
-            for (const row of rows) {
-              let key: string;
-              try {
-                key = meta ? String(meta.getKey(row)) : String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
-              } catch {
-                key = String(row.__ivmAggKey ?? row.id ?? JSON.stringify(row));
-              }
-              map.set(key, row);
-            }
-          }
+        }
+      }
+      for (const valDef of Object.values(requires.values ?? {}) as DerivedValueDef<any, any, any>[]) {
+        for (const base of unwrapDerivedValueViews(valDef)) {
+          dehydrateBase(base);
         }
       }
       const tables: Record<string, ReadonlyArray<Record<string, unknown>>> = {};

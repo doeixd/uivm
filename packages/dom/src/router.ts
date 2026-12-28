@@ -49,6 +49,8 @@ export interface RouterLike {
     readonly restoreScroll: boolean;
   };
   current(): RouterMatchLike;
+  params?(): Readonly<Record<string, string>>;
+  query?(): Readonly<Record<string, unknown>>;
   subscribe(listener: (match: any) => void): () => void;
   onBeforeCommit?(listener: (next: any) => void): () => void;
   href(id: any, ...args: any[]): string;

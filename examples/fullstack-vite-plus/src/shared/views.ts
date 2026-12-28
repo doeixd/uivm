@@ -1,4 +1,4 @@
-import { count, defineDerivedView, defineView, eq } from "@doeixd/uivm/client";
+import { count, defineDerivedValue, defineDerivedView, defineView, eq } from "@doeixd/uivm/client";
 import {
   IssueDetailFragment,
   IssueRowFragment,
@@ -41,6 +41,13 @@ export const overviewProjectsView = defineDerivedView({
     ...project,
     issueCount: Number(stats.find((s) => s.projectId === project.id)?.total ?? 0),
   }),
+});
+
+/** Client-derived scalar KPI: total issues across all projects (reuses `projectStatsView`, 0 extra server cuts). */
+export const totalIssuesValue = defineDerivedValue({
+  name: "totalIssues",
+  from: { stats: projectStatsView },
+  compute: ({ stats }) => stats.reduce((sum, s) => sum + Number(s.total), 0),
 });
 
 /** Single active project (for Project Shell header + Settings page). */

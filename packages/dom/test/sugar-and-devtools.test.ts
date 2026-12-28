@@ -17,6 +17,7 @@ import {
   createMemoryHarness,
   createMemoryUrlAdapter,
   createOfflineTransport,
+  defineDerivedValue,
   defineDerivedView,
   defineSurface,
   defineView,
@@ -25,12 +26,15 @@ import {
   localSingleton,
   localTable,
   table,
+  urlParam,
   type BroadcastChannelLike,
 } from "@doeixd/uivm-planner";
 import { defineRoute, defineRouter } from "@doeixd/uivm-planner/router";
 import {
   activeKeyedListCount,
   createDraft,
+  createTxState,
+  effect,
   flush,
   h,
   mount,
@@ -712,6 +716,236 @@ describe("useValue, useStream, and local-only views", () => {
     router.dispose();
     clientA.dispose();
     clientB.dispose();
+    offline.close();
+    expect(activeKeyedListCount()).toBe(0);
+    await harness.dispose();
+  });
+
+  it("supports effect(), unwrapped stream readers, validated tx.patch/draft.insert, defineDerivedValue, router-owned params, and DevTools visibility", async () => {
+    interface Task {
+      readonly id: string;
+      readonly projectId: string;
+      readonly title: string;
+      readonly points: number;
+    }
+    const tasks = table<Task>("tasks", {
+      validate: (row) =>
+        row.title.trim().length >= 3 ? true : [{ path: "title", message: "Title min 3 chars" }],
+    });
+    const prefs = localSingleton("prefs", { theme: "dark" as "dark" | "light" }, {
+      persist: "test:prefs",
+      broadcast: true,
+    });
+    const formState = localSingleton("taskForm", { title: "" });
+
+    // Router-owned params (no explicit `routeTable` needed!)
+    const allTasksView = defineView({
+      name: "allTasks",
+      tables: { tasks },
+      query: (q, t) => q.from({ tasks: t.tasks }).orderBy(({ tasks: x }) => x.id),
+    });
+
+    const filteredTasksView = defineDerivedView({
+      name: "filteredTasks",
+      from: allTasksView,
+      filter: (row) => row.points > 0,
+    });
+
+    const totalPointsValue = defineDerivedValue({
+      name: "totalPoints",
+      from: { tasks: allTasksView },
+      compute: ({ tasks: list }) => list.reduce((sum, item) => sum + item.points, 0),
+    });
+
+    const PageSurface = defineSurface(
+      {
+        views: { tasks: filteredTasksView },
+        values: { totalPoints: totalPointsValue },
+        writes: { tasks },
+        state: { prefs, formState },
+      },
+      (req) => {
+        const tx = createTxState();
+        const draft = createDraft(req.state.formState);
+
+        return h.div([h.Id("page")], [
+          h.span([h.Id("total-pts")], [h.text(req.values.totalPoints)]),
+          h.span([h.Id("first-title")], [h.text(() => req.views.tasks.first()?.title ?? "none")]),
+          h.span([h.Id("val-count")], [h.text(() => String(req.views.tasks.values().length))]),
+          h.span([h.Id("patch-err")], [h.text(() => tx.fieldError("title") ?? "")]),
+          h.span([h.Id("insert-err")], [h.text(() => draft.error("title") ?? "")]),
+          h.button([
+            h.Id("bad-patch"),
+            h.OnClick(() => {
+              const first = req.views.tasks.first();
+              if (first) tx.patch(req.writes.tasks, first, { title: "no" });
+            }),
+          ], ["BadPatch"]),
+          h.button([
+            h.Id("good-patch"),
+            h.OnClick(() => {
+              const first = req.views.tasks.first();
+              if (first) tx.patch(req.writes.tasks, first, { title: "Alpha Updated" });
+            }),
+          ], ["GoodPatch"]),
+          h.button([
+            h.Id("bad-insert"),
+            h.OnClick(() => {
+              draft.insert(req.writes.tasks, { id: "t3", projectId: "p1", title: "x", points: 4 });
+            }),
+          ], ["BadInsert"]),
+          h.button([
+            h.Id("good-insert"),
+            h.OnClick(() => {
+              draft.insert(
+                req.writes.tasks,
+                { id: "t3", projectId: "p1", title: "Gamma Task", points: 4 },
+                { reset: { title: "" } },
+              );
+            }),
+          ], ["GoodInsert"]),
+        ]);
+      },
+    );
+
+    const routerDef = defineRouter({
+      routes: [
+        defineRoute({
+          id: "home",
+          path: "/",
+          query: { q: urlParam.string("") },
+          surface: PageSurface,
+        }),
+        defineRoute({
+          id: "project",
+          path: "/projects/:projectId",
+          query: { q: urlParam.string("") },
+          surface: PageSurface,
+        }),
+      ] as const,
+      defaultParams: { projectId: "p-default" },
+    });
+
+    const db = createDb({ tasks, prefs, formState });
+    const harness = createMemoryHarness({
+      tables: db,
+      localTables: db.localTables,
+      views: routerDef.views,
+      initialData: {
+        tasks: [
+          { id: "t1", projectId: "p1", title: "Alpha", points: 3 },
+          { id: "t2", projectId: "p1", title: "Beta", points: 5 },
+        ],
+      },
+    });
+
+    // Surface SSR dehydrate automatically includes DerivedValueDef base views
+    const ssrSnap = PageSurface.dehydrate(harness.server);
+    expect(ssrSnap.tables.tasks?.length).toBe(2);
+
+    const offline = createOfflineTransport(harness.transport.client);
+    const client = db.createClient({
+      transport: offline,
+      views: routerDef.views,
+      persist: false,
+    });
+    const adapter = createMemoryUrlAdapter("/");
+    const router = routerDef.createClientRouter(client, { adapter });
+
+    // Standalone auto-tracked `effect()` with cleanup
+    const observedThemes: string[] = [];
+    const cleanups: string[] = [];
+    const stopEffect = effect(() => {
+      const mode = client.db.prefs().theme;
+      observedThemes.push(mode);
+      return () => cleanups.push(mode);
+    });
+    expect(observedThemes).toEqual(["dark"]);
+    client.db.prefs.set({ theme: "light" });
+    expect(observedThemes).toEqual(["dark", "light"]);
+    expect(cleanups).toEqual(["dark"]);
+    stopEffect();
+    expect(cleanups).toEqual(["dark", "light"]);
+
+    // Router-owned params + query reactive tracking
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const appHandle = mount(root, () => {
+      const outlet = routerOutlet(router);
+      return h.div([], [
+        h.span([h.Id("param-pid")], [h.text(() => router.params().projectId ?? "")]),
+        h.span([h.Id("query-q")], [h.text(() => String(router.query().q ?? ""))]),
+        outlet.el,
+      ]);
+    });
+    await harness.flush();
+
+    expect(root.querySelector("#param-pid")!.textContent).toBe("p-default");
+    expect(root.querySelector("#total-pts")!.textContent).toBe("8");
+    expect(root.querySelector("#first-title")!.textContent).toBe("Alpha");
+    expect(root.querySelector("#val-count")!.textContent).toBe("2");
+    // Only 1 server cut even though both filteredTasksView & totalPointsValue mount allTasksView!
+    expect(harness.server.stats().activeCuts).toBe(1);
+
+    // Navigate -> router.params() & router.query() update reactively
+    router.navigate("project", { projectId: "p-99" }, { q: "urgent" });
+    expect(root.querySelector("#param-pid")!.textContent).toBe("p-99");
+    expect(root.querySelector("#query-q")!.textContent).toBe("urgent");
+
+    // Validated tx.patch & draft.insert
+    (root.querySelector("#bad-patch") as HTMLButtonElement).click();
+    expect(root.querySelector("#patch-err")!.textContent).toBe("Title min 3 chars");
+    expect(root.querySelector("#first-title")!.textContent).toBe("Alpha");
+
+    (root.querySelector("#good-patch") as HTMLButtonElement).click();
+    await harness.flush();
+    expect(root.querySelector("#patch-err")!.textContent).toBe("");
+    expect(root.querySelector("#first-title")!.textContent).toBe("Alpha Updated");
+
+    (root.querySelector("#bad-insert") as HTMLButtonElement).click();
+    expect(root.querySelector("#insert-err")!.textContent).toBe("Title min 3 chars");
+    expect(root.querySelector("#total-pts")!.textContent).toBe("8");
+
+    (root.querySelector("#good-insert") as HTMLButtonElement).click();
+    await harness.flush();
+    expect(root.querySelector("#insert-err")!.textContent).toBe("");
+    expect(root.querySelector("#total-pts")!.textContent).toBe("12");
+    expect(root.querySelector("#val-count")!.textContent).toBe("3");
+
+    // DevTools inspection + overlay visibility for derived views, status, and local table traits
+    const snap = client.inspect();
+    expect(snap.status.online).toBe(true);
+    expect(snap.derivedViews.map((d) => `${d.name}:${d.kind}`).sort()).toEqual([
+      "filteredTasks:view",
+      "totalPoints:value",
+    ]);
+    const prefsDetail = snap.localTableDetails.find((t) => t.name === "prefs");
+    expect(prefsDetail).toMatchObject({
+      persist: "test:prefs",
+      broadcast: true,
+      singleton: true,
+    });
+
+    const devTarget = document.createElement("div");
+    document.body.appendChild(devTarget);
+    const devtools = mountDevtools(client, { target: devTarget, initiallyOpen: true });
+    expect(devTarget.querySelector('[data-uivm-derived="filteredTasks"]')?.textContent).toContain("derived view");
+    expect(devTarget.querySelector('[data-uivm-derived="totalPoints"]')?.textContent).toContain("derived value");
+
+    // Switch to State tab & verify status + local table trait pills
+    (devTarget.querySelector('[data-uivm-devtools-tab="state"]') as HTMLButtonElement).click();
+    expect(devTarget.querySelector('[data-uivm-devtools-status="online"]')?.textContent).toContain("ONLINE");
+    expect(devTarget.querySelector('[data-uivm-local-table="prefs"]')?.textContent).toContain("persist:test:prefs");
+    expect(devTarget.querySelector('[data-uivm-local-table="prefs"]')?.textContent).toContain("broadcast");
+
+    offline.setOnline(false);
+    await Promise.resolve();
+    expect(devTarget.querySelector('[data-uivm-devtools-status="offline"]')?.textContent).toContain("OFFLINE");
+
+    devtools.unmount();
+    appHandle.unmount();
+    router.dispose();
+    client.dispose();
     offline.close();
     expect(activeKeyedListCount()).toBe(0);
     await harness.dispose();

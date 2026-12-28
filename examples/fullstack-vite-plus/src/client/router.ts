@@ -80,6 +80,7 @@ const pulseClientRoutes = [
 export const pulseClientRouterDef = defineRouter({
   routes: pulseClientRoutes,
   routeTable: route,
+  defaultParams: { projectId: "p-core", issueId: "" },
   toRouteTable: toPulseRouteState,
   queryTables: [filtersUrl],
   globalViews: [allProjectsView],

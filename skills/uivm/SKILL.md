@@ -164,7 +164,7 @@ mounted.dispose();
 
 ## Choosing Transports, Composition & Persistence
 
-- **Start simple, scale optionally:** Raw `defineView` + `client.mount` + `mount` is the complete core. Opt into `createDb` for table-bound mutations (`client.db.todos.patch`), `fragment` / `includeFragment` for Fate/GraphQL-style co-located field selection under one cut, and `defineSurface` / `mountSurface` for upward-composed multi-view `preload`, SSR `dehydrate`, and typed DI.
+- **Start simple, scale optionally:** Raw `defineView` + `client.mount` + `mount` is the complete core. Opt into `createDb` for table-bound mutations (`client.db.todos.patch`), `defineDerivedView` / `defineDerivedValue` for zero-extra-cut client projections & KPIs, `fragment` / `includeFragment` for Fate/GraphQL-style co-located field selection under one cut, and `defineSurface` (`views`, `values`, `writes`, `state`, `services`) / `mountSurface` for upward-composed multi-view `preload`, SSR `dehydrate`, and typed DI. Use `effect()` for auto-tracked side effects, `mounted.values()` / `.first()` for unwrapped row reads, and `txState.patch` / `draft.insert` for schema-validated writes.
 - **Transport selection:**
   - Tests / local demos → `createInMemoryTransport()` (or `createMemoryHarness` from `@doeixd/uivm/testing`).
   - Standard HTTP/serverless (Node, Bun, Deno, Workers, Next/Hono) → `createSseTransportHandler` + `createSseTransport` (automatic backoff reconnect + `Last-Event-ID` / `?lastWatermark=` resume).

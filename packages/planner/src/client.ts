@@ -36,9 +36,15 @@ import {
   type ManualCollection,
 } from "./collections.js";
 import {
+  getClientDerivedSnapshots,
+  isDerivedValue,
   isDerivedView,
+  mountDerivedValue,
   mountDerivedView,
+  type DerivedInspectSnapshot,
+  type DerivedValueDef,
   type DerivedViewDef,
+  type MountedDerivedValue,
   type MountedDerivedView,
 } from "./derived.js";
 import type { CutPlan, IncludeSpec, Params, SideJoinSpec } from "./plan.js";
@@ -160,7 +166,17 @@ export interface PresenceRoomHandle<TData extends Record<string, unknown> = Reco
 export interface MountedView<RowType = unknown> {
   readonly cutId: string;
   readonly view: ViewDef<any, any>;
-  readonly rows: LiveStream<RowType> & { dispose(): void };
+  readonly rows: LiveStream<RowType> & {
+    values(): readonly RowType[];
+    value(key: string): RowType | undefined;
+    dispose(): void;
+  };
+  /** Auto-tracked array of all unwrapped `Success` row values in stream order. */
+  values(): readonly RowType[];
+  /** Auto-tracked unwrapped `Success` row value for `key` (or `undefined`). */
+  value(key: string): RowType | undefined;
+  /** Auto-tracked unwrapped `Success` value of the first visible entry (or `undefined`). */
+  first(): RowType | undefined;
   /** Live single-row handle tracking the first visible entry (ideal for detail/aggregate views). */
   readonly one: LiveValue<Entry<RowType, unknown> | undefined>;
   /** Live count of visible rows in this mounted view. */
@@ -224,6 +240,7 @@ export type ClientDevEvent =
 
 export interface ClientInspectSnapshot {
   readonly lastWatermark: bigint;
+  readonly status: ClientStatus;
   readonly activeCuts: ReadonlyArray<{
     readonly cutId: string;
     readonly view: string;
@@ -232,6 +249,7 @@ export interface ClientInspectSnapshot {
     readonly plan: CutPlan;
     readonly stats: MountStats;
   }>;
+  readonly derivedViews: ReadonlyArray<DerivedInspectSnapshot>;
   readonly pendingMutations: ReadonlyArray<{
     readonly clientSeq: number;
     readonly table: string;
@@ -239,6 +257,13 @@ export interface ClientInspectSnapshot {
     readonly key: string;
   }>;
   readonly localTables: Readonly<Record<string, number>>;
+  readonly localTableDetails: ReadonlyArray<{
+    readonly name: string;
+    readonly rows: number;
+    readonly persist: boolean | string;
+    readonly broadcast: boolean;
+    readonly singleton: boolean;
+  }>;
   readonly preloadCount: number;
 }
 
@@ -247,6 +272,7 @@ export interface IvmClient {
   readonly lastWatermark: bigint;
   /** Built-in reactive system status (`online`, `queuedMutations`, `pendingMutations`, `activeCuts`, `watermark`). */
   readonly status: LiveValue<ClientStatus>;
+  mount<Out>(view: DerivedValueDef<Out, any, any>): MountedDerivedValue<Out>;
   mount<BaseRow, OutRow>(
     view: DerivedViewDef<BaseRow, OutRow, any, any>,
     options?: { cutId?: string },
@@ -274,7 +300,10 @@ export interface IvmClient {
   /** Reactive `LiveStream<Row>` directly over a `localTable` (renderable with `h.list` without a view). */
   localStream<Row extends object = Record<string, any>>(
     table: Table<Row, "local", any> | string,
-  ): LiveStream<Row>;
+  ): LiveStream<Row> & {
+    values(): readonly Row[];
+    value(key: string): Row | undefined;
+  };
   /** Typed ergonomic handle for a `localSingleton` / `localAtom` table. */
   singleton<State extends object>(table: LocalSingleton<State>): SingletonHandle<State>;
   /** Register a cleanup callback that runs automatically on `client.dispose()`. */
@@ -516,6 +545,24 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
     return out;
   }
 
+  values(): readonly A[] {
+    trackLiveStream(this);
+    if (this.disposed) return [];
+    const out: A[] = [];
+    for (const key of this.keysFromCollection()) {
+      const entry = this.entriesMap.get(key);
+      if (entry && AsyncResult.isSuccess(entry)) out.push(entry.value);
+    }
+    return out;
+  }
+
+  value(key: string): A | undefined {
+    trackLiveStream(this);
+    if (this.disposed) return undefined;
+    const entry = this.entriesMap.get(key);
+    return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
+  }
+
   subscribe(listener: (deltas: readonly Delta<A, E>[]) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -612,10 +659,27 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   readonly includeMirrors = new Map<string, ManualCollection>();
   readonly extraMirrors = new Map<string, ManualCollection>();
   readonly result: Collection<any, string>;
-  readonly rows: LiveStream<RowType> & { dispose(): void };
+  readonly rows: LiveStream<RowType> & {
+    values(): readonly RowType[];
+    value(key: string): RowType | undefined;
+    dispose(): void;
+  };
   readonly one: LiveValue<Entry<RowType, unknown> | undefined>;
   readonly count: LiveValue<number>;
   readonly tx: ClientTx;
+
+  values(): readonly RowType[] {
+    return this.rows.values();
+  }
+
+  value(key: string): RowType | undefined {
+    return this.rows.value(key);
+  }
+
+  first(): RowType | undefined {
+    const entry = this.one();
+    return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
+  }
 
   private readonly client: ClientRuntime;
   private readonly aliasSideMirror = new Map<string, ManualCollection>();
@@ -827,7 +891,12 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     this.orderCols = orderCols;
 
-    const rowsStream: LiveStream<RowType> & { dispose(): void; orderVersion(): number } = Object.assign(
+    const rowsStream: LiveStream<RowType> & {
+      values(): readonly RowType[];
+      value(key: string): RowType | undefined;
+      dispose(): void;
+      orderVersion(): number;
+    } = Object.assign(
       {
         keys: () => {
           trackLiveStream(rowsStream);
@@ -846,6 +915,22 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
             if (entry) out.set(key, entry);
           }
           return out;
+        },
+        values: () => {
+          trackLiveStream(rowsStream);
+          if (this.disposed) return [];
+          const out: RowType[] = [];
+          for (const key of this.orderedKeys()) {
+            const entry = this.exposed.get(key);
+            if (entry && AsyncResult.isSuccess(entry)) out.push(entry.value);
+          }
+          return out;
+        },
+        value: (key: string) => {
+          trackLiveStream(rowsStream);
+          if (this.disposed) return undefined;
+          const entry = this.exposed.get(key);
+          return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
         },
         subscribe: (listener: (deltas: readonly Delta<RowType, unknown>[]) => void) => {
           this.listeners.add(listener);
@@ -1841,7 +1926,10 @@ class ClientRuntime implements IvmClient {
 
   localStream<Row extends object = Record<string, any>>(
     table: Table<Row, "local", any> | string,
-  ): LiveStream<Row> {
+  ): LiveStream<Row> & {
+    values(): readonly Row[];
+    value(key: string): Row | undefined;
+  } {
     const name = tableNameOf(table);
     let inner = this.localStreams.get(name);
     if (!inner) {
@@ -1854,7 +1942,10 @@ class ClientRuntime implements IvmClient {
       this.localStreams.set(name, inner);
     }
     // Wrap with no-op dispose so mounting/unmounting `h.list(client.db.x)` never kills the client-owned table stream.
-    return Object.create(inner, { dispose: { value() {} } }) as LiveStream<Row>;
+    return Object.create(inner, { dispose: { value() {} } }) as LiveStream<Row> & {
+      values(): readonly Row[];
+      value(key: string): Row | undefined;
+    };
   }
 
   singleton<State extends object>(tableDef: LocalSingleton<State>): SingletonHandle<State> {
@@ -1948,6 +2039,7 @@ class ClientRuntime implements IvmClient {
     }
   }
 
+  mount<Out>(view: DerivedValueDef<Out, any, any>): MountedDerivedValue<Out>;
   mount<BaseRow, OutRow>(
     view: DerivedViewDef<BaseRow, OutRow, any, any>,
     options?: { cutId?: string },
@@ -1958,10 +2050,13 @@ class ClientRuntime implements IvmClient {
   ): MountedView<Row>;
   mount<Row = unknown>(viewName: string, options?: { cutId?: string }): MountedView<Row>;
   mount(
-    viewOrName: ViewDef<any, any> | DerivedViewDef<any, any, any, any> | string,
+    viewOrName: ViewDef<any, any> | DerivedViewDef<any, any, any, any> | DerivedValueDef<any, any, any> | string,
     options?: { cutId?: string },
   ): any {
     if (this.disposed) throw new Error("Client is disposed");
+    if (isDerivedValue(viewOrName)) {
+      return mountDerivedValue(this, viewOrName);
+    }
     if (isDerivedView(viewOrName)) {
       return mountDerivedView(this, viewOrName);
     }
@@ -2581,9 +2676,34 @@ class ClientRuntime implements IvmClient {
 
   inspect(): ClientInspectSnapshot {
     const localTables: Record<string, number> = {};
-    for (const [name, c] of this.localCollections) localTables[name] = (c as any).size ?? c.toArray.length;
+    const localTableDetails: Array<{
+      readonly name: string;
+      readonly rows: number;
+      readonly persist: boolean | string;
+      readonly broadcast: boolean;
+      readonly singleton: boolean;
+    }> = [];
+    for (const [name, c] of this.localCollections) {
+      const rows = (c as any).size ?? c.toArray.length;
+      localTables[name] = rows;
+      const meta = this.localMetas.get(name);
+      localTableDetails.push({
+        name,
+        rows,
+        persist: meta?.persist ?? false,
+        broadcast: Boolean(meta?.broadcast),
+        singleton: Boolean(meta?.singleton),
+      });
+    }
     return {
       lastWatermark: this.lastWatermark,
+      status: {
+        online: this.transportOnline,
+        queuedMutations: this.transportQueued,
+        pendingMutations: this.pendingAcks.size,
+        activeCuts: this.mounts.size,
+        watermark: this.lastWatermark,
+      },
       activeCuts: [...this.mounts.values()].map((r) => ({
         cutId: r.cutId,
         view: r.view.name,
@@ -2592,6 +2712,7 @@ class ClientRuntime implements IvmClient {
         plan: r.plan,
         stats: r.stats(),
       })),
+      derivedViews: getClientDerivedSnapshots(this),
       pendingMutations: [...this.pendingAcks.entries()].map(([clientSeq, p]) => ({
         clientSeq,
         table: p.table,
@@ -2599,6 +2720,7 @@ class ClientRuntime implements IvmClient {
         key: p.key,
       })),
       localTables,
+      localTableDetails,
       preloadCount: this.preloads.size,
     };
   }

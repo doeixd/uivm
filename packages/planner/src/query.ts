@@ -118,6 +118,8 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly persist?: boolean | string;
   /** Local tables only: opt in to multi-tab `BroadcastChannel` synchronization. */
   readonly broadcast?: boolean;
+  /** Local tables only: true when created via `localSingleton` / `localAtom`. */
+  readonly singleton?: boolean;
 }
 
 export type TableSchemaInput<Row extends object, InputRow extends object = Row> =
@@ -249,6 +251,10 @@ export function localSingleton<State extends object>(
   });
   return {
     ...base,
+    __ivmTable: {
+      ...base.__ivmTable,
+      singleton: true,
+    },
     __ivmSingleton: {
       key: singletonKey,
       initial: { ...initial },

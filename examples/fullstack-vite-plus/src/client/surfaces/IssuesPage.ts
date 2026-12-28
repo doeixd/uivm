@@ -2,7 +2,7 @@ import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface } from "@doeixd/uivm/client";
 import { createDraft, createTxState, h } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { comments, filters, issueDraft, issues, route, ui } from "../../shared/tables.js";
+import { comments, filters, issueDraft, issues, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
 import { activeProjectView, filteredIssuesView } from "../../shared/views.js";
 import {
@@ -39,7 +39,7 @@ export const IssuesPage = defineSurface(
       issues: filteredIssuesView,
     },
     writes: { issues, comments },
-    state: { filters, route, ui, issueDraft },
+    state: { filters, ui, issueDraft },
     services: {
       router: RouterService,
       feedback: FeedbackService,
@@ -66,7 +66,7 @@ export const IssuesPage = defineSurface(
       req.state.ui.set({ focusedIssueId: id ?? "" });
       if (id) {
         req.services.router.prefetch("issueDetail", {
-          projectId: req.state.route().projectId,
+          projectId: req.services.router.params().projectId || "p-core",
           issueId: id,
         });
         const rowEl = listEl?.querySelector(`[data-issue-row="${id}"]`);
@@ -96,9 +96,8 @@ export const IssuesPage = defineSurface(
     const getFocusedRow = () => {
       const id = (req.state.ui().focusedIssueId || null) ?? req.views.issues.rows.keys()[0] ?? null;
       if (!id) return undefined;
-      const entry = req.views.issues.rows.get(id);
-      if (!entry || !AsyncResult.isSuccess(entry)) return undefined;
-      return { id, row: entry.value };
+      const row = req.views.issues.value(id);
+      return row ? { id, row } : undefined;
     };
 
     // Page-scoped Vim & keyboard navigation (auto-disposed on route exit!)
@@ -176,7 +175,7 @@ export const IssuesPage = defineSurface(
         return;
       }
 
-      const projectId = req.state.route().projectId;
+      const projectId = req.services.router.params().projectId || "p-core";
       const prefix = projectId.replace(/^p-/, "").slice(0, 4).toUpperCase() || "ISS";
       const candidate = {
         id: `i-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -271,7 +270,7 @@ export const IssuesPage = defineSurface(
             h.input([
               h.Type("hidden"),
               h.Name("projectId"),
-              h.Value(() => req.state.route().projectId),
+              h.Value(() => req.services.router.params().projectId || "p-core"),
             ]),
             h.span([h.Class("create-bar-icon")], [PlusIcon(14)]),
             h.input([
@@ -337,7 +336,7 @@ export const IssuesPage = defineSurface(
           h.div(
             [h.Class("segmented"), h.Role("tablist")],
             (["all", "backlog", "in_progress", "done"] as const).map((status) => {
-              const pid = req.state.route().projectId;
+              const pid = req.services.router.params().projectId || "p-core";
               const filterHref =
                 status === "all"
                   ? `/projects/${encodeURIComponent(pid)}/issues`
@@ -417,7 +416,7 @@ export const IssuesPage = defineSurface(
               h.OnMouseEnter(() => {
                 if (req.state.ui().focusedIssueId !== id) req.state.ui.set({ focusedIssueId: id });
                 req.services.router.prefetch("issueDetail", {
-                  projectId: req.state.route().projectId,
+                  projectId: req.services.router.params().projectId || "p-core",
                   issueId: id,
                 });
               }),
@@ -505,7 +504,7 @@ export const IssuesPage = defineSurface(
                       h.Class("issue-title-link"),
                       h.Attr("data-open-issue", id),
                       ...routerLink(req.services.router, "issueDetail", {
-                        projectId: req.state.route().projectId,
+                        projectId: req.services.router.params().projectId || "p-core",
                         issueId: id,
                       }),
                     ],

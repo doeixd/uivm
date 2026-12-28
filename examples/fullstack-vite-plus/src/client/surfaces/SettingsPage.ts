@@ -1,4 +1,4 @@
-import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
+import { defineSurface } from "@doeixd/uivm/client";
 import { createTxState, h } from "@doeixd/uivm/dom";
 import { projects, runtime, theme } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
@@ -63,15 +63,7 @@ export const SettingsPage = defineSurface(
                   h.Attr("data-settings-name", "true"),
                   h.Value(() => project().name),
                   h.OnChange((name) => {
-                    const trimmed = String(name).trim();
-                    const cur = project();
-                    const check = validateTableRow(projects, { ...cur, name: trimmed });
-                    if (!check.ok) {
-                      saveTx.setValidationIssues(check.issues, check.message);
-                      return;
-                    }
-                    saveTx.clear();
-                    saveTx.track(req.writes.projects.patch(cur.id, { name: trimmed }));
+                    saveTx.patch(req.writes.projects, project(), { name: String(name).trim() });
                   }),
                 ]),
                 h.when(

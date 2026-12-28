@@ -44,6 +44,8 @@ export interface DbCreateClientConfig
 }
 
 export interface BoundTableHandle<Row extends object> {
+  /** Underlying table descriptor (carries schema & validator metadata for `txState.patch` / `draft.insert`). */
+  readonly table: Table<Row, any, any>;
   insert(row: Row): TxResult;
   update(key: string, fn: (row: Readonly<Row>) => Row): TxResult;
   patch(key: string, partial: Partial<Row>): TxResult;
@@ -53,7 +55,10 @@ export interface BoundTableHandle<Row extends object> {
 
 export interface BoundLocalTableHandle<Row extends object> extends BoundTableHandle<Row> {
   /** Direct reactive `LiveStream<Row>` over this local table (pass straight to `h.list` without a view). */
-  readonly stream: LiveStream<Row>;
+  readonly stream: LiveStream<Row> & {
+    values(): readonly Row[];
+    value(key: string): Row | undefined;
+  };
 }
 
 export type BoundDbEntry<T> = T extends LocalSingleton<infer State>
@@ -86,6 +91,7 @@ export function bindTableHandle<Row extends object>(
   tbl: Table<Row, any, any>,
 ): BoundTableHandle<Row> {
   const handle: BoundTableHandle<Row> = {
+    table: tbl,
     insert: (row) => client.tx.insert(tbl, row),
     update: (key, fn) => client.tx.update(tbl, key, fn),
     patch: (key, partial) => client.tx.patch(tbl, key, partial),

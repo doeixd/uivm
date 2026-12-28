@@ -172,6 +172,10 @@ export interface LiveStream<A = unknown, E = unknown> {
   keys(): readonly string[];
   get(key: string): Entry<A, E> | undefined;
   entries(): ReadonlyMap<string, Entry<A, E>>;
+  /** Auto-tracked unwrapped `Success` row values in stream order. */
+  values?(): readonly A[];
+  /** Auto-tracked unwrapped `Success` row value for `key` (or `undefined`). */
+  value?(key: string): A | undefined;
   subscribe(listener: (deltas: ReadonlyArray<Delta<A, E>>) => void): () => void;
   dispose?(): void;
 }

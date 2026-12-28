@@ -1,8 +1,7 @@
-import { AsyncResult } from "@doeixd/uivm/core";
 import type { IvmClient } from "@doeixd/uivm/client";
-import { h, onCleanup } from "@doeixd/uivm/dom";
+import { effect, h, onCleanup } from "@doeixd/uivm/dom";
 import { routerLink, routerOutlet } from "@doeixd/uivm/router";
-import { route, runtime, theme, toasts, ui } from "../shared/tables.js";
+import { runtime, theme, toasts, ui } from "../shared/tables.js";
 import { bindHotkeys } from "./hotkeys.js";
 import { allProjectsView } from "../shared/views.js";
 import {
@@ -47,7 +46,6 @@ export function createPulseApp(
   const sidebarProjects = client.mount(allProjectsView);
   const toastsStream = client.localStream(toasts);
   const themeState = client.singleton(theme);
-  const routeState = client.singleton(route);
   const runtimeState = client.singleton(runtime);
   const uiState = client.singleton(ui);
 
@@ -57,18 +55,15 @@ export function createPulseApp(
       ? "light"
       : "dark";
   if (themeState().mode !== initialTheme) themeState.set({ mode: initialTheme });
-  if (typeof document !== "undefined") document.documentElement.dataset.theme = initialTheme;
 
-  const unsubTheme = themeState.subscribe((next) => {
+  effect(() => {
     if (typeof document !== "undefined") {
-      document.documentElement.dataset.theme = next.mode === "light" ? "light" : "dark";
+      document.documentElement.dataset.theme = themeState().mode === "light" ? "light" : "dark";
     }
   });
 
   const toggleTheme = () => {
-    const next = themeState().mode === "dark" ? "light" : "dark";
-    themeState.set({ mode: next });
-    if (typeof document !== "undefined") document.documentElement.dataset.theme = next;
+    themeState.set({ mode: themeState().mode === "dark" ? "light" : "dark" });
   };
 
   let toastSeq = 0;
@@ -119,7 +114,7 @@ export function createPulseApp(
     const mode = themeState().mode;
     const online = client.status().online;
     const role = runtimeState().role;
-    const projectId = routeState().projectId;
+    const projectId = router.params().projectId || "p-core";
     const list: PaletteCommand[] = [
       {
         id: "nav-overview",
@@ -180,17 +175,13 @@ export function createPulseApp(
       },
     ];
 
-    for (const key of sidebarProjects.rows.keys()) {
-      const entry = sidebarProjects.rows.get(key);
-      if (entry && AsyncResult.isSuccess(entry)) {
-        const proj = entry.value;
-        list.push({
-          id: `proj-${proj.id}`,
-          label: `Open project: ${proj.name}`,
-          group: "Projects",
-          run: () => router.navigate("issues", { projectId: proj.id }),
-        });
-      }
+    for (const proj of sidebarProjects.values()) {
+      list.push({
+        id: `proj-${proj.id}`,
+        label: `Open project: ${proj.name}`,
+        group: "Projects",
+        run: () => router.navigate("issues", { projectId: proj.id }),
+      });
     }
 
     const q = uiState().paletteQuery.trim().toLowerCase();
@@ -204,8 +195,8 @@ export function createPulseApp(
   bindHotkeys(
     {
       "g o": () => router.navigate("overview"),
-      "g i": () => router.navigate("issues", { projectId: routeState().projectId }),
-      "g s": () => router.navigate("settings", { projectId: routeState().projectId }),
+      "g i": () => router.navigate("issues", { projectId: router.params().projectId || "p-core" }),
+      "g s": () => router.navigate("settings", { projectId: router.params().projectId || "p-core" }),
       "1": () => {
         const id = sidebarProjects.rows.keys()[0];
         if (id) router.navigate("issues", { projectId: id });
@@ -255,7 +246,6 @@ export function createPulseApp(
   });
 
   onCleanup(() => {
-    unsubTheme();
     sidebarProjects.dispose();
   });
 

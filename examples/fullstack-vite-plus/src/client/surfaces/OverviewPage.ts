@@ -1,10 +1,9 @@
-import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface } from "@doeixd/uivm/client";
 import { createDraft, h } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { projectModal, projects } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
-import { overviewProjectsView, projectStatsView } from "../../shared/views.js";
+import { overviewProjectsView, totalIssuesValue } from "../../shared/views.js";
 import {
   AlertCircleIcon,
   ArrowUpRightIcon,
@@ -23,7 +22,9 @@ export const OverviewPage = defineSurface(
   {
     views: {
       projects: overviewProjectsView,
-      stats: projectStatsView,
+    },
+    values: {
+      totalIssues: totalIssuesValue,
     },
     writes: { projects },
     state: { projectModal },
@@ -61,15 +62,6 @@ export const OverviewPage = defineSurface(
       },
     });
 
-    const totalIssues = (): number => {
-      let sum = 0;
-      for (const k of req.views.stats.rows.keys()) {
-        const e = req.views.stats.rows.get(k);
-        if (e && AsyncResult.isSuccess(e)) sum += Number(e.value.total);
-      }
-      return sum;
-    };
-
     const createProject = (e: Event) => {
       e.preventDefault();
       const name = (nameInputEl?.value ?? modal().name).trim();
@@ -89,12 +81,10 @@ export const OverviewPage = defineSurface(
         color: modal().color || COLORS[0],
         createdAt: new Date().toISOString(),
       };
-      const tx = modal.submit(
-        projects,
-        candidate,
-        (valid) => req.writes.projects.insert(valid),
-        { label: `Created project "${name}"`, reset: { open: false, name: "", description: "" } },
-      );
+      const tx = modal.insert(req.writes.projects, candidate, {
+        label: `Created project "${name}"`,
+        reset: { open: false, name: "", description: "" },
+      });
       if (!tx) {
         nameInputEl?.focus();
         return;
@@ -162,7 +152,7 @@ export const OverviewPage = defineSurface(
           h.div([h.Class("kpi-cell")], [
             h.span([h.Class("kpi-label")], ["Total Issues"]),
             h.strong([h.Class("kpi-value"), h.Attr("data-total-issues", "true")], [
-              h.text(() => totalIssues()),
+              h.text(req.values.totalIssues),
             ]),
           ]),
           h.div([h.Class("kpi-cell")], [

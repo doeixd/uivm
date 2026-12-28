@@ -24,7 +24,7 @@ import type { SingletonState, ViewRowOf } from "./surface.js";
 type NonEmptyObj<T> = [T] extends [undefined] ? {} : T;
 
 export type DerivedContext<
-  TWith extends Record<string, ViewDef<any, any>> | undefined,
+  TWith extends Record<string, AnyViewDef<any>> | undefined,
   TState extends Record<string, LocalSingleton<any>> | undefined,
 > = {
   readonly [K in keyof NonEmptyObj<TWith>]: readonly ViewRowOf<NonEmptyObj<TWith>[K]>[];
@@ -64,7 +64,116 @@ export interface MountedDerivedView<OutRow = any, BaseRow = any> extends Mounted
   readonly parent: MountedView<BaseRow>;
 }
 
+export interface DerivedInspectSnapshot {
+  readonly name: string;
+  readonly kind: "view" | "value";
+  readonly sources: readonly string[];
+  readonly visible?: number;
+}
+
+interface InternalDerivedEntry {
+  readonly name: string;
+  readonly kind: "view" | "value";
+  readonly sources: readonly string[];
+  readonly getVisible?: () => number;
+}
+
+const clientDerivedRegistry = new WeakMap<object, Set<InternalDerivedEntry>>();
+
+function registerClientDerived(client: object, entry: InternalDerivedEntry): () => void {
+  let set = clientDerivedRegistry.get(client);
+  if (!set) {
+    set = new Set();
+    clientDerivedRegistry.set(client, set);
+  }
+  set.add(entry);
+  return () => {
+    set?.delete(entry);
+  };
+}
+
+/** Internal inspector helper used by `ClientRuntime.inspect()` and `@doeixd/uivm/devtools`. */
+export function getClientDerivedSnapshots(client: object): readonly DerivedInspectSnapshot[] {
+  const set = clientDerivedRegistry.get(client);
+  if (!set || set.size === 0) return [];
+  return [...set].map((e) => ({
+    name: e.name,
+    kind: e.kind,
+    sources: e.sources,
+    ...(e.getVisible ? { visible: e.getVisible() } : {}),
+  }));
+}
+
 export type AnyViewDef<Row = any> = ViewDef<any, Row> | DerivedViewDef<any, Row, any, any>;
+
+export interface DerivedValueConfig<
+  Out,
+  TFrom extends Record<string, AnyViewDef<any>> = Record<string, never>,
+  TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
+> {
+  readonly name: string;
+  readonly from?: TFrom;
+  readonly state?: TState;
+  readonly compute: (ctx: DerivedContext<TFrom, TState>) => Out;
+  readonly equals?: (a: Out, b: Out) => boolean;
+}
+
+export interface DerivedValueDef<
+  Out = any,
+  TFrom extends Record<string, AnyViewDef<any>> = Record<string, never>,
+  TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
+> extends DerivedValueConfig<Out, TFrom, TState> {
+  readonly __ivmDerivedValue: true;
+  readonly __value?: Out;
+}
+
+export interface MountedDerivedValue<Out = any> extends LiveValue<Out> {
+  readonly name: string;
+  dispose(): void;
+}
+
+export function isDerivedValue(value: unknown): value is DerivedValueDef<any, any, any> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as { __ivmDerivedValue?: unknown }).__ivmDerivedValue === true
+  );
+}
+
+/** Collects all underlying server/local `ViewDef`s referenced by a `DerivedValueDef`. */
+export function unwrapDerivedValueViews(def: DerivedValueDef<any, any, any>): readonly ViewDef<any, any>[] {
+  const seen = new Set<string>();
+  const out: ViewDef<any, any>[] = [];
+  if (def.from) {
+    for (const v of Object.values(def.from) as AnyViewDef<any>[]) {
+      for (const base of unwrapViewDefs(v)) {
+        if (!seen.has(base.name)) {
+          seen.add(base.name);
+          out.push(base);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Declares a client-side derived scalar value (e.g. a KPI sum, summary metric,
+ * or cross-view computation) backed by one or more views and/or local singletons.
+ * Produces an auto-tracked `LiveValue<Out>` with 0 extra server cuts.
+ */
+export function defineDerivedValue<
+  Out,
+  const TFrom extends Record<string, AnyViewDef<any>> = Record<string, never>,
+  const TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
+>(
+  config: DerivedValueConfig<Out, TFrom, TState>,
+): DerivedValueDef<Out, TFrom, TState> {
+  return {
+    ...config,
+    __ivmDerivedValue: true,
+  };
+}
 
 export function isDerivedView(value: unknown): value is DerivedViewDef<any, any, any, any> {
   return (
@@ -239,9 +348,20 @@ export function mountDerivedView<BaseRow, OutRow>(
   for (const [, m] of withEntries) unsubs.push(m.rows.subscribe(() => recompute(true)));
   for (const [, s] of stateEntries) unsubs.push(s.subscribe(() => recompute(true)));
 
+  const unregisterDerived = registerClientDerived(client, {
+    name: def.name,
+    kind: "view",
+    sources: [
+      def.from.name,
+      ...(def.with ? (Object.values(def.with) as ViewDef<any, any>[]).map((v) => v.name) : []),
+    ],
+    getVisible: () => (disposed ? 0 : exposed.size),
+  });
+
   const disposeSelf = (parkOpts?: { readonly parkMs?: number; readonly maxParked?: number }) => {
     if (disposed) return;
     disposed = true;
+    unregisterDerived();
     for (const u of unsubs.splice(0)) u();
     listeners.clear();
     oneListeners.clear();
@@ -259,7 +379,12 @@ export function mountDerivedView<BaseRow, OutRow>(
     }
   };
 
-  const rows: LiveStream<OutRow> & { dispose(): void; orderVersion(): number } = Object.assign(
+  const rows: LiveStream<OutRow> & {
+    values(): readonly OutRow[];
+    value(key: string): OutRow | undefined;
+    dispose(): void;
+    orderVersion(): number;
+  } = Object.assign(
     {
       keys: () => {
         trackLiveStream(rows);
@@ -278,6 +403,22 @@ export function mountDerivedView<BaseRow, OutRow>(
           if (e) out.set(k, e);
         }
         return out;
+      },
+      values: () => {
+        trackLiveStream(rows);
+        if (disposed) return [];
+        const out: OutRow[] = [];
+        for (const k of orderedKeys) {
+          const e = exposed.get(k);
+          if (e && AsyncResult.isSuccess(e)) out.push(e.value);
+        }
+        return out;
+      },
+      value: (key: string) => {
+        trackLiveStream(rows);
+        if (disposed) return undefined;
+        const e = exposed.get(key);
+        return e && AsyncResult.isSuccess(e) ? e.value : undefined;
       },
       subscribe: (listener: (deltas: readonly Delta<OutRow, unknown>[]) => void) => {
         listeners.add(listener);
@@ -309,6 +450,12 @@ export function mountDerivedView<BaseRow, OutRow>(
     view: def.from,
     parent,
     rows,
+    values: () => rows.values(),
+    value: (key: string) => rows.value(key),
+    first: () => {
+      const entry = one();
+      return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
+    },
     one,
     count,
     result: parent.result,
@@ -328,4 +475,121 @@ export function mountDerivedView<BaseRow, OutRow>(
       visible: disposed ? 0 : exposed.size,
     }),
   };
+}
+
+/**
+ * Mounts a `DerivedValueDef` on `client`, reusing already-mounted views when
+ * provided (e.g. inside `defineSurface`) so shared cuts stay at 1.
+ */
+export function mountDerivedValue<Out>(
+  client: IvmClient,
+  def: DerivedValueDef<Out, any, any>,
+  options?: {
+    readonly reuse?: ReadonlyMap<string, MountedView<any>>;
+    readonly owned?: boolean;
+  },
+): MountedDerivedValue<Out> {
+  const ownedMounts: MountedView<any>[] = [];
+  const ownedDerived: MountedDerivedView<any, any>[] = [];
+  const fromEntries: Array<[string, MountedView<any>]> = [];
+  const sourceNames: string[] = [];
+
+  if (def.from) {
+    for (const [alias, v] of Object.entries(def.from) as Array<[string, AnyViewDef<any>]>) {
+      sourceNames.push(v.name);
+      if (isDerivedView(v)) {
+        const d = mountDerivedView(client, v, {
+          reuse: options?.reuse,
+          owned: options?.owned,
+        });
+        ownedDerived.push(d);
+        fromEntries.push([alias, d]);
+      } else {
+        const existing = options?.reuse?.get(v.name);
+        if (existing) {
+          fromEntries.push([alias, existing]);
+        } else {
+          const mounted = client.mount(v);
+          ownedMounts.push(mounted);
+          fromEntries.push([alias, mounted]);
+        }
+      }
+    }
+  }
+
+  const stateEntries: Array<[string, ReturnType<IvmClient["singleton"]>]> = [];
+  if (def.state) {
+    for (const [alias, s] of Object.entries(def.state) as Array<[string, LocalSingleton<any>]>) {
+      stateEntries.push([alias, client.singleton(s)]);
+    }
+  }
+
+  const eq = def.equals ?? Object.is;
+  const listeners = new Set<(value: Out) => void>();
+  let disposed = false;
+
+  const computeNow = (): Out => {
+    const ctx: Record<string, unknown> = {};
+    for (const [alias, m] of fromEntries) {
+      const vals: unknown[] = [];
+      for (const k of m.rows.keys()) {
+        const e = m.rows.get(k);
+        if (e && AsyncResult.isSuccess(e)) vals.push(e.value);
+      }
+      ctx[alias] = vals;
+    }
+    for (const [alias, s] of stateEntries) {
+      ctx[alias] = s.get();
+    }
+    return def.compute(ctx as any);
+  };
+
+  let currentValue: Out = computeNow();
+
+  const recompute = () => {
+    if (disposed) return;
+    const next = computeNow();
+    if (eq(currentValue, next)) return;
+    currentValue = next;
+    for (const l of [...listeners]) l(next);
+  };
+
+  const unsubs: Array<() => void> = [];
+  for (const [, m] of fromEntries) unsubs.push(m.rows.subscribe(recompute));
+  for (const [, s] of stateEntries) unsubs.push(s.subscribe(recompute));
+
+  const unregisterDerived = registerClientDerived(client, {
+    name: def.name,
+    kind: "value",
+    sources: sourceNames,
+  });
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    unregisterDerived();
+    for (const u of unsubs.splice(0)) u();
+    listeners.clear();
+    for (const d of ownedDerived.splice(0)) d.dispose();
+    if (options?.owned !== false) {
+      for (const m of ownedMounts.splice(0)) m.dispose();
+    }
+  };
+
+  const live = createLiveValue<Out>(
+    () => currentValue,
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+  );
+
+  Object.defineProperty(live, "name", {
+    value: def.name,
+    configurable: true,
+    enumerable: true,
+  });
+  return Object.assign(live, {
+    dispose,
+  }) as MountedDerivedValue<Out>;
 }

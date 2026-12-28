@@ -1,8 +1,7 @@
-import { AsyncResult } from "@doeixd/uivm/core";
-import { defineSurface, validateTableRow } from "@doeixd/uivm/client";
-import { createDraft, createTxState, h, onCleanup } from "@doeixd/uivm/dom";
+import { defineSurface } from "@doeixd/uivm/client";
+import { createDraft, createTxState, effect, h } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { commentDraft, comments, issues, route, ui } from "../../shared/tables.js";
+import { commentDraft, comments, issues, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
 import { filteredIssuesView, issueDetailView } from "../../shared/views.js";
 import {
@@ -37,7 +36,7 @@ export const IssueDetailPage = defineSurface(
       siblings: filteredIssuesView,
     },
     writes: { issues, comments },
-    state: { route, ui, commentDraft },
+    state: { ui, commentDraft },
     services: {
       router: RouterService,
       feedback: FeedbackService,
@@ -48,50 +47,41 @@ export const IssueDetailPage = defineSurface(
     let authorInputEl: HTMLInputElement | undefined;
 
     const getSiblingPosition = () => {
-      const r = req.state.route();
+      const r = req.services.router.params();
+      const issueId = r.issueId ?? "";
+      const projectId = r.projectId || "p-core";
       const filteredIds = req.views.siblings.rows.keys();
       const ids =
-        r.issueId && filteredIds.includes(r.issueId)
+        issueId && filteredIds.includes(issueId)
           ? filteredIds
           : req.views.siblings.parent.rows.keys();
-      const index = ids.indexOf(r.issueId);
+      const index = ids.indexOf(issueId);
       return {
         ids,
         index,
         total: ids.length,
-        projectId: r.projectId,
+        projectId,
         prevId: index > 0 ? ids[index - 1] : undefined,
         nextId: index >= 0 && index < ids.length - 1 ? ids[index + 1] : undefined,
       };
     };
 
-    // Prefetch immediate prev & next neighbor issues in parallel (microtask-deferred)
-    let disposed = false;
-    let prefetchQueued = false;
-    const scheduleNeighborPrefetch = () => {
-      if (disposed || prefetchQueued) return;
-      prefetchQueued = true;
+    // Prefetch immediate prev & next neighbor issues automatically via auto-tracked `effect()`
+    effect(() => {
+      const { prevId, nextId, projectId } = getSiblingPosition();
+      if (!projectId) return;
+      const targets = [prevId, nextId]
+        .filter((id): id is string => Boolean(id))
+        .map((id) => req.services.router.href("issueDetail", { projectId, issueId: id }));
+      if (targets.length === 0) return;
+      let cancelled = false;
       queueMicrotask(() => {
-        prefetchQueued = false;
-        if (disposed) return;
-        const { ids, index, projectId } = getSiblingPosition();
-        if (index < 0 || !projectId) return;
-        const targets: string[] = [];
-        for (const offset of [-1, 1]) {
-          const neighborId = ids[index + offset];
-          if (neighborId) {
-            targets.push(req.services.router.href("issueDetail", { projectId, issueId: neighborId }));
-          }
-        }
-        if (targets.length > 0) req.services.router.prefetchAll(targets);
+        if (!cancelled) req.services.router.prefetchAll(targets);
       });
-    };
-
-    onCleanup(() => {
-      disposed = true;
+      return () => {
+        cancelled = true;
+      };
     });
-    onCleanup(req.views.siblings.rows.subscribe(() => scheduleNeighborPrefetch()));
-    scheduleNeighborPrefetch();
 
     const stepSibling = (delta: -1 | 1) => {
       const { ids, index, projectId } = getSiblingPosition();
@@ -110,12 +100,12 @@ export const IssueDetailPage = defineSurface(
       onError: (_err, message) => req.services.feedback.notify("error", message),
     });
 
-    const goBack = () => req.services.router.navigate("issues", { projectId: req.state.route().projectId });
+    const goBack = () =>
+      req.services.router.navigate("issues", {
+        projectId: req.services.router.params().projectId || "p-core",
+      });
 
-    const activeIssue = () => {
-      const entry = req.views.detail.one();
-      return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
-    };
+    const activeIssue = () => req.views.detail.first();
 
     bindHotkeys({
       j: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
@@ -158,7 +148,7 @@ export const IssueDetailPage = defineSurface(
               [
                 h.Class("link-btn"),
                 ...routerLink(req.services.router, "issues", {
-                  projectId: req.state.route().projectId,
+                  projectId: req.services.router.params().projectId || "p-core",
                 }),
               ],
               [ChevronLeftIcon(14), h.span([], ["Issues"]), h.span([h.Class("kbd")], ["u"])],
@@ -221,15 +211,7 @@ export const IssueDetailPage = defineSurface(
                 h.Placeholder("Issue title"),
                 h.Value(() => issue().title),
                 h.OnChange((title) => {
-                  const trimmed = String(title).trim();
-                  const cur = issue();
-                  const check = validateTableRow(issues, { ...cur, title: trimmed });
-                  if (!check.ok) {
-                    editTx.setValidationIssues(check.issues, check.message);
-                    return;
-                  }
-                  editTx.clear();
-                  editTx.track(req.writes.issues.patch(cur.id, { title: trimmed }));
+                  editTx.patch(req.writes.issues, issue(), { title: String(title).trim() });
                 }),
               ]),
               h.when(
@@ -330,12 +312,9 @@ export const IssueDetailPage = defineSurface(
                         body: (commentInputEl?.value ?? commentForm().body).trim(),
                         createdAt: new Date().toISOString(),
                       };
-                      const tx = commentForm.submit(
-                        comments,
-                        candidate,
-                        (valid) => req.writes.comments.insert(valid),
-                        { reset: { body: "" } },
-                      );
+                      const tx = commentForm.insert(req.writes.comments, candidate, {
+                        reset: { body: "" },
+                      });
                       if (!tx) {
                         commentInputEl?.focus();
                         return;
