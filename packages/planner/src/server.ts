@@ -1570,17 +1570,26 @@ export function createServer(config: ServerConfig): IvmServer {
     send({ type: "frame", frame });
   };
 
+  const lastRowWriter = new Map<string, { readonly clientId: string; readonly clientSeq: number }>();
+
   const checkVersionConflict = (
     tableName: string,
     meta: TableMeta<any, any>,
     key: string,
     existing: AnyRow,
     baseVersion: string | number | undefined,
+    clientId?: string,
+    baseClientSeq?: number,
   ): void => {
     const versionCol = meta.versionColumn;
     if (!versionCol || baseVersion === undefined) return;
     const actualVersion = existing[versionCol];
-    if (actualVersion === baseVersion) return;
+    const writerMatches =
+      baseClientSeq === undefined ||
+      (clientId !== undefined &&
+        lastRowWriter.get(`${tableName}:${key}`)?.clientId === clientId &&
+        lastRowWriter.get(`${tableName}:${key}`)?.clientSeq === baseClientSeq);
+    if (actualVersion === baseVersion && writerMatches) return;
     const visible = isRowVisible(tableName, meta, existing);
     throw new IvmConflictError({
       message: `Conflict on ${tableName}:${key} (expected version ${String(baseVersion)}, found ${String(actualVersion)})`,
@@ -1866,6 +1875,9 @@ export function createServer(config: ServerConfig): IvmServer {
   for (const ext of externalSubscriptions) {
     const sub = ext.collection.subscribeChanges((changes: readonly unknown[]) => {
       if (closed || ext.isApplyingInternal() || changes.length === 0) return;
+      for (const ch of changes as Array<{ key?: unknown }>) {
+        if (ch?.key !== undefined) lastRowWriter.delete(`${ext.name}:${String(ch.key)}`);
+      }
       scheduleExternalBroadcast();
     });
     ext.setUnsub(() => unsubscribeOf(sub));
@@ -1899,6 +1911,7 @@ export function createServer(config: ServerConfig): IvmServer {
     clientSeq?: number,
     clientId?: string,
     baseVersion?: string | number,
+    baseClientSeq?: number,
   ): Promise<{ key: string; row?: AnyRow }> => {
     const meta = table.meta;
     const authRow = resolveAuthRow(table, op, keyInput, rowInput);
@@ -1970,7 +1983,7 @@ export function createServer(config: ServerConfig): IvmServer {
         });
       }
       const existing = cleanRow(existingRaw as AnyRow);
-      checkVersionConflict(tableName, meta, keyInput, existing, baseVersion);
+      checkVersionConflict(tableName, meta, keyInput, existing, baseVersion, clientId, baseClientSeq);
       stagedRow = cleanRow(validated);
       if (meta.versionColumn && typeof existing[meta.versionColumn] === "number") {
         stagedRow[meta.versionColumn] = Number(existing[meta.versionColumn]) + 1;
@@ -1985,7 +1998,7 @@ export function createServer(config: ServerConfig): IvmServer {
         });
       }
       const existing = cleanRow(existingRaw as AnyRow);
-      checkVersionConflict(tableName, meta, keyInput, existing, baseVersion);
+      checkVersionConflict(tableName, meta, keyInput, existing, baseVersion, clientId, baseClientSeq);
     }
 
     if (config.persistence) {
@@ -2010,6 +2023,11 @@ export function createServer(config: ServerConfig): IvmServer {
       table.apply([{ type: "update", key: stagedKey, value: stagedRow! }]);
     } else {
       table.apply([{ type: "delete", key: stagedKey }]);
+    }
+    if (op !== "delete" && clientId !== undefined && clientSeq !== undefined) {
+      lastRowWriter.set(`${tableName}:${stagedKey}`, { clientId, clientSeq });
+    } else {
+      lastRowWriter.delete(`${tableName}:${stagedKey}`);
     }
     const result: { key: string; row?: AnyRow } =
       stagedRow !== undefined ? { key: stagedKey, row: stagedRow } : { key: stagedKey };
@@ -2224,6 +2242,16 @@ export function createServer(config: ServerConfig): IvmServer {
 
       for (const [tableName, changes] of stagedChanges) {
         tables.get(tableName)!.apply(changes);
+        for (const ch of changes) {
+          if (ch.type !== "delete" && msg.clientId !== undefined) {
+            lastRowWriter.set(`${tableName}:${ch.key}`, {
+              clientId: msg.clientId,
+              clientSeq: msg.clientSeq,
+            });
+          } else {
+            lastRowWriter.delete(`${tableName}:${ch.key}`);
+          }
+        }
       }
       recordAndBroadcast();
       publishPubSub(
@@ -2299,6 +2327,7 @@ export function createServer(config: ServerConfig): IvmServer {
         msg.clientSeq,
         msg.clientId,
         msg.baseVersion,
+        msg.baseClientSeq,
       );
       if (closed) return;
       emitEvent({
@@ -2779,6 +2808,7 @@ export function createServer(config: ServerConfig): IvmServer {
         throw makeAuthError(tableName, key);
       }
       const result = applyAuthorizedMutation(tableName, table, "insert", key, normalizedRow);
+      lastRowWriter.delete(`${tableName}:${result.key}`);
       recordAndBroadcast();
       publishPubSub([{ table: tableName, op: "insert", key: result.key, ...(result.row ? { row: result.row } : {}) }]);
       emitEvent({ type: "mutation", source: "server", table: tableName, op: "insert", key: result.key, ok: true });
@@ -2803,6 +2833,7 @@ export function createServer(config: ServerConfig): IvmServer {
         throw makeAuthError(tableName, key);
       }
       const res = applyAuthorizedMutation(tableName, table, "update", key, row);
+      lastRowWriter.delete(`${tableName}:${key}`);
       recordAndBroadcast();
       publishPubSub([{ table: tableName, op: "update", key, ...(res.row ? { row: res.row } : {}) }]);
       emitEvent({ type: "mutation", source: "server", table: tableName, op: "update", key, ok: true });
@@ -2827,6 +2858,7 @@ export function createServer(config: ServerConfig): IvmServer {
         throw makeAuthError(tableName, key);
       }
       applyAuthorizedMutation(tableName, table, "delete", key, undefined);
+      lastRowWriter.delete(`${tableName}:${key}`);
       recordAndBroadcast();
       publishPubSub([{ table: tableName, op: "delete", key }]);
       emitEvent({ type: "mutation", source: "server", table: tableName, op: "delete", key, ok: true });
@@ -2878,6 +2910,7 @@ export function createServer(config: ServerConfig): IvmServer {
       for (const shared of sharedArrangements.values()) shared.cleanup();
       sharedArrangements.clear();
       recentAcks.clear();
+      lastRowWriter.clear();
       for (const table of tables.values()) table.cleanup();
     },
   };

@@ -1,27 +1,31 @@
 import { describe, expect, it } from "vitest";
-import { AsyncResult, clock, type DeltaFrame } from "@doeixd/uivm-core";
+import { AsyncResult, clock, isIvmConflictError, type DeltaFrame } from "@doeixd/uivm-core";
 import {
   cleanRow,
   count,
   createBroadcastTabTransport,
   createClient,
   createInMemoryTransport,
+  createMemoryUrlAdapter,
   createOfflineTransport,
   createServer,
   createSseTransportHandler,
   dehydrateCut,
+  defineUrlState,
   defineView,
   eq,
   hydrateClient,
   localSingleton,
   sum,
   table,
+  urlParam,
   type BroadcastChannelLike,
   type ClientMessage,
   type ServerMessage,
   type StorageLike,
   type Transport,
 } from "../src/index.js";
+import { defineRoute, defineRouter } from "../src/router.js";
 
 interface Todo {
   id: string;
@@ -921,5 +925,194 @@ describe("Security, RLS limit, and resource cleanup hardening", () => {
     mounted.dispose();
     client.dispose();
     server.close();
+  });
+
+  it("chains sequential optimistic patches without self-conflict while rejecting stale chains after external writes (OptimisticConcurrency.tla.ts)", async () => {
+    interface VersionedItem {
+      readonly id: string;
+      readonly title: string;
+      readonly version: number;
+    }
+    const items = table<VersionedItem>("items", { key: "id", versionColumn: "version" });
+    const allItems = defineView({
+      name: "allItems",
+      tables: { items },
+      query: (q, t) =>
+        q.from({ i: t.items }).select(({ i }) => ({ id: i.id, title: i.title, version: i.version })),
+    });
+
+    // Part A: Rapid sequential optimistic patches by a single client must NEVER self-conflict!
+    {
+      const wire = createInMemoryTransport();
+      const server = createServer({
+        transport: wire.server,
+        tables: [items],
+        views: [allItems],
+        initialData: { items: [{ id: "i1", title: "v1", version: 1 }] },
+      });
+      const client = createClient({ transport: wire.client, views: [allItems] });
+      const mounted = client.mount(allItems);
+      await wire.idle();
+
+      const tx1 = client.tx.patch(items, "i1", { title: "v2" });
+      const tx2 = client.tx.patch(items, "i1", { title: "v3" });
+      await Promise.all([tx1.settled, tx2.settled]);
+      await wire.idle();
+
+      expect(mounted.value("i1")).toEqual({ id: "i1", title: "v3", version: 3 });
+      mounted.dispose();
+      client.dispose();
+      server.close();
+    }
+
+    // Part B: If an external writer bumps version 1 -> 2 BEFORE Client A's queued chain arrives,
+    // BOTH patch #1 (baseVersion=1) AND patch #2 (baseVersion=2, baseClientSeq=1) MUST conflict!
+    {
+      const queuedToServer: ClientMessage[] = [];
+      let deliverToServer!: (m: ClientMessage) => void;
+      let deliverToClient!: (m: ServerMessage) => void;
+      let holdMutations = false;
+
+      const serverTransport: Transport = {
+        send(m) {
+          deliverToClient(m as ServerMessage);
+        },
+        onMessage(l) {
+          deliverToServer = l as (m: ClientMessage) => void;
+          return () => {};
+        },
+      };
+      const clientTransport: Transport = {
+        send(m) {
+          const cm = m as ClientMessage;
+          if (holdMutations && cm.type === "mutate") {
+            queuedToServer.push(cm);
+            return;
+          }
+          deliverToServer(cm);
+        },
+        onMessage(l) {
+          deliverToClient = l as (m: ServerMessage) => void;
+          return () => {};
+        },
+      };
+
+      const server = createServer({
+        transport: serverTransport,
+        tables: [items],
+        views: [allItems],
+        initialData: { items: [{ id: "i1", title: "v1", version: 1 }] },
+      });
+      const client = createClient({ transport: clientTransport, views: [allItems] });
+      const mounted = client.mount(allItems);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Hold Client A's mutations on the wire while Client A fires 2 chained patches
+      holdMutations = true;
+      const tx1 = client.tx.patch(items, "i1", { title: "A-v2" });
+      const tx2 = client.tx.patch(items, "i1", { title: "A-v3" });
+      expect(queuedToServer).toHaveLength(2);
+
+      // External writer commits on server BEFORE Client A's mutations arrive (version 1 -> 2)!
+      server.update(items, "i1", { id: "i1", title: "B-external", version: 2 });
+
+      // Release Client A's queued mutations -> BOTH must fail with IvmConflictError (no lost update!)
+      for (const m of queuedToServer.splice(0)) deliverToServer(m);
+
+      const err1 = await tx1.settled.then(() => null, (e) => e);
+      const err2 = await tx2.settled.then(() => null, (e) => e);
+      expect(isIvmConflictError(err1)).toBe(true);
+      expect(isIvmConflictError(err2)).toBe(true);
+
+      // Server & client still hold External Writer B's row intact!
+      const snap = dehydrateCut(server, allItems);
+      expect(snap.tables.items).toEqual([{ id: "i1", title: "B-external", version: 2 }]);
+
+      mounted.dispose();
+      client.dispose();
+      server.close();
+    }
+  });
+
+  it("restores URL & queryTables on rejected popstate (even if superseded by navigate) and blocks guard bypass (RouterQuerySync.tla.ts)", async () => {
+    const filterQuery = { status: urlParam.enum(["all", "done"] as const, "all") } as const;
+    const filters = localSingleton("filters", { status: "all" as "all" | "done" });
+    const filtersUrl = defineUrlState(filters, { query: filterQuery, history: "replace" });
+
+    let resolveGuard!: (allow: boolean) => void;
+    const routerDef = defineRouter({
+      routes: [
+        defineRoute({ id: "issues", path: "/issues", query: filterQuery }),
+        defineRoute({
+          id: "admin",
+          path: "/admin",
+          query: filterQuery,
+          beforeEnter: () => new Promise<boolean>((r) => { resolveGuard = r; }),
+        }),
+      ] as const,
+      queryTables: [filtersUrl],
+    });
+
+    const wire = createInMemoryTransport();
+    const client = createClient({
+      transport: wire.client,
+      views: [],
+      localTables: [filters],
+    });
+
+    const adapter = createMemoryUrlAdapter("/issues");
+    // Prime history so Back/Forward can pop to `/admin?status=done`
+    adapter.push("/admin?status=done");
+    adapter.push("/issues");
+    const router = routerDef.createClientRouter(client, { adapter });
+
+    // 1. Browser Back pops to `/admin?status=done` -> `filters` temporarily sees `done`, guard is pending
+    adapter.back();
+    expect(adapter.getUrl()).toBe("/admin?status=done");
+
+    // 2. While `/admin` guard is pending, calling `filters.set` must NOT bypass `/admin` guard!
+    client.singleton(filters).set({ status: "all" });
+    expect(router.current().id).toBe("issues");
+
+    // 3. Re-trigger popstate -> supersede with `navigate("admin")` -> guard rejects!
+    adapter.push("/issues");
+    adapter.back();
+    router.navigate("admin", undefined, { status: "done" });
+    resolveGuard(false);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // URL, router, AND queryTables singleton must ALL be restored cleanly to `/issues` (`status: "all"`)!
+    expect(adapter.getUrl()).toBe("/issues");
+    expect(router.current().id).toBe("issues");
+    expect(client.singleton(filters).get().status).toBe("all");
+
+    router.dispose();
+    client.dispose();
+  });
+
+  it("emits @resync on SSE reconnect when maxHistoryFrames is 0 and serverWatermark advanced (SseResync.tla.ts)", async () => {
+    const sse = createSseTransportHandler({ maxHistoryFrames: 0, heartbeatMs: 0 });
+    sse.serverTransport.send({
+      type: "frame",
+      frame: { cutId: "c1", watermark: 1n, deltas: [] },
+    });
+    sse.serverTransport.send({
+      type: "frame",
+      frame: { cutId: "c1", watermark: 5n, deltas: [] },
+    });
+
+    const res = sse.GET(
+      new Request("http://uivm.local/api/uivm/events", {
+        headers: { "last-event-id": "1" },
+      }),
+    );
+    const reader = res.body!.getReader();
+    const { value } = await reader.read();
+    const chunk = new TextDecoder().decode(value);
+    expect(chunk).toContain('"@resync"');
+    await reader.cancel();
+    sse.close();
   });
 });

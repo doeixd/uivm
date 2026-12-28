@@ -1008,6 +1008,8 @@ export interface RouterLinkOptions {
   readonly prefetch?: "intent" | "none";
   /** History update mode (defaults to `"push"`). */
   readonly history?: "push" | "replace";
+  /** Scroll behavior on navigation (`false` keeps current scroll position; ideal for filter/tab links). */
+  readonly scroll?: boolean;
   /** Optional CSS class automatically toggled when this link's route is active. */
   readonly activeClass?: string;
   /** Optional list of route IDs that also count as active for this link (e.g. `["issues", "issueDetail"]`). */
@@ -1095,6 +1097,7 @@ export function routerLink(
       me.preventDefault();
       router.navigateUrl(untrack(computeHref), {
         ...(options.history ? { history: options.history } : {}),
+        ...(options.scroll !== undefined ? { scroll: options.scroll } : {}),
       });
     }),
   ];

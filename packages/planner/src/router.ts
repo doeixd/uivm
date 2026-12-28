@@ -1434,8 +1434,12 @@ export function defineRouter<
         config.routeTable || client.localTable(ownedRouteTable)
           ? client.singleton(ownedRouteTable)
           : undefined;
+      let syncQueryTableUrl: ((url: string) => void) | undefined;
       const querySyncs: UrlTableSyncHandle<any>[] = (config.queryTables ?? []).map((def) =>
-        syncUrlTable(client, def, { adapter }),
+        syncUrlTable(client, def, {
+          adapter,
+          onUrlChange: (url) => syncQueryTableUrl?.(url),
+        }),
       );
 
       const listeners = new Set<(match: RouteMatch<RouteIdOf<Routes>>) => void>();
@@ -1687,6 +1691,17 @@ export function defineRouter<
         for (const listener of [...listeners]) listener(currentMatch);
       };
 
+      syncQueryTableUrl = (url: string) => {
+        if (disposed || ignoringAdapter) return;
+        const { match: next } = matchNode(url);
+        // Query-table updates only own query params — never bypass path guards when an
+        // in-flight `popstate` has temporarily moved the browser pathname!
+        if (next.pathname !== currentMatch.pathname) return;
+        if (next.url === currentMatch.url && next.id === currentMatch.id) return;
+        currentMatch = next;
+        notify();
+      };
+
       const saveCurrentScroll = () => {
         if (!cache.restoreScroll || typeof window === "undefined") return;
         scrollPositions.set(currentMatch.url, window.scrollY ?? 0);
@@ -1701,6 +1716,7 @@ export function defineRouter<
         ignoringAdapter = true;
         try {
           adapter.push(currentMatch.url);
+          for (const qs of querySyncs) qs.syncFromUrl(currentMatch.url);
         } finally {
           ignoringAdapter = false;
         }
@@ -1747,6 +1763,7 @@ export function defineRouter<
         }
         currentMatch = next;
         syncRouteTable(next);
+        for (const qs of querySyncs) qs.syncFromUrl(next.url);
         if (!same && (initialized || !isInitial)) notify();
       };
 
@@ -1792,7 +1809,9 @@ export function defineRouter<
           | { readonly redirect: RouteRedirect }
           | { readonly notFound: RouteNotFound } => {
           if (result === false) {
-            if (fromPopState && !isInitial) restorePopUrl();
+            if (!isInitial && (fromPopState || adapter.getUrl() !== currentMatch.url)) {
+              restorePopUrl();
+            }
             return "stop";
           }
           if (isRouteRedirect(result)) return { redirect: result };
@@ -1929,18 +1948,20 @@ export function defineRouter<
                     }
                   }
                   if (blocked) {
-                    if (fromPopState) restorePopUrl();
+                    if (fromPopState || adapter.getUrl() !== currentMatch.url) restorePopUrl();
                     return;
                   }
                   runGuardsAndCommit(nextUrl, fromPopState, navOpts, seq, 0, false, false);
                 } catch {
-                  if (!disposed && seq === navSeq && fromPopState) restorePopUrl();
+                  if (!disposed && seq === navSeq && (fromPopState || adapter.getUrl() !== currentMatch.url)) {
+                    restorePopUrl();
+                  }
                 }
               })();
               return;
             }
             if (res === true) {
-              if (fromPopState) restorePopUrl();
+              if (fromPopState || adapter.getUrl() !== currentMatch.url) restorePopUrl();
               return;
             }
           }

@@ -720,8 +720,10 @@ export function createDraft<State extends object>(
       const result = tx.track(commit(check.value), meta?.label ? { label: meta.label } : undefined);
       if (meta?.reset === true) {
         reset();
+        if (getOwner() === null) flush();
       } else if (meta?.reset && typeof meta.reset === "object") {
         singleton.set(meta.reset);
+        if (getOwner() === null) flush();
       }
       return result;
     },
@@ -746,8 +748,10 @@ export function createDraft<State extends object>(
       );
       if (meta?.reset === true) {
         reset();
+        if (getOwner() === null) flush();
       } else if (meta?.reset && typeof meta.reset === "object") {
         singleton.set(meta.reset);
+        if (getOwner() === null) flush();
       }
       return result;
     },

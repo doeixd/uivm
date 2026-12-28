@@ -464,6 +464,8 @@ export interface SyncUrlTableOptions {
   readonly adapter?: UrlAdapter;
   /** Hydrate the singleton immediately from the current URL. Defaults to `true`. */
   readonly hydrateOnInit?: boolean;
+  /** Optional hook invoked whenever this sync writes a new URL to `adapter` (used by `defineRouter` to keep `router.current()`/`query()` in sync). */
+  readonly onUrlChange?: (url: string) => void;
 }
 
 export interface UrlTableSyncHandle<State extends object> {
@@ -472,6 +474,8 @@ export interface UrlTableSyncHandle<State extends object> {
   href(next: Partial<State>): string;
   /** Update the singleton & URL with an explicit `"push"` or `"replace"` mode. */
   navigate(next: Partial<State>, options?: { readonly history?: "push" | "replace" }): void;
+  /** Re-parse `url` (defaults to current adapter URL) into the singleton immediately (used by router programmatic navigation). */
+  syncFromUrl(url?: string): void;
   /** Stop listening to singleton changes and `popstate`. */
   dispose(): void;
 }
@@ -567,6 +571,7 @@ export function syncUrlTable<State extends object>(
     const mode = chooseHistoryMode(prev, next);
     if (mode === "push") adapter.push(targetUrl);
     else adapter.replace(targetUrl);
+    options.onUrlChange?.(targetUrl);
   });
 
   const unsubUrl = adapter.subscribe((url) => applyUrlToSingleton(url));
@@ -585,6 +590,9 @@ export function syncUrlTable<State extends object>(
       } finally {
         pendingHistoryMode = prevMode;
       }
+    },
+    syncFromUrl(url?: string) {
+      applyUrlToSingleton(url ?? adapter.getUrl());
     },
     dispose() {
       if (disposed) return;

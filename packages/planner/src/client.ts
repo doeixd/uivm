@@ -1849,6 +1849,10 @@ class ClientRuntime implements IvmClient {
   private readonly knownServerTables = new Set<string>();
 
   private readonly pendingAcks = new Map<number, PendingAck>();
+  private readonly pendingVersionChain = new Map<
+    string,
+    { readonly expectedVersion: number; readonly lastClientSeq: number }
+  >();
   private readonly pendingActions = new Map<
     number,
     {
@@ -2959,10 +2963,39 @@ class ClientRuntime implements IvmClient {
   ): Promise<unknown> {
     const table = typeof meta === "string" ? meta : meta.name;
     const clientSeq = ++this.clientSeq;
+    const chainKey = `${table}:${message.key}`;
+    let wireBaseVersion = message.baseVersion;
+    let wireBaseClientSeq: number | undefined;
+    const prevChain = this.pendingVersionChain.get(chainKey);
+    if (message.op !== "insert" && wireBaseVersion !== undefined) {
+      if (prevChain) {
+        wireBaseVersion = prevChain.expectedVersion;
+        wireBaseClientSeq = prevChain.lastClientSeq;
+      }
+      if (message.op === "update" && typeof wireBaseVersion === "number") {
+        this.pendingVersionChain.set(chainKey, {
+          expectedVersion: wireBaseVersion + 1,
+          lastClientSeq: clientSeq,
+        });
+      } else if (message.op === "delete") {
+        this.pendingVersionChain.delete(chainKey);
+      }
+    }
+    const releaseChain = () => {
+      if (this.pendingVersionChain.get(chainKey)?.lastClientSeq === clientSeq) {
+        this.pendingVersionChain.delete(chainKey);
+      }
+    };
     return new Promise((resolve, reject) => {
       this.pendingAcks.set(clientSeq, {
-        resolve,
-        reject,
+        resolve: (val) => {
+          releaseChain();
+          resolve(val);
+        },
+        reject: (err) => {
+          releaseChain();
+          reject(err);
+        },
         ...(runtime
           ? {
               onReject: (cause) => runtime.markRejected(message.key, cause),
@@ -2990,9 +3023,11 @@ class ClientRuntime implements IvmClient {
           op: message.op,
           key: message.key,
           ...(message.row !== undefined ? { row: message.row } : {}),
-          ...(message.baseVersion !== undefined ? { baseVersion: message.baseVersion } : {}),
+          ...(wireBaseVersion !== undefined ? { baseVersion: wireBaseVersion } : {}),
+          ...(wireBaseClientSeq !== undefined ? { baseClientSeq: wireBaseClientSeq } : {}),
         });
       } catch (error) {
+        releaseChain();
         this.pendingAcks.delete(clientSeq);
         this.notifyStatus();
         reject(error);
@@ -3059,6 +3094,7 @@ class ClientRuntime implements IvmClient {
     // 2. Clear hydration cache
     this.hydratedTables.clear();
     this.hydratedWatermark = 0n;
+    this.pendingVersionChain.clear();
 
     // 3. Optionally wipe local tables and/or re-prefix persisted local storage
     const keepNames = new Set<string>();
@@ -3410,6 +3446,7 @@ class ClientRuntime implements IvmClient {
     this.localStreams.clear();
     this.statusListeners.clear();
     this.pendingAcks.clear();
+    this.pendingVersionChain.clear();
     this.pendingActions.clear();
     this.persistenceHandles.clear();
     this.eventListeners.clear();

@@ -776,8 +776,8 @@ function createElementForTag(tag: string): Element {
 
 function buildElement(tag: string, attrs: AttrsInput | undefined, children: DomChild): Element {
   const el = createElementForTag(tag);
-  applyAttrs(el, attrs);
   appendDomChild(el, children);
+  applyAttrs(el, attrs);
   return el;
 }
 

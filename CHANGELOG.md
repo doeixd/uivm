@@ -2,6 +2,25 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [0.3.2] - 2026-12-28
+
+Bug-fix & formal-verification hardening release (adds 5 new `tla-ts` formal models under `specs/` and expands the test suite to 232 passing tests).
+
+### Fixed
+- **Bidirectional Router & `queryTables` URL Sync (`packages/planner/src/router.ts`, `url.ts`):**
+  - Programmatic `routerLink` / `router.navigate` transitions now call `qs.syncFromUrl(next.url)` so `queryTables` singletons (such as filter bars) update immediately without waiting for `popstate`.
+  - Writing to a `queryTables` singleton notifies the router via `onUrlChange` so `router.current().url` and `router.query()` never drift stale (preventing false `sameTarget` skips on subsequent navigations).
+  - Rejected `beforeEnter` guards and `block()` handlers restore both the browser URL and `queryTables` singletons whenever `adapter.getUrl() !== currentMatch.url` (including when a programmatic `navigate()` supersedes a pending `popstate`), and `syncQueryTableUrl()` ignores pathname mismatches so a query write during a pending `popstate` guard cannot bypass `beforeEnter` (`specs/RouterQuerySync.tla.ts`).
+- **Optimistic Concurrency Causal Chaining (`packages/planner/src/client.ts`, `server.ts`, `transport.ts`):**
+  - Rapid sequential optimistic patches by the same client on a `versionColumn` row now chain via `pendingVersionChain` (`baseVersion` + `baseClientSeq`) verified against server `lastRowWriter`, eliminating self-conflicts while guaranteeing concurrent external writes are never silently overwritten (`specs/OptimisticConcurrency.tla.ts`).
+- **SSE Reconnect Gap Protection (`packages/planner/src/transport.ts`):**
+  - `createSseTransportHandler` now emits `@resync` whenever `maxHistoryFrames === 0` or `frameHistory` has a gap past `resumeWatermark` instead of silently dropping missed frames (`specs/SseResync.tla.ts`).
+- **`<select>` Initial Value Selection in Real Browsers (`packages/dom/src/index.ts`):**
+  - `buildElement` now appends children before applying attributes so initial `h.Value(...)`, `h.bindSelect(...)`, and `draft.select(...)` select the intended `<option>` (and `h.Ref` callbacks see populated children).
+- **Synchronous Draft Reset & `routerLink` Scroll Option (`packages/dom/src/ux.ts`, `router.ts`):**
+  - `draft.submit` / `draft.insert` flush synchronously after applying `meta.reset` so bound DOM inputs clear immediately.
+  - Added `scroll?: boolean` to `RouterLinkOptions` (used with `history: "replace"` on filter tabs in `examples/fullstack-vite-plus`).
+
 ## [0.3.1] - 2026-12-28
 
 ### Added

@@ -6,6 +6,7 @@ export interface BatchMutationOp {
   readonly key: string;
   readonly row?: unknown;
   readonly baseVersion?: string | number;
+  readonly baseClientSeq?: number;
 }
 
 /** Client -> server wire messages. */
@@ -49,6 +50,7 @@ export type ClientMessage =
       readonly key: string;
       readonly row?: unknown;
       readonly baseVersion?: string | number;
+      readonly baseClientSeq?: number;
     }
   | {
       readonly type: "mutateBatch";
@@ -520,8 +522,12 @@ export function createSseTransportHandler(
           resumeWatermark < serverWatermark
         ) {
           backlog.length = 0;
-          if (evictedWatermark !== undefined && resumeWatermark < evictedWatermark) {
-            // Client slept past evicted server frames -> emit compact `@resync` signal!
+          const needsResync =
+            (evictedWatermark !== undefined && resumeWatermark < evictedWatermark) ||
+            frameHistory.length === 0 ||
+            frameHistory[0]!.watermark > resumeWatermark + 1n;
+          if (needsResync) {
+            // Client slept past evicted server frames (or history disabled/gapped) -> emit `@resync`!
             const resyncMsg: ServerMessage = {
               type: "frame",
               frame: {

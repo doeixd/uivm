@@ -4,6 +4,7 @@ import {
   createMemoryHarness,
   createMemoryUrlAdapter,
   defineSurface,
+  defineUrlState,
   defineView,
   eq,
   localSingleton,
@@ -552,12 +553,16 @@ describe("reactive routerLink(router, id, () => params, () => query, options)", 
       ]),
     );
 
+    const filterQuery = { filter: urlParam.enum(["all", "open"] as const, "all") } as const;
+    const filters = localSingleton("filters", { filter: "all" as "all" | "open" });
+    const filtersUrl = defineUrlState(filters, { query: filterQuery, history: "replace" });
+
     const routes = [
       defineRoute({ id: "overview", path: "/", surface: OverviewSurface }),
       defineRoute({
         id: "issues",
         path: "/projects/:projectId/issues",
-        query: { filter: urlParam.enum(["all", "open"] as const, "all") },
+        query: filterQuery,
         surface: IssuesSurface,
       }),
     ] as const;
@@ -565,13 +570,14 @@ describe("reactive routerLink(router, id, () => params, () => query, options)", 
     const routerDef = defineRouter({
       routes,
       routeTable: route,
+      queryTables: [filtersUrl],
       cache: { parkMs: 0, maxParked: 0, prefetchTtlMs: 5_000, restoreScroll: false },
     });
 
     const harness = createMemoryHarness({
       views: [projectIssues],
       tables: [projects, issues],
-      localTables: [route],
+      localTables: [route, filters],
       initialData: {
         projects: [
           { id: "p1", name: "Alpha" },
@@ -673,8 +679,27 @@ describe("reactive routerLink(router, id, () => params, () => query, options)", 
     flush();
     await harness.flush();
     expect(adapter.getUrl()).toBe("/projects/p2/issues?filter=open");
+    // Programmatic routerLink navigation MUST also sync `queryTables` singletons immediately!
+    expect(harness.client.singleton(filters).get().filter).toBe("open");
+    expect(router.query().filter).toBe("open");
     expect(dynLink.classList.contains("is-active")).toBe(true);
     expect(root.querySelector('[data-id="i2"]')?.textContent).toBe("Beta bug");
+
+    // Reverse direction: writing to `queryTables` singleton MUST also update `router.query()` & `router.current().url`!
+    harness.client.singleton(filters).set({ filter: "all" });
+    flush();
+    expect(adapter.getUrl()).toBe("/projects/p2/issues");
+    expect(router.query().filter).toBe("all");
+    expect(router.current().url).toBe("/projects/p2/issues");
+
+    // And setting back via singleton then navigating to clean URL does NOT false-skip!
+    harness.client.singleton(filters).set({ filter: "open" });
+    flush();
+    expect(adapter.getUrl()).toBe("/projects/p2/issues?filter=open");
+    router.navigate("issues", { projectId: "p2" });
+    flush();
+    expect(adapter.getUrl()).toBe("/projects/p2/issues");
+    expect(harness.client.singleton(filters).get().filter).toBe("all");
 
     // Link reading `router.params()` also updated reactively to p2!
     expect(routerParamLink.getAttribute("href")).toBe("/projects/p2/issues");
@@ -727,6 +752,47 @@ describe("reactive routerLink(router, id, () => params, () => query, options)", 
     form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 
     expect(submitted).toEqual({ title: "Autofilled title", author: "Ada" });
+    m.unmount();
+  });
+
+  it("<select> applies initial Value / bindSelect AFTER appending <option> children so non-first option is selected", () => {
+    const [prio, setPrio] = createSignal<"low" | "medium" | "high">("high");
+    let refChildCount = 0;
+
+    const m = mount(root, () =>
+      h.div([], [
+        h.select(
+          [
+            h.Class("static-select"),
+            h.Value("medium"),
+            h.Ref((el) => {
+              refChildCount = el.children.length;
+            }),
+          ],
+          [
+            h.option([h.Value("low")], ["Low"]),
+            h.option([h.Value("medium")], ["Medium"]),
+            h.option([h.Value("high")], ["High"]),
+          ],
+        ),
+        h.select(
+          [h.Class("bound-select"), ...h.bindSelect(prio, (v) => setPrio(v))],
+          [
+            h.option([h.Value("low")], ["Low"]),
+            h.option([h.Value("medium")], ["Medium"]),
+            h.option([h.Value("high")], ["High"]),
+          ],
+        ),
+      ]),
+    );
+    flush();
+
+    const staticSel = root.querySelector(".static-select") as HTMLSelectElement;
+    const boundSel = root.querySelector(".bound-select") as HTMLSelectElement;
+    expect(staticSel.value).toBe("medium");
+    expect(boundSel.value).toBe("high");
+    expect(refChildCount).toBe(3);
+
     m.unmount();
   });
 });
