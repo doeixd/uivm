@@ -4,7 +4,7 @@ description: Build, query, render, route, secure, and debug full-stack reactive 
 license: MIT
 metadata:
   author: doeixd
-  version: "0.2.0"
+  version: "0.3.0"
   repository: "https://github.com/doeixd/uivm"
 ---
 

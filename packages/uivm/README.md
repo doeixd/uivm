@@ -1,8 +1,5 @@
 # `@doeixd/uivm`
 
-[![CI](https://github.com/doeixd/uivm/actions/workflows/ci.yml/badge.svg)](https://github.com/doeixd/uivm/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/doeixd/uivm)](https://github.com/doeixd/uivm/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/doeixd/uivm/blob/main/LICENSE)
 
 **UI View Maintenance — write one live relational query, stream minimal deltas straight from your database to the DOM.**
 
@@ -209,15 +206,19 @@ npx skills add doeixd/uivm --skill uivm
 
 Start with just `table`, `defineView`, `createClient`, `createServer`, and `mount`. Everything else is opt-in, tree-shakeable (`"sideEffects": false`), and built on the same primitives:
 
-- **Nested relations & co-located UI:** Use TanStack DB's `include()` inside `defineView`—or co-locate component fields with `fragment`, `includeFragment`, `defineSurface`, and `mountSurface`—so parent and child rows stream together over **1 multiplexed cut**.
+- **Unified auto-tracked reactivity (zero `createSignal` glue):** Singletons (`client.db.filters().status`), `client.status()` (`online`, `queuedMutations`, `pendingMutations`, `activeCuts`, `watermark`), `router.params()`, `mounted.count()`, `mounted.loading()`, `mounted.hasMore()`, `mounted.values()` / `.first()`, `client.presence(room)` (`peers()`, `count()`, `others()`), `createUndoHistory` (`canUndo()`, `canRedo()`), and `localTable` streams (`h.list(client.db.toasts, ...)`) auto-track natively inside `h.*` and `effect()`, while `h.list(() => todo().comments, ...)` auto-untracks nested `include()` streams.
+- **Client-side derived views & KPIs (`defineDerivedView` / `defineDerivedValue`):** Filter, enrich, or compute scalar aggregates right of the cut line with **0** extra server cuts and **0** round-trips on local filter edits — with full `AsyncResult` preservation and `defineSurface({ views, values, actions })` / SSR `dehydrate` support.
+- **Schema defaults, per-field `rules`, progressive forms, fault isolation, hotkeys & accessible modals:** Declare context-aware `defaults(partial)`, `rules`, `defaultId`, and `versionColumn` once on `table()` (shared across `client.tx.insert`/`upsert`/`batch`, `client.db.*.insert`, `draft.insert`, `server.insert`, and `createFormHandler` with automatic `trim` & `emptyAsUndefined`) and `maxRows` / `ttlMs` on `localTable()` for bounded FIFO & auto-expiring local tables (1-line toast notifications); `createDraft` (`field()`, `select()`, `formAttrs()`, `insert()`, `error()`, `isDirty()`, `dirtyFields()`) pairs with `createFormHandler` for zero-JS `FormData` → `303` PRG fallback + instant optimistic submits; `createTxState` (`patch()`, `insert()`, `field()` for inline row editing with `trim`/`parse`/`debounceMs`, `conflict()`, `resolveConflict()`), debounced `h.bindInput(..., { debounceMs })`, `bindHotkeys` (single combos & 2-key chords, SSR-safe with auto-cleanup), `h.show` (node-preserving conditional rendering for DOM + SSR), `h.list({ loading, empty, render })` + `h.intersect` infinite scroll, `h.catchError` error boundaries, and accessible `h.dialog` (LIFO Escape stack, focus trap, focus restoration).
+- **Typed non-CRUD actions & optimistic concurrency:** `defineAction` / `implementAction` multiplexes domain commands over the same transport with Standard Schema validation, `authorize`, causal watermark ordering, and offline non-idempotent safety; `versionColumn` adds automatic version increments and RLS-safe `IvmConflictError` detection + recovery.
+- **Nested relations & co-located UI:** Use TanStack DB's `include()` inside `defineView` (plus declarative `params: { projectId: param.string() }` and `defaultId: createId`)—or co-locate component fields with `fragment`, `includeFragment`, `defineSurface`, and `mountSurface`—so parent and child rows stream together over **1 multiplexed cut**.
 - **Incremental server scalability:**
   - **Shared query arrangements:** Concurrent clients subscribing to the same `(view, params, limit, scopeKey)` share **1** ref-counted server query graph with automatic fan-out and tenant-level RLS isolation via `scopeKey`.
   - **Reactive parameter relations:** `updateParams()` mutates server parameter relations in place with **0** query-graph rebuilds.
   - **Server-side `groupBy` pushdown:** Pure-server aggregates (`count`, `sum`, `avg`, `min`, `max`) execute incrementally on the server and ship only group rows over the wire and in SSR snapshots.
-  - **Wire & memory controls:** `wireProjection: "minimal"`, lazy `loadSubset` with idle eviction, incremental `mounted.loadMore(delta)`, and multi-node `pubsub` (Postgres `LISTEN/NOTIFY` / Redis).
-- **True HTML SSR & zero-flash hydration:** Render `h` trees and router outlets directly to HTML strings or Web `ReadableStream`s via `@doeixd/uivm/ssr`, seed confirmed snapshots with `dehydrateCut` + `hydrateClient`, and hydrate atomically with `hydrate()`.
-- **Routing, live BFCache & URL state:** Use `@doeixd/uivm/router` (persistent nested layouts, parallel `loader()`s, hover prefetch, `client.park()` live BFCache) or `@doeixd/uivm/solid-router` for `@solidjs/router` 2.x, plus `defineUrlState` / `urlParam` to bind query params straight to `localSingleton` tables.
-- **Persistence, resilience & DX:** Drizzle ORM (`createDrizzlePersistence`, `tableFromDrizzle`), SSE/WebSocket/Effect RPC transports, offline FIFO replay, multi-tab `BroadcastChannel` sync, ephemeral `client.presence(room)`, `createUndoHistory`, row-level security `scope`, and floating `mountDevtools(client)`.
+  - **Wire & memory controls:** `wireProjection: "minimal"`, lazy `loadSubset` with idle eviction, incremental `mounted.loadMore(delta)` + `hasMore()`, and multi-node `pubsub` (Postgres `LISTEN/NOTIFY` / Redis).
+- **Unified fullstack server, one-call browser/Node bootstrap, SSR & Vite plugin:** Bootstrap browser apps in one call with `createBrowserClient(db, { router, offline, broadcast, hydrate })` (`@doeixd/uivm/client`); wire server transport lazily with `server.attachTransport()` (optional `ServerConfig.transport`), mount `/events`, `/control`, `/form/*`, `/ssr`, CORS, custom routes, and HTML SSR in one call with `createUivmHandler` + Edge-safe `toNodeHandler`, and launch standalone production Node servers with static asset serving + graceful shutdown via `startNodeServer` & `createStaticHandler` (`@doeixd/uivm/node`, keeping `/server` 100% Edge-safe); render `h` trees + merged route/`useHead` tags to buffered or streaming `Response`s (with automatic 301/302 redirects, 404s, and XSS/`$&`-safe template splicing) via `createSsrRenderer` (`@doeixd/uivm/ssr`) + `hydrateFromWindow(client)`, and configure SolidJS 2.0 `"browser"` conditions, `resolve.dedupe`, dev middleware, and live SSR HTML transforms with `uivmVitePlugin` (`@doeixd/uivm/vite`).
+- **Single-definition routing, lazy surfaces, live BFCache & URL state:** Define routes once in shared code and attach eager or code-split `LazySurface` factories (`() => import("./pages/SettingsPage.js")`) on the client with compile-time checked `routerDef.withSurfaces(...)` (auto-recomputing `routerDef.views`, hover pre-warming lazy chunks, plus `loadingFallback`, `transitionHoldMs`, and `errorSurface`), alongside persistent nested layouts, `beforeEnter` guards, `redirect()`, `notFound()` / `notFoundSurface`, `routerDef.resolve()`, `router.block` / `blockNavigation`, route `head`, parallel `loader()`s + `router.invalidateLoader()`, `routerOutlet`, reactive `routerLink` `params`/`query` accessors, `router.params()`, `client.park()` live BFCache, `@doeixd/uivm/solid-router` for `@solidjs/router` 2.x, and `defineUrlState` / `urlParam`.
+- **Persistence, session hygiene, resilience & DX:** `createSqlitePersistence(db, bindings, { autoMigrate, wal })` for `node:sqlite`, `better-sqlite3`, and `bun:sqlite` (`ensureTables`, `seedIfEmpty`, synchronous `loadInitial`, `loadSubset`, transactional `persist`) alongside `createDrizzlePersistence` / `tableFromDrizzle`; `client.resetSession({ clearLocal, storagePrefix })` for logout/tenant switches; declarative `persist`, `broadcast`, `maxRows`, and `ttlMs` traits on `localTable`/`localSingleton`; browser `online`/`offline` & `visibilitychange` auto-recovery; SSE/WebSocket/Effect RPC transports; offline FIFO replay; ephemeral `client.presence(room)`; `createUndoHistory`; row-level security `scope`; `@doeixd/uivm/testing` (`createMemoryHarness`, `resolveTestSurface`); and floating `mountDevtools(client)`.
 
 <details>
 <summary><strong>Built on three foundations (not reinvented from scratch)</strong></summary>
@@ -231,22 +232,24 @@ Start with just `table`, `defineView`, `createClient`, `createServer`, and `moun
 </details>
 
 <details>
-<summary><strong>All 12 tree-shakeable subpath exports (<code>"sideEffects": false</code>)</strong></summary>
+<summary><strong>All 14 tree-shakeable subpath exports (<code>"sideEffects": false</code>)</strong></summary>
 
 | Import Path | Purpose |
 |---|---|
 | `@doeixd/uivm` | Full umbrella (`core` + `planner` + `dom`) |
-| `@doeixd/uivm/client` | Browser runtime (`table`, `localSingleton`, `createDb`, `defineView`, `createClient`, transports, offline/multi-tab sync, URL state, undo/redo) |
-| `@doeixd/uivm/server` | Server runtime (`createServer`, `dehydrateCut`, SSE/WS handlers, Postgres/Redis pubsub) |
-| `@doeixd/uivm/dom` | SolidJS 2.0 `h` proxy, `h.list`, `h.keyedList`, `h.matchEntry`, `h.matchOne`, `h.matchError`, `mount`, `hydrate`, `mountSurface` |
-| `@doeixd/uivm/ssr` | Zero-dependency HTML SSR & Web `ReadableStream` renderer (`renderToHtml`, `renderToHtmlStream`) |
-| `@doeixd/uivm/router` | Type-safe nested router (`defineRoute`, `defineRouter`, `mountRouterOutlet`, `routerLink`, live BFCache) |
+| `@doeixd/uivm/client` | Browser runtime (`createBrowserClient`, `table` with `defaults(partial)`/`rules`, `localTable` with `maxRows`/`ttlMs`, `localSingleton`, `applyTableDefaults`, `createDb`, `defineView`, `param`, `defineDerivedView`, `defineDerivedValue`, `defineAction`, `createClient`, `hydrateFromWindow`, `client.status`, `client.resetSession`, transports, offline/multi-tab sync, URL state, undo/redo) |
+| `@doeixd/uivm/server` | Edge-safe server runtime (`createServer` with optional `transport` & `attachTransport`, `createUivmHandler`, `toNodeHandler`, `implementAction`, `createFormHandler` with `trim`/`emptyAsUndefined`, `dehydrateCut`, SSE/WS handlers, Postgres/Redis pubsub) |
+| `@doeixd/uivm/node` | Node-only production server utilities (`startNodeServer`, `createStaticHandler`, `toNodeHandler`) — uses `node:fs`/`node:http`/`node:path` while keeping `/server` 100% Edge-safe |
+| `@doeixd/uivm/dom` | SolidJS 2.0 `h` proxy, `effect`, `useHead`, `bindHotkeys`, `createDialog`, `createDraft`, `createTxState` (`txState.field`, `patch`, `insert`, `conflict`), `h.show`, `h.list`, `h.catchError`, `h.dialog`, `h.intersect`, `h.matchEntry`, `h.matchOne`, `h.matchError`, `mount`, `hydrate`, `mountSurface` |
+| `@doeixd/uivm/ssr` | Zero-dependency HTML SSR, `createSsrRenderer` (`render`, `injectTemplate`, `toResponse` buffered & streaming), isomorphic head (`renderToHtmlWithHead`, `renderHeadToHtml`), & Web `ReadableStream` renderer |
+| `@doeixd/uivm/vite` | Zero-dependency Vite plugin (`uivmVitePlugin`) configuring SolidJS 2.0 `"browser"` conditions, `resolve.dedupe`, dev middleware, & live SSR `transformIndexHtml` |
+| `@doeixd/uivm/router` | Type-safe nested router (`defineRoute`, `defineRouter`, `withSurfaces`, `LazySurface`, `redirect`, `notFound`, `blockNavigation`, `routerOutlet` with `loadingFallback` / `transitionHoldMs`, `mountRouterOutlet`, `routerLink` with reactive `params`/`query` accessors, live BFCache) |
 | `@doeixd/uivm/solid-router` | `@solidjs/router` 2.x adapter (`createSolidRouterBridge`) |
 | `@doeixd/uivm/core` | Wire `DeltaFrame` schemas, `AsyncResult` lifts, `LiveStream`, `Ivm*Error` classes |
-| `@doeixd/uivm/drizzle` | Structural Drizzle ORM helpers (`tableFromDrizzle`, `createDrizzlePersistence`, `drizzleLoadSubset`) |
+| `@doeixd/uivm/drizzle` | Structural Drizzle ORM & SQLite helpers (`tableFromDrizzle`, `createDrizzlePersistence`, `createSqlitePersistence`, `drizzleLoadSubset`) |
 | `@doeixd/uivm/rpc` | Optional Effect RPC (`effect/rpc`) transport adapter |
 | `@doeixd/uivm/devtools` | Zero-dependency floating DevTools overlay (`mountDevtools`) |
-| `@doeixd/uivm/testing` | Deterministic `createMemoryHarness` & `fixture` helpers |
+| `@doeixd/uivm/testing` | Deterministic `createMemoryHarness`, `createTestApp`, `resolveTestSurface`, & `fixture` helpers |
 
 </details>
 

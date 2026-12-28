@@ -2,6 +2,41 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+Major DX, production web primitives, and full-stack boilerplate-reduction release (adds 2 new subpaths — `@doeixd/uivm/vite` and `@doeixd/uivm/node` — bringing `@doeixd/uivm` to 14 tree-shakeable ESM subpaths and expanding the test suite from 109 to 224 passing tests).
+
+### Added
+- **Auto-Tracked Reactive Bridge & Local/Derived Ergonomics (`@doeixd/uivm/core`, `/client`, `/dom`):**
+  - Auto-tracked reactive `LiveValue` / `LiveStream` reads across `h.*`, `effect()`, `mounted.loading()`, `mounted.hasMore()`, `client.status()`, `client.presence`, and `createUndoHistory` — eliminating manual `useValue` / `useStream` / `createSignal` / `untrack` ceremony.
+  - Direct `localTable` streams (`client.localStream` / `client.db.x.stream`), unwrapped stream/view readers (`values()`, `value(key)`, `first()`), client-only `defineDerivedView` and scalar `defineDerivedValue`, and declarative `localTable` / `localSingleton` `persist` and `broadcast` traits.
+  - Bounded FIFO & auto-expiring local tables (`localTable({ maxRows, ttlMs })`) with `.unref?.()` timers automatically cleaned up on delete, `resetSession()`, and `client.dispose()`.
+- **Schema Defaults, Per-Field Rules & Progressive Forms (`@doeixd/uivm/client`, `/server`, `/dom`):**
+  - Context-aware `table({ defaults, rules, defaultId, versionColumn })` applied consistently via `applyTableDefaults` across `client.tx.insert`/`upsert`/`batch`, `client.db.*.insert`, `draft.insert`/`submit`, `server.insert`, and `createFormHandler`.
+  - First-class progressively enhanced `createFormHandler` (native `<form method="post">` `303 See Other` redirects + `Accept: application/json` negotiation, `safeRedirectUrl`, automatic `trim` / `emptyAsUndefined` fallback to `defaults(partial)`, per-request `{ session }`, and atomic `persistence.persist(...)` before broadcast).
+  - `createDraft` (`draft.field`, `draft.select`, `draft.formAttrs` with autofill `form.elements` sync, `draft.isDirty()`, `draft.dirtyFields()`, `draft.setInitial()`, `draft.insert`/`submit`) and `createTxState` (`txState.field(...)` inline live-row editing, `txState.patch`/`insert`, and `conflict`/`resolveConflict` for `versionColumn` optimistic concurrency).
+  - Typed non-CRUD RPC actions (`defineAction`, `implementAction`, `client.action`) with causal watermark ordering and `IvmOfflineError` protection for non-idempotent actions.
+  - `client.resetSession()`, `autoDetectOnline`, and SSE `reconnectOnVisible`.
+- **Single-Definition Nested Router, Guards, Head & Lazy Surfaces (`@doeixd/uivm/router`, `/dom`):**
+  - `routerDef.withSurfaces(surfaces, overrides?)` strictly typed against `RouteIdOf<Routes>` with automatic `routerDef.views` recomputation and code-split `LazySurface` (`() => import(...)`) support pre-warmed on hover/prefetch.
+  - Reactive `routerLink` `params` and `query` accessors (`() => Params` / `() => Query`), `routerOutlet`, `beforeEnter` guards (`redirect()`, `notFound()`, `notFoundSurface`), `routerDef.resolve()`, `router.block` / `blockNavigation`, `errorSurface` / `errorFallback`, `router.invalidateLoader()`, `transitionHoldMs`, and route `head`.
+  - Parameterized views via `defineView({ params })` (`t.$params`) bound directly to router-owned `params` / `query` / `routeTable` / `defaultParams`.
+- **Unified Full-Stack Server, Node Server, One-Call SSR, Browser Bootstrap & Vite Plugin:**
+  - Optional `ServerConfig.transport` + `server.attachTransport(transport)`.
+  - `createUivmHandler({ server, sse?, router?, forms?, ssr?, routes?, cors?, basePath? })` and zero-dependency structural `toNodeHandler` on `@doeixd/uivm/server` (100% Edge-safe).
+  - One-call `createSsrRenderer({ db, router, renderApp, onClient?, markers?, globalKey? })` on `@doeixd/uivm/ssr` (`render`, `injectTemplate`, buffered & streamed `toResponse`, automatic 301/302/404 from `router.resolve()`, merged route + `useHead` `<head>` tags, XSS/`$&`-safe splicing) paired with `hydrateFromWindow` and `createBrowserClient` (with typed `ssrExtra`) on `@doeixd/uivm/client`.
+  - New `@doeixd/uivm/vite` subpath (`uivmVitePlugin`) auto-configuring SolidJS 2.0 `"browser"` conditions, `resolve.dedupe`, dev middleware, and live SSR `transformIndexHtml`.
+  - New `@doeixd/uivm/node` subpath (`startNodeServer`, `createStaticHandler`) for standalone Node production servers with path-traversal-safe static serving, shared `{ handler, ssr, getExtra }` SSR wiring, and graceful `SIGINT`/`SIGTERM` shutdown.
+- **Zero-Boilerplate SQLite Persistence & Testing Utilities (`@doeixd/uivm/drizzle`, `/testing`):**
+  - `createSqlitePersistence(db, bindings, { autoMigrate?, wal? })` for `node:sqlite`, `better-sqlite3`, and `bun:sqlite` with structural Drizzle `sqliteTable` introspection, `ensureTables()`, `seedIfEmpty()`, synchronous `loadInitial()`, `loadSubset()`, atomic `BEGIN IMMEDIATE` `persist(ops)`, boolean/JSON round-tripping, and strict SQL identifier whitelisting.
+  - `@doeixd/uivm/testing` (`createTestApp`, `resolveTestSurface`) for deterministic end-to-end surface/route testing.
+- **DOM Primitives & DevTools (`@doeixd/uivm/dom`, `/ssr`, `/devtools`):**
+  - `h.show(when, render, fallback?)`, `h.list({ loading })`, `h.intersect`, `h.catchError`, accessible `h.dialog` (LIFO `Escape`, focus trap, focus restoration), `useHead` / `renderToHtmlWithHead` / `renderToHtmlStream({ onHead })`, debounced `h.bindInput`, and SSR-safe `bindHotkeys` (single combos + 2-key chords + auto `onCleanup`).
+  - DevTools visibility for derived views, local tables, and `client.status()`.
+
+### Changed
+- Refactored `examples/fullstack-vite-plus` (eliminating >1,000 lines of server, router, SQLite, Vite, SSR, and client glue) and updated all workspace examples, `README.md`, and `skills/uivm/*` with zero `createSignal`/`useValue`/`useStream`/`untrack` usage.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
