@@ -143,7 +143,12 @@ Branch exhaustively in templates with `h.matchError(cause, { IvmAuthError, ... }
 ### SSR Dehydration & Hydration
 ```ts
 import { dehydrateCut } from "@doeixd/uivm/server";
-import { hydrateClient, dehydrateClient, type ConfirmedSnapshot } from "@doeixd/uivm/client";
+import {
+  hydrateClient,
+  hydrateFromWindow,
+  dehydrateClient,
+  type ConfirmedSnapshot,
+} from "@doeixd/uivm/client";
 
 // Server (pass `{ session }` for RLS-scoped SSR snapshots):
 const snapshot: ConfirmedSnapshot = dehydrateCut(
@@ -156,12 +161,17 @@ const snapshot: ConfirmedSnapshot = dehydrateCut(
 // Client (before or after client.mount — seeds mirrors synchronously, zero Initial flash):
 hydrateClient(client, snapshot);
 
+// Or when using `createSsrRenderer` (`@doeixd/uivm/ssr`), read & consume `window.__UIVM_SSR__` in 1 call:
+const payload = hydrateFromWindow<{ theme: string }>(client); // { snapshot, extra? } | undefined
+
 // Client-side confirmed-only snapshot (never includes pending optimistic writes):
 const confirmedOnly = dehydrateClient(client);
 ```
 - `dehydrateCut(server, view?, params?, options?)` runs the cut's root query (with `scope` applied BEFORE `limit`), side joins, and `include()` queries against confirmed server state, returning `{ watermark: string, tables: Record<string, Row[]> }`.
 - `hydrateClient` validates `watermark` (non-negative decimal string) and `tables` strictly, throwing `IvmHydrationError` on malformed input, and ignores unknown server table names.
+- `hydrateFromWindow(client, { globalKey?, consume? })` reads `globalThis[globalKey]` (default `"__UIVM_SSR__"`), supports both `{ snapshot, extra }` payloads and raw `ConfirmedSnapshot` objects, calls `hydrateClient`, and deletes `globalThis[globalKey]` by default (`consume: true`).
 - `dehydrateClient` reads TanStack DB's confirmed `collection.base` rows so unconfirmed optimistic writes are never promoted to authoritative hydration state.
+- For full HTML rendering, `<head>` merging, template injection, and streaming responses, see `createSsrRenderer` in [transports-security-persistence.md](transports-security-persistence.md).
 
 ### Intent Preloading (`client.preload`)
 ```ts

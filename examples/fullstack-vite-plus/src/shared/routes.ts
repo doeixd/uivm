@@ -1,11 +1,11 @@
 /**
- * Isomorphic, strictly typed nested route tree shared by BOTH:
- * - SSR server (`src/server/runtime.ts` -> one-line `pulseRouterDef.dehydrate(server, pathname)`)
- * - Browser client (`src/client/router.ts` -> nested `ProjectLayout`, intent prefetch, live BFCache)
+ * Single-source-of-truth isomorphic nested route tree shared by BOTH:
+ * - SSR server (`src/server/runtime.ts` -> `pulseRouterDef.dehydrate` / `createUivmHandler`)
+ * - Browser client (`src/client/router.ts` -> `pulseRouterDef.withSurfaces(...)`)
  */
+import { defineUrlState, urlParam } from "@doeixd/uivm/client";
 import { defineRoute, defineRouter } from "@doeixd/uivm/router";
-import { urlParam } from "@doeixd/uivm/client";
-import { route, type RouteState } from "./tables.js";
+import { filters } from "./tables.js";
 import {
   activeProjectView,
   allProjectsView,
@@ -20,20 +20,9 @@ export const issueFilterQuery = {
   search: urlParam.string("", { key: "q" }),
 } as const;
 
-export const toPulseRouteState = (match: {
-  readonly id: string;
-  readonly params: Readonly<Record<string, string>>;
-}): RouteState => ({
-  page:
-    match.id === "overview"
-      ? "overview"
-      : match.id === "issueDetail"
-        ? "issueDetail"
-        : match.id === "settings"
-          ? "settings"
-          : "issues",
-  projectId: match.params.projectId || "p-core",
-  issueId: match.params.issueId || "",
+export const filtersUrl = defineUrlState(filters, {
+  query: issueFilterQuery,
+  history: "replace",
 });
 
 export const pulseRoutes = [
@@ -75,8 +64,7 @@ export const pulseRoutes = [
 
 export const pulseRouterDef = defineRouter({
   routes: pulseRoutes,
-  routeTable: route,
-  toRouteTable: toPulseRouteState,
+  defaultParams: { projectId: "p-core", issueId: "" },
   globalViews: [allProjectsView],
   fallbackId: "overview",
 });

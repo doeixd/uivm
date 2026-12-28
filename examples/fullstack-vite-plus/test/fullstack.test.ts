@@ -11,11 +11,14 @@ import {
 } from "@doeixd/uivm/client";
 import { activeKeyedListCount, flush, mount } from "@doeixd/uivm/dom";
 import { createPulseRuntime, type PulseServerRuntime } from "../src/server/runtime.js";
-import { renderPulsePageHtml } from "../src/server/ssr.js";
+import { pulseRouterDef } from "../src/shared/routes.js";
 import { pulseDb } from "../src/shared/tables.js";
-import { allPulseViews } from "../src/shared/views.js";
 import { createPulseApp } from "../src/client/App.js";
-import { createPulseRouter, type AppControls } from "../src/client/router.js";
+import {
+  createPulseRouter,
+  pulseClientRouterDef,
+  type AppControls,
+} from "../src/client/router.js";
 
 function createSseBridge(runtime: PulseServerRuntime) {
   class InProcessEventSource implements EventSourceLike {
@@ -28,7 +31,7 @@ function createSseBridge(runtime: PulseServerRuntime) {
     }
 
     private async pump() {
-      const res = await runtime.handleApiRequest(
+      const res = await runtime.handler.handle(
         new Request(`http://localhost${this.url}`, { signal: this.abort.signal }),
       );
       this.readyState = 1;
@@ -83,7 +86,7 @@ function createSseBridge(runtime: PulseServerRuntime) {
     eventSourceCtor: InProcessEventSource,
     fetch: (input, init) =>
       Promise.resolve(
-        runtime.handleApiRequest(new Request(`http://localhost${String(input)}`, init)),
+        runtime.handler.handle(new Request(`http://localhost${String(input)}`, init)),
       ),
   });
 }
@@ -114,12 +117,12 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
 
     const client = pulseDb.createClient({
       transport: offline,
-      views: allPulseViews,
+      views: pulseClientRouterDef.views,
       persist: false,
     });
 
     // 1. Hydrate synchronously from confirmed SSR snapshot for `/`
-    const ssrSnap = runtime1.ssrSnapshotForPath("/");
+    const ssrSnap = pulseRouterDef.dehydrate(runtime1.server, "/");
     hydrateClient(client, ssrSnap);
 
     const urlAdapter = createMemoryUrlAdapter("/");
@@ -311,7 +314,11 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(reloaded.comments.some((c) => c.body === "Persisted straight into SQLite!")).toBe(true);
 
     // 8. True HTML SSR + Progressive Enhancement (no-JS form POST + 303 redirect!)
-    const ssrRes = renderPulsePageHtml(runtime2, "/projects/p-core/issues");
+    const ssrRes = await runtime2.ssr.render(runtime2.server, "/projects/p-core/issues", {
+      extra: { role: runtime2.getRole() },
+    });
+    expect(ssrRes.kind).toBe("ok");
+    if (ssrRes.kind !== "ok") throw new Error("Expected ok SSR result");
     expect(ssrRes.html).toContain("Core Runtime v2");
     expect(ssrRes.html).toContain('action="/api/uivm/form/issue"');
     expect(ssrRes.html).toContain('href="/projects/p-core/issues/i-102"');
@@ -321,13 +328,18 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     fd.set("projectId", "p-core");
     fd.set("title", "Created with JavaScript disabled");
     fd.set("priority", "high");
-    const postRes = await runtime2.handleApiRequest(
+    const postRes = await runtime2.handler.handle(
       new Request("http://localhost/api/uivm/form/issue", { method: "POST", body: fd }),
     );
     expect(postRes.status).toBe(303);
     expect(postRes.headers.get("location")).toBe("/projects/p-core/issues");
-    const ssrAfterPost = renderPulsePageHtml(runtime2, "/projects/p-core/issues");
-    expect(ssrAfterPost.html).toContain("Created with JavaScript disabled");
+    const ssrAfterPost = await runtime2.ssr.render(runtime2.server, "/projects/p-core/issues", {
+      extra: { role: runtime2.getRole() },
+    });
+    expect(ssrAfterPost.kind).toBe("ok");
+    if (ssrAfterPost.kind === "ok") {
+      expect(ssrAfterPost.html).toContain("Created with JavaScript disabled");
+    }
 
     runtime2.close();
   });

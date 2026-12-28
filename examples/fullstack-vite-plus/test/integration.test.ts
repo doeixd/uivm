@@ -11,11 +11,15 @@ import {
   type EventSourceLike,
 } from "@doeixd/uivm/client";
 import { activeKeyedListCount, flush, mount } from "@doeixd/uivm/dom";
+import { toNodeHandler } from "@doeixd/uivm/server";
 import { createPulseRuntime, type PulseServerRuntime } from "../src/server/runtime.js";
 import { pulseDb } from "../src/shared/tables.js";
-import { allPulseViews } from "../src/shared/views.js";
 import { createPulseApp } from "../src/client/App.js";
-import { createPulseRouter, type AppControls } from "../src/client/router.js";
+import {
+  createPulseRouter,
+  pulseClientRouterDef,
+  type AppControls,
+} from "../src/client/router.js";
 
 const wait = (ms = 80) => new Promise((r) => setTimeout(r, ms));
 
@@ -118,14 +122,10 @@ async function startLiveHttpRuntime() {
   const dbPath = join(dir, "pulse.db");
   const runtime: PulseServerRuntime = createPulseRuntime({ dbPath });
 
-  const httpServer = createHttpServer((req, res) => {
-    void runtime.handleNodeRequest(req, res).then((handled) => {
-      if (!handled && !res.writableEnded) {
-        res.statusCode = 404;
-        res.end("not found");
-      }
-    });
-  });
+  const nodeHandler = toNodeHandler(runtime.handler);
+  const httpServer = createHttpServer((req, res) =>
+    nodeHandler(req as Parameters<typeof nodeHandler>[0], res),
+  );
 
   await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
   const { port } = httpServer.address() as AddressInfo;
@@ -148,16 +148,13 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     // 1. SSR endpoint returns confirmed snapshot tailored to nested issue detail route
     const ssrRes = await fetch(`${baseUrl}/api/uivm/ssr?path=/projects/p-core/issues/i-102`);
     expect(ssrRes.status).toBe(200);
-    const ssrJson = (await ssrRes.json()) as {
-      snapshot: { watermark: string; tables: Record<string, any[]> };
-      role: string;
-      sqlite: { projects: number; issues: number; comments: number };
+    const snapshot = (await ssrRes.json()) as {
+      watermark: string;
+      tables: Record<string, any[]>;
     };
-    expect(ssrJson.role).toBe("admin");
-    expect(ssrJson.sqlite).toEqual({ projects: 3, issues: 6, comments: 3 });
-    expect(ssrJson.snapshot.tables.projects?.length).toBe(3);
-    expect(ssrJson.snapshot.tables.issues?.some((i) => i.id === "i-102")).toBe(true);
-    expect(ssrJson.snapshot.tables.comments?.length).toBe(2);
+    expect(snapshot.tables.projects?.length).toBe(3);
+    expect(snapshot.tables.issues?.some((i) => i.id === "i-102")).toBe(true);
+    expect(snapshot.tables.comments?.length).toBe(2);
 
     // 2. Malformed control POST rejected cleanly with HTTP 400
     const badRes = await fetch(`${baseUrl}/api/uivm/control`, {
@@ -226,7 +223,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
       const offline = createOfflineTransport(sse);
       const client = pulseDb.createClient({
         transport: offline,
-        views: allPulseViews,
+        views: pulseClientRouterDef.views,
         persist: false,
         broadcast: {
           channelName: "pulse:int:local",
@@ -310,7 +307,6 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
       issueId: "i-102",
       author: "OfflineUser",
       body: "Replayed in FIFO order!",
-      createdAt: new Date().toISOString(),
     });
     await wait(50);
     expect(tabA.offline.queuedCount()).toBe(2);
@@ -348,7 +344,11 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
       eventSourceCtor: HttpES,
       fetch,
     });
-    const client = pulseDb.createClient({ transport: sse, views: allPulseViews, persist: false });
+    const client = pulseDb.createClient({
+      transport: sse,
+      views: pulseClientRouterDef.views,
+      persist: false,
+    });
     const router = createPulseRouter(client, "/");
     const controls: AppControls = {
       setOnline: () => {},

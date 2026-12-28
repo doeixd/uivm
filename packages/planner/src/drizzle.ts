@@ -325,3 +325,686 @@ export function createDrizzlePersistence(
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Zero-boilerplate synchronous SQLite persistence adapter (node:sqlite /
+// better-sqlite3 / bun:sqlite) with structural Drizzle table introspection
+// ---------------------------------------------------------------------------
+
+export interface SqliteStatementLike {
+  run(...params: any[]): unknown;
+  all(...params: any[]): Record<string, unknown>[];
+  get?(...params: any[]): Record<string, unknown> | undefined;
+}
+
+/**
+ * Structural synchronous SQLite database interface satisfied by Node 22+
+ * `node:sqlite` (`DatabaseSync`), `better-sqlite3`, and `bun:sqlite`.
+ */
+export interface SqliteSyncLike {
+  exec(sql: string): unknown;
+  prepare(sql: string): SqliteStatementLike;
+}
+
+export interface SqliteColumnSpec {
+  /** JS property name on the UIVM row. */
+  readonly prop: string;
+  /** SQLite column name (defaults to `prop`). */
+  readonly name?: string;
+  /** SQLite affinity type (`TEXT`, `INTEGER`, `REAL`, `BLOB`). */
+  readonly sqlType?: "TEXT" | "INTEGER" | "REAL" | "BLOB";
+  readonly primary?: boolean;
+  readonly notNull?: boolean;
+  readonly isBoolean?: boolean;
+  readonly isJson?: boolean;
+}
+
+export interface SqliteTableBinding<Row extends Record<string, unknown> = Record<string, unknown>> {
+  /** Drizzle `sqliteTable(...)` object OR explicit `{ tableName, columns }` spec. */
+  readonly table?: Record<string, any>;
+  /** Explicit SQL table name (overrides inferred Drizzle table name or binding key). */
+  readonly tableName?: string;
+  /** Primary key property or SQL column name (auto-inferred if omitted). */
+  readonly keyColumn?: string;
+  /** Explicit column specs (overrides or replaces structural Drizzle introspection). */
+  readonly columns?: readonly SqliteColumnSpec[];
+  /** Optional row transform before writing to SQLite. */
+  readonly toDbRow?: (row: Row) => Record<string, unknown>;
+  /** Optional row transform after reading from SQLite. */
+  readonly fromDbRow?: (dbRow: Record<string, unknown>) => Row;
+}
+
+export interface CreateSqlitePersistenceOptions {
+  /**
+   * When `true`, executes `CREATE TABLE IF NOT EXISTS ...` for all bound tables
+   * immediately using column metadata inferred from Drizzle `sqliteTable` objects
+   * or explicit column specs. Defaults to `false`.
+   */
+  readonly autoMigrate?: boolean;
+  /** Enable `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` on init. Defaults to `false`. */
+  readonly wal?: boolean;
+}
+
+export interface SqlitePersistenceAdapter extends ServerPersistenceAdapter {
+  /** Synchronous initial hydration for `createServer({ initialData })`. */
+  loadInitial(): Record<string, readonly Record<string, unknown>[]>;
+  /** Executes `CREATE TABLE IF NOT EXISTS` for every bound table. */
+  ensureTables(): void;
+  /**
+   * Inserts seed rows using `INSERT OR IGNORE` only for tables that currently have 0 rows.
+   * Returns `true` if at least one table was seeded.
+   */
+  seedIfEmpty(data: Readonly<Record<string, readonly Record<string, unknown>[]>>): boolean;
+}
+
+const SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const UNSAFE_ROW_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const hasOwn = Object.prototype.hasOwnProperty;
+
+function assertSqlIdentifier(ident: unknown, kind: string): string {
+  if (typeof ident !== "string" || !SQL_IDENT_RE.test(ident)) {
+    throw new TypeError(`Invalid SQLite ${kind} identifier: ${String(ident)}`);
+  }
+  return ident;
+}
+
+function quoteSqlIdent(ident: string): string {
+  return `"${ident}"`;
+}
+
+function sanitizeRowObject(input: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(input)) {
+    if (UNSAFE_ROW_KEYS.has(key)) continue;
+    out[key] = input[key];
+  }
+  return out;
+}
+
+function isDrizzleTableLike(obj: Record<PropertyKey, unknown>): boolean {
+  return (
+    obj[Symbol.for("drizzle:IsDrizzleTable")] === true ||
+    Symbol.for("drizzle:Name") in obj ||
+    Symbol.for("drizzle:name") in obj ||
+    Symbol.for("drizzle:Columns") in obj
+  );
+}
+
+function isDrizzleColumnLike(obj: unknown): boolean {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  const rec = obj as Record<string, unknown>;
+  return (
+    typeof rec.columnType === "string" ||
+    typeof rec.dataType === "string" ||
+    typeof rec.getSQLType === "function" ||
+    typeof rec.primary === "boolean" ||
+    typeof rec.notNull === "boolean"
+  );
+}
+
+function inferSqliteColumnAffinity(col: Record<string, unknown>): "TEXT" | "INTEGER" | "REAL" | "BLOB" {
+  if (typeof col.sqlType === "string") {
+    const upper = col.sqlType.toUpperCase();
+    if (upper === "INTEGER" || upper === "REAL" || upper === "BLOB" || upper === "TEXT") {
+      return upper;
+    }
+  }
+  if (typeof col.getSQLType === "function") {
+    const sqlLower = String((col.getSQLType as () => unknown)()).toLowerCase();
+    if (sqlLower.includes("int") || sqlLower.includes("bool")) return "INTEGER";
+    if (
+      sqlLower.includes("real") ||
+      sqlLower.includes("floa") ||
+      sqlLower.includes("doub") ||
+      sqlLower.includes("num")
+    ) {
+      return "REAL";
+    }
+    if (sqlLower.includes("blob") || sqlLower.includes("bin")) return "BLOB";
+    if (sqlLower.includes("text") || sqlLower.includes("char") || sqlLower.includes("clob")) {
+      return "TEXT";
+    }
+  }
+  if (typeof col.columnType === "string") {
+    const colLower = col.columnType.toLowerCase();
+    if (colLower.includes("bool") || colLower.includes("int") || colLower.includes("timestamp")) {
+      return "INTEGER";
+    }
+    if (colLower.includes("real") || colLower.includes("float") || colLower.includes("double")) {
+      return "REAL";
+    }
+    if (colLower.includes("blob")) return "BLOB";
+    if (colLower.includes("text") || colLower.includes("json")) return "TEXT";
+  }
+  if (typeof col.dataType === "string") {
+    const dt = col.dataType.toLowerCase();
+    if (dt === "boolean" || dt === "bigint" || dt === "date") return "INTEGER";
+    if (dt === "number") return "REAL";
+    if (dt === "buffer") return "BLOB";
+  }
+  if (col.isBoolean === true) return "INTEGER";
+  return "TEXT";
+}
+
+interface ResolvedSqliteColumn {
+  readonly prop: string;
+  readonly name: string;
+  readonly sqlType: "TEXT" | "INTEGER" | "REAL" | "BLOB";
+  readonly primary: boolean;
+  readonly notNull: boolean;
+  readonly isBoolean: boolean;
+  readonly isJson: boolean;
+}
+
+interface ResolvedSqliteTable {
+  readonly bindingName: string;
+  readonly sqlTableName: string;
+  readonly columns: readonly ResolvedSqliteColumn[];
+  readonly pkColumn: ResolvedSqliteColumn;
+  readonly byPropOrName: ReadonlyMap<string, ResolvedSqliteColumn>;
+  readonly createSql: string;
+  readonly selectSql: string;
+  readonly upsertSql: string;
+  readonly insertIgnoreSql: string;
+  readonly deleteSql: string;
+  readonly countSql: string;
+  readonly toDbRow?: (row: Record<string, unknown>) => Record<string, unknown>;
+  readonly fromDbRow?: (dbRow: Record<string, unknown>) => Record<string, unknown>;
+  selectStmt?: SqliteStatementLike;
+  upsertStmt?: SqliteStatementLike;
+  insertIgnoreStmt?: SqliteStatementLike;
+  deleteStmt?: SqliteStatementLike;
+  countStmt?: SqliteStatementLike;
+}
+
+function resolveRawTableName(
+  bindingName: string,
+  binding: SqliteTableBinding<any> | undefined,
+  tableObj: Record<PropertyKey, unknown> | undefined,
+): string {
+  if (binding && hasOwn.call(binding, "tableName") && binding.tableName !== undefined) {
+    return assertSqlIdentifier(binding.tableName, "table name");
+  }
+  if (tableObj) {
+    if (hasOwn.call(tableObj, "tableName") && tableObj["tableName"] !== undefined) {
+      return assertSqlIdentifier(tableObj["tableName"], "table name");
+    }
+    const drizzleSymName = tableObj[Symbol.for("drizzle:Name")] ?? tableObj[Symbol.for("drizzle:name")];
+    if (drizzleSymName !== undefined) {
+      return assertSqlIdentifier(drizzleSymName, "table name");
+    }
+    const metaName = (tableObj["_"] as { name?: unknown } | undefined)?.name;
+    if (metaName !== undefined) {
+      return assertSqlIdentifier(metaName, "table name");
+    }
+    const inferred = inferDrizzleTableName(tableObj);
+    if (inferred !== undefined) {
+      return assertSqlIdentifier(inferred, "table name");
+    }
+  }
+  return assertSqlIdentifier(bindingName, "table name");
+}
+
+function resolveColumnsFromSpecs(
+  specs: readonly SqliteColumnSpec[],
+  keyColumn: string | undefined,
+): { columns: ResolvedSqliteColumn[]; pkColumn: ResolvedSqliteColumn } {
+  if (specs.length === 0) {
+    throw new TypeError("createSqlitePersistence requires at least one column per table");
+  }
+  const seenSqlNames = new Set<string>();
+  const cols: ResolvedSqliteColumn[] = specs.map((spec) => {
+    if (typeof spec.prop !== "string" || spec.prop.length === 0 || UNSAFE_ROW_KEYS.has(spec.prop)) {
+      throw new TypeError(`Invalid SQLite column property name: ${String(spec.prop)}`);
+    }
+    const sqlName = assertSqlIdentifier(spec.name !== undefined ? spec.name : spec.prop, "column name");
+    if (seenSqlNames.has(sqlName)) {
+      throw new TypeError(`Duplicate SQLite column name: ${sqlName}`);
+    }
+    seenSqlNames.add(sqlName);
+    const isBoolean = spec.isBoolean === true;
+    const isJson = spec.isJson === true;
+    const sqlType = spec.sqlType ?? (isBoolean ? "INTEGER" : "TEXT");
+    const isPrimary =
+      keyColumn !== undefined
+        ? spec.prop === keyColumn || sqlName === keyColumn
+        : spec.primary === true;
+    return {
+      prop: spec.prop,
+      name: sqlName,
+      sqlType,
+      primary: isPrimary,
+      notNull: spec.notNull === true,
+      isBoolean,
+      isJson,
+    };
+  });
+
+  return finalizePrimaryKey(cols, keyColumn);
+}
+
+function resolveColumnsFromDrizzleTable(
+  tableObj: Record<string, unknown>,
+  keyColumn: string | undefined,
+): { columns: ResolvedSqliteColumn[]; pkColumn: ResolvedSqliteColumn } {
+  const seenSqlNames = new Set<string>();
+  const cols: ResolvedSqliteColumn[] = [];
+
+  for (const [prop, val] of Object.entries(tableObj)) {
+    if (prop.startsWith("_") || prop.startsWith("$") || UNSAFE_ROW_KEYS.has(prop)) continue;
+    if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+    const colRec = val as Record<string, unknown>;
+    const rawSqlName = hasOwn.call(colRec, "name") && colRec.name !== undefined ? colRec.name : prop;
+    const sqlName = assertSqlIdentifier(rawSqlName, "column name");
+    if (seenSqlNames.has(sqlName)) {
+      throw new TypeError(`Duplicate SQLite column name: ${sqlName}`);
+    }
+    seenSqlNames.add(sqlName);
+
+    const colTypeStr = typeof colRec.columnType === "string" ? colRec.columnType.toLowerCase() : "";
+    const isBoolean = colRec.dataType === "boolean" || colTypeStr.includes("boolean");
+    const isJson = colRec.dataType === "json" || colTypeStr.includes("json");
+    const sqlType = inferSqliteColumnAffinity(colRec);
+    const isPrimary =
+      keyColumn !== undefined
+        ? prop === keyColumn || sqlName === keyColumn
+        : colRec.primary === true;
+
+    cols.push({
+      prop,
+      name: sqlName,
+      sqlType,
+      primary: isPrimary,
+      notNull: colRec.notNull === true,
+      isBoolean,
+      isJson,
+    });
+  }
+
+  if (cols.length === 0) {
+    throw new TypeError("createSqlitePersistence could not infer any columns from table definition");
+  }
+
+  return finalizePrimaryKey(cols, keyColumn);
+}
+
+function finalizePrimaryKey(
+  cols: ResolvedSqliteColumn[],
+  keyColumn: string | undefined,
+): { columns: ResolvedSqliteColumn[]; pkColumn: ResolvedSqliteColumn } {
+  let pkIdx = cols.findIndex((c) => c.primary);
+  if (pkIdx === -1 && keyColumn === undefined) {
+    pkIdx = cols.findIndex((c) => c.prop === "id" || c.name === "id");
+  }
+  if (pkIdx === -1) {
+    throw new TypeError(
+      keyColumn !== undefined
+        ? `createSqlitePersistence could not find keyColumn "${keyColumn}" among table columns`
+        : "createSqlitePersistence could not infer a primary key column; specify keyColumn or mark a column primary",
+    );
+  }
+  const pk = cols[pkIdx]!;
+  if (!pk.primary) {
+    cols[pkIdx] = { ...pk, primary: true };
+  }
+  return { columns: cols, pkColumn: cols[pkIdx]! };
+}
+
+function toSqliteBindValue(val: unknown, col: ResolvedSqliteColumn): unknown {
+  if (val === undefined || val === null) return null;
+  if (col.isBoolean) {
+    if (typeof val === "boolean") return val ? 1 : 0;
+    if (typeof val === "number") return val ? 1 : 0;
+    return val;
+  }
+  if (col.isJson) {
+    return JSON.stringify(val);
+  }
+  if (typeof val === "boolean") return val ? 1 : 0;
+  if (val instanceof Date) {
+    return col.sqlType === "INTEGER" ? val.getTime() : val.toISOString();
+  }
+  if (
+    typeof val === "string" ||
+    typeof val === "number" ||
+    typeof val === "bigint" ||
+    ArrayBuffer.isView(val)
+  ) {
+    return val;
+  }
+  return JSON.stringify(val);
+}
+
+function serializeRowParams(
+  entry: ResolvedSqliteTable,
+  row: Record<string, unknown>,
+  fallbackKey?: string,
+): unknown[] {
+  const clean = sanitizeRowObject(row);
+  const prepared = entry.toDbRow ? sanitizeRowObject(entry.toDbRow(clean)) : clean;
+  return entry.columns.map((col) => {
+    let rawVal: unknown;
+    if (hasOwn.call(prepared, col.name)) {
+      rawVal = prepared[col.name];
+    } else if (hasOwn.call(prepared, col.prop)) {
+      rawVal = prepared[col.prop];
+    } else if (col === entry.pkColumn && fallbackKey !== undefined) {
+      rawVal = fallbackKey;
+    } else {
+      rawVal = undefined;
+    }
+    return toSqliteBindValue(rawVal, col);
+  });
+}
+
+function deserializeDbRow(
+  entry: ResolvedSqliteTable,
+  rawDbRow: Record<string, unknown>,
+): Record<string, unknown> {
+  const mapped: Record<string, unknown> = {};
+  for (const col of entry.columns) {
+    if (UNSAFE_ROW_KEYS.has(col.prop)) continue;
+    const rawVal = hasOwn.call(rawDbRow, col.name) ? rawDbRow[col.name] : undefined;
+    if (rawVal === null || rawVal === undefined) {
+      mapped[col.prop] = rawVal;
+    } else if (col.isBoolean) {
+      mapped[col.prop] = Boolean(rawVal);
+    } else if (col.isJson) {
+      if (typeof rawVal === "string") {
+        try {
+          mapped[col.prop] = JSON.parse(rawVal);
+        } catch {
+          mapped[col.prop] = rawVal;
+        }
+      } else {
+        mapped[col.prop] = rawVal;
+      }
+    } else {
+      mapped[col.prop] = rawVal;
+    }
+  }
+  return entry.fromDbRow ? sanitizeRowObject(entry.fromDbRow(mapped)) : mapped;
+}
+
+/**
+ * Creates a zero-boilerplate, zero-dependency synchronous SQLite persistence adapter
+ * for `createServer({ persistence, initialData })`:
+ * - Works directly with Node 22+ `node:sqlite` (`DatabaseSync`), `better-sqlite3`, and `bun:sqlite`
+ * - Structurally introspects Drizzle `sqliteTable(...)` columns (or explicit `{ tableName, columns }` specs)
+ * - Generates strict quoted-identifier, 100% `?`-parameterized SQL with automatic boolean/JSON round-tripping
+ * - Wraps multi-op `persist(ops)` batches and `seedIfEmpty(data)` in atomic `BEGIN IMMEDIATE` / `COMMIT` transactions
+ */
+export function createSqlitePersistence(
+  db: SqliteSyncLike,
+  bindings: Readonly<Record<string, SqliteTableBinding<any> | Record<string, any>>>,
+  options?: CreateSqlitePersistenceOptions,
+): SqlitePersistenceAdapter {
+  const resolved = new Map<string, ResolvedSqliteTable>();
+
+  for (const [bindingName, raw] of Object.entries(bindings)) {
+    if (!raw || typeof raw !== "object") {
+      throw new TypeError(`Invalid SQLite table binding for "${bindingName}"`);
+    }
+    const rawRec = raw as Record<PropertyKey, unknown>;
+    let binding: SqliteTableBinding<any> | undefined;
+    let tableObj: Record<PropertyKey, unknown> | undefined;
+
+    if (isDrizzleTableLike(rawRec)) {
+      tableObj = rawRec;
+    } else if (
+      hasOwn.call(rawRec, "table") &&
+      rawRec["table"] &&
+      typeof rawRec["table"] === "object" &&
+      !isDrizzleColumnLike(rawRec["table"])
+    ) {
+      binding = rawRec as SqliteTableBinding<any>;
+      tableObj = binding.table as Record<PropertyKey, unknown>;
+    } else if (
+      Array.isArray(rawRec["columns"]) ||
+      typeof rawRec["tableName"] === "string" ||
+      typeof rawRec["toDbRow"] === "function" ||
+      typeof rawRec["fromDbRow"] === "function"
+    ) {
+      binding = rawRec as SqliteTableBinding<any>;
+      tableObj = binding.table as Record<PropertyKey, unknown> | undefined;
+    } else {
+      tableObj = rawRec;
+    }
+
+    const sqlTableName = resolveRawTableName(bindingName, binding, tableObj);
+    const keyColumn =
+      binding?.keyColumn ??
+      (tableObj && typeof tableObj["keyColumn"] === "string"
+        ? (tableObj["keyColumn"] as string)
+        : undefined);
+
+    const explicitColumns: readonly SqliteColumnSpec[] | undefined =
+      binding?.columns ??
+      (tableObj && Array.isArray(tableObj["columns"])
+        ? (tableObj["columns"] as readonly SqliteColumnSpec[])
+        : undefined);
+
+    const { columns, pkColumn } = explicitColumns
+      ? resolveColumnsFromSpecs(explicitColumns, keyColumn)
+      : resolveColumnsFromDrizzleTable((tableObj ?? {}) as Record<string, unknown>, keyColumn);
+
+    const byPropOrName = new Map<string, ResolvedSqliteColumn>();
+    for (const col of columns) {
+      byPropOrName.set(col.prop, col);
+      if (!byPropOrName.has(col.name)) {
+        byPropOrName.set(col.name, col);
+      }
+    }
+
+    const quotedTable = quoteSqlIdent(sqlTableName);
+    const quotedCols = columns.map((c) => quoteSqlIdent(c.name)).join(", ");
+    const placeholders = columns.map(() => "?").join(", ");
+    const quotedPk = quoteSqlIdent(pkColumn.name);
+
+    const colDefs = columns
+      .map((c) => {
+        const parts = [quoteSqlIdent(c.name), c.sqlType];
+        if (c.primary) parts.push("PRIMARY KEY");
+        if (c.notNull) parts.push("NOT NULL");
+        return parts.join(" ");
+      })
+      .join(", ");
+
+    const nonPkCols = columns.filter((c) => c.name !== pkColumn.name);
+    const conflictClause =
+      nonPkCols.length > 0
+        ? `ON CONFLICT(${quotedPk}) DO UPDATE SET ${nonPkCols
+            .map((c) => `${quoteSqlIdent(c.name)} = excluded.${quoteSqlIdent(c.name)}`)
+            .join(", ")}`
+        : `ON CONFLICT(${quotedPk}) DO NOTHING`;
+
+    resolved.set(bindingName, {
+      bindingName,
+      sqlTableName,
+      columns,
+      pkColumn,
+      byPropOrName,
+      createSql: `CREATE TABLE IF NOT EXISTS ${quotedTable} (${colDefs})`,
+      selectSql: `SELECT ${quotedCols} FROM ${quotedTable}`,
+      upsertSql: `INSERT INTO ${quotedTable} (${quotedCols}) VALUES (${placeholders}) ${conflictClause}`,
+      insertIgnoreSql: `INSERT OR IGNORE INTO ${quotedTable} (${quotedCols}) VALUES (${placeholders})`,
+      deleteSql: `DELETE FROM ${quotedTable} WHERE ${quotedPk} = ?`,
+      countSql: `SELECT COUNT(*) AS count FROM ${quotedTable}`,
+      toDbRow: binding?.toDbRow,
+      fromDbRow: binding?.fromDbRow,
+    });
+  }
+
+  const getSelectStmt = (entry: ResolvedSqliteTable): SqliteStatementLike => {
+    if (!entry.selectStmt) entry.selectStmt = db.prepare(entry.selectSql);
+    return entry.selectStmt;
+  };
+  const getUpsertStmt = (entry: ResolvedSqliteTable): SqliteStatementLike => {
+    if (!entry.upsertStmt) entry.upsertStmt = db.prepare(entry.upsertSql);
+    return entry.upsertStmt;
+  };
+  const getInsertIgnoreStmt = (entry: ResolvedSqliteTable): SqliteStatementLike => {
+    if (!entry.insertIgnoreStmt) entry.insertIgnoreStmt = db.prepare(entry.insertIgnoreSql);
+    return entry.insertIgnoreStmt;
+  };
+  const getDeleteStmt = (entry: ResolvedSqliteTable): SqliteStatementLike => {
+    if (!entry.deleteStmt) entry.deleteStmt = db.prepare(entry.deleteSql);
+    return entry.deleteStmt;
+  };
+  const getCountStmt = (entry: ResolvedSqliteTable): SqliteStatementLike => {
+    if (!entry.countStmt) entry.countStmt = db.prepare(entry.countSql);
+    return entry.countStmt;
+  };
+
+  const runInTransaction = (fn: () => void): void => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      fn();
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore rollback failure if SQLite already rolled back */
+      }
+      throw err;
+    }
+  };
+
+  const ensureTables = (): void => {
+    for (const entry of resolved.values()) {
+      db.exec(entry.createSql);
+    }
+  };
+
+  if (options?.wal) {
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+  }
+  if (options?.autoMigrate) {
+    ensureTables();
+  }
+
+  const applyOneOp = (item: PersistenceMutationOp): void => {
+    const entry = resolved.get(item.table);
+    if (!entry) return;
+    if (item.op === "delete") {
+      getDeleteStmt(entry).run(toSqliteBindValue(item.key, entry.pkColumn));
+    } else if ((item.op === "insert" || item.op === "update") && item.row) {
+      const params = serializeRowParams(entry, item.row, item.key);
+      getUpsertStmt(entry).run(...params);
+    }
+  };
+
+  return {
+    ensureTables,
+
+    seedIfEmpty(data) {
+      const pending: Array<{
+        readonly entry: ResolvedSqliteTable;
+        readonly rows: readonly Record<string, unknown>[];
+      }> = [];
+
+      for (const [tableName, rows] of Object.entries(data)) {
+        const entry = resolved.get(tableName);
+        if (!entry || !Array.isArray(rows) || rows.length === 0) continue;
+        const countStmt = getCountStmt(entry);
+        const countRow =
+          typeof countStmt.get === "function" ? countStmt.get() : countStmt.all()[0];
+        const count = Number(countRow?.count ?? 0);
+        if (count === 0) {
+          pending.push({ entry, rows });
+        }
+      }
+
+      if (pending.length === 0) return false;
+
+      runInTransaction(() => {
+        for (const { entry, rows } of pending) {
+          const stmt = getInsertIgnoreStmt(entry);
+          for (const row of rows) {
+            stmt.run(...serializeRowParams(entry, row));
+          }
+        }
+      });
+
+      return true;
+    },
+
+    persist(ops) {
+      if (ops.length === 0) return;
+      if (ops.length === 1) {
+        applyOneOp(ops[0]!);
+        return;
+      }
+      runInTransaction(() => {
+        for (const item of ops) {
+          applyOneOp(item);
+        }
+      });
+    },
+
+    loadInitial() {
+      const out: Record<string, readonly Record<string, unknown>[]> = {};
+      for (const [bindingName, entry] of resolved) {
+        const rows = getSelectStmt(entry).all();
+        out[bindingName] = Array.isArray(rows)
+          ? rows.map((r) => deserializeDbRow(entry, r))
+          : [];
+      }
+      return out;
+    },
+
+    loadSubset({ table: tableName, params, limit }) {
+      const entry = resolved.get(tableName);
+      if (!entry) return [];
+
+      const clauses: string[] = [];
+      const boundValues: unknown[] = [];
+
+      for (const [paramKey, values] of Object.entries(params)) {
+        if (!Array.isArray(values) || values.length === 0) continue;
+        const rawKey = paramKey.includes(".")
+          ? paramKey.slice(paramKey.lastIndexOf(".") + 1)
+          : paramKey;
+        const col = entry.byPropOrName.get(rawKey);
+        if (!col) continue;
+
+        if (values.length === 1) {
+          const val = values[0];
+          if (val === null || val === undefined) {
+            clauses.push(`${quoteSqlIdent(col.name)} IS NULL`);
+          } else {
+            clauses.push(`${quoteSqlIdent(col.name)} = ?`);
+            boundValues.push(toSqliteBindValue(val, col));
+          }
+        } else {
+          const placeholders = values.map(() => "?").join(", ");
+          clauses.push(`${quoteSqlIdent(col.name)} IN (${placeholders})`);
+          for (const val of values) {
+            boundValues.push(toSqliteBindValue(val, col));
+          }
+        }
+      }
+
+      let sql = entry.selectSql;
+      if (clauses.length > 0) {
+        sql += ` WHERE ${clauses.join(" AND ")}`;
+      }
+      if (limit !== undefined) {
+        if (
+          typeof limit !== "number" ||
+          !Number.isFinite(limit) ||
+          !Number.isInteger(limit) ||
+          limit < 0
+        ) {
+          throw new TypeError(`Invalid SQLite LIMIT value: ${String(limit)}`);
+        }
+        sql += " LIMIT ?";
+        boundValues.push(limit);
+      }
+
+      const rows = db.prepare(sql).all(...boundValues);
+      return Array.isArray(rows) ? rows.map((r) => deserializeDbRow(entry, r)) : [];
+    },
+  };
+}

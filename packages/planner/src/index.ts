@@ -6,6 +6,7 @@ export * from "./collections.js";
 export * from "./transport.js";
 export * from "./server.js";
 export * from "./form.js";
+export * from "./http-handler.js";
 export * from "./pubsub.js";
 export * from "./client.js";
 export * from "./db.js";

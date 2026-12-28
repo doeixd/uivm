@@ -92,6 +92,15 @@ export type TableKind = "server" | "local";
 
 export type TableValidateResult = void | boolean | string | readonly ValidationIssue[];
 
+export type FieldRule<V, Row extends object = any> = (
+  value: V,
+  row: Readonly<Row>,
+) => true | void | string;
+
+export type TableFieldRules<Row extends object> = {
+  readonly [K in keyof Row]?: FieldRule<Row[K], Row>;
+};
+
 export interface TableMeta<Row extends object = any, InputRow extends object = Row> {
   readonly kind: TableKind;
   readonly name: string;
@@ -101,6 +110,10 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly versionColumn?: string;
   /** Optional client-side ID generator for optimistic inserts (e.g. `createId`). */
   readonly defaultId?: () => string;
+  /** Optional default field values (object or factory) applied before validation on insert/upsert/forms. */
+  readonly defaults?: Partial<Row> | (() => Partial<Row>);
+  /** Optional per-field sync validation rules returning `true`/`undefined` or an error string. */
+  readonly rules?: TableFieldRules<Row>;
   /** Optional Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1`, Zod, Valibot, ArkType) forwarded natively to TanStack DB and run on server writes. */
   readonly schema?: StandardSchemaV1<InputRow, Row>;
   /**
@@ -122,6 +135,10 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly persist?: boolean | string;
   /** Local tables only: opt in to multi-tab `BroadcastChannel` synchronization. */
   readonly broadcast?: boolean;
+  /** Local tables only: FIFO cap on maximum retained rows (>= 1). */
+  readonly maxRows?: number;
+  /** Local tables only: auto-expiration TTL in milliseconds (fixed number or per-row function). */
+  readonly ttlMs?: number | ((row: Readonly<Row>) => number | undefined);
   /** Local tables only: true when created via `localSingleton` / `localAtom`. */
   readonly singleton?: boolean;
 }
@@ -137,6 +154,18 @@ export interface TableOptions<Row extends object, InputRow extends object = Row>
   readonly versionColumn?: keyof Row & string;
   /** Optional client-side ID generator for optimistic inserts (e.g. `createId`). */
   readonly defaultId?: () => string;
+  /**
+   * Default field values applied on `insert` / `upsert` / `draft.insert` /
+   * `createFormHandler` before validation. Pass a factory function for dynamic
+   * values like `Date.now()` or sequence numbers.
+   */
+  readonly defaults?: Partial<Row> | (() => Partial<Row>);
+  /**
+   * Optional per-field sync validation rules. Return `true`/`undefined` when valid,
+   * or a non-empty error string. Emits structured `ValidationIssue` entries with
+   * `path: fieldName` for `draft.error(field)` and `createFormHandler`.
+   */
+  readonly rules?: TableFieldRules<Row>;
   /** Standard Schema v1 (Zod, Valibot, ArkType, `Schema.toStandardSchemaV1`) or an Effect `Schema` directly. */
   readonly schema?: TableSchemaInput<Row, InputRow>;
   readonly validate?: (row: Row) => TableValidateResult;
@@ -150,6 +179,10 @@ export interface LocalTableOptions<Row extends object, InputRow extends object =
   readonly persist?: boolean | string;
   /** Opt in to multi-tab `BroadcastChannel` sync (tab-local by default when omitted/false). */
   readonly broadcast?: boolean;
+  /** Maximum number of rows retained in this local table (FIFO eviction of oldest inserted keys; must be >= 1). */
+  readonly maxRows?: number;
+  /** Optional auto-expiration TTL in milliseconds for each inserted/updated row (fixed or per-row function). */
+  readonly ttlMs?: number | ((row: Readonly<Row>) => number | undefined);
 }
 
 export interface Table<
@@ -165,6 +198,9 @@ export interface Table<
 
 export type TableOutput<T> = T extends Table<infer R, any, any> ? R : never;
 export type TableInput<T> = T extends Table<any, any, infer I> ? I : never;
+export type InsertRowOf<T> = T extends Table<infer R, any, infer I>
+  ? Partial<R> | Partial<I>
+  : never;
 
 function normalizeTableSchema<Row extends object, InputRow extends object>(
   schema: TableSchemaInput<Row, InputRow> | undefined,
@@ -194,6 +230,13 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
           return String(value);
         };
   const normalizedSchema = normalizeTableSchema(options?.schema);
+  let normalizedMaxRows: number | undefined;
+  if (options?.maxRows !== undefined) {
+    if (!Number.isFinite(options.maxRows) || options.maxRows < 1) {
+      throw new RangeError(`localTable "${name}" maxRows must be a finite number >= 1`);
+    }
+    normalizedMaxRows = Math.floor(options.maxRows);
+  }
   const meta: TableMeta<Row, InputRow> = {
     kind,
     name,
@@ -201,12 +244,16 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
     getKey,
     ...(options?.versionColumn !== undefined ? { versionColumn: String(options.versionColumn) } : {}),
     ...(options?.defaultId ? { defaultId: options.defaultId } : {}),
+    ...(options?.defaults !== undefined ? { defaults: options.defaults } : {}),
+    ...(options?.rules ? { rules: options.rules } : {}),
     ...(normalizedSchema ? { schema: normalizedSchema } : {}),
     ...(options?.validate ? { validate: options.validate } : {}),
     ...(options?.authorize ? { authorize: options.authorize } : {}),
     ...(options?.scope ? { scope: options.scope } : {}),
     ...(options?.persist !== undefined ? { persist: options.persist } : {}),
     ...(options?.broadcast !== undefined ? { broadcast: options.broadcast } : {}),
+    ...(normalizedMaxRows !== undefined ? { maxRows: normalizedMaxRows } : {}),
+    ...(options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
   };
   return { __ivmTable: meta } as Table<Row, Kind, InputRow>;
 }
@@ -537,17 +584,76 @@ function toFieldErrorMap(issues: readonly ValidationIssue[]): Readonly<Record<st
   return out;
 }
 
+const FORBIDDEN_DEFAULT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const DEFAULTS_APPLIED_SYMBOL = Symbol.for("uivm.defaultsApplied");
+
 /**
- * Runs a table's declared Standard Schema and/or `validate` hook synchronously
- * on the client so forms can show instant field-level validation using the
- * exact same rules enforced by `createServer`.
+ * Applies a table's declarative `defaults`, `defaultId`, and `versionColumn`
+ * onto a partial row object before validation:
+ * 1. Evaluates `defaults` (object or factory), stripping prototype-pollution keys.
+ * 2. Overlays all defined (`!== undefined`) caller properties from `partial`.
+ * 3. Fills `defaultId()` when `keyColumn` is missing, `null`, or `""`.
+ * 4. Fills `versionColumn = 1` when `versionColumn` is configured and `undefined`.
+ */
+export function applyTableDefaults<Row extends object>(
+  tbl: Table<Row, any, any> | TableMeta<Row, any>,
+  partial: Record<string, unknown>,
+): Record<string, unknown> {
+  const meta = getTableMeta(tbl);
+  const out: Record<string, unknown> = {};
+
+  if (meta.defaults !== undefined) {
+    const base = typeof meta.defaults === "function" ? meta.defaults() : meta.defaults;
+    if (base && typeof base === "object" && !Array.isArray(base)) {
+      for (const [key, value] of Object.entries(base as Record<string, unknown>)) {
+        if (FORBIDDEN_DEFAULT_KEYS.has(key) || key.startsWith("$")) continue;
+        if (value !== undefined) out[key] = value;
+      }
+    }
+  }
+
+  if (partial && typeof partial === "object" && !Array.isArray(partial)) {
+    for (const [key, value] of Object.entries(partial)) {
+      if (FORBIDDEN_DEFAULT_KEYS.has(key) || key.startsWith("$")) continue;
+      if (value !== undefined) out[key] = value;
+    }
+  }
+
+  const existingKey = out[meta.keyColumn];
+  if (
+    (existingKey === undefined || existingKey === null || existingKey === "") &&
+    meta.defaultId
+  ) {
+    out[meta.keyColumn] = meta.defaultId();
+  }
+
+  if (meta.versionColumn && out[meta.versionColumn] === undefined) {
+    out[meta.versionColumn] = 1;
+  }
+
+  Object.defineProperty(out, DEFAULTS_APPLIED_SYMBOL, {
+    value: meta.name,
+    enumerable: false,
+    configurable: true,
+  });
+
+  return out;
+}
+
+/**
+ * Runs a table's declared Standard Schema, per-field `rules`, and/or `validate`
+ * hook synchronously, merging all collected issues into a single outcome so
+ * client forms, drafts, and server forms share identical validation behavior.
  */
 export function validateTableRow<Row extends object, InputRow extends object = Row>(
-  tableDef: Table<Row, any, InputRow>,
-  row: InputRow,
+  tableDef: Table<Row, any, InputRow> | TableMeta<Row, InputRow>,
+  row: InputRow | Partial<Row>,
 ): TableValidationOutcome<Row> {
   const meta = getTableMeta(tableDef);
   let working: unknown = row;
+  const issues: ValidationIssue[] = [];
+  const schemaFailedFields = new Set<string>();
+  let schemaFailed = false;
 
   if (meta.schema) {
     const standard = (meta.schema as unknown as { "~standard"?: { validate(v: unknown): any } })[
@@ -558,13 +664,14 @@ export function validateTableRow<Row extends object, InputRow extends object = R
       try {
         result = standard.validate(working);
       } catch (error) {
+        schemaFailed = true;
         const msg = error instanceof Error ? error.message : String(error);
-        const issues: ValidationIssue[] = [{ message: msg }];
-        return { ok: false, issues, fieldErrors: toFieldErrorMap(issues), message: msg };
+        issues.push({ message: msg });
       }
       if (result && "issues" in result && result.issues) {
+        schemaFailed = true;
         const raw = Array.isArray(result.issues) ? result.issues : [result.issues];
-        const issues: ValidationIssue[] = raw.map((issue: any) => {
+        for (const issue of raw) {
           const msg = issue && typeof issue.message === "string" ? issue.message : String(issue);
           const path = Array.isArray(issue?.path)
             ? issue.path
@@ -574,17 +681,36 @@ export function validateTableRow<Row extends object, InputRow extends object = R
                 .filter(Boolean)
                 .join(".")
             : undefined;
-          return path ? { path, message: msg } : { message: msg };
-        });
-        return {
-          ok: false,
-          issues,
-          fieldErrors: toFieldErrorMap(issues),
-          message: issues.map((i) => i.message).join("; "),
-        };
-      }
-      if (result && result.value && typeof result.value === "object") {
+          if (path) {
+            schemaFailedFields.add(path);
+            issues.push({ path, message: msg });
+          } else {
+            issues.push({ message: msg });
+          }
+        }
+      } else if (result && result.value && typeof result.value === "object") {
         working = result.value;
+      }
+    }
+  }
+
+  if (meta.rules) {
+    const record =
+      working && typeof working === "object" && !Array.isArray(working)
+        ? (working as Record<string, unknown>)
+        : {};
+    for (const [fieldName, rule] of Object.entries(meta.rules)) {
+      if (typeof rule !== "function") continue;
+      try {
+        const res = (rule as FieldRule<unknown, Row>)(record[fieldName], working as Readonly<Row>);
+        if (typeof res === "string" && res.trim().length > 0) {
+          issues.push({ path: fieldName, message: res });
+        }
+      } catch (error) {
+        if (!schemaFailedFields.has(fieldName) && !schemaFailed) {
+          const msg = error instanceof Error ? error.message : String(error);
+          issues.push({ path: fieldName, message: msg });
+        }
       }
     }
   }
@@ -594,34 +720,36 @@ export function validateTableRow<Row extends object, InputRow extends object = R
     try {
       outcome = meta.validate(working as Row);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      const issues: ValidationIssue[] = [{ message: msg }];
-      return { ok: false, issues, fieldErrors: toFieldErrorMap(issues), message: msg };
+      if (!schemaFailed) {
+        const msg = error instanceof Error ? error.message : String(error);
+        issues.push({ message: msg });
+      }
+      outcome = undefined;
     }
     if (outcome === false) {
-      const msg = `Invalid row for table ${meta.name}`;
-      const issues: ValidationIssue[] = [{ message: msg }];
-      return { ok: false, issues, fieldErrors: toFieldErrorMap(issues), message: msg };
+      issues.push({ message: `Invalid row for table ${meta.name}` });
+    } else if (typeof outcome === "string" && outcome.trim().length > 0) {
+      issues.push({ message: outcome });
+    } else if (Array.isArray(outcome) && outcome.length > 0) {
+      for (const i of outcome) {
+        if (typeof i === "string") {
+          issues.push({ message: i });
+        } else if (i.path) {
+          issues.push({ path: String(i.path), message: String(i.message) });
+        } else {
+          issues.push({ message: String(i.message) });
+        }
+      }
     }
-    if (typeof outcome === "string" && outcome.trim().length > 0) {
-      const issues: ValidationIssue[] = [{ message: outcome }];
-      return { ok: false, issues, fieldErrors: toFieldErrorMap(issues), message: outcome };
-    }
-    if (Array.isArray(outcome) && outcome.length > 0) {
-      const issues: ValidationIssue[] = outcome.map((i) =>
-        typeof i === "string"
-          ? { message: i }
-          : i.path
-            ? { path: String(i.path), message: String(i.message) }
-            : { message: String(i.message) },
-      );
-      return {
-        ok: false,
-        issues,
-        fieldErrors: toFieldErrorMap(issues),
-        message: issues.map((i) => i.message).join("; "),
-      };
-    }
+  }
+
+  if (issues.length > 0) {
+    return {
+      ok: false,
+      issues,
+      fieldErrors: toFieldErrorMap(issues),
+      message: issues.map((i) => i.message).join("; "),
+    };
   }
 
   return { ok: true, value: working as Row, issues: [], fieldErrors: {} };

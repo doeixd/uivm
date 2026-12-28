@@ -42,7 +42,8 @@ export const IssueDetailPage = defineSurface(
       feedback: FeedbackService,
     },
   },
-  (req) => {
+  (req, props: { readonly params?: Readonly<Record<string, string>> }) => {
+    const initialProjectId = props?.params?.projectId || "p-core";
     useHead(() => ({
       title: `${req.views.detail.first()?.key ?? "Issue"} · ${req.views.detail.first()?.title ?? "Detail"} — Pulse`,
     }));
@@ -152,7 +153,7 @@ export const IssueDetailPage = defineSurface(
               [
                 h.Class("link-btn"),
                 ...routerLink(req.services.router, "issues", {
-                  projectId: req.services.router.params().projectId || "p-core",
+                  projectId: initialProjectId,
                 }),
               ],
               [ChevronLeftIcon(14), h.span([], ["Issues"]), h.span([h.Class("kbd")], ["u"])],
@@ -218,12 +219,12 @@ export const IssueDetailPage = defineSurface(
                   editTx.patch(req.writes.issues, issue(), { title: String(title).trim() });
                 }),
               ]),
-              h.when(
-                () => Boolean(editTx.fieldError("title")),
-                () =>
+              h.show(
+                () => editTx.fieldError("title"),
+                (msg) =>
                   h.div([h.Class("field-error"), h.Role("alert")], [
                     AlertCircleIcon(14),
-                    h.text(() => editTx.fieldError("title") ?? ""),
+                    h.text(msg),
                   ]),
               ),
 
@@ -302,16 +303,15 @@ export const IssueDetailPage = defineSurface(
                 h.form(
                   [
                     ...commentForm.formAttrs("/api/uivm/form/comment", () => {
-                      const candidate = {
-                        id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                        issueId: issue().id,
-                        author: (authorInputEl?.value ?? commentForm().author).trim() || "Ada",
-                        body: (commentInputEl?.value ?? commentForm().body).trim(),
-                        createdAt: new Date().toISOString(),
-                      };
-                      const tx = commentForm.insert(req.writes.comments, candidate, {
-                        reset: { body: "" },
-                      });
+                      const tx = commentForm.insert(
+                        req.writes.comments,
+                        {
+                          issueId: issue().id,
+                          author: (authorInputEl?.value ?? commentForm().author).trim() || "Ada",
+                          body: (commentInputEl?.value ?? commentForm().body).trim(),
+                        },
+                        { reset: { body: "" } },
+                      );
                       if (!tx) {
                         commentInputEl?.focus();
                         return;
@@ -364,12 +364,12 @@ export const IssueDetailPage = defineSurface(
                     ),
                   ],
                 ),
-                h.when(
-                  () => Boolean(commentForm.errorMessage()),
-                  () =>
+                h.show(
+                  () => commentForm.error("body") ?? commentForm.errorMessage(),
+                  (msg) =>
                     h.div([h.Class("field-error"), h.Role("alert")], [
                       AlertCircleIcon(14),
-                      h.text(() => commentForm.error("body") ?? commentForm.errorMessage() ?? ""),
+                      h.text(msg),
                     ]),
                 ),
               ]),

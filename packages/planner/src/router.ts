@@ -199,6 +199,143 @@ export interface RouteLoaderContext<
   readonly client?: IvmClient;
 }
 
+/**
+ * Lazy surface factory for code-split route components (supports both direct
+ * `Surface` promises and ESM `{ default: Surface }` dynamic imports).
+ */
+export type LazySurface<TProps = any> = () => Promise<
+  Surface<any, any, TProps> | { readonly default: Surface<any, any, TProps> }
+>;
+
+/**
+ * Binding accepted by `routerDef.withSurfaces(...)` for each route ID:
+ * an eager `Surface`, a `LazySurface` factory, or a descriptor attaching
+ * `surface`, `errorSurface`, and/or `loader`.
+ */
+export type RouteSurfaceBinding =
+  | Surface<any, any, any>
+  | LazySurface<any>
+  | {
+      readonly surface?: Surface<any, any, any> | LazySurface<any>;
+      readonly errorSurface?: Surface<any, any, any>;
+      readonly loader?: RouteDef["loader"];
+    };
+
+/**
+ * Client-side router overrides accepted by `routerDef.withSurfaces(surfaces, overrides)`.
+ */
+export interface WithSurfacesOverrides<Routes extends readonly RouteDef<any, any, any, any>[]>
+  extends Partial<
+    Pick<
+      RouterConfig<Routes, any>,
+      | "queryTables"
+      | "cache"
+      | "notFoundSurface"
+      | "basePath"
+      | "defaultParams"
+      | "globalViews"
+      | "fallbackId"
+    >
+  > {}
+
+const LAZY_SURFACE_CACHE_SYMBOL = Symbol.for("uivm.lazySurfaceCache");
+
+interface LazySurfaceCacheEntry {
+  status: "pending" | "resolved";
+  surface?: Surface<any, any, any>;
+  promise?: Promise<Surface<any, any, any>>;
+}
+
+function getLazySurfaceCache(): WeakMap<Function, LazySurfaceCacheEntry> {
+  const g = globalThis as Record<PropertyKey, unknown>;
+  let cache = g[LAZY_SURFACE_CACHE_SYMBOL] as WeakMap<Function, LazySurfaceCacheEntry> | undefined;
+  if (!cache) {
+    cache = new WeakMap();
+    g[LAZY_SURFACE_CACHE_SYMBOL] = cache;
+  }
+  return cache;
+}
+
+/** Returns true when `v` is a `LazySurface` factory function. */
+export function isLazySurface(v: unknown): v is LazySurface<any> {
+  return typeof v === "function";
+}
+
+function isSurfaceObject(v: unknown): v is Surface<any, any, any> {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    typeof (v as Surface<any, any, any>).resolve === "function" &&
+    typeof (v as Surface<any, any, any>).render === "function"
+  );
+}
+
+function unwrapLazySurfaceModule(mod: unknown): Surface<any, any, any> {
+  const candidate =
+    mod && typeof mod === "object" && "default" in mod
+      ? (mod as { default: unknown }).default
+      : mod;
+  if (!isSurfaceObject(candidate)) {
+    throw new TypeError("Lazy surface factory did not resolve to a valid Surface");
+  }
+  return candidate;
+}
+
+/**
+ * Synchronously returns the cached `Surface` for a previously resolved
+ * `LazySurface` factory, or `undefined` if not yet resolved.
+ */
+export function getCachedLazySurface(
+  lazy: LazySurface<any>,
+): Surface<any, any, any> | undefined {
+  const entry = getLazySurfaceCache().get(lazy);
+  return entry?.status === "resolved" ? entry.surface : undefined;
+}
+
+/**
+ * Resolves and caches a `LazySurface` factory (deduplicating concurrent in-flight
+ * calls and evicting failed attempts so retries re-invoke the factory).
+ */
+export function resolveLazySurface(
+  lazy: LazySurface<any>,
+): Promise<Surface<any, any, any>> {
+  const cache = getLazySurfaceCache();
+  const existing = cache.get(lazy);
+  if (existing) {
+    if (existing.status === "resolved" && existing.surface) {
+      return Promise.resolve(existing.surface);
+    }
+    if (existing.promise) return existing.promise;
+  }
+
+  const entry: LazySurfaceCacheEntry = { status: "pending" };
+  cache.set(lazy, entry);
+
+  let raw: unknown;
+  try {
+    raw = lazy();
+  } catch (err) {
+    if (cache.get(lazy) === entry) cache.delete(lazy);
+    return Promise.reject(err);
+  }
+
+  const promise = Promise.resolve(raw).then(
+    (mod) => {
+      const surface = unwrapLazySurfaceModule(mod);
+      entry.status = "resolved";
+      entry.surface = surface;
+      entry.promise = undefined;
+      return surface;
+    },
+    (err) => {
+      if (cache.get(lazy) === entry) cache.delete(lazy);
+      throw err;
+    },
+  );
+  entry.promise = promise;
+  return promise;
+}
+
 export interface RouteDef<
   Id extends string = string,
   Path extends string = string,
@@ -209,8 +346,8 @@ export interface RouteDef<
   readonly id: Id;
   readonly path: Path;
   readonly query?: TQuery;
-  /** Optional `Surface` mounted for this route (layout if it has `children`, page if leaf). */
-  readonly surface?: Surface<any, any, any>;
+  /** Optional `Surface` (or `LazySurface` factory) mounted for this route (layout if it has `children`, page if leaf). */
+  readonly surface?: Surface<any, any, any> | LazySurface<any>;
   /** Optional route-level error surface mounted when this route (or a descendant without its own) throws. */
   readonly errorSurface?: Surface<any, any, any>;
   /** Extra views to prefetch / SSR-dehydrate alongside `surface.requires.views`. */
@@ -281,23 +418,35 @@ type UnionToIntersection<U> = (U extends any ? (k: U) => void : never) extends (
   ? I
   : never;
 
+type IsAny<T> = 0 extends 1 & T ? true : false;
+
 type FlattenRoute<R, ParentPath extends string = "", ParentQuery = Record<never, never>> =
-  R extends RouteDef<infer Id, infer Path, infer Q, infer Children>
-    ? {
-        readonly [K in Id]: {
-          readonly id: Id;
-          readonly fullPath: NormalizeJoin<ParentPath, Path>;
-          readonly params: ExtractPathParams<NormalizeJoin<ParentPath, Path>>;
-          readonly query: CleanMerge<ParentQuery, QueryOutputOf<Q>>;
-        };
-      } & (Children extends readonly [any, ...any[]]
-        ? FlattenRouteList<
-            Children,
-            NormalizeJoin<ParentPath, Path>,
-            CleanMerge<ParentQuery, QueryOutputOf<Q>>
-          >
-        : {})
-    : {};
+  IsAny<R> extends true
+    ? {}
+    : R extends RouteDef<infer Id, infer Path, infer Q, infer Children, any>
+      ? {
+          readonly [K in Id]: {
+            readonly id: Id;
+            readonly fullPath: NormalizeJoin<ParentPath, Path>;
+            readonly params: ExtractPathParams<NormalizeJoin<ParentPath, Path>>;
+            readonly query: CleanMerge<
+              ParentQuery,
+              IsAny<Q> extends true ? Record<never, never> : QueryOutputOf<Q>
+            >;
+          };
+        } & (IsAny<Children> extends true
+          ? {}
+          : Children extends readonly [any, ...any[]]
+            ? FlattenRouteList<
+                Children,
+                NormalizeJoin<ParentPath, Path>,
+                CleanMerge<
+                  ParentQuery,
+                  IsAny<Q> extends true ? Record<never, never> : QueryOutputOf<Q>
+                >
+              >
+            : {})
+      : {};
 
 type FlattenRouteList<
   List extends readonly RouteDef<any, any, any, any>[],
@@ -640,6 +789,17 @@ export interface RouterDefinition<Routes extends readonly RouteDef<any, any, any
     urlOrPath: string,
     options?: { readonly signal?: AbortSignal },
   ): Promise<Readonly<Record<string, unknown>>>;
+  /**
+   * Returns a new `RouterDefinition<Routes>` with `surface` / `errorSurface` /
+   * `loader` attached to matching route IDs (compile-time checked against
+   * `RouteIdOf<Routes>`), without mutating the original route definitions, and
+   * automatically recomputing `routerDef.views` to include every attached eager
+   * surface's `requires.views` & `requires.values`.
+   */
+  withSurfaces(
+    surfaces: Partial<Record<RouteIdOf<Routes>, RouteSurfaceBinding>>,
+    overrides?: WithSurfacesOverrides<Routes>,
+  ): RouterDefinition<Routes>;
   /** Bind this route definition to a live `IvmClient` (and optional `UrlAdapter`). */
   createClientRouter(
     client: IvmClient,
@@ -723,6 +883,23 @@ function computeRouteHead(match: RouteMatch): HeadDescriptor {
   };
 }
 
+function collectSurfaceViews(
+  surface: Surface<any, any, any> | undefined,
+  add: (v: AnyViewDef<any>) => void,
+): void {
+  if (!surface) return;
+  const surfaceViews = surface.requires?.views;
+  if (surfaceViews) {
+    for (const v of Object.values(surfaceViews) as AnyViewDef<any>[]) add(v);
+  }
+  const surfaceValues = surface.requires?.values;
+  if (surfaceValues) {
+    for (const dv of Object.values(surfaceValues) as DerivedValueDef<any, any, any>[]) {
+      for (const base of unwrapDerivedValueViews(dv)) add(base);
+    }
+  }
+}
+
 function collectNodeViews(node: CompiledNode, fromLayerIndex = 0): ViewDef<any, any>[] {
   const seen = new Set<string>();
   const out: ViewDef<any, any>[] = [];
@@ -736,21 +913,59 @@ function collectNodeViews(node: CompiledNode, fromLayerIndex = 0): ViewDef<any, 
   };
   for (let i = fromLayerIndex; i < node.chain.length; i++) {
     const layer = node.chain[i]!;
-    const surfaceViews = layer.route.surface?.requires?.views;
-    if (surfaceViews) {
-      for (const v of Object.values(surfaceViews) as AnyViewDef<any>[]) add(v);
-    }
-    const surfaceValues = layer.route.surface?.requires?.values;
-    if (surfaceValues) {
-      for (const dv of Object.values(surfaceValues) as DerivedValueDef<any, any, any>[]) {
-        for (const base of unwrapDerivedValueViews(dv)) add(base);
-      }
-    }
+    const rawSurface = layer.route.surface;
+    const resolvedSurface = isLazySurface(rawSurface)
+      ? getCachedLazySurface(rawSurface)
+      : rawSurface;
+    collectSurfaceViews(resolvedSurface, add);
     if (layer.route.views) {
       for (const v of layer.route.views as AnyViewDef<any>[]) add(v);
     }
   }
   return out;
+}
+
+function cloneRoutesWithSurfaces<T extends readonly RouteDef<any, any, any, any>[]>(
+  routes: T,
+  surfaces: Readonly<Record<string, RouteSurfaceBinding | undefined>>,
+): T {
+  return routes.map((route) => {
+    const binding = Object.prototype.hasOwnProperty.call(surfaces, route.id)
+      ? surfaces[route.id]
+      : undefined;
+    const clonedChildren = route.children
+      ? cloneRoutesWithSurfaces(route.children, surfaces)
+      : undefined;
+
+    let surface = route.surface;
+    let errorSurface = route.errorSurface;
+    let loader = route.loader;
+
+    if (binding !== undefined) {
+      if (isLazySurface(binding) || isSurfaceObject(binding)) {
+        surface = binding;
+      } else if (typeof binding === "object" && binding !== null) {
+        if ("surface" in binding && binding.surface !== undefined) {
+          surface = binding.surface;
+        }
+        if ("errorSurface" in binding && binding.errorSurface !== undefined) {
+          errorSurface = binding.errorSurface;
+        }
+        if ("loader" in binding && binding.loader !== undefined) {
+          loader = binding.loader;
+        }
+      }
+    }
+
+    const cloned: Record<string, unknown> = {
+      ...route,
+      ...(surface !== undefined ? { surface } : {}),
+      ...(errorSurface !== undefined ? { errorSurface } : {}),
+      ...(loader !== undefined ? { loader } : {}),
+      ...(clonedChildren !== undefined ? { children: clonedChildren } : {}),
+    };
+    return cloned as unknown as RouteDef<any, any, any, any>;
+  }) as unknown as T;
 }
 
 /**
@@ -1194,6 +1409,18 @@ export function defineRouter<
     dehydrate,
     resolve: resolveServer,
     load: loadServer,
+    withSurfaces(surfaces, overrides) {
+      const clonedRoutes = cloneRoutesWithSurfaces(
+        config.routes,
+        surfaces as Readonly<Record<string, RouteSurfaceBinding | undefined>>,
+      );
+      return defineRouter({
+        ...config,
+        routeTable: ownedRouteTable,
+        ...overrides,
+        routes: clonedRoutes,
+      }) as RouterDefinition<Routes>;
+    },
     createClientRouter(client, runtimeOptions) {
       const adapter = runtimeOptions?.adapter ?? createBrowserUrlAdapter();
       const cache: Required<RouterCacheOptions> = {
@@ -1758,14 +1985,37 @@ export function defineRouter<
         };
 
         const views = collectNodeViews(node, sharedPrefix);
+        const preloadedViewNames = new Set<string>();
         const cancels: Array<() => void> = [];
-        for (const view of views) {
+        let cancelled = false;
+        const preloadView = (view: ViewDef<any, any>) => {
+          if (preloadedViewNames.has(view.name)) return;
+          preloadedViewNames.add(view.name);
           const params = deriveCutParamsForView(view, node, match);
-          if (isAlreadyLive(view.name, params)) continue;
+          if (isAlreadyLive(view.name, params)) return;
           cancels.push(client.preload(view, params, { ttlMs: cache.prefetchTtlMs }));
-        }
+        };
+        for (const view of views) preloadView(view);
         startChainLoadersInParallel(match, sharedPrefix, cache.prefetchTtlMs);
+        // Pre-warm any lazy surface chunks on entering layers in parallel with views & loaders!
+        for (let i = sharedPrefix; i < match.chain.length; i++) {
+          const rawSurface = match.chain[i]!.route.surface;
+          if (!isLazySurface(rawSurface)) continue;
+          if (getCachedLazySurface(rawSurface)) continue;
+          void resolveLazySurface(rawSurface).then(
+            (resolvedSurface) => {
+              if (disposed || cancelled) return;
+              collectSurfaceViews(resolvedSurface, (v) => {
+                for (const base of unwrapViewDefs(v)) preloadView(base);
+              });
+            },
+            () => {
+              /* swallow prefetch chunk errors; real navigation handles them via errorSurface/errorFallback */
+            },
+          );
+        }
         return () => {
+          cancelled = true;
           for (const cancel of cancels) cancel();
         };
       };

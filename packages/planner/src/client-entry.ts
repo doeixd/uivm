@@ -46,4 +46,11 @@ export * from "./surface.js";
 export * from "./sync.js";
 export * from "./url.js";
 export * from "./undo.js";
-export { dehydrateClient, hydrateClient, type ConfirmedSnapshot } from "./hydrate.js";
+export {
+  dehydrateClient,
+  hydrateClient,
+  hydrateFromWindow,
+  type ConfirmedSnapshot,
+  type HydrateFromWindowOptions,
+  type SsrPayload,
+} from "./hydrate.js";

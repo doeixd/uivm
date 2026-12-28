@@ -45,7 +45,8 @@ export const IssuesPage = defineSurface(
       feedback: FeedbackService,
     },
   },
-  (req) => {
+  (req, props: { readonly params?: Readonly<Record<string, string>> }) => {
+    const initialProjectId = props?.params?.projectId || "p-core";
     useHead(() => ({
       title: `${req.views.project.first()?.name ?? "Issues"} · Issues — Pulse`,
     }));
@@ -181,22 +182,17 @@ export const IssuesPage = defineSurface(
 
       const projectId = req.services.router.params().projectId || "p-core";
       const prefix = projectId.replace(/^p-/, "").slice(0, 4).toUpperCase() || "ISS";
-      const candidate = {
-        id: `i-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        projectId,
-        key: `${prefix}-${100 + Math.floor(Math.random() * 900)}`,
-        title,
-        description: "Created live from Pulse full-stack template.",
-        status: "backlog" as const,
-        priority: draft().priority,
-        assignee: "Ada",
-        done: false,
-        createdAt: new Date().toISOString(),
-      };
+      const key = `${prefix}-${100 + Math.floor(Math.random() * 900)}`;
 
       const tx = draft.submit(
         issues,
-        candidate,
+        {
+          projectId,
+          key,
+          title,
+          description: "Created live from Pulse full-stack template.",
+          priority: draft().priority,
+        },
         (newIssue) => {
           const f = req.state.filters();
           if (
@@ -210,20 +206,16 @@ export const IssuesPage = defineSurface(
             return req.tx.batch((b) => {
               b.insert(issues, newIssue);
               b.insert(comments, {
-                id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
                 issueId: newIssue.id,
                 author: "Pulse Bot",
                 body: "Issue created atomically with initial comment via `tx.batch` (1 LSN).",
-                createdAt: new Date().toISOString(),
               });
             });
           }
           return req.writes.issues.insert(newIssue);
         },
         {
-          label: withWelcomeComment
-            ? `Created ${candidate.key} + welcome note`
-            : `Created ${candidate.key}`,
+          label: withWelcomeComment ? `Created ${key} + welcome note` : `Created ${key}`,
           reset: { title: "" },
         },
       );
@@ -321,12 +313,12 @@ export const IssuesPage = defineSurface(
           ],
         ),
 
-        h.when(
-          () => Boolean(draft.errorMessage()),
-          () =>
+        h.show(
+          () => draft.error("title") ?? draft.errorMessage(),
+          (msg) =>
             h.div([h.Class("field-error"), h.Role("alert"), h.Attr("data-validation-error", "true")], [
               AlertCircleIcon(14),
-              h.span([], [h.text(() => draft.error("title") ?? draft.errorMessage() ?? "")]),
+              h.span([], [h.text(msg)]),
             ]),
         ),
 
@@ -334,15 +326,15 @@ export const IssuesPage = defineSurface(
         h.div([h.Class("filter-bar")], [
           h.div(
             [h.Class("segmented"), h.Role("tablist")],
-            (["all", "backlog", "in_progress", "done"] as const).map((status) => {
-              const pid = req.services.router.params().projectId || "p-core";
-              const filterHref =
-                status === "all"
-                  ? `/projects/${encodeURIComponent(pid)}/issues`
-                  : `/projects/${encodeURIComponent(pid)}/issues?status=${status}`;
-              return h.a(
+            (["all", "backlog", "in_progress", "done"] as const).map((status) =>
+              h.a(
                 [
-                  h.Href(filterHref),
+                  h.Href(() => {
+                    const pid = req.services.router.params().projectId || "p-core";
+                    return status === "all"
+                      ? `/projects/${encodeURIComponent(pid)}/issues`
+                      : `/projects/${encodeURIComponent(pid)}/issues?status=${status}`;
+                  }),
                   h.Class(() => ({ "seg-btn": true, active: req.state.filters().status === status })),
                   h.OnClick((e) => {
                     e.preventDefault();
@@ -350,8 +342,8 @@ export const IssuesPage = defineSurface(
                   }),
                 ],
                 [status === "in_progress" ? "In Progress" : status[0]!.toUpperCase() + status.slice(1)],
-              );
-            }),
+              ),
+            ),
           ),
           h.div([h.Class("search-wrap")], [
             h.span([h.Class("search-icon")], [SearchIcon(13)]),
@@ -504,7 +496,7 @@ export const IssuesPage = defineSurface(
                       h.Class("issue-title-link"),
                       h.Attr("data-open-issue", id),
                       ...routerLink(req.services.router, "issueDetail", {
-                        projectId: req.services.router.params().projectId || "p-core",
+                        projectId: initialProjectId,
                         issueId: id,
                       }),
                     ],

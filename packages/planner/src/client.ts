@@ -50,9 +50,11 @@ import {
 } from "./derived.js";
 import type { CutPlan, IncludeSpec, Params, SideJoinSpec } from "./plan.js";
 import {
+  applyTableDefaults,
   getSingletonMeta,
   getTableMeta,
   isLocalSingleton,
+  validateTableRow,
   type InitialQueryBuilder,
   type LocalSingleton,
   type Table,
@@ -100,10 +102,13 @@ export interface TxResult {
 }
 
 export interface BatchTxBuilder {
-  insert<Row extends object>(table: Table<Row, any>, row: Row): void;
+  insert<Row extends object, InputRow extends object = Row>(
+    table: Table<Row, any, InputRow>,
+    row: Partial<Row> | Partial<InputRow>,
+  ): void;
   insert(table: string, row: Record<string, unknown>): void;
   update<Row extends object>(
-    table: Table<Row, any>,
+    table: Table<Row, any, any>,
     key: string,
     fn: (row: Readonly<Row>) => Row,
   ): void;
@@ -112,18 +117,24 @@ export interface BatchTxBuilder {
     key: string,
     fn: (row: Record<string, any>) => Record<string, any>,
   ): void;
-  patch<Row extends object>(table: Table<Row, any>, key: string, partial: Partial<Row>): void;
+  patch<Row extends object>(table: Table<Row, any, any>, key: string, partial: Partial<Row>): void;
   patch(table: string, key: string, partial: Record<string, unknown>): void;
-  upsert<Row extends object>(table: Table<Row, any>, row: Row): void;
+  upsert<Row extends object, InputRow extends object = Row>(
+    table: Table<Row, any, InputRow>,
+    row: Partial<Row> | Partial<InputRow>,
+  ): void;
   upsert(table: string, row: Record<string, unknown>): void;
-  delete(table: Table<any, any> | string, key: string): void;
+  delete(table: Table<any, any, any> | string, key: string): void;
 }
 
 export interface ClientTx {
-  insert<Row extends object>(table: Table<Row, any>, row: Row): TxResult;
+  insert<Row extends object, InputRow extends object = Row>(
+    table: Table<Row, any, InputRow>,
+    row: Partial<Row> | Partial<InputRow>,
+  ): TxResult;
   insert(table: string, row: Record<string, unknown>): TxResult;
   update<Row extends object>(
-    table: Table<Row, any>,
+    table: Table<Row, any, any>,
     key: string,
     fn: (row: Readonly<Row>) => Row,
   ): TxResult;
@@ -133,12 +144,15 @@ export interface ClientTx {
     fn: (row: Record<string, any>) => Record<string, any>,
   ): TxResult;
   /** Partial shallow merge helper: `tx.patch(todos, id, { done: true })`. */
-  patch<Row extends object>(table: Table<Row, any>, key: string, partial: Partial<Row>): TxResult;
+  patch<Row extends object>(table: Table<Row, any, any>, key: string, partial: Partial<Row>): TxResult;
   patch(table: string, key: string, partial: Record<string, unknown>): TxResult;
   /** Insert if absent, otherwise replace the existing row by key. */
-  upsert<Row extends object>(table: Table<Row, any>, row: Row): TxResult;
+  upsert<Row extends object, InputRow extends object = Row>(
+    table: Table<Row, any, InputRow>,
+    row: Partial<Row> | Partial<InputRow>,
+  ): TxResult;
   upsert(table: string, row: Record<string, unknown>): TxResult;
-  delete(table: Table<any, any> | string, key: string): TxResult;
+  delete(table: Table<any, any, any> | string, key: string): TxResult;
   /**
    * Multi-table atomic transaction: groups writes into one `mutateBatch` wire
    * message with a single server LSN and atomic optimistic rollback if any op fails.
@@ -544,6 +558,16 @@ const tableNameOf = (table: Table<any, any, any> | string): string =>
 
 const tableMetaOf = (table: Table<any, any, any> | string): TableMeta | undefined =>
   typeof table === "string" ? undefined : getTableMeta(table);
+
+const DEFAULTS_APPLIED_SYMBOL = Symbol.for("uivm.defaultsApplied");
+
+function prepareInsertRow(meta: TableMeta | undefined, row: AnyRow): AnyRow {
+  if (!meta) return clean(row);
+  if ((row as Record<PropertyKey, unknown>)[DEFAULTS_APPLIED_SYMBOL] === meta.name) {
+    return clean(row);
+  }
+  return applyTableDefaults(meta, row);
+}
 
 // ---------------------------------------------------------------------------
 // Stable child stream wrapping TanStack DB include() child collections (FR-3)
@@ -1835,6 +1859,8 @@ class ClientRuntime implements IvmClient {
   >();
   private readonly persistenceHandles = new Map<string, LocalPersistenceHandle>();
   private readonly localSingletonInitials = new Map<string, { readonly key: string; readonly keyColumn: string; readonly initial: AnyRow }>();
+  private readonly localInsertionOrder = new Map<string, Set<string>>();
+  private readonly localTtlTimers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
   private readonly presenceRooms = new Map<
     string,
     {
@@ -2096,11 +2122,125 @@ class ClientRuntime implements IvmClient {
 
   // ---- local tables -------------------------------------------------------
 
+  private getLocalOrder(name: string): Set<string> {
+    let set = this.localInsertionOrder.get(name);
+    if (!set) {
+      set = new Set<string>();
+      this.localInsertionOrder.set(name, set);
+    }
+    return set;
+  }
+
+  private getLocalTimers(name: string): Map<string, ReturnType<typeof setTimeout>> {
+    let map = this.localTtlTimers.get(name);
+    if (!map) {
+      map = new Map<string, ReturnType<typeof setTimeout>>();
+      this.localTtlTimers.set(name, map);
+    }
+    return map;
+  }
+
+  private cancelLocalTimer(name: string, key: string): void {
+    const map = this.localTtlTimers.get(name);
+    if (!map) return;
+    const timer = map.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      map.delete(key);
+    }
+  }
+
+  private clearLocalTimers(name?: string): void {
+    if (name !== undefined) {
+      const map = this.localTtlTimers.get(name);
+      if (!map) return;
+      for (const timer of map.values()) clearTimeout(timer);
+      map.clear();
+      return;
+    }
+    for (const map of this.localTtlTimers.values()) {
+      for (const timer of map.values()) clearTimeout(timer);
+      map.clear();
+    }
+    this.localTtlTimers.clear();
+  }
+
+  private scheduleLocalTtl(meta: TableMeta | undefined, key: string, row: AnyRow): void {
+    if (!meta || meta.kind !== "local") return;
+    this.cancelLocalTimer(meta.name, key);
+    if (this.disposed || meta.ttlMs === undefined) return;
+    const rawMs = typeof meta.ttlMs === "function" ? meta.ttlMs(row) : meta.ttlMs;
+    if (typeof rawMs !== "number" || !Number.isFinite(rawMs) || rawMs < 0) return;
+    const timer = setTimeout(() => {
+      const map = this.localTtlTimers.get(meta.name);
+      if (map?.get(key) === timer) map.delete(key);
+      if (this.disposed) return;
+      const coll = this.localCollections.get(meta.name);
+      if (!coll || !coll.has(key)) return;
+      try {
+        this.txDelete(meta.name, key);
+      } catch {
+        /* ignore */
+      }
+    }, rawMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.getLocalTimers(meta.name).set(key, timer);
+  }
+
+  private evictLocalMaxRowsBeforeInsert(
+    meta: TableMeta,
+    coll: Collection<any, string>,
+    incomingKey: string,
+    incomingRow: AnyRow,
+  ): void {
+    if (meta.maxRows === undefined || meta.maxRows < 1) return;
+    if (coll.has(incomingKey)) return;
+    const order = this.getLocalOrder(meta.name);
+    if (order.size < meta.maxRows) return;
+    // Do not evict existing rows if the incoming row will fail schema validation
+    if (meta.schema && !validateTableRow(meta, incomingRow).ok) return;
+    while (order.size >= meta.maxRows) {
+      const oldestKey = order.values().next().value;
+      if (oldestKey === undefined) break;
+      order.delete(oldestKey);
+      this.cancelLocalTimer(meta.name, oldestKey);
+      if (coll.has(oldestKey)) {
+        try {
+          coll.delete(oldestKey);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
   private registerLocal(meta: TableMeta, seed: readonly AnyRow[], idPrefix: string): Collection<any, string> {
     this.localMetas.set(meta.name, meta);
-    const collection = createLocalCollection(meta, seed, `${idPrefix}:${meta.name}`);
+    const boundedSeed =
+      meta.maxRows !== undefined && seed.length > meta.maxRows
+        ? seed.slice(seed.length - meta.maxRows)
+        : seed;
+    const collection = createLocalCollection(meta, boundedSeed, `${idPrefix}:${meta.name}`);
     this.localCollections.set(meta.name, collection);
-    const sub = collection.subscribeChanges(() => this.onLocalChange(meta.name));
+    const order = this.getLocalOrder(meta.name);
+    for (const rawRow of boundedSeed) {
+      const row = clean(rawRow);
+      const key = String(meta.getKey(row));
+      order.add(key);
+      if (meta.ttlMs !== undefined) {
+        this.scheduleLocalTtl(meta, key, row);
+      }
+    }
+    const sub = collection.subscribeChanges((changes: any[]) => {
+      for (const ch of changes) {
+        const key = String(ch.key);
+        if (ch.type === "delete") {
+          this.localInsertionOrder.get(meta.name)?.delete(key);
+          this.cancelLocalTimer(meta.name, key);
+        }
+      }
+      this.onLocalChange(meta.name);
+    });
     this.localUnsubs.push(() => unsubscribeOf(sub));
     return collection;
   }
@@ -2459,23 +2599,31 @@ class ClientRuntime implements IvmClient {
     row: AnyRow,
     preferredRuntime?: MountRuntime,
   ): TxResult {
-    const cleanValue = clean(row);
-    const meta = this.resolveServerMeta(table) ?? this.localMetas.get(tableNameOf(table));
-    if (
-      meta?.defaultId &&
-      (cleanValue[meta.keyColumn] === undefined || cleanValue[meta.keyColumn] === "")
-    ) {
-      cleanValue[meta.keyColumn] = meta.defaultId();
-    }
+    const name = tableNameOf(table);
+    const meta = this.resolveServerMeta(table) ?? this.localMetas.get(name);
+    const cleanValue = clean(prepareInsertRow(meta, row));
     const direct = this.localOrNative(table);
-    if (direct) return attemptTx(() => direct.insert(cleanValue as any));
+    if (direct) {
+      const isLocal = this.isLocalTable(table);
+      const localMeta = isLocal ? (meta ?? this.localMetas.get(name)) : undefined;
+      const key = localMeta ? String(localMeta.getKey(cleanValue)) : String(cleanValue.id ?? "");
+      if (isLocal && localMeta) {
+        this.evictLocalMaxRowsBeforeInsert(localMeta, direct, key, cleanValue);
+      }
+      const res = attemptTx(() => direct.insert(cleanValue as any));
+      if (isLocal && localMeta && direct.has(key)) {
+        this.getLocalOrder(localMeta.name).add(key);
+        this.scheduleLocalTtl(localMeta, key, cleanValue);
+      }
+      return res;
+    }
     const target = this.findTargetFor(table, preferredRuntime);
     if (target) {
       target.runtime.clearRejection(String(target.meta.getKey(cleanValue)));
       return attemptTx(() => target.manual.collection.insert(cleanValue as any));
     }
     const key = meta ? String(meta.getKey(cleanValue)) : String(cleanValue.id ?? "");
-    return txResultFromPromise(this.sendMutation(undefined, tableNameOf(table), { op: "insert", key, row: cleanValue }));
+    return txResultFromPromise(this.sendMutation(undefined, name, { op: "insert", key, row: cleanValue }));
   }
 
   private txUpdate(
@@ -2485,7 +2633,22 @@ class ClientRuntime implements IvmClient {
     preferredRuntime?: MountRuntime,
   ): TxResult {
     const direct = this.localOrNative(table);
-    if (direct) return this.updateCollection(direct, key, fn);
+    if (direct) {
+      const isLocal = this.isLocalTable(table);
+      const localMeta = isLocal
+        ? (this.localMetas.get(tableNameOf(table)) ?? tableMetaOf(table))
+        : undefined;
+      let capturedNext: AnyRow | undefined;
+      const res = this.updateCollection(direct, key, (prev) => {
+        const next = fn(prev) ?? prev;
+        capturedNext = clean(next);
+        return next;
+      });
+      if (isLocal && localMeta && capturedNext !== undefined && direct.has(key)) {
+        this.scheduleLocalTtl(localMeta, key, capturedNext);
+      }
+      return res;
+    }
     const target = this.findTargetFor(table, preferredRuntime);
     if (target) {
       target.runtime.clearRejection(key);
@@ -2513,13 +2676,14 @@ class ClientRuntime implements IvmClient {
     preferredRuntime?: MountRuntime,
   ): TxResult {
     const name = tableNameOf(table);
-    const cleaned = clean(row);
     const meta = this.resolveServerMeta(table) ?? this.localMetas.get(name);
+    const prepared = prepareInsertRow(meta, row);
+    const cleaned = clean(prepared);
     const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
     const coll = this.localOrNative(table) ?? this.findTargetFor(table, preferredRuntime)?.manual.collection;
     return coll?.has(key)
       ? this.txUpdate(table, key, () => cleaned, preferredRuntime)
-      : this.txInsert(table, cleaned, preferredRuntime);
+      : this.txInsert(table, prepared, preferredRuntime);
   }
 
   private txBatch(
@@ -2582,13 +2746,8 @@ class ClientRuntime implements IvmClient {
       const meta = target?.meta ?? this.resolveServerMeta(item.table);
 
       if (item.kind === "insert" || item.kind === "upsert") {
-        const cleaned = clean(item.row);
-        if (
-          meta?.defaultId &&
-          (cleaned[meta.keyColumn] === undefined || cleaned[meta.keyColumn] === "")
-        ) {
-          cleaned[meta.keyColumn] = meta.defaultId();
-        }
+        const prepared = prepareInsertRow(meta, item.row);
+        const cleaned = clean(prepared);
         const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
         const prevRow = readServerRow(name, key);
         const isUpdate = item.kind === "upsert" && prevRow !== undefined;
@@ -2609,7 +2768,7 @@ class ClientRuntime implements IvmClient {
           optimisticApplies.push(() =>
             isUpdate
               ? this.txUpdate(item.table, key, () => cleaned, target.runtime)
-              : this.txInsert(item.table, cleaned, target.runtime),
+              : this.txInsert(item.table, prepared, target.runtime),
           );
         }
       } else if (item.kind === "update") {
@@ -2721,7 +2880,14 @@ class ClientRuntime implements IvmClient {
     preferredRuntime?: MountRuntime,
   ): TxResult {
     const direct = this.localOrNative(table);
-    if (direct) return attemptTx(() => direct.delete(key));
+    if (direct) {
+      if (this.isLocalTable(table)) {
+        const name = tableNameOf(table);
+        this.localInsertionOrder.get(name)?.delete(key);
+        this.cancelLocalTimer(name, key);
+      }
+      return attemptTx(() => direct.delete(key));
+    }
     const target = this.findTargetFor(table, preferredRuntime);
     if (target) {
       target.runtime.clearRejection(key);
@@ -2876,6 +3042,8 @@ class ClientRuntime implements IvmClient {
     if (options.clearLocal) {
       for (const [name, coll] of this.localCollections) {
         if (keepNames.has(name)) continue;
+        this.clearLocalTimers(name);
+        this.localInsertionOrder.get(name)?.clear();
         const meta = this.localMetas.get(name);
         for (const row of [...(coll.toArray as AnyRow[])]) {
           try {
@@ -3191,6 +3359,8 @@ class ClientRuntime implements IvmClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearLocalTimers();
+    this.localInsertionOrder.clear();
     for (const key of [...this.preloads.keys()]) this.cancelPreload(key);
     for (const runtime of [...this.mounts.values()]) runtime.dispose();
     for (const [room, state] of [...this.presenceRooms]) {

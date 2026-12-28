@@ -50,11 +50,11 @@ export function createPulseApp(
   const uiState = client.singleton(ui);
 
   const initialTheme: "dark" | "light" =
-    themeState().mode === "light" ||
+    themeState.get().mode === "light" ||
     (typeof document !== "undefined" && document.documentElement.dataset.theme === "light")
       ? "light"
       : "dark";
-  if (themeState().mode !== initialTheme) themeState.set({ mode: initialTheme });
+  if (themeState.get().mode !== initialTheme) themeState.set({ mode: initialTheme });
 
   effect(() => {
     if (typeof document !== "undefined") {
@@ -66,21 +66,13 @@ export function createPulseApp(
     themeState.set({ mode: themeState().mode === "dark" ? "light" : "dark" });
   };
 
-  let toastSeq = 0;
   let paletteInputEl: HTMLInputElement | undefined;
 
   const dismissToast = (id: string) => client.tx.delete(toasts, id);
 
+  // `toasts` localTable handles defaultId, seq defaults, maxRows: 3 FIFO eviction, and ttlMs auto-expiry!
   const notify = (kind: "error" | "success" | "info", message: string) => {
-    const seq = ++toastSeq;
-    const id = `toast-${seq}`;
-    const existing = toastsStream.keys();
-    for (const stale of existing.slice(0, Math.max(0, existing.length - 2))) {
-      client.tx.delete(toasts, stale);
-    }
-    client.tx.insert(toasts, { id, seq, kind, message });
-    const timer = setTimeout(() => dismissToast(id), kind === "error" ? 5000 : 3200);
-    (timer as { unref?: () => void }).unref?.();
+    client.tx.insert(toasts, { kind, message });
   };
 
   const openPalette = () => {
@@ -568,11 +560,11 @@ export function createPulseApp(
     }),
 
     // Pending Vim chord indicator (`g …`)
-    h.when(
-      () => uiState().chord !== "",
-      () =>
+    h.show(
+      () => uiState().chord,
+      (chord) =>
         h.div([h.Class("chord-pill"), h.Attr("data-chord-pill", "true")], [
-          h.span([h.Class("kbd")], [h.text(() => uiState().chord)]),
+          h.span([h.Class("kbd")], [h.text(chord)]),
           h.span([h.Class("subtle")], ["awaiting next key… (o / i / s / g)"]),
         ]),
     ),

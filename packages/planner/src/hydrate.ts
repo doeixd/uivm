@@ -99,3 +99,52 @@ export function hydrateClient(client: IvmClient, snapshot: ConfirmedSnapshot): v
   }
   access.seed(validated.watermark, known);
 }
+
+export interface SsrPayload<TExtra = undefined> {
+  readonly snapshot: ConfirmedSnapshot;
+  readonly extra?: TExtra;
+}
+
+export interface HydrateFromWindowOptions {
+  /** Global property name on `globalThis` / `window`. Defaults to `"__UIVM_SSR__"`. */
+  readonly globalKey?: string;
+  /** Delete `globalThis[globalKey]` after hydrating. Defaults to `true`. */
+  readonly consume?: boolean;
+}
+
+/**
+ * Reads (and by default consumes/deletes) `globalThis[globalKey]` written by SSR,
+ * supporting both `{ snapshot, extra }` payloads and raw `ConfirmedSnapshot` objects,
+ * hydrates `client`, and returns `{ snapshot, extra }`.
+ */
+export function hydrateFromWindow<TExtra = undefined>(
+  client: IvmClient,
+  options?: HydrateFromWindowOptions,
+): SsrPayload<TExtra> | undefined {
+  const globalKey = options?.globalKey ?? "__UIVM_SSR__";
+  const g = globalThis as Record<string, unknown>;
+  const raw = g[globalKey];
+  if (raw === undefined || raw === null) return undefined;
+
+  let snapshot: ConfirmedSnapshot;
+  let extra: TExtra | undefined;
+
+  if (isObj(raw) && "snapshot" in raw && isObj(raw.snapshot)) {
+    snapshot = raw.snapshot as unknown as ConfirmedSnapshot;
+    extra = raw.extra as TExtra | undefined;
+  } else {
+    snapshot = raw as unknown as ConfirmedSnapshot;
+  }
+
+  hydrateClient(client, snapshot);
+
+  if (options?.consume !== false) {
+    try {
+      delete g[globalKey];
+    } catch {
+      g[globalKey] = undefined;
+    }
+  }
+
+  return extra !== undefined ? { snapshot, extra } : { snapshot };
+}

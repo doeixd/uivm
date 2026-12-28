@@ -10,7 +10,12 @@ import {
   localTable,
   localSingleton,
   localAtom, // alias for localSingleton
+  applyTableDefaults,
+  createId,
   type TableOptions,
+  type LocalTableOptions,
+  type TableFieldRules,
+  type FieldRule,
   type TableOutput,
   type TableInput,
 } from "@doeixd/uivm/client";
@@ -20,15 +25,41 @@ import {
 `TableOptions<Row, InputRow>`:
 - `key?: (keyof Row & string) | ((row: Row) => string | number)` — primary key column name (defaults to `"id"`) or extractor function.
 - `keyColumn?: keyof Row & string` — explicit key column name (useful when `key` is a custom extractor).
-- `schema?: StandardSchemaV1<InputRow, Row>` — any Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1(...)`, Zod, Valibot, ArkType). Forwarded to TanStack DB and executed synchronously on server writes; failures emit `IvmValidationError`.
+- `defaults?: Partial<Row> | (() => Partial<Row>)` — default field values (static object or factory function for dynamic values like `Date.now()`) applied before validation. Shared automatically across `client.tx.insert` / `upsert` / `batch`, `client.db.*.insert`, `draft.insert`, `server.insert`, and `createFormHandler` (also callable directly via `applyTableDefaults(table, partial)`). Strips prototype-pollution & `$*` keys, overlays defined caller properties, fills `defaultId()` when the key column is missing/`null`/`""`, and initializes `versionColumn = 1` when `undefined`.
+- `rules?: TableFieldRules<Row>` — per-field sync validation rules `(value, row) => true | void | string`. Non-empty strings emit structured `ValidationIssue` entries with `path: fieldName` consumed directly by `draft.error(field)`, `validateTableRow`, `createFormHandler`, and `IvmValidationError`.
+- `schema?: StandardSchemaV1<InputRow, Row> | Schema.Codec<Row, InputRow, never, never>` — any Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1(...)`, raw Effect v4 `Schema`, Zod, Valibot, ArkType). Forwarded to TanStack DB and executed synchronously on server writes; failures emit `IvmValidationError`.
 - `validate?: (row: Row) => void | boolean | string | readonly ValidationIssue[]` — lightweight sync validator (`false`, non-empty string, `ValidationIssue[]`, or thrown error → `IvmValidationError` with structured field `issues`).
 - `authorize?: ({ op, key, row, session }) => boolean | Promise<boolean>` — server write gate; returning `false` rejects with `IvmAuthError` *before* validation or mutation.
 - `scope?: ({ session }) => (row: Readonly<Row>) => boolean` — read-side row-level security predicate applied *before* `limit` on live cuts, joins, includes, and `dehydrateCut`.
 - `versionColumn?: keyof Row & string` — opt in to optimistic concurrency: inserts initialize numeric version to `1`, updates auto-increment `+1`, clients automatically send `baseVersion`, and stale writes reject with RLS-safe `IvmConflictError({ expectedVersion, actualVersion, currentRow })`.
-- `defaultId?: () => string` — optional automatic client-side key generator (pair with `createId()`) invoked by `client.tx.insert` / `upsert` / `batch` when the key column is omitted or empty.
-- **Local-only traits (`localTable` / `localSingleton`):**
+- `defaultId?: () => string` — optional automatic client-side key generator (pair with `createId()`) invoked by `applyTableDefaults` / `client.tx.insert` / `upsert` / `batch` / `server.insert` when the key column is omitted, `null`, or `""`.
+- **Local-only traits (`LocalTableOptions` on `localTable` / `localSingleton`):**
   - `persist?: boolean | string` — opt in to `localStorage` persistence (`true` uses `"uivm:local:<name>"`, or pass a custom storage key); auto-wired by `db.createClient({ persist })` (pass `persist: false` in SSR).
   - `broadcast?: boolean` — opt in to multi-tab `BroadcastChannel` sync (tab-local by default when omitted/false); auto-wired by `db.createClient({ broadcast })` and `attachBroadcastSync(client)`.
+  - `maxRows?: number` (`localTable` only) — bounded FIFO cap (`>= 1`); inserting past `maxRows` automatically evicts the oldest inserted keys.
+  - `ttlMs?: number | ((row: Readonly<Row>) => number | undefined)` (`localTable` only) — auto-expiration TTL in milliseconds (fixed number or per-row function); rows delete themselves automatically after `ttlMs` (timers cleaned up on `client.dispose()`).
+
+```ts
+// Shared defaults + per-field rules + auto-ID + optimistic concurrency:
+export const issues = table<Issue>("issues", {
+  key: "id",
+  defaultId: createId,
+  versionColumn: "version",
+  defaults: () => ({ status: "todo", priority: "medium", createdAt: Date.now() }),
+  rules: {
+    title: (v) => v.trim().length >= 3 || "Title must be at least 3 characters",
+  },
+});
+
+// 1-line bounded, auto-expiring local toast table:
+export const toasts = localTable<{ id: string; text: string; tone?: "info" | "error" }>("toasts", {
+  defaultId: createId,
+  maxRows: 5,
+  ttlMs: (row) => (row.tone === "error" ? 6_000 : 3_000),
+});
+// Push a toast anywhere with zero setTimeout boilerplate:
+client.db.toasts.insert({ text: "Saved!" });
+```
 
 ### `localSingleton` / `localAtom`
 Zero-key-boilerplate browser state that is still a genuine `localTable` (so it joins directly into `defineView` and drives parameterized server cuts). Its handle is **callable and auto-tracked** inside `@doeixd/uivm/dom` (`h.*` and `effect()`):

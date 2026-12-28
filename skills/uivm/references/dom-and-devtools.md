@@ -101,6 +101,15 @@ All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactiv
 
 - **Callable `SingletonHandle` & `LiveValue`:** `req.state.filters().status`, `client.db.ui().chord`, `client.status().online`, `client.status().pendingMutations`, `mounted.count()`, `mounted.loading()`, `mounted.hasMore()`, `room.peers()` / `room.count()` / `room.others()`, `undo.canUndo()` / `undo.canRedo()`, `router.params().projectId`, `router.query()`, and `router.isActive(...)` are auto-tracked natively inside DOM closures and plain synchronous reads outside.
 - **Auto-tracked `effect(fn)`:** runs a reactive side effect over any UIVM values/streams or Solid signals, runs returned cleanups before re-run or owner teardown, and skips during Node SSR.
+- **Node-preserving conditional rendering (`h.show`):**
+  ```ts
+  h.show(
+    () => draft.error("title"),
+    (msg) => h.div([h.Class("field-error"), h.Role("alert")], [h.text(msg)]),
+    () => h.span([h.Class("field-hint")], ["Required"]), // optional fallback
+  );
+  ```
+  Treats `null`, `undefined`, `false`, and `""` as falsy and passes a reactive `Accessor<NonNullable<T>>` (`msg`) into `render`. **Preserves the mounted DOM node** across consecutive truthy updates (changing `"Too short"` → `"Already taken"` updates `msg()` in place without tearing down/remounting `<div role="alert">`), and works identically in both browser DOM and Node SSR (`@doeixd/uivm/ssr`).
 - **Direct `LiveStream`, `localTable`, cold-load skeletons & infinite scroll:** `h.list(() => issue().comments, ...)` auto-untracks nested `include()` streams; `h.list(client.db.toasts, ...)` renders a `localTable` directly with 0 views; `h.list(mounted, { loading, empty, render })` renders a skeleton while `mounted.loading()` is true instead of flashing `empty`; `h.intersect(onVisible, opts)` attaches an auto-cleaned `IntersectionObserver` for `mounted.hasMore()` + `loadMore()`; `mounted.values()`, `mounted.value(key)`, and `mounted.first()` return unwrapped `Success` rows reactively.
 - **Fault isolation (`h.catchError`):** backed by SolidJS 2.0 `Errored` (plus sync `try/catch` in Node SSR); catches both sync and reactive throws in `children()` without halting the reactive graph and renders `fallback({ error, reset })`.
 - **Accessible modal dialogs (`h.dialog`):** built on `h.portal` with `role="dialog"`, `aria-modal="true"`, LIFO `Escape` stack across nested dialogs, backdrop click dismissal, `Tab`/`Shift+Tab` focus trap, `initialFocus`, and focus restoration on close.
@@ -113,7 +122,7 @@ All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactiv
 - **`useValue(source)` & `useStream(source)`:** optional explicit bridge helpers (still exported for custom subscribables), alongside `untrack` and owner-safe `onCleanup`.
 - **`h.matchOne(mountedOrStream, { onEmpty?, onInitial?, onFailure?, onSuccess })`** — renders the first row of a `MountedView` or `LiveStream` reactively without a list wrapper (ideal for detail pages and aggregate summaries).
 - **`h.matchError(causeOrAccessor, handlers)`** — exhaustive matcher over `@doeixd/uivm/core` tagged errors (`IvmAuthError`, `IvmValidationError`, `IvmNotFoundError`, `IvmConflictError`, `IvmOfflineError`, `IvmHydrationError`, plus fallback `_`). Accepts either a raw `Cause` or `Accessor<Cause>` (when given an accessor, returns a reactive child thunk).
-- **`h.when(conditionAccessor, (valAccessor) => DomChild, fallback?)`** — reactive branch switching on truthiness of `conditionAccessor`; memoizes boolean truthiness so non-boolean value changes don't remount the branch.
+- **`h.when(conditionAccessor, (valAccessor) => DomChild, fallback?)`** — boolean truthiness branch switcher (memoizes boolean truthiness; prefer **`h.show`** when you want a reactive typed `Accessor<NonNullable<T>>` whose DOM node is preserved across truthy value updates and SSR).
 - **`h.text(valueOrAccessor)`** — creates a `Text` node; when passed a function, updates `node.data` reactively in place without creating wrapper elements.
 - **`h.portal(targetElOrSelector, () => DomChild)`** — mounts children into `target` (e.g. `document.body` or `"#modal-root"`) under the current Solid owner and removes/disposes them automatically on owner cleanup.
 
@@ -166,9 +175,10 @@ Displays three live tabs powered by `client.inspect()` and `client.subscribeEven
 
 ---
 
-## 6. SolidJS 2.0 Pitfalls & Workarounds
+## 6. SolidJS 2.0 Guardrails, Pitfalls & Workarounds
 
-1. **`node --conditions=browser` for headless Node scripts:** `solid-js` 2.0 ships a non-reactive SSR build under the default Node export condition and the reactive runtime under `"browser"`. When running `@doeixd/uivm/dom` under Node + Happy-DOM outside Vite/Vitest, always run `node --conditions=browser script.mjs`.
-2. **Microtask effect batching (`flush()`):** SolidJS 2.0 defers split-phase `createEffect` execution to microtasks. `@doeixd/uivm/dom` automatically calls `flush()` after `mount()`, `keyedList` deltas, `matchOne` updates, and DevTools clicks. If you update raw Solid signals in tests and read the DOM synchronously, call `flush()` from `@doeixd/uivm/dom` first.
-3. **Never read `entry()` or `todo().field` eagerly in `render`:** `keyedList`'s `render(entry, key)` executes once per key. Any field read outside a thunk (`() => ...`) or `h.matchEntry` captures only the initial snapshot and will never reactively update.
-4. **Always pair `handle.unmount()` with `mounted.dispose()`:** `handle.unmount()` tears down Solid owners, DOM nodes, and child `LiveStream` subscriptions; `mounted.dispose()` unsubscribes the server cut and cleans up TanStack DB mirrors. (`mountSurface` does both in one `unmount()`.)
+1. **Never use `createSignal`, `useValue`, `useStream`, or `untrack` in UIVM apps:** Every UIVM reactive primitive (`localSingleton`, `client.status`, `mounted.*`, `router.*`, `client.presence`, `createUndoHistory`, `h.list(() => todo().comments, ...)`, `h.show`) auto-tracks and auto-untracks natively inside `h.*` and `effect()`. Put browser UI state in `localSingleton` / `localTable` instead of raw Solid signals.
+2. **Vite & headless Node `"browser"` export condition:** `solid-js` 2.0 ships a non-reactive SSR build under the default Node export condition and the reactive runtime under `"browser"`. Use `uivmVitePlugin()` from `@doeixd/uivm/vite` in Vite apps (auto-injects `"browser"` conditions + `resolve.dedupe`), and run standalone Node + Happy-DOM scripts with `node --conditions=browser script.mjs`.
+3. **Microtask effect batching (`flush()`):** SolidJS 2.0 defers split-phase `createEffect` execution to microtasks. `@doeixd/uivm/dom` automatically calls `flush()` after `mount()`, `keyedList` deltas, `matchOne` updates, and DevTools clicks. If you read the DOM synchronously after a reactive update in tests, call `flush()` from `@doeixd/uivm/dom` first.
+4. **Never read `entry()` or `todo().field` eagerly in `render`:** `keyedList`'s `render(entry, key)` executes once per key. Any field read outside a thunk (`() => ...`) or `h.matchEntry` captures only the initial snapshot and will never reactively update.
+5. **Always pair `handle.unmount()` with `mounted.dispose()`:** `handle.unmount()` tears down Solid owners, DOM nodes, and child `LiveStream` subscriptions; `mounted.dispose()` unsubscribes the server cut and cleans up TanStack DB mirrors. (`mountSurface` and `routerOutlet` do both in one `unmount()` / `dispose()`.)

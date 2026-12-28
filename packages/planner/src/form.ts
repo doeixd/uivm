@@ -17,7 +17,7 @@ import {
   type ValidationIssue,
 } from "@doeixd/uivm-core";
 import { validateActionSchema, type ActionImpl } from "./action.js";
-import { getTableMeta, validateTableRow, type Table } from "./query.js";
+import { applyTableDefaults, getTableMeta, validateTableRow, type Table } from "./query.js";
 import type { IvmServer } from "./server.js";
 
 export type FormFields = Readonly<Record<string, string | readonly string[]>>;
@@ -389,22 +389,7 @@ export function createFormHandler(server: IvmServer, options: FormHandlerOptions
           });
         }
 
-        const candidate: Record<string, unknown> = {};
-        for (const [key, val] of Object.entries(rawCandidate as Record<string, unknown>)) {
-          if (FORBIDDEN_KEYS.has(key)) continue;
-          candidate[key] = val;
-        }
-
-        const existingKey = candidate[meta.keyColumn];
-        if (
-          (existingKey === undefined || existingKey === null || existingKey === "") &&
-          meta.defaultId
-        ) {
-          candidate[meta.keyColumn] = meta.defaultId();
-        }
-        if (meta.versionColumn && candidate[meta.versionColumn] === undefined) {
-          candidate[meta.versionColumn] = 1;
-        }
+        const candidate = applyTableDefaults(table, rawCandidate as Record<string, unknown>);
 
         const validation = validateTableRow(table, candidate);
         if (!validation.ok) {
@@ -446,8 +431,21 @@ export function createFormHandler(server: IvmServer, options: FormHandlerOptions
           }
         }
 
-        server.insert(table, validatedRow, { session });
-        result = validatedRow;
+        let canonicalRow: Record<string, unknown> = validatedRow;
+        const persistence = (server as { readonly __ivmPersistence?: { persist(ops: readonly any[]): any } })
+          .__ivmPersistence;
+        if (persistence) {
+          const persisted = await persistence.persist([
+            { table: meta.name, op: "insert", key: rowKey, row: validatedRow },
+          ]);
+          const returned = persisted?.[`${meta.name}:${rowKey}`];
+          if (returned && typeof returned === "object") {
+            canonicalRow = { ...validatedRow, ...returned };
+          }
+        }
+
+        server.insert(table, canonicalRow, { session });
+        result = canonicalRow;
       } else {
         throw new IvmValidationError({
           message: `Form "${formName}" must configure a table or action`,

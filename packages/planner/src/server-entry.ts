@@ -6,6 +6,7 @@ export * from "./collections.js";
 export * from "./transport.js";
 export * from "./server.js";
 export * from "./form.js";
+export * from "./http-handler.js";
 export * from "./pubsub.js";
 export * from "./surface.js";
 export { defineUrlState, urlParam, type UrlParamCodec, type UrlRoutePattern, type UrlStateConfig, type UrlStateDef } from "./url.js";

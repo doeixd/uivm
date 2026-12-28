@@ -75,21 +75,22 @@ export const OverviewPage = defineSurface(
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/(^-|-$)/g, "") || "";
+      const desc = (descInputEl?.value ?? modal().description).trim();
       const id = `p-${slug || Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-      const candidate = {
-        id,
-        slug: slug || `project-${Date.now()}`,
-        name,
-        description:
-          (descInputEl?.value ?? modal().description).trim() ||
-          "New @doeixd/uivm project workspace.",
-        color: modal().color || COLORS[0],
-        createdAt: new Date().toISOString(),
-      };
-      const tx = modal.insert(req.writes.projects, candidate, {
-        label: `Created project "${name}"`,
-        reset: { open: false, name: "", description: "" },
-      });
+      const tx = modal.insert(
+        req.writes.projects,
+        {
+          id,
+          slug: slug || `project-${Date.now()}`,
+          name,
+          ...(desc ? { description: desc } : {}),
+          color: modal().color || COLORS[0],
+        },
+        {
+          label: `Created project "${name}"`,
+          reset: { open: false, name: "", description: "" },
+        },
+      );
       if (!tx) {
         nameInputEl?.focus();
         return;
@@ -252,12 +253,12 @@ export const OverviewPage = defineSurface(
                       }),
                       ...modal.field("name"),
                     ]),
-                    h.when(
-                      () => Boolean(modal.error("name")),
-                      () =>
+                    h.show(
+                      () => modal.error("name"),
+                      (msg) =>
                         h.span([h.Class("field-error-inline"), h.Role("alert")], [
                           AlertCircleIcon(12),
-                          h.text(() => modal.error("name") ?? ""),
+                          h.text(msg),
                         ]),
                     ),
                   ]),

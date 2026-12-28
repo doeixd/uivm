@@ -7,6 +7,7 @@ export {
   type BlockNavigationOptions,
   type DeclarativeRouterOutletHandle,
   type DeclarativeRouterOutletOptions,
+  type LazySurfaceLike,
   type RouterErrorFallbackContext,
   type RouterLayerLike,
   type RouterLike,

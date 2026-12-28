@@ -91,6 +91,62 @@ router.prefetchAll([
 ]);
 ```
 
+### Single-Definition Router (`routerDef.withSurfaces(...)`) & Code-Split `LazySurface`
+
+Define your route tree **once** in a shared module (paths, params, `views`, `beforeEnter` guards, `head`, `globalViews`) without importing browser-only DOM surfaces on the server, then attach UI surfaces on the client (or SSR entry) with `routerDef.withSurfaces(surfaces, overrides?)`:
+
+```ts
+// shared/routes.ts (imported by BOTH server and client)
+import { defineRoute, defineRouter } from "@doeixd/uivm/router";
+
+export const sharedRouterDef = defineRouter({
+  routes: [
+    defineRoute({ id: "overview", path: "/", views: [allProjectsView] }),
+    defineRoute({
+      id: "project",
+      path: "/projects/:projectId",
+      views: [activeProjectView],
+      children: [
+        defineRoute({ id: "issues", path: "issues", views: [projectIssuesView] }),
+        defineRoute({ id: "settings", path: "settings" }),
+      ],
+    }),
+  ] as const,
+  defaultParams: { projectId: "p-core" },
+  globalViews: [allProjectsView],
+});
+
+// client/router.ts (compile-time checked keys: `Partial<Record<RouteIdOf<Routes>, RouteSurfaceBinding>>`)
+export const clientRouterDef = sharedRouterDef.withSurfaces(
+  {
+    overview: OverviewSurface,
+    project: { surface: ProjectLayout, errorSurface: ProjectErrorSurface, loader: fetchProjectMeta },
+    issues: IssuesSurface,
+    // Code-split lazy surface (supports `Surface` or `{ default: Surface }` ESM modules):
+    settings: () => import("./pages/SettingsPage.js"),
+  },
+  {
+    // Optional `WithSurfacesOverrides`: queryTables, cache, notFoundSurface, basePath, defaultParams, globalViews, fallbackId
+    queryTables: [filtersUrl],
+    notFoundSurface: NotFoundSurface,
+  },
+);
+```
+
+- **Compile-time safety & zero mutation:** `surfaces` keys are strictly checked against `RouteIdOf<Routes>`. `withSurfaces` clones the route tree without mutating `sharedRouterDef`, preserves the owned `routeTable`, and **automatically recomputes `routerDef.views`** to include every attached eager surface's `requires.views` & `requires.values`.
+- **RouteSurfaceBinding shapes:** Pass an eager `Surface`, a `LazySurface` factory (`() => Promise<Surface | { default: Surface }>`), or an object `{ surface?, errorSurface?, loader? }`.
+- **Hover pre-warming & caching:** Hovering/focusing a `routerLink` (or calling `router.prefetch` / `router.prefetchUrl`) pre-warms entering `LazySurface` chunks in parallel with route views and loaders, and once a lazy chunk resolves, preloads its `requires.views` too. Resolved surfaces are cached globally via `WeakMap` (deduplicating concurrent calls and evicting rejections so retries re-run the import); subsequent visits hit the 0ms synchronous fast path.
+- **`loadingFallback`, `transitionHoldMs` & `errorSurface`:**
+  ```ts
+  const outlet = routerOutlet(router, {
+    services,
+    transitionHoldMs: 120,                          // holds previous route briefly while cold views/loaders/lazy chunks settle
+    loadingFallback: () => h.div(["Loading page…"]), // shown while a lazy surface loads (if not held or after hold expires)
+    errorFallback: ({ error, reset }) => h.div([String(error), h.button([h.OnClick(reset)], ["Retry"])]),
+  });
+  ```
+  If a `LazySurface` chunk fails to load (or throws during render), `mountRouterOutlet` routes the error through the nearest route `errorSurface` or `options.errorFallback`, disables BFCache parking (`parkMs: 0`) for the errored layer, and lets `reset()` retry the dynamic import cleanly.
+
 ### Route Guards, Redirects, 404s, Error Surfaces, Head & Unsaved-Changes Blockers
 - **`beforeEnter(ctx)` on `defineRoute`:** Runs top-down (layouts → leaf) before mounting cuts/surfaces. Return `redirect("/login", { status: 302 })`, `notFound()`, `false` (abort), or `void`/`true` (allow); supports sync fast-path and async cancellation (`AbortSignal` + monotonic `navSeq`), with `MAX_REDIRECTS = 8` loop protection.
 - **`notFoundSurface` on `defineRouter`:** Renders a dedicated 404 surface (and returns `{ kind: "notFound", status: 404 }` from `routerDef.resolve`) instead of falling back to `fallbackId`.

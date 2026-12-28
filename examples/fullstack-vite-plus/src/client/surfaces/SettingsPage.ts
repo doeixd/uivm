@@ -70,12 +70,12 @@ export const SettingsPage = defineSurface(
                     saveTx.patch(req.writes.projects, project(), { name: String(name).trim() });
                   }),
                 ]),
-                h.when(
-                  () => Boolean(saveTx.fieldError("name")),
-                  () =>
+                h.show(
+                  () => saveTx.fieldError("name"),
+                  (msg) =>
                     h.span([h.Class("field-error-inline"), h.Role("alert")], [
                       AlertCircleIcon(12),
-                      h.text(() => saveTx.fieldError("name") ?? ""),
+                      h.text(msg),
                     ]),
                 ),
               ]),

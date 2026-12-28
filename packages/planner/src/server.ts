@@ -57,7 +57,7 @@ import {
   type ReactiveParamRelation,
   type SideJoinSpec,
 } from "./plan.js";
-import { getTableMeta, type Table, type TableMeta, type ViewDef } from "./query.js";
+import { applyTableDefaults, getTableMeta, type Table, type TableMeta, type ViewDef } from "./query.js";
 import type { ClientMessage, ServerMessage, Transport } from "./transport.js";
 
 export {
@@ -129,7 +129,8 @@ export interface ServerInspectSnapshot {
 }
 
 export interface ServerConfig {
-  readonly transport: Transport;
+  /** Optional server-side transport. May be omitted at creation and attached later via `server.attachTransport(...)`. */
+  readonly transport?: Transport;
   readonly views: readonly ViewDef<any, any>[];
   readonly tables:
     | readonly Table<any, any, any>[]
@@ -177,7 +178,7 @@ export interface ServerMutationOptions {
 }
 
 export interface IvmServer {
-  insert<Row extends object>(table: Table<Row, "server", any>, row: Row, options?: ServerMutationOptions): void;
+  insert<Row extends object>(table: Table<Row, "server", any>, row: Partial<Row>, options?: ServerMutationOptions): void;
   insert(table: string, row: Record<string, unknown>, options?: ServerMutationOptions): void;
   update<Row extends object>(table: Table<Row, "server", any>, key: string, row: Row, options?: ServerMutationOptions): void;
   update(table: string, key: string, row: Record<string, unknown>, options?: ServerMutationOptions): void;
@@ -194,6 +195,12 @@ export interface IvmServer {
   };
   /** Snapshot active cuts, CutPlans, LSN, and table sizes for DevTools / telemetry. */
   inspect(): ServerInspectSnapshot;
+  /**
+   * Attach a server-side `Transport` (wiring inbound `onMessage` and outbound `send`).
+   * Returns an idempotent detach function. All attached transports are automatically
+   * detached on `server.close()`.
+   */
+  attachTransport(transport: Transport): () => void;
   close(): void;
 }
 
@@ -1162,21 +1169,24 @@ export function createServer(config: ServerConfig): IvmServer {
   const outbound: ServerMessage[] = [];
   let drainingOutbound = false;
   let requestClose: () => void = () => {};
+  const attachedTransports = new Map<Transport, () => void>();
 
   const drainOutbound = () => {
     drainingOutbound = false;
     while (!closed && outbound.length > 0) {
       const message = outbound.shift()!;
-      try {
-        transport.send(message);
-      } catch {
-        /* transport closed */
+      for (const attached of [...attachedTransports.keys()]) {
+        try {
+          attached.send(message);
+        } catch {
+          /* transport closed */
+        }
       }
     }
   };
 
   const send = (message: ServerMessage) => {
-    if (closed) return;
+    if (closed || attachedTransports.size === 0) return;
     if (outbound.length >= maxQueueSize) {
       outbound.length = 0;
       requestClose();
@@ -2367,7 +2377,7 @@ export function createServer(config: ServerConfig): IvmServer {
     },
   };
 
-  const onMessage = transport.onMessage((msg: ClientMessage) => {
+  const handleClientMessage = (msg: ClientMessage) => {
     if (closed) return;
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "subscribe") {
@@ -2451,7 +2461,31 @@ export function createServer(config: ServerConfig): IvmServer {
     } else if (msg.type === "action") {
       enqueueMutation(() => handleAction(msg));
     }
-  });
+  };
+
+  const attachTransport = (nextTransport: Transport): (() => void) => {
+    if (closed) return () => {};
+    const existing = attachedTransports.get(nextTransport);
+    if (existing) return existing;
+    const unsub = nextTransport.onMessage(handleClientMessage);
+    let detached = false;
+    const detach = () => {
+      if (detached) return;
+      detached = true;
+      attachedTransports.delete(nextTransport);
+      try {
+        unsub();
+      } catch {
+        /* ignore */
+      }
+    };
+    attachedTransports.set(nextTransport, detach);
+    return detach;
+  };
+
+  if (transport) {
+    attachTransport(transport);
+  }
 
   const snapshotTables = (
     view?: ViewDef<any, any>,
@@ -2647,13 +2681,14 @@ export function createServer(config: ServerConfig): IvmServer {
           key: "",
         });
       }
-      const key = safeKeyOf(table.meta, row);
-      const authRow = row;
+      const normalizedRow = applyTableDefaults({ __ivmTable: table.meta } as Table<any, any, any>, row);
+      const key = safeKeyOf(table.meta, normalizedRow);
+      const authRow = normalizedRow;
       const effectiveSession = options && "session" in options ? options.session : session;
       if (!checkAuthorizeSync(tableName, table.meta, "insert", key, authRow, effectiveSession)) {
         throw makeAuthError(tableName, key);
       }
-      const result = applyAuthorizedMutation(tableName, table, "insert", key, row);
+      const result = applyAuthorizedMutation(tableName, table, "insert", key, normalizedRow);
       recordAndBroadcast();
       publishPubSub([{ table: tableName, op: "insert", key: result.key, ...(result.row ? { row: result.row } : {}) }]);
       emitEvent({ type: "mutation", source: "server", table: tableName, op: "insert", key: result.key, ok: true });
@@ -2725,6 +2760,7 @@ export function createServer(config: ServerConfig): IvmServer {
         tables: tableCounts,
       };
     },
+    attachTransport,
     close() {
       if (closed) return;
       closed = true;
@@ -2739,11 +2775,14 @@ export function createServer(config: ServerConfig): IvmServer {
       loadedSubsets.clear();
       outbound.length = 0;
       drainingOutbound = false;
-      try {
-        onMessage();
-      } catch {
-        /* ignore */
+      for (const detach of [...attachedTransports.values()]) {
+        try {
+          detach();
+        } catch {
+          /* ignore */
+        }
       }
+      attachedTransports.clear();
       for (const cut of cuts.values()) cut.dispose();
       cuts.clear();
       for (const shared of sharedArrangements.values()) shared.cleanup();
@@ -2759,5 +2798,11 @@ export function createServer(config: ServerConfig): IvmServer {
     value: snapshotTables,
     enumerable: false,
   });
+  if (config.persistence) {
+    Object.defineProperty(server, "__ivmPersistence", {
+      value: config.persistence,
+      enumerable: false,
+    });
+  }
   return server;
 }

@@ -1,8 +1,7 @@
 import {
   createOfflineTransport,
   createSseTransport,
-  hydrateClient,
-  type ConfirmedSnapshot,
+  hydrateFromWindow,
 } from "@doeixd/uivm/client";
 import { hydrate } from "@doeixd/uivm/dom";
 import { mountDevtools } from "@doeixd/uivm/devtools";
@@ -10,15 +9,6 @@ import { switchRoleAction } from "../shared/actions.js";
 import { pulseDb } from "../shared/tables.js";
 import { createPulseApp } from "./App.js";
 import { createPulseRouter, pulseClientRouterDef, type AppControls } from "./router.js";
-
-declare global {
-  interface Window {
-    __UIVM_SSR__?: {
-      snapshot: ConfirmedSnapshot;
-      role: "admin" | "member";
-    };
-  }
-}
 
 const sseTransport = createSseTransport({
   url: "/api/uivm/events",
@@ -41,16 +31,14 @@ const client = pulseDb.createClient({
   cutIdPrefix: `cut-${Math.random().toString(36).slice(2, 8)}`,
 });
 
-// Zero-flash SSR hydration from server-injected confirmed snapshot
-if (window.__UIVM_SSR__?.snapshot) {
-  hydrateClient(client, window.__UIVM_SSR__.snapshot);
-}
+// One-line zero-flash SSR hydration from server-injected confirmed snapshot + extra payload
+const ssr = hydrateFromWindow<{ role?: "admin" | "member" }>(client);
 
 // Sync initial pre-paint theme attribute & SSR role
 client.db.theme.set({
   mode: document.documentElement.dataset.theme === "light" ? "light" : "dark",
 });
-client.db.runtime.set({ role: window.__UIVM_SSR__?.role ?? "admin" });
+client.db.runtime.set({ role: ssr?.extra?.role ?? "admin" });
 
 const router = createPulseRouter(client);
 

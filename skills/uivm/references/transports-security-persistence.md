@@ -1,6 +1,127 @@
 # Transports, Security (RLS & Validation), Persistence & Observability
 
-## 1. Transports
+> **Bundle-boundary guardrail:** Never import `@doeixd/uivm/server`, `@doeixd/uivm/ssr`, `@doeixd/uivm/drizzle`, or `@doeixd/uivm/vite` in browser modules.
+
+## 1. Unified Fullstack Server, Node Adapter, One-Call SSR & Vite Plugin
+
+### Optional `ServerConfig.transport` & `server.attachTransport(transport)`
+`ServerConfig.transport` is optional — you can create `server` first and attach one or more transports later (eliminating circular `sse` ↔ `server` setup). `server.attachTransport(transport)` returns an idempotent detach function, and all attached transports detach automatically on `server.close()`.
+
+### Unified HTTP Handler (`createUivmHandler`) & Node Adapter (`toNodeHandler`)
+Both live on `@doeixd/uivm/server` with **zero `node:http` / `node:fs` dependencies** (works on Node, Bun, Deno, Cloudflare Workers, Hono, Express, and Vite):
+
+```ts
+import { createServer, createUivmHandler, toNodeHandler } from "@doeixd/uivm/server";
+
+const server = createServer({ views: routerDef.views, tables: db, persistence, initialData });
+
+const handler = createUivmHandler({
+  server,
+  basePath: "/api/uivm",         // default: "/api/uivm"
+  sse: { heartbeatMs: 30_000 },  // optional SseTransportHandler OR SseTransportHandlerOptions (auto-attached!)
+  router: sharedRouterDef,       // mounts `GET ${basePath}/ssr?path=...` JSON snapshots
+  forms: {                       // optional FormHandler OR inline `forms` map -> `POST ${basePath}/form/*`
+    issue: { table: issues, redirectTo: "/issues" },
+  },
+  getSession: (req) => readSession(req), // shared across /ssr, /form/*, custom routes, and html ssr
+  cors: true,                    // `true` -> "*", or explicit origin string (handles OPTIONS 204)
+  routes: [                      // matched in order BEFORE `ssr`
+    { method: "GET", path: "/health", handle: () => new Response("ok") },
+  ],
+  ssr: (req, { server, session }) => ssr.toResponse(server, req, indexHtml, { session }),
+});
+
+// Web Standard runtimes (Bun, Deno, Workers, Hono):
+//   handler.matches(req), await handler.handle(req), await handler.tryHandle(req), handler.close()
+
+// Node.js `http.createServer`, Express, Connect, or Vite middleware:
+const nodeMiddleware = toNodeHandler(handler, {
+  maxBodyBytes: 2_097_152, // default 2 MiB -> HTTP 413
+  trustProxy: false,       // default false (opt in for x-forwarded-proto / x-forwarded-host)
+  onError: (err, req, res) => console.error(err),
+});
+// `http.createServer(nodeMiddleware)` or `app.use(nodeMiddleware)`
+// Calls `next()` synchronously when `!handler.matches(req)`, flushes SSE headers, handles `drain`
+// backpressure, preserves multiple `set-cookie` headers, and forwards client disconnects via AbortSignal.
+```
+
+Endpoints mounted automatically by `createUivmHandler`:
+- `GET ${basePath}/events` — SSE event stream
+- `POST ${basePath}/control` — client control messages (`subscribe`, `updateParams`, `mutate`, `mutateBatch`, `action`, `presence`)
+- `POST ${basePath}/form/*` — progressive form submissions (when `forms` is set)
+- `GET ${basePath}/ssr?path=...` — confirmed JSON snapshot (when `router` is set)
+- `OPTIONS` — CORS preflight (when `cors` is set)
+- Custom `routes` (matched by `method` and string/`RegExp` `path`)
+- HTML `ssr` responder (GET HTML requests only; automatically skips `/@`, `/__vite`, `basePath`, static file extensions, and non-HTML `Accept` headers)
+
+### One-Call SSR (`createSsrRenderer` on `@doeixd/uivm/ssr`) & `hydrateFromWindow` (`@doeixd/uivm/client`)
+```ts
+// server/ssr.ts
+import { createSsrRenderer } from "@doeixd/uivm/ssr";
+
+export const ssr = createSsrRenderer({
+  db,
+  router: clientRouterDef,                 // typically `sharedRouterDef.withSurfaces(...)`
+  renderApp: ({ client, router, extra }) => renderAppShell(client, router, extra),
+  // Optional overrides & defaults:
+  // views: clientRouterDef.views,         // defaults to `router.views`
+  // onClient: ({ client, router, extra, session, match, url }) => { ... },
+  // globalKey: "__UIVM_SSR__",            // defaults to "__UIVM_SSR__"
+  // theme: ({ extra }) => extra.theme,    // sets virtual documentElement data-theme
+  // markers: {
+  //   head: "<!--uivm-ssr-head-->",
+  //   html: "<!--uivm-ssr-html-->",
+  //   script: "<!--uivm-ssr-->",
+  // },
+});
+
+// 1-call Response (handles 301/302 redirects, 404 notFound, merged route + `useHead` tags,
+// XSS-escaped JSON script tag, and `$&`-safe template splicing):
+const res = await ssr.toResponse(server, req, indexHtml, {
+  session,
+  extra: { theme: "dark" },
+  stream: false, // set `true` for Web `ReadableStream` streaming HTML!
+  headers: { "cache-control": "no-store" },
+});
+// Or lower-level: `const result = await ssr.render(server, url, { session, signal, extra })`
+// and `ssr.injectTemplate(indexHtml, result)`.
+
+// client/main.ts
+import { hydrateFromWindow } from "@doeixd/uivm/client";
+import { hydrate } from "@doeixd/uivm/dom";
+
+const client = db.createClient({ transport, views: clientRouterDef.views });
+const payload = hydrateFromWindow<{ theme: string }>(client); // reads & deletes `window.__UIVM_SSR__` (pass `{ globalKey, consume: false }` to customize)
+const router = clientRouterDef.createClientRouter(client);
+hydrate("#app", () => renderAppShell(client, router, payload?.extra));
+```
+
+### First-Party Vite Plugin (`uivmVitePlugin` on `@doeixd/uivm/vite`)
+Zero runtime `vite` dependency. Auto-configures SolidJS 2.0 `"browser"` resolve conditions (skipped for `env.isSsrBuild` or `browserConditions: false`), `resolve.dedupe` (`solid-js`, `@solidjs/signals`, `@tanstack/db`, `effect`, plus any extra `dedupe`), optional dev middleware (`toNodeHandler`), and live SSR `transformIndexHtml`:
+
+```ts
+// vite.config.ts
+import { defineConfig } from "vite";
+import { uivmVitePlugin } from "@doeixd/uivm/vite";
+
+export default defineConfig({
+  plugins: [
+    uivmVitePlugin({
+      devServer: {
+        entry: "/src/server/dev-entry.ts", // exports `UivmHandler` or `{ handler, ssr?, getSession?, getExtra? }`
+        // exportName: "default",          // default: "default"
+        // ssr: true,                      // default: true when `entry.ssr` is exported
+      },
+      // dedupe: ["my-extra-pkg"],
+      // browserConditions: true,
+    }),
+  ],
+});
+```
+
+---
+
+## 2. Transports
 
 Every transport implements the minimal `Transport` interface:
 ```ts
@@ -97,7 +218,7 @@ const client = createClient({ transport, views });
 
 ---
 
-## 2. Offline Queue & Multi-Tab Sync (`@doeixd/uivm/client`)
+## 3. Offline Queue & Multi-Tab Sync (`@doeixd/uivm/client`)
 
 ### Offline Mutation Queue (`createOfflineTransport`)
 Wraps any `Transport` (especially `createSseTransport` or WebSocket) to buffer mutations offline and replay them in strict FIFO order on reconnect:
@@ -165,7 +286,7 @@ const followerTransport = createBroadcastTabTransport({
 
 ---
 
-## 3. Security: RLS `scope`, `authorize`, Validation & Backpressure
+## 4. Security: RLS `scope`, `authorize`, Validation & Backpressure
 
 ### Read-Side Row-Level Security (`scope`)
 Configure per-table (`table("todos", { scope })`) and/or server-wide (`createServer({ session, scope })`):
@@ -191,14 +312,14 @@ const server = createServer({
 - **Applied BEFORE `limit`:** Root cuts inject `scope` as a `rootFilter` (`fnWhere`) inside the root live query before `orderBy`/`limit`, preventing cross-tenant page starvation.
 - **Applies everywhere:** Enforced on root rows, side joins, nested `include()` children, AND `dehydrateCut(server, view, params, { session })` SSR snapshots.
 
-### Write Authorization (`authorize`) & Validation (`schema` / `validate`)
+### Write Authorization (`authorize`), Defaults & Validation (`defaults` / `schema` / `rules` / `validate`)
 Execution order on every mutation:
 1. **`authorize`** (table `authorize` AND server `config.authorize`) — short-circuits *before* validation or state access with `IvmAuthError`.
    - Client wire mutations support `boolean | Promise<boolean>`.
    - Direct synchronous `server.insert/update/delete` only allows synchronous `authorize` (throwing if a Promise is returned).
-2. **`cleanRow`** — strips `$*` virtual keys and prototype-pollution keys (`__proto__`, `constructor`, `prototype`); `sanitizeParams` does the same for cut params.
-3. **Standard Schema v1 `schema`** (e.g. Effect `Schema.toStandardSchemaV1(...)`, Zod, Valibot, ArkType) — runs synchronously; issues map to `IvmValidationError`.
-4. **`validate(row)`** — optional sync validator (`false`, non-empty `string`, `ValidationIssue[]`, or throw → `IvmValidationError` with structured field `issues`).
+2. **`cleanRow` & `applyTableDefaults`** — strips `$*` virtual keys and prototype-pollution keys (`__proto__`, `constructor`, `prototype`); on inserts, merges table `defaults` (object or factory), fills `defaultId()` when the key is missing/null/`""`, and initializes `versionColumn = 1` when undefined. `sanitizeParams` strips unsafe keys on cut params.
+3. **Standard Schema v1 `schema`** (e.g. Effect `Schema.toStandardSchemaV1(...)`, raw Effect v4 `Schema`, Zod, Valibot, ArkType) — runs synchronously; issues map to `IvmValidationError`.
+4. **Per-field `rules` & `validate(row)`** — sync field rules (`(value, row) => true | void | string` emitting `path: fieldName` issues) and optional row-level `validate(row)` (`false`, non-empty `string`, `ValidationIssue[]`, or throw → `IvmValidationError` with structured field `issues`).
 5. **Key integrity & existence checks** — duplicate insert → `IvmConflictError`; missing update/delete → `IvmNotFoundError`; validated key mismatch → `IvmValidationError`.
 
 ### Session Switch & Logout Hygiene (`client.resetSession`)
@@ -211,7 +332,7 @@ client.resetSession({
 ```
 
 ### Progressively Enhanced Server Form Handler (`createFormHandler` on `@doeixd/uivm/server`)
-Pair `draft.formAttrs("/api/uivm/form/issue", onSubmit)` with `createFormHandler(server, { forms })` so `<form method="post">` works even with JS disabled (`303 See Other` PRG redirect with `safeRedirectUrl` open-redirect protection, or JSON for `Accept: application/json`), reusing your table `schema`/`validate`/`authorize` or `ActionImpl` handlers directly:
+Pair `draft.formAttrs("/api/uivm/form/issue", onSubmit)` with `createFormHandler(server, { forms })` (or pass `forms` directly to `createUivmHandler({ forms })`) so `<form method="post">` works even with JS disabled (`303 See Other` PRG redirect with `safeRedirectUrl` open-redirect protection, or JSON for `Accept: application/json`), reusing your table `defaults`/`schema`/`rules`/`validate`/`authorize` or `ActionImpl` handlers directly:
 ```ts
 import { createFormHandler } from "@doeixd/uivm/server";
 
@@ -234,9 +355,48 @@ Use `createTestApp(options)` or `resolveTestSurface(surface, options)` (`mountTe
 
 ---
 
-## 4. Persistence & Drizzle ORM (`@doeixd/uivm/drizzle`)
+## 5. Persistence, Drizzle ORM & SQLite (`@doeixd/uivm/drizzle`)
 
-Zero runtime dependency on `drizzle-orm` — uses structural typing against `$inferSelect`, `$inferInsert`, `Symbol.for("drizzle:Name")`, and column `.primary === true`:
+Zero runtime dependency on `drizzle-orm` or SQLite drivers — uses structural typing against `$inferSelect`, `$inferInsert`, `Symbol.for("drizzle:Name")`, and column `.primary === true`.
+
+### Zero-Boilerplate Synchronous SQLite (`createSqlitePersistence`)
+Works directly with Node 22+ `node:sqlite` (`DatabaseSync`), `better-sqlite3`, and `bun:sqlite` via structural `{ exec, prepare }` duck typing:
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { createSqlitePersistence } from "@doeixd/uivm/drizzle";
+import { createServer } from "@doeixd/uivm/server";
+import { sqliteProjects, sqliteIssues } from "./schema.js"; // Drizzle `sqliteTable(...)` OR `{ tableName, columns }` specs
+
+const sqlite = new DatabaseSync("./data/app.db");
+const persistence = createSqlitePersistence(
+  sqlite,
+  { projects: sqliteProjects, issues: sqliteIssues },
+  {
+    wal: true,         // runs `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` (default: false)
+    autoMigrate: true, // runs `ensureTables()` (`CREATE TABLE IF NOT EXISTS ...`) on init (default: false)
+  },
+);
+
+// Idempotent transactional seeding (runs `INSERT OR IGNORE` only for tables with 0 rows; returns boolean):
+persistence.seedIfEmpty({
+  projects: [{ id: "p1", name: "Core" }],
+  issues: [{ id: "i1", projectId: "p1", title: "Ship SQLite", done: false }],
+});
+
+const server = createServer({
+  views: routerDef.views,
+  tables: db,
+  persistence,                       // transactional `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` for `tx.batch` + lazy `loadSubset`
+  initialData: persistence.loadInitial(), // synchronous hydration!
+});
+```
+
+- **Drizzle introspection & explicit specs:** Pass Drizzle `sqliteTable(...)` objects directly, or pass explicit `{ tableName?, keyColumn?, columns: SqliteColumnSpec[], toDbRow?, fromDbRow? }` bindings. Automatically round-trips booleans (`0`/`1`) and JSON columns with 100% `?`-parameterized SQL.
+- **Strict SQL identifier guardrail:** All SQL table and column names are validated against `/^[A-Za-z_][A-Za-z0-9_]*$/` (throwing `TypeError` on any invalid identifier) and quoted with `"..."` to prevent SQL injection.
+- **Methods:** `ensureTables()`, `seedIfEmpty(data)`, synchronous `loadInitial()`, `loadSubset({ table, params, limit })`, and `persist(ops)`.
+
+### Drizzle ORM Helpers (`tableFromDrizzle` & `createDrizzlePersistence`)
 
 ```ts
 import {
@@ -284,7 +444,7 @@ const server = createServer({
 
 ---
 
-## 5. Testing (`@doeixd/uivm/testing`) & Observability
+## 6. Testing (`@doeixd/uivm/testing`) & Observability
 
 ### Zero-Production-Cost Test Harness
 ```ts

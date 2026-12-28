@@ -43,17 +43,18 @@ export interface DbCreateClientConfig
   readonly persist?: boolean | StorageLike;
 }
 
-export interface BoundTableHandle<Row extends object> {
+export interface BoundTableHandle<Row extends object, InputRow extends object = Row> {
   /** Underlying table descriptor (carries schema & validator metadata for `txState.patch` / `draft.insert`). */
-  readonly table: Table<Row, any, any>;
-  insert(row: Row): TxResult;
+  readonly table: Table<Row, any, InputRow>;
+  insert(row: Partial<Row> | Partial<InputRow>): TxResult;
   update(key: string, fn: (row: Readonly<Row>) => Row): TxResult;
   patch(key: string, partial: Partial<Row>): TxResult;
-  upsert(row: Row): TxResult;
+  upsert(row: Partial<Row> | Partial<InputRow>): TxResult;
   delete(key: string): TxResult;
 }
 
-export interface BoundLocalTableHandle<Row extends object> extends BoundTableHandle<Row> {
+export interface BoundLocalTableHandle<Row extends object, InputRow extends object = Row>
+  extends BoundTableHandle<Row, InputRow> {
   /** Direct reactive `LiveStream<Row>` over this local table (pass straight to `h.list` without a view). */
   readonly stream: LiveStream<Row> & {
     values(): readonly Row[];
@@ -63,10 +64,10 @@ export interface BoundLocalTableHandle<Row extends object> extends BoundTableHan
 
 export type BoundDbEntry<T> = T extends LocalSingleton<infer State>
   ? SingletonHandle<State>
-  : T extends Table<infer Row, "local", any>
-    ? BoundLocalTableHandle<Row>
-    : T extends Table<infer Row, any, any>
-      ? BoundTableHandle<Row>
+  : T extends Table<infer Row, "local", infer InputRow>
+    ? BoundLocalTableHandle<Row, InputRow>
+    : T extends Table<infer Row, any, infer InputRow>
+      ? BoundTableHandle<Row, InputRow>
       : never;
 
 export type BoundDb<TTables extends Record<string, Table<any, any, any>>> = {
@@ -86,11 +87,11 @@ export interface DbSchema<TTables extends Record<string, Table<any, any, any>>> 
   ): IvmClient & { readonly db: BoundDb<TTables> };
 }
 
-export function bindTableHandle<Row extends object>(
+export function bindTableHandle<Row extends object, InputRow extends object = Row>(
   client: IvmClient,
-  tbl: Table<Row, any, any>,
-): BoundTableHandle<Row> {
-  const handle: BoundTableHandle<Row> = {
+  tbl: Table<Row, any, InputRow>,
+): BoundTableHandle<Row, InputRow> {
+  const handle: BoundTableHandle<Row, InputRow> = {
     table: tbl,
     insert: (row) => client.tx.insert(tbl, row),
     update: (key, fn) => client.tx.update(tbl, key, fn),

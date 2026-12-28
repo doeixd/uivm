@@ -1,10 +1,17 @@
-import { count, defineDerivedValue, defineDerivedView, defineView, eq } from "@doeixd/uivm/client";
+import {
+  count,
+  defineDerivedValue,
+  defineDerivedView,
+  defineView,
+  eq,
+  param,
+} from "@doeixd/uivm/client";
 import {
   IssueDetailFragment,
   IssueRowFragment,
   ProjectCardFragment,
 } from "./fragments.js";
-import { comments, filters, issues, projects, route } from "./tables.js";
+import { comments, filters, issues, projects } from "./tables.js";
 
 /** All projects in the workspace (drives the sidebar + overview grid). */
 export const allProjectsView = defineView({
@@ -50,25 +57,27 @@ export const totalIssuesValue = defineDerivedValue({
   compute: ({ stats }) => stats.reduce((sum, s) => sum + Number(s.total), 0),
 });
 
-/** Single active project (for Project Shell header + Settings page). */
+/** Single active project bound automatically to `:projectId` via `defineView({ params })`. */
 export const activeProjectView = defineView({
   name: "activeProject",
-  tables: { projects, route },
+  tables: { projects },
+  params: { projectId: param.string("p-core") },
   query: (q, t) =>
     q
       .from({ projects: t.projects })
-      .innerJoin({ route: t.route }, ({ projects: p, route: r }) => eq(p.id, r.projectId))
+      .innerJoin({ $params: t.$params }, ({ projects: p, $params: r }) => eq(p.id, r.projectId))
       .select(({ projects: p }) => ProjectCardFragment.select(q, p, t)),
 });
 
-/** Parameterized cut: issues + nested comments for the active `route.projectId`. */
+/** Parameterized cut: issues + nested comments for the active `:projectId`. */
 export const projectIssuesView = defineView({
   name: "projectIssues",
-  tables: { issues, comments, route },
+  tables: { issues, comments },
+  params: { projectId: param.string("p-core") },
   query: (q, t) =>
     q
       .from({ issues: t.issues })
-      .innerJoin({ route: t.route }, ({ issues: i, route: r }) => eq(i.projectId, r.projectId))
+      .innerJoin({ $params: t.$params }, ({ issues: i, $params: r }) => eq(i.projectId, r.projectId))
       .select(({ issues: i }) => IssueRowFragment.select(q, i, t))
       .orderBy(({ issues: i }) => i.id)
       .limit(100),
@@ -92,21 +101,14 @@ export const filteredIssuesView = defineDerivedView({
   },
 });
 
-/** Parameterized single-row cut: full detail + comments thread for `route.issueId`. */
+/** Parameterized single-row cut: full detail + comments thread for `:issueId`. */
 export const issueDetailView = defineView({
   name: "issueDetail",
-  tables: { issues, comments, route },
+  tables: { issues, comments },
+  params: { issueId: param.string("") },
   query: (q, t) =>
     q
       .from({ issues: t.issues })
-      .innerJoin({ route: t.route }, ({ issues: i, route: r }) => eq(i.id, r.issueId))
+      .innerJoin({ $params: t.$params }, ({ issues: i, $params: r }) => eq(i.id, r.issueId))
       .select(({ issues: i }) => IssueDetailFragment.select(q, i, t)),
 });
-
-export const allPulseViews = [
-  allProjectsView,
-  projectStatsView,
-  activeProjectView,
-  projectIssuesView,
-  issueDetailView,
-] as const;

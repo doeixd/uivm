@@ -1,21 +1,23 @@
 /**
  * Standalone production Node HTTP server for Pulse (serves Vite+ `dist/` assets,
- * injects confirmed-only SSR hydration snapshots into HTML, and serves `/api/uivm/*`).
+ * streams confirmed-only SSR HTML via `createSsrRenderer`, and mounts `/api/uivm/*`
+ * through `toNodeHandler(runtime.handler)`).
  *
  * Run after `vp build`:
  *   node --conditions=browser src/server/prod.ts
  */
 import { createServer as createHttpServer } from "node:http";
-import { readFileSync, existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { toNodeHandler } from "@doeixd/uivm/server";
 import { createPulseRuntime } from "./runtime.js";
-import { renderPulsePageStream } from "./ssr.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const distDir = resolve(__dirname, "../../dist");
 const port = Number(process.env.PORT ?? 4173);
 const dbPath = process.env.PULSE_DB_PATH ?? resolve(__dirname, "../../data/pulse.db");
+const indexHtmlPath = join(distDir, "index.html");
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -26,43 +28,24 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
 };
 
-const runtime = createPulseRuntime({ dbPath });
-const indexHtmlPath = join(distDir, "index.html");
+const templateHtml = existsSync(indexHtmlPath) ? readFileSync(indexHtmlPath, "utf8") : undefined;
+const runtime = createPulseRuntime({ dbPath, templateHtml });
+const nodeHandler = toNodeHandler(runtime.handler);
 
-const httpServer = createHttpServer(async (req, res) => {
-  const handled = await runtime.handleNodeRequest(req, res);
-  if (handled) return;
-
+const httpServer = createHttpServer((req, res) => {
   const pathname = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`).pathname;
   const candidate = resolve(distDir, `.${pathname}`);
-  if (
-    pathname !== "/" &&
-    candidate.startsWith(distDir) &&
-    existsSync(candidate) &&
-    extname(candidate) !== ""
-  ) {
+  if (pathname !== "/" && candidate.startsWith(distDir) && existsSync(candidate) && extname(candidate)) {
     res.setHeader("content-type", MIME[extname(candidate)] ?? "application/octet-stream");
     res.end(readFileSync(candidate));
     return;
   }
-
-  if (!existsSync(indexHtmlPath)) {
+  if (!templateHtml && !pathname.startsWith("/api/")) {
     res.statusCode = 503;
     res.end("Production bundle missing. Run `vp build` first.");
     return;
   }
-
-  const fullUrl = req.url ?? "/";
-  const templateHtml = readFileSync(indexHtmlPath, "utf8");
-  const stream = renderPulsePageStream(runtime, fullUrl, templateHtml);
-  res.setHeader("content-type", "text/html; charset=utf-8");
-  const reader = stream.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!res.writableEnded) res.write(value);
-  }
-  if (!res.writableEnded) res.end();
+  nodeHandler(req, res);
 });
 
 httpServer.listen(port, () => {

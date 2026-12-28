@@ -31,6 +31,7 @@ import {
   type LiveStream,
   type LiveSubscribable,
   type StreamSubscribable,
+  type ValidationIssue,
 } from "@doeixd/uivm-core";
 import {
   ATTR_BRAND,
@@ -40,7 +41,7 @@ import {
   type ClassValue,
   type DomChild,
   type ErrorBoundaryContext,
-  type Html,
+  type Html as BaseHtml,
   type KeyedListOptions,
   type LiveValueLike,
   type MatchEntryOptions,
@@ -52,12 +53,33 @@ import {
   type StyleObject,
   type TagBuilder,
 } from "./types.js";
+import {
+  createDraft as _createDraft,
+  createTxState as _createTxState,
+  type ConflictDetails,
+  type DraftOptions,
+  type DraftSingletonLike,
+  type TxStateOptions,
+} from "./ux.js";
 
 export * from "./types.js";
 export * from "./ux.js";
 export * from "./head.js";
 export { createDialog } from "./dialog.js";
 export { flush, untrack };
+
+export type Html = BaseHtml & {
+  /**
+   * Narrowed conditional rendering: mounts `render(accessor)` when `when()` is
+   * truthy (not `null | undefined | false | ""`), updating `accessor()` reactively
+   * without tearing down the DOM subtree across truthy-to-truthy transitions.
+   */
+  show<T>(
+    when: Accessor<T | null | undefined | false | "">,
+    render: (value: Accessor<NonNullable<T>>) => DomChild,
+    fallback?: () => DomChild,
+  ): Comment;
+};
 
 /** Registers a cleanup callback on the active Solid owner (no-op if called outside an owner). */
 export function onCleanup(fn: () => void): void {
@@ -1271,6 +1293,103 @@ function when<T>(
   return anchor;
 }
 
+const isShowTruthy = <T>(v: T | null | undefined | false | ""): v is NonNullable<T> =>
+  v !== null && v !== undefined && v !== false && v !== "";
+
+function show<T>(
+  condition: Accessor<T | null | undefined | false | "">,
+  render: (value: Accessor<NonNullable<T>>) => DomChild,
+  fallback?: () => DomChild,
+): Comment {
+  const anchor = document.createComment("");
+  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
+    const initial = untrack(() => condition());
+    const owner = getOwner();
+    if (isShowTruthy(initial)) {
+      const valueAccessor: Accessor<NonNullable<T>> = () => initial;
+      const cleanup = mountBranch(anchor, owner, () => render(valueAccessor));
+      if (owner) onCleanup(cleanup);
+      else registerUnownedDisposer(anchor, cleanup);
+    } else if (fallback) {
+      const cleanup = mountBranch(anchor, owner, () => fallback());
+      if (owner) onCleanup(cleanup);
+      else registerUnownedDisposer(anchor, cleanup);
+    }
+    return anchor;
+  }
+
+  const attach = () => {
+    const owner = getOwner();
+    const initial = untrack(() => condition());
+    const [current, setCurrent] = createSignal<NonNullable<T>>(
+      (isShowTruthy(initial) ? initial : undefined) as Exclude<NonNullable<T>, Function>,
+      { equals: Object.is, ownedWrite: true } as any,
+    );
+
+    let mode: "none" | "truthy" | "fallback" = "none";
+    let branchCleanup: (() => void) | undefined;
+    let disposed = false;
+
+    const disposeBranch = () => {
+      const c = branchCleanup;
+      branchCleanup = undefined;
+      if (c) c();
+    };
+
+    solidOnCleanup(() => {
+      disposed = true;
+      disposeBranch();
+    });
+
+    const writeCurrent = (next: NonNullable<T>) => {
+      if (unmountDepth > 0) {
+        scheduleBridgeWrite(() => {
+          if (!disposed) setCurrent((() => next) as any);
+        });
+      } else {
+        runWithOwner(null, () => {
+          if (!disposed) setCurrent((() => next) as any);
+        });
+      }
+    };
+
+    runDomEffect(
+      () => condition(),
+      (next) => {
+        if (disposed) return;
+        if (isShowTruthy(next)) {
+          if (mode === "truthy") {
+            writeCurrent(next);
+            return;
+          }
+          writeCurrent(next);
+          disposeBranch();
+          mode = "truthy";
+          branchCleanup = mountBranch(anchor, owner, () => render(current));
+          return;
+        }
+        if (mode === "fallback") return;
+        disposeBranch();
+        mode = "fallback";
+        if (fallback) {
+          branchCleanup = mountBranch(anchor, owner, () => fallback());
+        }
+      },
+    );
+  };
+
+  if (getOwner()) {
+    attach();
+  } else {
+    const dispose = createRoot((d) => {
+      attach();
+      return d;
+    });
+    registerUnownedDisposer(anchor, dispose);
+  }
+  return anchor;
+}
+
 function formatText(value: unknown): string {
   return value === null || value === undefined ? "" : String(value);
 }
@@ -1641,6 +1760,7 @@ const hTarget: Record<string, unknown> = {
   bindCheckbox,
   bindSelect,
   when,
+  show,
   text: createText,
 };
 
@@ -2186,4 +2306,340 @@ export function mountSurface<Req, Props = void>(
       }
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Enhanced createDraft & createTxState (supports table `defaults` & `rules`)
+// ---------------------------------------------------------------------------
+
+const FORBIDDEN_DEFAULT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const DEFAULTS_APPLIED_SYMBOL = Symbol.for("uivm.defaultsApplied");
+
+export interface DraftTableLike<Row extends object = any> {
+  readonly __ivmTable: {
+    readonly name: string;
+    readonly keyColumn?: string;
+    readonly versionColumn?: string;
+    readonly defaultId?: () => string;
+    readonly defaults?: Partial<Row> | (() => Partial<Row>);
+    readonly rules?: Readonly<Record<string, ((value: any, row: Readonly<Row>) => true | void | string) | undefined>>;
+    readonly getKey?: (row: Row) => string;
+    readonly schema?: unknown;
+    readonly validate?: (row: Row) => unknown;
+  };
+}
+
+export interface BoundWriteHandleLike<
+  Row extends object = any,
+  T extends { readonly settled: Promise<unknown> } = { readonly settled: Promise<unknown> },
+> {
+  readonly table: DraftTableLike<Row>;
+  insert(row: Partial<Row>): T;
+  patch(key: string, partial: Partial<Row>): T;
+}
+
+export interface TxState {
+  readonly pending: Accessor<boolean>;
+  readonly pendingCount: Accessor<number>;
+  readonly status: Accessor<"idle" | "pending" | "success" | "error">;
+  readonly error: Accessor<unknown>;
+  readonly errorMessage: Accessor<string | undefined>;
+  readonly fieldErrors: Accessor<Readonly<Record<string, string>>>;
+  readonly conflict: Accessor<ConflictDetails | undefined>;
+  resolveConflict<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    strategy:
+      | "takeTheirs"
+      | {
+          readonly target: BoundWriteHandleLike<Row, T>;
+          readonly key: string;
+          readonly merge: Partial<Row>;
+          readonly label?: string;
+        },
+  ): T | undefined;
+  fieldError(path: string): string | undefined;
+  setValidationIssues(issues: readonly ValidationIssue[], message?: string): void;
+  clear(): void;
+  track<T extends { readonly settled: Promise<unknown> }>(
+    tx: T,
+    meta?: { readonly label?: string },
+  ): T;
+  insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    target: BoundWriteHandleLike<Row, T>,
+    row: Partial<Row>,
+    meta?: { readonly label?: string },
+  ): T | undefined;
+  patch<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    target: BoundWriteHandleLike<Row, T>,
+    currentRow: Readonly<Row>,
+    partial: Partial<Row>,
+    meta?: { readonly label?: string; readonly key?: string },
+  ): T | undefined;
+}
+
+export interface DraftHandle<State extends object> {
+  (): Readonly<State>;
+  get(): Readonly<State>;
+  set(partial: Partial<State>): void;
+  reset(overrides?: Partial<State>): void;
+  isDirty(): boolean;
+  dirtyFields(): readonly (keyof State & string)[];
+  setInitial(next: State): void;
+  readonly pending: Accessor<boolean>;
+  readonly errorMessage: Accessor<string | undefined>;
+  error(field: string): string | undefined;
+  setValidationIssues(issues: readonly ValidationIssue[], message?: string): void;
+  clearErrors(): void;
+  field<K extends keyof State & string>(name: K): readonly AttrDescriptor[];
+  select<K extends keyof State & string>(name: K): readonly AttrDescriptor[];
+  formAttrs(actionUrl: string, onSubmit: (event: SubmitEvent) => void): readonly AttrDescriptor[];
+  submit<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    table: DraftTableLike<Row>,
+    candidate: Partial<Row>,
+    commit: (valid: Row) => T,
+    meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
+  ): T | undefined;
+  insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    target: BoundWriteHandleLike<Row, T>,
+    candidate: Partial<Row>,
+    meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
+  ): T | undefined;
+}
+
+function applyStructuralTableDefaults<Row extends object>(
+  table: DraftTableLike<Row>,
+  partial: Record<string, unknown>,
+): Record<string, unknown> {
+  const meta = table.__ivmTable;
+  const keyColumn = meta.keyColumn ?? "id";
+  const out: Record<string, unknown> = {};
+
+  if (meta.defaults !== undefined) {
+    const base = typeof meta.defaults === "function" ? meta.defaults() : meta.defaults;
+    if (base && typeof base === "object" && !Array.isArray(base)) {
+      for (const [k, v] of Object.entries(base as Record<string, unknown>)) {
+        if (FORBIDDEN_DEFAULT_KEYS.has(k) || k.startsWith("$")) continue;
+        if (v !== undefined) out[k] = v;
+      }
+    }
+  }
+
+  if (partial && typeof partial === "object" && !Array.isArray(partial)) {
+    for (const [k, v] of Object.entries(partial)) {
+      if (FORBIDDEN_DEFAULT_KEYS.has(k) || k.startsWith("$")) continue;
+      if (v !== undefined) out[k] = v;
+    }
+  }
+
+  const existingKey = out[keyColumn];
+  if ((existingKey === undefined || existingKey === null || existingKey === "") && meta.defaultId) {
+    out[keyColumn] = meta.defaultId();
+  }
+
+  if (meta.versionColumn && out[meta.versionColumn] === undefined) {
+    out[meta.versionColumn] = 1;
+  }
+
+  Object.defineProperty(out, DEFAULTS_APPLIED_SYMBOL, {
+    value: meta.name,
+    enumerable: false,
+    configurable: true,
+  });
+
+  return out;
+}
+
+function runEnhancedTableValidation<Row extends object>(
+  table: DraftTableLike<Row>,
+  candidate: Record<string, unknown>,
+):
+  | { readonly ok: true; readonly value: Row }
+  | { readonly ok: false; readonly issues: readonly ValidationIssue[]; readonly message: string } {
+  const meta = table.__ivmTable;
+  let working: unknown = candidate;
+  const issues: ValidationIssue[] = [];
+  const schemaFailedFields = new Set<string>();
+  let schemaFailed = false;
+
+  const standard = (meta.schema as { "~standard"?: { validate(v: unknown): any } } | undefined)?.[
+    "~standard"
+  ];
+  if (standard) {
+    try {
+      const res = standard.validate(working);
+      if (res && "issues" in res && res.issues) {
+        schemaFailed = true;
+        const raw = Array.isArray(res.issues) ? res.issues : [res.issues];
+        for (const issue of raw) {
+          const message = issue && typeof issue.message === "string" ? issue.message : String(issue);
+          const path = Array.isArray(issue?.path)
+            ? issue.path
+                .map((seg: any) =>
+                  seg && typeof seg === "object" && "key" in seg ? String(seg.key) : String(seg),
+                )
+                .filter(Boolean)
+                .join(".")
+            : undefined;
+          if (path) {
+            schemaFailedFields.add(path);
+            issues.push({ path, message });
+          } else {
+            issues.push({ message });
+          }
+        }
+      } else if (res && res.value && typeof res.value === "object") {
+        working = res.value;
+      }
+    } catch (error) {
+      schemaFailed = true;
+      const message = error instanceof Error ? error.message : String(error);
+      issues.push({ message });
+    }
+  }
+
+  if (meta.rules) {
+    const record =
+      working && typeof working === "object" && !Array.isArray(working)
+        ? (working as Record<string, unknown>)
+        : {};
+    for (const [fieldName, rule] of Object.entries(meta.rules)) {
+      if (typeof rule !== "function") continue;
+      try {
+        const res = rule(record[fieldName], working as Readonly<Row>);
+        if (typeof res === "string" && res.trim().length > 0) {
+          issues.push({ path: fieldName, message: res });
+        }
+      } catch (error) {
+        if (!schemaFailedFields.has(fieldName) && !schemaFailed) {
+          const message = error instanceof Error ? error.message : String(error);
+          issues.push({ path: fieldName, message });
+        }
+      }
+    }
+  }
+
+  if (meta.validate) {
+    try {
+      const outcome = meta.validate(working as Row);
+      if (outcome === false) {
+        issues.push({ message: `Invalid row for table ${meta.name}` });
+      } else if (typeof outcome === "string" && outcome.trim().length > 0) {
+        issues.push({ message: outcome });
+      } else if (Array.isArray(outcome) && outcome.length > 0) {
+        for (const i of outcome as any[]) {
+          if (typeof i === "string") issues.push({ message: i });
+          else if (i.path) issues.push({ path: String(i.path), message: String(i.message) });
+          else issues.push({ message: String(i.message) });
+        }
+      }
+    } catch (error) {
+      if (!schemaFailed) {
+        const message = error instanceof Error ? error.message : String(error);
+        issues.push({ message });
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    return { ok: false, issues, message: issues.map((i) => i.message).join("; ") };
+  }
+
+  if (
+    working &&
+    typeof working === "object" &&
+    (candidate as Record<PropertyKey, unknown>)[DEFAULTS_APPLIED_SYMBOL] === meta.name &&
+    (working as Record<PropertyKey, unknown>)[DEFAULTS_APPLIED_SYMBOL] !== meta.name
+  ) {
+    Object.defineProperty(working, DEFAULTS_APPLIED_SYMBOL, {
+      value: meta.name,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+
+  return { ok: true, value: working as Row };
+}
+
+export function createTxState(options: TxStateOptions = {}): TxState {
+  const base = _createTxState(options);
+  return {
+    ...base,
+    insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+      target: BoundWriteHandleLike<Row, T>,
+      row: Partial<Row>,
+      meta?: { readonly label?: string },
+    ): T | undefined {
+      const defaulted = applyStructuralTableDefaults(
+        target.table,
+        row as Record<string, unknown>,
+      );
+      const check = runEnhancedTableValidation(target.table, defaulted);
+      if (!check.ok) {
+        base.setValidationIssues(check.issues, check.message);
+        return undefined;
+      }
+      base.clear();
+      return base.track(target.insert(check.value), meta);
+    },
+    patch<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+      target: BoundWriteHandleLike<Row, T>,
+      currentRow: Readonly<Row>,
+      partial: Partial<Row>,
+      meta?: { readonly label?: string; readonly key?: string },
+    ): T | undefined {
+      const merged = { ...currentRow, ...partial } as Record<string, unknown>;
+      const check = runEnhancedTableValidation(target.table, merged);
+      if (!check.ok) {
+        base.setValidationIssues(check.issues, check.message);
+        return undefined;
+      }
+      base.clear();
+      const key =
+        meta?.key ??
+        (target.table.__ivmTable.getKey
+          ? String(target.table.__ivmTable.getKey(currentRow as Row))
+          : String((currentRow as { id?: unknown }).id ?? ""));
+      return base.track(
+        target.patch(key, partial),
+        meta?.label ? { label: meta.label } : undefined,
+      );
+    },
+  };
+}
+
+export function createDraft<State extends object>(
+  singleton: DraftSingletonLike<State>,
+  options: DraftOptions<State> = {},
+): DraftHandle<State> {
+  const base = _createDraft(singleton, options);
+  const submit = <Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    table: DraftTableLike<Row>,
+    candidate: Partial<Row>,
+    commit: (valid: Row) => T,
+    meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
+  ): T | undefined => {
+    const defaulted = applyStructuralTableDefaults(
+      table,
+      candidate as Record<string, unknown>,
+    );
+    const check = runEnhancedTableValidation(table, defaulted);
+    if (!check.ok) {
+      base.setValidationIssues(check.issues, check.message);
+      return undefined;
+    }
+    const passThroughTable: DraftTableLike<Row> = {
+      __ivmTable: { name: table.__ivmTable.name },
+    };
+    return base.submit(passThroughTable as any, check.value, commit, meta);
+  };
+
+  return Object.assign((() => base()) as () => Readonly<State>, base, {
+    submit,
+    insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+      target: BoundWriteHandleLike<Row, T>,
+      candidate: Partial<Row>,
+      meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
+    ): T | undefined {
+      return submit(target.table, candidate, (valid) => target.insert(valid), meta);
+    },
+  }) as DraftHandle<State>;
 }
