@@ -1,8 +1,7 @@
 import type { IvmClient } from "@doeixd/uivm/client";
-import { effect, h, onCleanup } from "@doeixd/uivm/dom";
+import { bindHotkeys, effect, h, onCleanup } from "@doeixd/uivm/dom";
 import { routerLink, routerOutlet } from "@doeixd/uivm/router";
 import { runtime, theme, toasts, ui } from "../shared/tables.js";
-import { bindHotkeys } from "./hotkeys.js";
 import { allProjectsView } from "../shared/views.js";
 import {
   type AppControls,
@@ -82,7 +81,6 @@ export function createPulseApp(
       paletteIndex: 0,
       paletteOpen: true,
     });
-    queueMicrotask(() => paletteInputEl?.focus());
   };
 
   const toggleShortcuts = () => {
@@ -94,13 +92,6 @@ export function createPulseApp(
   };
 
   const feedback: FeedbackHandle = { notify, openPalette, toggleShortcuts };
-
-  const closeOverlays = () => {
-    const cur = uiState();
-    if (!cur.paletteOpen && !cur.shortcutsOpen) return false;
-    uiState.set({ paletteOpen: false, shortcutsOpen: false });
-    return true;
-  };
 
   const buildCommands = (): PaletteCommand[] => {
     const mode = themeState().mode;
@@ -217,7 +208,6 @@ export function createPulseApp(
         allowInInputs: true,
         preventDefault: false,
         handler: () => {
-          if (closeOverlays()) return;
           if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
             const tag = document.activeElement.tagName;
             if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {

@@ -115,7 +115,53 @@ All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactiv
 - **Accessible modal dialogs (`h.dialog`):** built on `h.portal` with `role="dialog"`, `aria-modal="true"`, LIFO `Escape` stack across nested dialogs, backdrop click dismissal, `Tab`/`Shift+Tab` focus trap, `initialFocus`, and focus restoration on close.
 - **Isomorphic document `<head>` (`useHead` & `renderToHtmlWithHead`):** `useHead(() => ({ title, titleTemplate, meta, links }))` reconciles `document.title` and `data-uivm-head` tags in the browser (restoring previous values on cleanup) and feeds `renderToHtmlWithHead` / `renderToHtmlStream({ onHead })` in `@doeixd/uivm/ssr` with strict XSS escaping and `javascript:`/`data:` URL rejection.
 - **Derived collections & scalar values:** `defineDerivedView` (client-side `filter`/`map` with 0 extra server cuts) and `defineDerivedValue` (memoized scalar `LiveValue<Out>` mountable via `client.mount(dv)` or `defineSurface({ values: { ... } })`).
-- **`createDraft(singletonHandle, options?)` & validated `createTxState`:** `draft.field("title")`, `draft.select("priority")`, `draft.formAttrs("/api/uivm/form/issue", onSubmit)` (progressive no-JS POST + client submit interception), `draft.error("title")`, `draft.isDirty()`, `draft.dirtyFields()`, `draft.setInitial(next)`, `draft.insert(req.writes.projects, candidate, { reset })`, `draft.submit(...)`; `txState.patch(req.writes.issues, cur, { title })`, `txState.insert(...)`, `txState.conflict()`, and `txState.resolveConflict("takeTheirs" | { target, key, merge })`.
+- **`createDraft(singletonHandle, options?)` & validated `createTxState` (`txState.field`):** `draft.field("title")`, `draft.select("priority")`, `draft.formAttrs("/api/uivm/form/issue", onSubmit)` (progressive no-JS POST + client submit interception), `draft.error("title")`, `draft.isDirty()`, `draft.dirtyFields()`, `draft.setInitial(next)`, `draft.insert(req.writes.projects, candidate, { reset })`, `draft.submit(...)`; `txState.patch(req.writes.issues, cur, { title })`, `txState.insert(...)`, `txState.conflict()`, and `txState.resolveConflict("takeTheirs" | { target, key, merge })`.
+  - **Inline row-field editing (`txState.field`):** Bind an `<input>`, `<textarea>`, or `<select>` directly to a live row column with automatic validation, no-op skip (`Object.is`), optional trimming/parsing/debouncing, `Name`, reactive `Value`, and `aria-invalid`:
+    ```ts
+    const tx = createTxState();
+
+    // Commits on blur/Enter (`on: "change"`, default), trims whitespace, sets `aria-invalid` on field error:
+    h.input(tx.field(req.writes.issues, () => issue(), "title", { trim: true, label: "rename" }));
+
+    // Live debounced editing (`debounceMs > 0` automatically switches `on` to `"input"` + auto `onCleanup`):
+    h.textarea(tx.field(req.writes.issues, () => issue(), "description", { debounceMs: 300 }));
+
+    // Numeric / typed parser + opt-out of `aria-invalid`:
+    h.input([
+      h.Type("number"),
+      ...tx.field(req.writes.issues, () => issue(), "points", {
+        parse: (raw) => Number(raw),
+        on: "change",
+        ariaInvalid: false,
+      }),
+    ]);
+    ```
+    Signature: `txState.field(handle, rowAccessor, fieldName, { trim?, parse?, on?, debounceMs?, label?, ariaInvalid? })` (`TxFieldOptions`).
+- **Keyboard shortcuts & 2-key chords (`bindHotkeys`):** SSR-safe keyboard binding utility that auto-disposes via `onCleanup` when called inside a Solid owner (or manually via the returned `() => void` disposer):
+  ```ts
+  import { bindHotkeys } from "@doeixd/uivm/dom";
+
+  const unbind = bindHotkeys(
+    {
+      "Mod+K": () => openCommandPalette(),              // Cmd+K on macOS, Ctrl+K elsewhere
+      "Esc": { handler: () => closeModal(), allowInInputs: true },
+      "g o": () => router.navigate("overview"),         // 2-key Vim-style chord
+      "g i": () => router.navigate("issues", { projectId: router.params().projectId }),
+      "j": { handler: () => selectNext(), allowRepeat: true, repeatIntervalMs: 80 },
+    },
+    {
+      // target: window,         // default: window (SSR-safe no-op when window is absent & no target)
+      // allowInInputs: false,   // default: ignores INPUT / TEXTAREA / SELECT / contenteditable
+      // preventDefault: true,   // default: true
+      // allowRepeat: false,     // default: `repeatIntervalMs > 0` (false when 0)
+      // repeatIntervalMs: 0,    // throttle held-key repeats in ms
+      // chordTimeoutMs: 850,    // ms before pending 1st chord key resets (default: 850)
+      onChordChange: (prefix) => client.db.ui.set({ chord: prefix }), // receives e.g. `"g"`, then `null`
+      enabled: () => !modalOpen(), // dynamic gate; clears pending chord when false
+    },
+  );
+  ```
+  Each binding accepts either a handler `(event: KeyboardEvent) => void` or a `HotkeyBinding` object `{ handler, allowInInputs?, preventDefault?, allowRepeat?, repeatIntervalMs? }` overriding global `BindHotkeysOptions`. Supports `Mod`, `Ctrl`/`Control`, `Meta`/`Cmd`/`Command`, `Alt`/`Option`, `Shift`, `Esc`, `Space`, shifted symbols (`?`, `/`, `+`, `Mod++`), and 2-key space-separated chords.
 - **Input bindings:** `h.bindInput(value, onInput, { debounceMs?, flushOnBlur? })`, `h.bindCheckbox`, and `h.bindSelect`.
 - **DevTools (`@doeixd/uivm/devtools`):** surfaces server cuts alongside client-derived views/values (`0 server cuts`), live `client.status()` online/offline/queue metrics, local table trait tags (`singleton`, `persist`, `broadcast`), and `action:send` / `action:ack` / `session:reset` / conflict events.
 - **`h.bindSelect(value, onChange)`:** pairs with `h.bindInput` and `h.bindCheckbox`.

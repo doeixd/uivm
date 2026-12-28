@@ -1,9 +1,8 @@
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface } from "@doeixd/uivm/client";
-import { createDraft, createTxState, h, useHead } from "@doeixd/uivm/dom";
+import { bindHotkeys, createDraft, createTxState, h, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { comments, filters, issueDraft, issues, ui } from "../../shared/tables.js";
-import { bindHotkeys } from "../hotkeys.js";
 import { activeProjectView, filteredIssuesView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -45,8 +44,7 @@ export const IssuesPage = defineSurface(
       feedback: FeedbackService,
     },
   },
-  (req, props: { readonly params?: Readonly<Record<string, string>> }) => {
-    const initialProjectId = props?.params?.projectId || "p-core";
+  (req) => {
     useHead(() => ({
       title: `${req.views.project.first()?.name ?? "Issues"} · Issues — Pulse`,
     }));
@@ -170,25 +168,13 @@ export const IssuesPage = defineSurface(
     };
 
     const handleCreate = (withWelcomeComment: boolean) => {
-      const title = (titleInputEl?.value ?? draft().title).trim();
-      if (!title) {
-        draft.setValidationIssues(
-          [{ path: "title", message: "Enter an issue title (at least 3 characters)." }],
-          "Enter an issue title (at least 3 characters).",
-        );
-        pulseAttention();
-        return;
-      }
-
+      const title = (draft().title || titleInputEl?.value || "").trim();
       const projectId = req.services.router.params().projectId || "p-core";
-      const prefix = projectId.replace(/^p-/, "").slice(0, 4).toUpperCase() || "ISS";
-      const key = `${prefix}-${100 + Math.floor(Math.random() * 900)}`;
 
       const tx = draft.submit(
         issues,
         {
           projectId,
-          key,
           title,
           description: "Created live from Pulse full-stack template.",
           priority: draft().priority,
@@ -198,7 +184,7 @@ export const IssuesPage = defineSurface(
           if (
             (f.status !== "all" && f.status !== "backlog") ||
             (f.priority !== "all" && f.priority !== newIssue.priority) ||
-            (f.search.trim() !== "" && !title.toLowerCase().includes(f.search.trim().toLowerCase()))
+            (f.search.trim() !== "" && !newIssue.title.toLowerCase().includes(f.search.trim().toLowerCase()))
           ) {
             req.state.filters.set({ status: "all", priority: "all", search: "" });
           }
@@ -215,7 +201,7 @@ export const IssuesPage = defineSurface(
           return req.writes.issues.insert(newIssue);
         },
         {
-          label: withWelcomeComment ? `Created ${key} + welcome note` : `Created ${key}`,
+          label: withWelcomeComment ? "Created issue + welcome note" : "Created issue",
           reset: { title: "" },
         },
       );
@@ -322,24 +308,20 @@ export const IssuesPage = defineSurface(
             ]),
         ),
 
-        // Segmented status filter bar (progressive <a href> works even with JS disabled!)
+        // Segmented status filter bar (progressive <a href> via reactive `routerLink`!)
         h.div([h.Class("filter-bar")], [
           h.div(
             [h.Class("segmented"), h.Role("tablist")],
             (["all", "backlog", "in_progress", "done"] as const).map((status) =>
               h.a(
                 [
-                  h.Href(() => {
-                    const pid = req.services.router.params().projectId || "p-core";
-                    return status === "all"
-                      ? `/projects/${encodeURIComponent(pid)}/issues`
-                      : `/projects/${encodeURIComponent(pid)}/issues?status=${status}`;
-                  }),
+                  ...routerLink(
+                    req.services.router,
+                    "issues",
+                    () => ({ projectId: req.services.router.params().projectId || "p-core" }),
+                    () => ({ status }),
+                  ),
                   h.Class(() => ({ "seg-btn": true, active: req.state.filters().status === status })),
-                  h.OnClick((e) => {
-                    e.preventDefault();
-                    req.state.filters.set({ status });
-                  }),
                 ],
                 [status === "in_progress" ? "In Progress" : status[0]!.toUpperCase() + status.slice(1)],
               ),
@@ -495,10 +477,10 @@ export const IssuesPage = defineSurface(
                     [
                       h.Class("issue-title-link"),
                       h.Attr("data-open-issue", id),
-                      ...routerLink(req.services.router, "issueDetail", {
-                        projectId: initialProjectId,
+                      ...routerLink(req.services.router, "issueDetail", () => ({
+                        projectId: issue().projectId,
                         issueId: id,
-                      }),
+                      })),
                     ],
                     [h.text(() => issue().title)],
                   ),

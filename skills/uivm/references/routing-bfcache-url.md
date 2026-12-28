@@ -73,7 +73,7 @@ router.params().projectId;
 router.query();
 router.isActive("issues");
 
-// Compile-time checked <a href> with hover/focus intent prefetching & multi-ID active matching:
+// Compile-time checked <a href> with hover/focus intent prefetching, reactive params/query, & multi-ID active matching:
 h.a(
   [
     ...routerLink(router, "issues", { projectId: "p1" }, undefined, {
@@ -82,6 +82,21 @@ h.a(
     }),
   ],
   ["Issues"],
+);
+
+// Reactive `params` and/or `query` accessors (ideal inside persistent layouts or dynamic filters):
+// Updates `href` and `activeClass` reactively in place without remounting the `<a>` element!
+h.a(
+  [
+    ...routerLink(
+      router,
+      "issues",
+      () => ({ projectId: router.params().projectId }),
+      () => ({ status: req.state.filters().status }),
+      { activeClass: "active", activeIds: ["issues", "issueDetail"] },
+    ),
+  ],
+  ["Project Issues"],
 );
 
 // Parallel neighbor prefetching:

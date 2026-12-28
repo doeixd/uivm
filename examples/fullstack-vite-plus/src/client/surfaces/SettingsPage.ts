@@ -65,10 +65,7 @@ export const SettingsPage = defineSurface(
                     "input-invalid": Boolean(saveTx.fieldError("name")),
                   })),
                   h.Attr("data-settings-name", "true"),
-                  h.Value(() => project().name),
-                  h.OnChange((name) => {
-                    saveTx.patch(req.writes.projects, project(), { name: String(name).trim() });
-                  }),
+                  ...saveTx.field(req.writes.projects, project, "name", { trim: true }),
                 ]),
                 h.show(
                   () => saveTx.fieldError("name"),
@@ -84,12 +81,7 @@ export const SettingsPage = defineSurface(
                 h.textarea([
                   h.Class("detail-textarea"),
                   h.Rows(3),
-                  h.Value(() => project().description),
-                  h.OnChange((description) =>
-                    saveTx.track(
-                      req.writes.projects.patch(project().id, { description: String(description) }),
-                    ),
-                  ),
+                  ...saveTx.field(req.writes.projects, project, "description"),
                 ]),
               ]),
             ]),

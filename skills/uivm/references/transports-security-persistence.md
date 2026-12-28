@@ -1,8 +1,30 @@
 # Transports, Security (RLS & Validation), Persistence & Observability
 
-> **Bundle-boundary guardrail:** Never import `@doeixd/uivm/server`, `@doeixd/uivm/ssr`, `@doeixd/uivm/drizzle`, or `@doeixd/uivm/vite` in browser modules.
+> **Bundle-boundary guardrail:** Never import `@doeixd/uivm/server`, `@doeixd/uivm/node`, `@doeixd/uivm/ssr`, `@doeixd/uivm/drizzle`, or `@doeixd/uivm/vite` in browser modules.
 
-## 1. Unified Fullstack Server, Node Adapter, One-Call SSR & Vite Plugin
+## 1. One-Call Browser Bootstrap, Unified Fullstack Server, Node Server, SSR & Vite Plugin
+
+### One-Call Browser Bootstrap (`createBrowserClient` on `@doeixd/uivm/client`)
+Wires `createSseTransport` (`${basePath}/events` & `${basePath}/control`), persistent `createOfflineTransport` (enabled by default, guarded safely for browser & Node/happy-dom environments), `db.createClient(...)` (auto-deriving `views` from `router.views`), `hydrateFromWindow` (enabled by default), and `router.createClientRouter(...)` in a single call:
+
+```ts
+import { createBrowserClient } from "@doeixd/uivm/client";
+import { hydrate } from "@doeixd/uivm/dom";
+
+const app = createBrowserClient(db, {
+  router: clientRouterDef,       // optional: auto-derives `views` & creates typed `app.router`
+  basePath: "/api/uivm",         // default: "/api/uivm" (`${basePath}/events`, `${basePath}/control`)
+  offline: true,                 // default: true ("uivm:offline-queue"), string custom key, options object, or false
+  broadcast: true,               // default: false; `true` -> "uivm:local", or custom channel string
+  hydrate: true,                 // default: true (`window.__UIVM_SSR__`), `{ globalKey?, consume? }`, or false
+  ssrExtra: { role: "admin" as "admin" | "member" }, // optional typed default/fallback for `app.ssrExtra`
+  // Optional overrides: `sse`, `views`, `cutIdPrefix`, `urlAdapter`, `clientOptions`
+});
+
+// Returns `BrowserClientHandle`:
+// { client, router, sse, offline, transport, ssr, ssrExtra, setOnline(online), dispose() }
+hydrate("#app", () => renderAppShell(app.client, app.router, app.ssrExtra));
+```
 
 ### Optional `ServerConfig.transport` & `server.attachTransport(transport)`
 `ServerConfig.transport` is optional — you can create `server` first and attach one or more transports later (eliminating circular `sse` ↔ `server` setup). `server.attachTransport(transport)` returns an idempotent detach function, and all attached transports detach automatically on `server.close()`.
@@ -53,6 +75,42 @@ Endpoints mounted automatically by `createUivmHandler`:
 - `OPTIONS` — CORS preflight (when `cors` is set)
 - Custom `routes` (matched by `method` and string/`RegExp` `path`)
 - HTML `ssr` responder (GET HTML requests only; automatically skips `/@`, `/__vite`, `basePath`, static file extensions, and non-HTML `Accept` headers)
+
+### Standalone Production Node Server (`@doeixd/uivm/node`)
+Explicitly **Node-only** (`node:fs`, `node:http`, `node:path`) so `@doeixd/uivm/server` remains 100% Edge-safe (Cloudflare Workers, Deno, Bun) with zero Node builtins. Exports `startNodeServer`, `createStaticHandler`, and re-exports `toNodeHandler`:
+
+```ts
+import { startNodeServer, createStaticHandler } from "@doeixd/uivm/node";
+
+// 1-call production Node HTTP server (static assets -> `toNodeHandler(handler)` + graceful SIGINT/SIGTERM):
+const srv = await startNodeServer({
+  handler,                       // UivmHandler or `(req: Request) => Response | null | Promise<...>`
+  ssr,                           // optional SsrRenderer (same `{ handler, ssr, getExtra }` contract as `uivmVitePlugin`!)
+  getExtra: () => ({ role }),    // optional per-request extra payload for `ssr.toResponse(...)`
+  // getSession: (req) => ...,   // optional per-request session for `ssr.toResponse(...)`
+  // templateHtml,               // auto-read from `join(staticDir, "index.html")` when omitted
+  // streamSsr: true,            // default: true
+  staticDir: "./dist/client",    // optional built static directory served before `handler`
+  staticOptions: {
+    // immutablePrefix: "/assets/",       // default: `public, max-age=31536000, immutable` (or `false`)
+    // cacheControl: "public, max-age=3600", // default for non-HTML; `.html` defaults to `"no-cache"`
+    // mimeTypes: { ".avif": "image/avif" },
+    // dotfiles: false,                   // rejects dotfiles/dot-dirs by default
+    // serveIndex: false,                 // default false so SSR handles `"/"`
+  },
+  port: Number(process.env.PORT ?? 3000), // `0` for ephemeral test port
+  host: "0.0.0.0",                        // default: `"0.0.0.0"`
+  handleSignals: true,                    // default: true (set `false` in tests)
+  // nodeHandlerOptions: { maxBodyBytes, trustProxy, onError },
+  onClose: () => sqlite.close(),          // called during graceful shutdown after closing handler & HTTP server
+});
+console.log(`Listening at ${srv.url}`);   // `{ server, port, host, url, close() }`
+
+// Or use `createStaticHandler(dir, options?)` directly inside a custom `http.createServer`:
+const assets = createStaticHandler("./dist/client");
+// Enforces path-traversal protection (`..`, `\0`, `\\`), rejects dotfiles, supports GET/HEAD, sets `nosniff`.
+// Returns `{ rootDir, serve(req, res): boolean }`.
+```
 
 ### One-Call SSR (`createSsrRenderer` on `@doeixd/uivm/ssr`) & `hydrateFromWindow` (`@doeixd/uivm/client`)
 ```ts
@@ -332,20 +390,26 @@ client.resetSession({
 ```
 
 ### Progressively Enhanced Server Form Handler (`createFormHandler` on `@doeixd/uivm/server`)
-Pair `draft.formAttrs("/api/uivm/form/issue", onSubmit)` with `createFormHandler(server, { forms })` (or pass `forms` directly to `createUivmHandler({ forms })`) so `<form method="post">` works even with JS disabled (`303 See Other` PRG redirect with `safeRedirectUrl` open-redirect protection, or JSON for `Accept: application/json`), reusing your table `defaults`/`schema`/`rules`/`validate`/`authorize` or `ActionImpl` handlers directly:
+Pair `draft.formAttrs("/api/uivm/form/issue", onSubmit)` with `createFormHandler(server, { forms })` (or pass `forms` directly to `createUivmHandler({ forms })`) so `<form method="post">` works even with JS disabled (`303 See Other` PRG redirect with `safeRedirectUrl` open-redirect protection, or JSON for `Accept: application/json`), reusing your table `defaults(partial)`/`schema`/`rules`/`validate`/`authorize` or `ActionImpl` handlers directly:
 ```ts
 import { createFormHandler } from "@doeixd/uivm/server";
 
 const forms = createFormHandler(server, {
   basePath: "/api/uivm/form",
   getSession: (req) => readSession(req),
+  // Defaults on table forms without custom `parse` (also overridable per entry):
+  trim: true,             // trims string values & string array elements before defaults/validation
+  emptyAsUndefined: true, // blank `""` optional fields fall back to `table.defaults(partial)` when a default
+                          // exists for that key, while required fields without defaults stay `""` so `rules` still trigger!
   forms: {
-    issue: { table: issues, parse: (fields) => ({ ... }), redirectTo: "/issues" },
+    issue: { table: issues, redirectTo: "/issues" }, // zero boilerplate when table defines `defaults` & `rules`!
+    custom: { table: issues, parse: (fields) => ({ ... }), emptyAsUndefined: true, redirectTo: "/issues" },
     invite: inviteActionImpl,
   },
 });
 // In your Web Standard Request router: if (forms.matches(req)) return forms.handle(req);
 ```
+> **Note:** When a form entry supplies a custom `parse` function, `trim` is skipped (your `parse` owns normalization) and `emptyAsUndefined` defaults to `false` unless explicitly set to `true` on the entry.
 
 ### App-Level Testing Helpers (`@doeixd/uivm/testing`)
 Use `createTestApp(options)` or `resolveTestSurface(surface, options)` (`mountTestSurface` alias) to spin up an in-memory server + offline transport + client + surface in one call, toggle `setOnline(false)`, and automatically assert zero leaked cuts on `dispose({ assertClean: true })`.

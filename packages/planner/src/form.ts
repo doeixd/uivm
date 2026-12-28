@@ -28,11 +28,19 @@ export interface FormHandlerEntry<Row extends object = any> {
   readonly parse?: (fields: FormFields, req: Request) => unknown | Promise<unknown>;
   readonly redirectTo?: string | ((result: any, fields: FormFields, req: Request) => string);
   readonly onError?: (error: unknown, fields: FormFields, req: Request) => Response | Promise<Response>;
+  /** Trim string values (and string array elements) on table forms without custom `parse`. Defaults to `true`. */
+  readonly trim?: boolean;
+  /** Fall back empty string `""` inputs to `table.defaults` when a default exists for that key. Defaults to `true` on table forms without custom `parse`. */
+  readonly emptyAsUndefined?: boolean;
 }
 
 export interface FormHandlerOptions {
   readonly basePath?: string;
   readonly getSession?: (req: Request) => unknown | Promise<unknown>;
+  /** Default string trimming behavior for table forms without custom `parse`. Defaults to `true`. */
+  readonly trim?: boolean;
+  /** Default empty-string-to-default fallback behavior for table forms without custom `parse`. Defaults to `true`. */
+  readonly emptyAsUndefined?: boolean;
   readonly forms: Readonly<
     Record<string, FormHandlerEntry | Table<any, "server", any> | ActionImpl<any, any>>
   >;
@@ -115,6 +123,21 @@ function sanitizeJsonValue(value: unknown): unknown {
     return out;
   }
   return value;
+}
+
+function trimPayloadValues(payload: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(payload)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    if (typeof val === "string") {
+      out[key] = val.trim();
+    } else if (Array.isArray(val)) {
+      out[key] = val.map((item) => (typeof item === "string" ? item.trim() : item));
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
 }
 
 function jsonToFormFields(obj: Record<string, unknown>): FormFields {
@@ -380,7 +403,17 @@ export function createFormHandler(server: IvmServer, options: FormHandlerOptions
       } else if (entry.table) {
         const table = entry.table;
         const meta = getTableMeta(table);
-        const rawCandidate = entry.parse ? await entry.parse(fields, req) : parsed.rawPayload;
+        const hasCustomParse = typeof entry.parse === "function";
+        const shouldTrim = (entry.trim ?? options.trim) !== false;
+        const shouldEmptyAsUndefined = hasCustomParse
+          ? entry.emptyAsUndefined === true
+          : (entry.emptyAsUndefined ?? options.emptyAsUndefined) !== false;
+
+        const rawCandidate = hasCustomParse
+          ? await entry.parse!(fields, req)
+          : shouldTrim
+            ? trimPayloadValues(parsed.rawPayload)
+            : parsed.rawPayload;
 
         if (!rawCandidate || typeof rawCandidate !== "object" || Array.isArray(rawCandidate)) {
           throw new IvmValidationError({
@@ -389,7 +422,11 @@ export function createFormHandler(server: IvmServer, options: FormHandlerOptions
           });
         }
 
-        const candidate = applyTableDefaults(table, rawCandidate as Record<string, unknown>);
+        const candidate = applyTableDefaults(
+          table,
+          rawCandidate as Record<string, unknown>,
+          shouldEmptyAsUndefined ? { emptyAsUndefined: true } : undefined,
+        );
 
         const validation = validateTableRow(table, candidate);
         if (!validation.ok) {

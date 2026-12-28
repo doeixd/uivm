@@ -3,6 +3,7 @@ export * from "@doeixd/uivm-planner";
 export {
   ATTR_BRAND,
   activeKeyedListCount,
+  bindHotkeys,
   createDialog,
   createDraft,
   createTxState,
@@ -22,6 +23,7 @@ export {
   type AttrDescriptor,
   type AttrInput,
   type AttrsInput,
+  type BindHotkeysOptions,
   type BindInputOptions,
   type BoundWriteHandleLike,
   type ClassValue,
@@ -37,6 +39,9 @@ export {
   type HeadDescriptor,
   type HeadLinkTag,
   type HeadMetaTag,
+  type HotkeyBinding,
+  type HotkeyHandler,
+  type HotkeyMap,
   type Html,
   type HtmlTagBuilders,
   type InputType,
@@ -57,6 +62,7 @@ export {
   type SvgOnlyTagName,
   type SvgTagBuilders,
   type TagBuilder,
+  type TxFieldOptions,
   type TxState,
   type TxStateOptions,
 } from "@doeixd/uivm-dom";

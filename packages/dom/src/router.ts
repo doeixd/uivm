@@ -19,6 +19,7 @@ import {
   runDomEffect,
   type AttrDescriptor,
   type AttrsInput,
+  type MaybeAccessor,
   type MountHandle,
   type SurfaceDisposeOptionsLike,
   type SurfaceLike,
@@ -1019,12 +1020,21 @@ type RouteRegEntry = {
 };
 
 type LinkParamsArgs<Entry extends RouteRegEntry> = keyof Entry["params"] extends never
-  ? [params?: Entry["params"], query?: Partial<Entry["query"]>, options?: RouterLinkOptions]
-  : [params: Entry["params"], query?: Partial<Entry["query"]>, options?: RouterLinkOptions];
+  ? [
+      params?: MaybeAccessor<Entry["params"] | undefined>,
+      query?: MaybeAccessor<Partial<Entry["query"]> | undefined>,
+      options?: RouterLinkOptions,
+    ]
+  : [
+      params: MaybeAccessor<Entry["params"]>,
+      query?: MaybeAccessor<Partial<Entry["query"]> | undefined>,
+      options?: RouterLinkOptions,
+    ];
 
 /**
  * Returns type-safe `@doeixd/uivm/dom` attribute descriptors for an `<a href>` link:
  * - Compile-time route ID, required path params, and typed query inference from `defineRouter`
+ * - Accepts static objects or reactive accessors (`() => params` / `() => query`)
  * - Real `href` for native right-click, Ctrl/Cmd+click new tab, and accessibility
  * - SPA click interception for instant navigation
  * - Automatic intent prefetching (`mouseenter` / `focusin`) of the target route's cuts!
@@ -1040,28 +1050,36 @@ export function routerLink<
 export function routerLink(
   router: RouterLike,
   hrefOrId: string,
-  params?: Record<string, string>,
-  query?: Record<string, unknown>,
+  params?: MaybeAccessor<Record<string, string> | undefined>,
+  query?: MaybeAccessor<Record<string, unknown> | undefined>,
   options?: RouterLinkOptions,
 ): readonly AttrDescriptor[];
 export function routerLink(
   router: RouterLike,
   hrefOrId: string,
-  params?: Record<string, string>,
-  query?: Record<string, unknown>,
+  params?: MaybeAccessor<Record<string, string> | undefined>,
+  query?: MaybeAccessor<Record<string, unknown> | undefined>,
   options: RouterLinkOptions = {},
 ): readonly AttrDescriptor[] {
   const isRawUrl = hrefOrId.startsWith("/");
-  const computeHref = () => (isRawUrl ? hrefOrId : router.href(hrefOrId, params, query));
+  const hasReactiveParams = typeof params === "function";
+  const hasReactiveQuery = typeof query === "function";
+  const isReactiveHref = !isRawUrl && (hasReactiveParams || hasReactiveQuery);
+  const resolveParams = () =>
+    hasReactiveParams ? (params as () => Record<string, string> | undefined)() : params;
+  const resolveQuery = () =>
+    hasReactiveQuery ? (query as () => Record<string, unknown> | undefined)() : query;
+  const computeHref = () =>
+    isRawUrl ? hrefOrId : router.href(hrefOrId, resolveParams(), resolveQuery());
   const prefetchMode = options.prefetch ?? "intent";
 
   const triggerPrefetch = () => {
     if (prefetchMode !== "intent") return;
-    router.prefetchUrl(computeHref());
+    router.prefetchUrl(untrack(computeHref));
   };
 
   const attrs: AttrDescriptor[] = [
-    h.Href(computeHref()),
+    h.Href(isReactiveHref ? computeHref : computeHref()),
     h.OnClick((e) => {
       const me = e as MouseEvent;
       if (
@@ -1075,7 +1093,7 @@ export function routerLink(
         return;
       }
       me.preventDefault();
-      router.navigateUrl(computeHref(), {
+      router.navigateUrl(untrack(computeHref), {
         ...(options.history ? { history: options.history } : {}),
       });
     }),
@@ -1088,20 +1106,25 @@ export function routerLink(
   if (options.activeClass) {
     const activeCls = options.activeClass;
     const activeIds = options.activeIds;
-    const isCurrentlyActive = () => {
-      if (isRawUrl) return router.current().pathname === hrefOrId;
-      if (activeIds && activeIds.length > 0) {
-        return activeIds.some((id) => router.isActive(id, params));
-      }
-      return router.isActive(hrefOrId, params);
-    };
-    const [active, setActive] = createSignal(untrack(() => isCurrentlyActive()));
+    const [routeVer, setRouteVer] = createSignal(0);
     const unsub = router.subscribe(() => {
-      runWithOwner(null, () => setActive(isCurrentlyActive()));
+      runWithOwner(null, () => setRouteVer((v) => v + 1));
       if (getOwner() === null) flush();
     });
     if (getOwner()) onCleanup(unsub);
-    attrs.push(h.Class(() => ({ [activeCls]: active() })));
+    else attrs.push(h.Ref(() => unsub));
+    attrs.push(
+      h.Class(() => {
+        routeVer();
+        if (isRawUrl) return { [activeCls]: router.current().pathname === hrefOrId };
+        const currentParams = resolveParams();
+        const active =
+          activeIds && activeIds.length > 0
+            ? activeIds.some((id) => router.isActive(id, currentParams))
+            : router.isActive(hrefOrId, currentParams);
+        return { [activeCls]: active };
+      }),
+    );
   }
 
   return attrs;

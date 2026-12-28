@@ -12,6 +12,7 @@ import {
   localAtom, // alias for localSingleton
   applyTableDefaults,
   createId,
+  type ApplyTableDefaultsOptions,
   type TableOptions,
   type LocalTableOptions,
   type TableFieldRules,
@@ -25,7 +26,7 @@ import {
 `TableOptions<Row, InputRow>`:
 - `key?: (keyof Row & string) | ((row: Row) => string | number)` — primary key column name (defaults to `"id"`) or extractor function.
 - `keyColumn?: keyof Row & string` — explicit key column name (useful when `key` is a custom extractor).
-- `defaults?: Partial<Row> | (() => Partial<Row>)` — default field values (static object or factory function for dynamic values like `Date.now()`) applied before validation. Shared automatically across `client.tx.insert` / `upsert` / `batch`, `client.db.*.insert`, `draft.insert`, `server.insert`, and `createFormHandler` (also callable directly via `applyTableDefaults(table, partial)`). Strips prototype-pollution & `$*` keys, overlays defined caller properties, fills `defaultId()` when the key column is missing/`null`/`""`, and initializes `versionColumn = 1` when `undefined`.
+- `defaults?: Partial<Row> | ((partial: Readonly<Partial<Row>>) => Partial<Row>)` — default field values (static object or context-aware factory receiving the sanitized caller partial row so defaults can derive fields like `key` or `slug` from user input, or compute dynamic values like `Date.now()`) applied before validation. Shared automatically across `client.tx.insert` / `upsert` / `batch`, `client.db.*.insert`, `draft.insert`, `server.insert`, and `createFormHandler` (also callable directly via `applyTableDefaults(table, partial, { emptyAsUndefined? })`). Strips prototype-pollution & `$*` keys, overlays explicit defined caller properties (with optional `{ emptyAsUndefined: true }` falling back `""` to `defaults` only for keys that have a non-undefined default while preserving `""` for required fields without a default), fills `defaultId()` when the key column is missing/`null`/`""`, and initializes `versionColumn = 1` when `undefined` (or `""` under `emptyAsUndefined`).
 - `rules?: TableFieldRules<Row>` — per-field sync validation rules `(value, row) => true | void | string`. Non-empty strings emit structured `ValidationIssue` entries with `path: fieldName` consumed directly by `draft.error(field)`, `validateTableRow`, `createFormHandler`, and `IvmValidationError`.
 - `schema?: StandardSchemaV1<InputRow, Row> | Schema.Codec<Row, InputRow, never, never>` — any Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1(...)`, raw Effect v4 `Schema`, Zod, Valibot, ArkType). Forwarded to TanStack DB and executed synchronously on server writes; failures emit `IvmValidationError`.
 - `validate?: (row: Row) => void | boolean | string | readonly ValidationIssue[]` — lightweight sync validator (`false`, non-empty string, `ValidationIssue[]`, or thrown error → `IvmValidationError` with structured field `issues`).
@@ -40,12 +41,37 @@ import {
   - `ttlMs?: number | ((row: Readonly<Row>) => number | undefined)` (`localTable` only) — auto-expiration TTL in milliseconds (fixed number or per-row function); rows delete themselves automatically after `ttlMs` (timers cleaned up on `client.dispose()`).
 
 ```ts
-// Shared defaults + per-field rules + auto-ID + optimistic concurrency:
+// Shared context-aware defaults + per-field rules + auto-ID + optimistic concurrency:
+export const projects = table<Project>("projects", {
+  key: "id",
+  defaultId: createId,
+  defaults: (partial) => ({
+    key: (partial.name ?? "")
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, "")
+      .slice(0, 4) || "PRJ",
+    slug: (partial.name ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, ""),
+  }),
+  rules: {
+    name: (v) => v.trim().length >= 2 || "Project name is required",
+  },
+});
+
 export const issues = table<Issue>("issues", {
   key: "id",
   defaultId: createId,
   versionColumn: "version",
-  defaults: () => ({ status: "todo", priority: "medium", createdAt: Date.now() }),
+  defaults: (partial) => ({
+    status: "todo",
+    priority: "medium",
+    slug: (partial.title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    createdAt: Date.now(),
+  }),
   rules: {
     title: (v) => v.trim().length >= 3 || "Title must be at least 3 characters",
   },

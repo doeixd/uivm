@@ -9,6 +9,7 @@ import {
   getOwner,
   onCleanup,
   runWithOwner,
+  untrack,
   type Accessor,
 } from "solid-js";
 import { isIvmConflictError, isIvmValidationError, type ValidationIssue } from "@doeixd/uivm-core";
@@ -39,6 +40,21 @@ export interface ConflictDetails {
   readonly expectedVersion?: string | number;
   readonly actualVersion?: string | number;
   readonly currentRow?: unknown;
+}
+
+export interface TxFieldOptions<TValue = any> {
+  /** Trim string input before patching (default `false`). */
+  readonly trim?: boolean;
+  /** Optional value parser (e.g. `(raw) => Number(raw)`). */
+  readonly parse?: (raw: string) => TValue;
+  /** Event trigger: `"change"` (default, commits on blur/Enter) or `"input"` (live with optional `debounceMs`). */
+  readonly on?: "change" | "input";
+  /** Debounce delay in ms when `on: "input"` (or sets `on: "input"` automatically when > 0). */
+  readonly debounceMs?: number;
+  /** Optional custom error/commit options forwarded to `txState.patch`. */
+  readonly label?: string;
+  /** Optional `aria-invalid` attribute toggle (default `true`). */
+  readonly ariaInvalid?: boolean;
 }
 
 export interface TxState {
@@ -73,18 +89,19 @@ export interface TxState {
     meta?: { readonly label?: string },
   ): T;
   /**
-   * Validates `row` against `target.table`'s schema & validator, sets inline field
-   * errors on failure, or clears errors and tracks `target.insert(valid)` on success.
+   * Applies table defaults and validates `row` against `target.table`'s schema,
+   * `rules`, and `validate`, sets inline field errors on failure, or clears errors
+   * and tracks `target.insert(valid)` on success.
    */
   insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
     target: BoundWriteHandleLike<Row, T>,
-    row: Row,
+    row: Partial<Row>,
     meta?: { readonly label?: string },
   ): T | undefined;
   /**
-   * Validates `{ ...currentRow, ...partial }` against `target.table`'s schema &
-   * validator, sets inline field errors on failure, or clears errors and tracks
-   * `target.patch(key, partial)` on success.
+   * Validates `{ ...currentRow, ...partial }` against `target.table`'s schema,
+   * `rules`, and `validate`, sets inline field errors on failure, or clears errors
+   * and tracks `target.patch(key, partial)` on success.
    */
   patch<Row extends object, T extends { readonly settled: Promise<unknown> }>(
     target: BoundWriteHandleLike<Row, T>,
@@ -92,6 +109,16 @@ export interface TxState {
     partial: Partial<Row>,
     meta?: { readonly label?: string; readonly key?: string },
   ): T | undefined;
+  /**
+   * Inline two-way field binding for live server rows (`Name`, `Value`,
+   * `aria-invalid`, and `OnChange` / debounced `OnInput` calling `tx.patch`).
+   */
+  field<Row extends Record<string, any>, K extends keyof Row & string>(
+    handle: BoundWriteHandleLike<Row>,
+    row: () => Row,
+    fieldName: K,
+    options?: TxFieldOptions<Row[K]>,
+  ): AttrDescriptor[];
 }
 
 function issuesToFieldMap(issues: readonly ValidationIssue[]): Record<string, string> {
@@ -211,7 +238,7 @@ export function createTxState(options: TxStateOptions = {}): TxState {
     return tx;
   };
 
-  return {
+  const tx: TxState = {
     pending: () => pendingCount() > 0,
     pendingCount,
     status,
@@ -245,10 +272,11 @@ export function createTxState(options: TxStateOptions = {}): TxState {
     track,
     insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
       target: BoundWriteHandleLike<Row, T>,
-      row: Row,
+      row: Partial<Row>,
       meta?: { readonly label?: string },
     ): T | undefined {
-      const check = runStructuralTableValidation(target.table, row);
+      const defaulted = applyStructuralTableDefaults(target.table, row as Record<string, unknown>);
+      const check = runStructuralTableValidation(target.table, defaulted);
       if (!check.ok) {
         setValidationIssues(check.issues, check.message);
         return undefined;
@@ -262,7 +290,7 @@ export function createTxState(options: TxStateOptions = {}): TxState {
       partial: Partial<Row>,
       meta?: { readonly label?: string; readonly key?: string },
     ): T | undefined {
-      const merged = { ...currentRow, ...partial } as Row;
+      const merged = { ...currentRow, ...partial } as Record<string, unknown>;
       const check = runStructuralTableValidation(target.table, merged);
       if (!check.ok) {
         setValidationIssues(check.issues, check.message);
@@ -276,7 +304,61 @@ export function createTxState(options: TxStateOptions = {}): TxState {
           : String((currentRow as { id?: unknown }).id ?? ""));
       return track(target.patch(key, partial), meta?.label ? { label: meta.label } : undefined);
     },
+    field<Row extends Record<string, any>, K extends keyof Row & string>(
+      handle: BoundWriteHandleLike<Row>,
+      row: () => Row,
+      fieldName: K,
+      opts?: TxFieldOptions<Row[K]>,
+    ): AttrDescriptor[] {
+      const ms = opts?.debounceMs ?? 0;
+      const live = (opts?.on ?? (ms > 0 ? "input" : "change")) === "input";
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const clearTimer = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      if (live && ms > 0 && getOwner()) onCleanup(clearTimer);
+
+      const commit = (raw: unknown) => {
+        let val: any = String(raw ?? "");
+        if (opts?.trim) val = val.trim();
+        if (opts?.parse) val = opts.parse(val);
+        const cur = untrack(row);
+        if (!Object.is(val, cur[fieldName])) {
+          tx.patch(
+            handle,
+            cur,
+            { [fieldName]: val } as unknown as Partial<Row>,
+            opts?.label ? { label: opts.label } : undefined,
+          );
+        }
+      };
+
+      return [
+        h.Name(fieldName),
+        h.Value(() => String(row()[fieldName] ?? "")),
+        ...(opts?.ariaInvalid !== false
+          ? [h.Attr("aria-invalid", () => (tx.fieldError(fieldName) ? "true" : null))]
+          : []),
+        live
+          ? h.OnInput((raw) => {
+              if (ms > 0) {
+                clearTimer();
+                timer = setTimeout(() => {
+                  timer = undefined;
+                  commit(raw);
+                }, ms);
+              } else {
+                commit(raw);
+              }
+            })
+          : h.OnChange(commit),
+      ];
+    },
   };
+  return tx;
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +375,13 @@ export interface DraftSingletonLike<State extends object> {
 export interface DraftTableLike<Row extends object = any> {
   readonly __ivmTable: {
     readonly name: string;
+    readonly keyColumn?: string;
+    readonly versionColumn?: string;
+    readonly defaultId?: () => string;
+    readonly defaults?: Partial<Row> | ((partial: Readonly<Partial<Row>>) => Partial<Row>);
+    readonly rules?: Readonly<
+      Record<string, ((value: any, row: Readonly<Row>) => true | void | string) | undefined>
+    >;
     readonly getKey?: (row: Row) => string;
     readonly schema?: unknown;
     readonly validate?: (row: Row) => unknown;
@@ -304,7 +393,7 @@ export interface BoundWriteHandleLike<
   T extends { readonly settled: Promise<unknown> } = { readonly settled: Promise<unknown> },
 > {
   readonly table: DraftTableLike<Row>;
-  insert(row: Row): T;
+  insert(row: Partial<Row>): T;
   patch(key: string, partial: Partial<Row>): T;
 }
 
@@ -343,7 +432,7 @@ export interface DraftHandle<State extends object> {
    */
   submit<Row extends object, T extends { readonly settled: Promise<unknown> }>(
     table: DraftTableLike<Row>,
-    candidate: Row,
+    candidate: Partial<Row>,
     commit: (valid: Row) => T,
     meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
   ): T | undefined;
@@ -352,17 +441,63 @@ export interface DraftHandle<State extends object> {
    */
   insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
     target: BoundWriteHandleLike<Row, T>,
-    candidate: Row,
+    candidate: Partial<Row>,
     meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
   ): T | undefined;
 }
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const DEFAULTS_APPLIED = Symbol.for("uivm.defaultsApplied");
+
+function applyStructuralTableDefaults<Row extends object>(
+  table: DraftTableLike<Row>,
+  partial: Record<string, unknown>,
+): Record<string, unknown> {
+  const meta = table.__ivmTable;
+  const keyColumn = meta.keyColumn ?? "id";
+  const callerPartial: Record<string, unknown> = {};
+  if (partial && typeof partial === "object" && !Array.isArray(partial)) {
+    for (const [k, v] of Object.entries(partial)) {
+      if (!FORBIDDEN_KEYS.has(k) && !k.startsWith("$") && v !== undefined) callerPartial[k] = v;
+    }
+  }
+  const out: Record<string, unknown> = {};
+  if (meta.defaults !== undefined) {
+    const base =
+      typeof meta.defaults === "function"
+        ? meta.defaults(callerPartial as Readonly<Partial<Row>>)
+        : meta.defaults;
+    if (base && typeof base === "object" && !Array.isArray(base)) {
+      for (const [k, v] of Object.entries(base as Record<string, unknown>)) {
+        if (!FORBIDDEN_KEYS.has(k) && !k.startsWith("$") && v !== undefined) out[k] = v;
+      }
+    }
+  }
+  Object.assign(out, callerPartial);
+  const existingKey = out[keyColumn];
+  if ((existingKey === undefined || existingKey === null || existingKey === "") && meta.defaultId) {
+    out[keyColumn] = meta.defaultId();
+  }
+  if (meta.versionColumn && out[meta.versionColumn] === undefined) {
+    out[meta.versionColumn] = 1;
+  }
+  Object.defineProperty(out, DEFAULTS_APPLIED, {
+    value: meta.name,
+    enumerable: false,
+    configurable: true,
+  });
+  return out;
+}
+
 function runStructuralTableValidation<Row extends object>(
   table: DraftTableLike<Row>,
-  candidate: Row,
+  candidate: Record<string, unknown>,
 ): { readonly ok: true; readonly value: Row } | { readonly ok: false; readonly issues: readonly ValidationIssue[]; readonly message: string } {
   const meta = table.__ivmTable;
   let working: unknown = candidate;
+  const issues: ValidationIssue[] = [];
+  const schemaFailedFields = new Set<string>();
+  let schemaFailed = false;
 
   const standard = (meta.schema as { "~standard"?: { validate(v: unknown): any } } | undefined)?.[
     "~standard"
@@ -371,8 +506,9 @@ function runStructuralTableValidation<Row extends object>(
     try {
       const res = standard.validate(working);
       if (res && "issues" in res && res.issues) {
+        schemaFailed = true;
         const raw = Array.isArray(res.issues) ? res.issues : [res.issues];
-        const issues: ValidationIssue[] = raw.map((issue: any) => {
+        for (const issue of raw) {
           const message = issue && typeof issue.message === "string" ? issue.message : String(issue);
           const path = Array.isArray(issue?.path)
             ? issue.path
@@ -382,14 +518,42 @@ function runStructuralTableValidation<Row extends object>(
                 .filter(Boolean)
                 .join(".")
             : undefined;
-          return path ? { path, message } : { message };
-        });
-        return { ok: false, issues, message: issues.map((i) => i.message).join("; ") };
+          if (path) {
+            schemaFailedFields.add(path);
+            issues.push({ path, message });
+          } else {
+            issues.push({ message });
+          }
+        }
+      } else if (res && res.value && typeof res.value === "object") {
+        working = res.value;
       }
-      if (res && res.value && typeof res.value === "object") working = res.value;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return { ok: false, issues: [{ message }], message };
+      schemaFailed = true;
+      issues.push({ message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  if (meta.rules) {
+    const rec =
+      working && typeof working === "object" && !Array.isArray(working)
+        ? (working as Record<string, unknown>)
+        : {};
+    for (const [fieldName, rule] of Object.entries(meta.rules)) {
+      if (typeof rule !== "function") continue;
+      try {
+        const res = rule(rec[fieldName], working as Readonly<Row>);
+        if (typeof res === "string" && res.trim().length > 0) {
+          issues.push({ path: fieldName, message: res });
+        }
+      } catch (error) {
+        if (!schemaFailedFields.has(fieldName) && !schemaFailed) {
+          issues.push({
+            path: fieldName,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
     }
   }
 
@@ -397,26 +561,38 @@ function runStructuralTableValidation<Row extends object>(
     try {
       const outcome = meta.validate(working as Row);
       if (outcome === false) {
-        const message = `Invalid row for table ${meta.name}`;
-        return { ok: false, issues: [{ message }], message };
-      }
-      if (typeof outcome === "string" && outcome.trim().length > 0) {
-        return { ok: false, issues: [{ message: outcome }], message: outcome };
-      }
-      if (Array.isArray(outcome) && outcome.length > 0) {
-        const issues: ValidationIssue[] = outcome.map((i: any) =>
-          typeof i === "string"
-            ? { message: i }
-            : i.path
-              ? { path: String(i.path), message: String(i.message) }
-              : { message: String(i.message) },
-        );
-        return { ok: false, issues, message: issues.map((i) => i.message).join("; ") };
+        issues.push({ message: `Invalid row for table ${meta.name}` });
+      } else if (typeof outcome === "string" && outcome.trim().length > 0) {
+        issues.push({ message: outcome });
+      } else if (Array.isArray(outcome) && outcome.length > 0) {
+        for (const i of outcome as any[]) {
+          if (typeof i === "string") issues.push({ message: i });
+          else if (i.path) issues.push({ path: String(i.path), message: String(i.message) });
+          else issues.push({ message: String(i.message) });
+        }
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return { ok: false, issues: [{ message }], message };
+      if (!schemaFailed) {
+        issues.push({ message: error instanceof Error ? error.message : String(error) });
+      }
     }
+  }
+
+  if (issues.length > 0) {
+    return { ok: false, issues, message: issues.map((i) => i.message).join("; ") };
+  }
+
+  if (
+    working &&
+    typeof working === "object" &&
+    (candidate as Record<PropertyKey, unknown>)[DEFAULTS_APPLIED] === meta.name &&
+    (working as Record<PropertyKey, unknown>)[DEFAULTS_APPLIED] !== meta.name
+  ) {
+    Object.defineProperty(working, DEFAULTS_APPLIED, {
+      value: meta.name,
+      enumerable: false,
+      configurable: true,
+    });
   }
 
   return { ok: true, value: working as Row };
@@ -503,17 +679,39 @@ export function createDraft<State extends object>(
         h.Novalidate(true),
         h.OnSubmit((e) => {
           e.preventDefault();
+          const form = (e.currentTarget ?? e.target) as { readonly elements?: ArrayLike<any> } | null;
+          if (form?.elements) {
+            const cur = singleton.get() as Record<string, unknown>;
+            const patch: Record<string, unknown> = {};
+            let changed = false;
+            for (let i = 0; i < form.elements.length; i++) {
+              const el = form.elements[i] as { name?: string; type?: string; value?: unknown } | undefined;
+              const name = el?.name;
+              if (!name || !Object.prototype.hasOwnProperty.call(cur, name)) continue;
+              if (el.type === "checkbox" || el.type === "radio") continue;
+              const val = typeof el.value === "string" ? el.value : undefined;
+              if (val !== undefined && cur[name] !== val) {
+                patch[name] = val;
+                changed = true;
+              }
+            }
+            if (changed) {
+              singleton.set(patch as Partial<State>);
+              flush();
+            }
+          }
           onSubmit(e);
         }),
       ];
     },
     submit<Row extends object, T extends { readonly settled: Promise<unknown> }>(
       table: DraftTableLike<Row>,
-      candidate: Row,
+      candidate: Partial<Row>,
       commit: (valid: Row) => T,
       meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
     ): T | undefined {
-      const check = runStructuralTableValidation(table, candidate);
+      const defaulted = applyStructuralTableDefaults(table, candidate as Record<string, unknown>);
+      const check = runStructuralTableValidation(table, defaulted);
       if (!check.ok) {
         tx.setValidationIssues(check.issues, check.message);
         return undefined;
@@ -529,10 +727,14 @@ export function createDraft<State extends object>(
     },
     insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
       target: BoundWriteHandleLike<Row, T>,
-      candidate: Row,
+      candidate: Partial<Row>,
       meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
     ): T | undefined {
-      const check = runStructuralTableValidation(target.table, candidate);
+      const defaulted = applyStructuralTableDefaults(
+        target.table,
+        candidate as Record<string, unknown>,
+      );
+      const check = runStructuralTableValidation(target.table, defaulted);
       if (!check.ok) {
         tx.setValidationIssues(check.issues, check.message);
         return undefined;

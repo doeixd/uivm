@@ -19,12 +19,14 @@ export const ProjectLayout = defineSurface(
     },
   },
   (req, props: { readonly child: HTMLElement; readonly params: Readonly<Record<string, string>> }) => {
-    const projectId = props.params.projectId || "p-core";
+    const projectParams = () => ({
+      projectId: req.services.router.params().projectId || props.params.projectId || "p-core",
+    });
 
     return h.div(
       [
         h.Class("project-layout"),
-        h.Attr("data-project-layout", projectId),
+        h.Attr("data-project-layout", () => projectParams().projectId),
       ],
       [
         h.header([h.Class("project-header")], [
@@ -51,7 +53,7 @@ export const ProjectLayout = defineSurface(
                 h.a(
                   [
                     h.Class("tab"),
-                    ...routerLink(req.services.router, "issues", { projectId }, undefined, {
+                    ...routerLink(req.services.router, "issues", projectParams, undefined, {
                       activeClass: "active",
                       activeIds: ["projectIndex", "issues", "issueDetail"],
                     }),
@@ -62,7 +64,7 @@ export const ProjectLayout = defineSurface(
                   [
                     h.Class("tab"),
                     h.Attr("data-nav-settings", "true"),
-                    ...routerLink(req.services.router, "settings", { projectId }, undefined, {
+                    ...routerLink(req.services.router, "settings", projectParams, undefined, {
                       activeClass: "active",
                     }),
                   ],

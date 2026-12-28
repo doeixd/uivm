@@ -1,8 +1,7 @@
 import { defineSurface } from "@doeixd/uivm/client";
-import { createDraft, h, useHead } from "@doeixd/uivm/dom";
+import { bindHotkeys, createDraft, h, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { projectModal, projects } from "../../shared/tables.js";
-import { bindHotkeys } from "../hotkeys.js";
 import { overviewProjectsView, totalIssuesValue } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -52,39 +51,28 @@ export const OverviewPage = defineSurface(
     const openModal = () => {
       modal.clearErrors();
       modal.set({ open: true });
-      queueMicrotask(() => nameInputEl?.focus());
     };
 
     bindHotkeys({
       c: () => openModal(),
       n: () => openModal(),
-      Escape: {
-        allowInInputs: true,
-        preventDefault: false,
-        handler: () => {
-          if (modal().open) modal.set({ open: false });
-        },
-      },
     });
 
     const createProject = (e: Event) => {
       e.preventDefault();
       const name = (nameInputEl?.value ?? modal().name).trim();
-      const slug =
-        name
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/(^-|-$)/g, "") || "";
       const desc = (descInputEl?.value ?? modal().description).trim();
-      const id = `p-${slug || Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-      const tx = modal.insert(
-        req.writes.projects,
+      let createdId = "";
+      const tx = modal.submit(
+        projects,
         {
-          id,
-          slug: slug || `project-${Date.now()}`,
           name,
           ...(desc ? { description: desc } : {}),
           color: modal().color || COLORS[0],
+        },
+        (created) => {
+          createdId = created.id;
+          return req.writes.projects.insert(created);
         },
         {
           label: `Created project "${name}"`,
@@ -95,7 +83,7 @@ export const OverviewPage = defineSurface(
         nameInputEl?.focus();
         return;
       }
-      req.services.router.navigate("issues", { projectId: id });
+      req.services.router.navigate("issues", { projectId: createdId });
     };
 
     return h.div([h.Class("overview-shell")], [
@@ -224,7 +212,12 @@ export const OverviewPage = defineSurface(
           initialFocus: () => nameInputEl,
           content: () =>
             h.form(
-              [h.Class("modal-card"), h.Novalidate(true), h.OnSubmit(createProject)],
+              [
+                h.Class("modal-card"),
+                h.Attr("data-project-modal", "true"),
+                h.Novalidate(true),
+                h.OnSubmit(createProject),
+              ],
               [
                 h.div([h.Class("modal-header")], [
                   h.h2([], ["New Project"]),

@@ -163,7 +163,8 @@ export function createDialog(options: DialogOptions): Node {
           }
         };
 
-        doc.addEventListener("keydown", handleKeyDown);
+        const keyTarget = typeof window !== "undefined" ? window : doc;
+        keyTarget.addEventListener("keydown", handleKeyDown as EventListener, true);
 
         let alive = true;
         queueMicrotask(() => {
@@ -186,7 +187,7 @@ export function createDialog(options: DialogOptions): Node {
           const idx = openDialogStack.indexOf(entry);
           if (idx !== -1) openDialogStack.splice(idx, 1);
           try {
-            doc.removeEventListener("keydown", handleKeyDown);
+            keyTarget.removeEventListener("keydown", handleKeyDown as EventListener, true);
           } catch {
             /* ignore */
           }

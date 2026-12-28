@@ -16,5 +16,6 @@ export * from "./sync.js";
 export * from "./url.js";
 export * from "./undo.js";
 export * from "./hydrate.js";
+export * from "./browser.js";
 export * from "./testing.js";
 export * from "./drizzle.js";

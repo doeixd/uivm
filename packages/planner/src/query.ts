@@ -110,8 +110,8 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly versionColumn?: string;
   /** Optional client-side ID generator for optimistic inserts (e.g. `createId`). */
   readonly defaultId?: () => string;
-  /** Optional default field values (object or factory) applied before validation on insert/upsert/forms. */
-  readonly defaults?: Partial<Row> | (() => Partial<Row>);
+  /** Optional default field values (object or context-aware factory) applied before validation on insert/upsert/forms. */
+  readonly defaults?: Partial<Row> | ((partial: Readonly<Partial<Row>>) => Partial<Row>);
   /** Optional per-field sync validation rules returning `true`/`undefined` or an error string. */
   readonly rules?: TableFieldRules<Row>;
   /** Optional Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1`, Zod, Valibot, ArkType) forwarded natively to TanStack DB and run on server writes. */
@@ -157,9 +157,9 @@ export interface TableOptions<Row extends object, InputRow extends object = Row>
   /**
    * Default field values applied on `insert` / `upsert` / `draft.insert` /
    * `createFormHandler` before validation. Pass a factory function for dynamic
-   * values like `Date.now()` or sequence numbers.
+   * or derived values (receives the sanitized caller partial row).
    */
-  readonly defaults?: Partial<Row> | (() => Partial<Row>);
+  readonly defaults?: Partial<Row> | ((partial: Readonly<Partial<Row>>) => Partial<Row>);
   /**
    * Optional per-field sync validation rules. Return `true`/`undefined` when valid,
    * or a non-empty error string. Emits structured `ValidationIssue` entries with
@@ -587,36 +587,69 @@ function toFieldErrorMap(issues: readonly ValidationIssue[]): Readonly<Record<st
 const FORBIDDEN_DEFAULT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const DEFAULTS_APPLIED_SYMBOL = Symbol.for("uivm.defaultsApplied");
 
+export interface ApplyTableDefaultsOptions {
+  /**
+   * When `true`, empty string `""` values in `partial` fall back to `defaults`
+   * ONLY for keys where `defaults` provides a non-undefined value, while
+   * preserving `""` for fields without a default so `rules` never receive
+   * unexpected `undefined`.
+   */
+  readonly emptyAsUndefined?: boolean;
+}
+
 /**
  * Applies a table's declarative `defaults`, `defaultId`, and `versionColumn`
  * onto a partial row object before validation:
- * 1. Evaluates `defaults` (object or factory), stripping prototype-pollution keys.
- * 2. Overlays all defined (`!== undefined`) caller properties from `partial`.
- * 3. Fills `defaultId()` when `keyColumn` is missing, `null`, or `""`.
- * 4. Fills `versionColumn = 1` when `versionColumn` is configured and `undefined`.
+ * 1. Sanitizes caller `partial` (stripping prototype-pollution and `$*` keys).
+ * 2. Evaluates `defaults` (object or context-aware factory receiving the
+ *    sanitized caller partial), stripping prototype-pollution and `$*` keys.
+ * 3. Merges `{ ...sanitizedDefaults, ...callerPartial }` so explicit defined
+ *    caller properties override defaults (with optional `emptyAsUndefined`
+ *    falling back to `sanitizedDefaults` when a caller field is `""`).
+ * 4. Fills `defaultId()` when `keyColumn` is missing, `null`, or `""`.
+ * 5. Fills `versionColumn = 1` when `versionColumn` is configured and `undefined`.
  */
 export function applyTableDefaults<Row extends object>(
   tbl: Table<Row, any, any> | TableMeta<Row, any>,
   partial: Record<string, unknown>,
+  options?: ApplyTableDefaultsOptions,
 ): Record<string, unknown> {
   const meta = getTableMeta(tbl);
-  const out: Record<string, unknown> = {};
-
-  if (meta.defaults !== undefined) {
-    const base = typeof meta.defaults === "function" ? meta.defaults() : meta.defaults;
-    if (base && typeof base === "object" && !Array.isArray(base)) {
-      for (const [key, value] of Object.entries(base as Record<string, unknown>)) {
-        if (FORBIDDEN_DEFAULT_KEYS.has(key) || key.startsWith("$")) continue;
-        if (value !== undefined) out[key] = value;
-      }
-    }
-  }
+  const callerPartial: Record<string, unknown> = {};
 
   if (partial && typeof partial === "object" && !Array.isArray(partial)) {
     for (const [key, value] of Object.entries(partial)) {
       if (FORBIDDEN_DEFAULT_KEYS.has(key) || key.startsWith("$")) continue;
-      if (value !== undefined) out[key] = value;
+      if (value !== undefined) callerPartial[key] = value;
     }
+  }
+
+  const sanitizedDefaults: Record<string, unknown> = {};
+  if (meta.defaults !== undefined) {
+    const base =
+      typeof meta.defaults === "function"
+        ? meta.defaults(callerPartial as Readonly<Partial<Row>>)
+        : meta.defaults;
+    if (base && typeof base === "object" && !Array.isArray(base)) {
+      for (const [key, value] of Object.entries(base as Record<string, unknown>)) {
+        if (FORBIDDEN_DEFAULT_KEYS.has(key) || key.startsWith("$")) continue;
+        if (value !== undefined) sanitizedDefaults[key] = value;
+      }
+    }
+  }
+
+  const out: Record<string, unknown> = { ...sanitizedDefaults };
+  const emptyAsUndefined = options?.emptyAsUndefined === true;
+
+  for (const [key, value] of Object.entries(callerPartial)) {
+    if (
+      emptyAsUndefined &&
+      value === "" &&
+      Object.prototype.hasOwnProperty.call(sanitizedDefaults, key)
+    ) {
+      continue;
+    }
+    out[key] = value;
   }
 
   const existingKey = out[meta.keyColumn];
@@ -627,7 +660,11 @@ export function applyTableDefaults<Row extends object>(
     out[meta.keyColumn] = meta.defaultId();
   }
 
-  if (meta.versionColumn && out[meta.versionColumn] === undefined) {
+  if (
+    meta.versionColumn &&
+    (out[meta.versionColumn] === undefined ||
+      (emptyAsUndefined && out[meta.versionColumn] === ""))
+  ) {
     out[meta.versionColumn] = 1;
   }
 

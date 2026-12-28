@@ -54,7 +54,6 @@ const seeOther = (location: string) => new Response(null, { status: 303, headers
 export function createPulseRuntime(options?: {
   readonly dbPath?: string;
   readonly initialRole?: DemoRole;
-  readonly templateHtml?: string;
 }): PulseServerRuntime {
   const repo = openPulseSqlite(options?.dbPath ?? "./data/pulse.db");
   let currentRole: DemoRole = options?.initialRole ?? "admin";
@@ -97,29 +96,11 @@ export function createPulseRuntime(options?: {
     forms: {
       issue: {
         table: issues,
-        parse: (fields) => {
-          const projectId = String(fields.projectId ?? "p-core").trim() || "p-core";
-          const rawPrio = String(fields.priority ?? "medium");
-          const priority = rawPrio === "low" || rawPrio === "high" ? rawPrio : "medium";
-          const prefix = projectId.replace(/^p-/, "").slice(0, 4).toUpperCase() || "ISS";
-          return {
-            projectId,
-            key: `${prefix}-${100 + Math.floor(Math.random() * 900)}`,
-            title: String(fields.title ?? "").trim(),
-            description: "Created via progressive-enhancement HTML form.",
-            priority,
-          };
-        },
         redirectTo: (_res, fields) => issuesRedirect(fields),
         onError: (_err, fields) => seeOther(issuesRedirect(fields)),
       },
       comment: {
         table: comments,
-        parse: (fields) => ({
-          issueId: String(fields.issueId ?? "").trim(),
-          author: String(fields.author ?? "Ada").trim() || "Ada",
-          body: String(fields.body ?? "").trim(),
-        }),
         redirectTo: (_res, fields) => issueDetailRedirect(fields),
         onError: (_err, fields) => seeOther(issueDetailRedirect(fields)),
       },
@@ -141,16 +122,6 @@ export function createPulseRuntime(options?: {
         },
       },
     ],
-    ...(options?.templateHtml
-      ? {
-          ssr: (req, { server: srv, session }) =>
-            ssr.toResponse(srv, req, options.templateHtml!, {
-              session,
-              extra: { role: currentRole },
-              stream: true,
-            }),
-        }
-      : {}),
   });
 
   return {

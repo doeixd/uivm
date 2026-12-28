@@ -2,13 +2,21 @@ import { createDb, createId, localSingleton, localTable } from "@doeixd/uivm/cli
 import { tableFromDrizzle } from "@doeixd/uivm/drizzle";
 import { commentsTable, issuesTable, projectsTable } from "../db/schema.js";
 
+const slugify = (value: unknown): string =>
+  String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "");
+
 // Server-owned tables derived directly from our Drizzle SQLite schema with
-// declarative `defaultId`, `defaults`, and per-field `rules` enforced on BOTH
-// client (`draft.insert` / `txState.patch`) and server (`createFormHandler` / RPC)!
+// declarative `defaultId`, context-aware `defaults(input)`, and per-field `rules`
+// enforced on BOTH client (`draft.insert` / `txState.patch`) and server (`createFormHandler` / RPC)!
 export const projects = tableFromDrizzle(projectsTable, {
   name: "projects",
   defaultId: () => `p-${createId().slice(0, 8)}`,
-  defaults: () => ({
+  defaults: (input) => ({
+    slug: slugify(input?.name) || `project-${createId().slice(0, 6)}`,
     description: "New @doeixd/uivm project workspace.",
     color: "#38bdf8",
     createdAt: new Date().toISOString(),
@@ -29,14 +37,22 @@ export const projects = tableFromDrizzle(projectsTable, {
 export const issues = tableFromDrizzle(issuesTable, {
   name: "issues",
   defaultId: () => `i-${createId().slice(0, 8)}`,
-  defaults: () => ({
-    description: "",
-    status: "backlog" as const,
-    priority: "medium" as const,
-    assignee: "Ada",
-    done: false,
-    createdAt: new Date().toISOString(),
-  }),
+  defaults: (input) => {
+    const prefix =
+      String(input?.projectId ?? "p-core")
+        .replace(/^p-/, "")
+        .slice(0, 4)
+        .toUpperCase() || "ISS";
+    return {
+      key: `${prefix}-${100 + Math.floor(Math.random() * 900)}`,
+      description: "",
+      status: "backlog" as const,
+      priority: "medium" as const,
+      assignee: "Ada",
+      done: false,
+      createdAt: new Date().toISOString(),
+    };
+  },
   rules: {
     projectId: (s) => s.trim().length > 0 || "Project is required.",
     key: (s) => s.trim().length > 0 || "Issue key is required.",

@@ -1,8 +1,7 @@
 import { defineSurface } from "@doeixd/uivm/client";
-import { createDraft, createTxState, effect, h, useHead } from "@doeixd/uivm/dom";
+import { bindHotkeys, createDraft, createTxState, effect, h, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { commentDraft, comments, issues, ui } from "../../shared/tables.js";
-import { bindHotkeys } from "../hotkeys.js";
 import { filteredIssuesView, issueDetailView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -42,14 +41,12 @@ export const IssueDetailPage = defineSurface(
       feedback: FeedbackService,
     },
   },
-  (req, props: { readonly params?: Readonly<Record<string, string>> }) => {
-    const initialProjectId = props?.params?.projectId || "p-core";
+  (req) => {
     useHead(() => ({
       title: `${req.views.detail.first()?.key ?? "Issue"} · ${req.views.detail.first()?.title ?? "Detail"} — Pulse`,
     }));
 
     let commentInputEl: HTMLInputElement | undefined;
-    let authorInputEl: HTMLInputElement | undefined;
 
     const getSiblingPosition = () => {
       const r = req.services.router.params();
@@ -152,9 +149,9 @@ export const IssueDetailPage = defineSurface(
             h.a(
               [
                 h.Class("link-btn"),
-                ...routerLink(req.services.router, "issues", {
-                  projectId: initialProjectId,
-                }),
+                ...routerLink(req.services.router, "issues", () => ({
+                  projectId: req.services.router.params().projectId || "p-core",
+                })),
               ],
               [ChevronLeftIcon(14), h.span([], ["Issues"]), h.span([h.Class("kbd")], ["u"])],
             ),
@@ -214,10 +211,7 @@ export const IssueDetailPage = defineSurface(
                 h.Class("detail-title-input"),
                 h.Attr("data-detail-title", "true"),
                 h.Placeholder("Issue title"),
-                h.Value(() => issue().title),
-                h.OnChange((title) => {
-                  editTx.patch(req.writes.issues, issue(), { title: String(title).trim() });
-                }),
+                ...editTx.field(req.writes.issues, issue, "title", { trim: true }),
               ]),
               h.show(
                 () => editTx.fieldError("title"),
@@ -232,12 +226,7 @@ export const IssueDetailPage = defineSurface(
                 h.Class("detail-textarea detail-description"),
                 h.Rows(5),
                 h.Placeholder("Add a description…"),
-                h.Value(() => issue().description),
-                h.OnChange((description) =>
-                  editTx.track(
-                    req.writes.issues.patch(issue().id, { description: String(description) }),
-                  ),
-                ),
+                ...editTx.field(req.writes.issues, issue, "description"),
               ]),
 
               h.div([h.Class("detail-divider")]),
@@ -307,8 +296,8 @@ export const IssueDetailPage = defineSurface(
                         req.writes.comments,
                         {
                           issueId: issue().id,
-                          author: (authorInputEl?.value ?? commentForm().author).trim() || "Ada",
-                          body: (commentInputEl?.value ?? commentForm().body).trim(),
+                          author: commentForm().author.trim() || "Ada",
+                          body: commentForm().body.trim(),
                         },
                         { reset: { body: "" } },
                       );
@@ -338,9 +327,6 @@ export const IssueDetailPage = defineSurface(
                       h.Type("text"),
                       h.Class("input author-input"),
                       h.Placeholder("Author"),
-                      h.ref((el) => {
-                        authorInputEl = el as HTMLInputElement;
-                      }),
                       ...commentForm.field("author"),
                     ]),
                     h.input([
