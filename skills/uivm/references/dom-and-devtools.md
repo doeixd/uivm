@@ -83,17 +83,15 @@ When an `Entry` transitions to `Success` and its `value` is a plain object recor
 - Only fields whose value actually changed (`!Object.is(draft[k], sanitized)`) notify subscribers! Updating `todo.done` re-runs `() => todo().done` with **0 executions** of `() => todo().title`.
 - Nested `LiveStream` properties (from `include()`) are wrapped with `markRaw()` so the projection leaves stream internals untouched.
 
-### Nested `keyedList` & Why `untrack` Is Required
-Inside `onSuccess(todo, res)`, mount nested `include()` streams with `untrack`:
+### Nested `h.list` (Auto-Untracked Thunks)
+Inside `onSuccess(todo, res)`, mount nested `include()` streams by passing a thunk directly to `h.list` (or `h.keyedList`):
 ```ts
-import { untrack } from "solid-js";
-
-h.keyedList(untrack(() => todo().comments), {
+h.list(() => todo().comments, {
   tag: "ul",
   render: (comment) => h.li([h.matchEntry(comment, { onSuccess: (c) => h.text(() => c().body) })]),
 });
 ```
-Why? `todo().comments` is a stable `CollectionLiveStream` instance for the lifetime of the parent key. Reading it once inside `untrack(...)` avoids subscribing to the parent projection during setup, keeping the nested `keyedList` mounted across parent field updates and automatically disposing it when the parent row leaves.
+Why? `todo().comments` is a stable `CollectionLiveStream` instance for the lifetime of the parent key. `h.list` / `h.keyedList` automatically evaluates the thunk inside `untrack(...)` during setup so the nested list stays mounted across parent field updates and auto-disposes when the parent row leaves — with zero manual `untrack` boilerplate.
 
 ---
 
@@ -101,12 +99,16 @@ Why? `todo().comments` is a stable `CollectionLiveStream` instance for the lifet
 
 All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactive closures (`h.text`, `h.Class`, `h.when`, `h.Value`, etc.) with zero `createSignal`, zero `useValue`, zero `useStream`, and zero `untrack`:
 
-- **Callable `SingletonHandle` & `LiveValue`:** `req.state.filters().status`, `client.db.ui().chord`, `client.status().online`, `client.status().pendingMutations`, `mounted.count()`, `router.params().projectId`, `router.query()`, and `router.isActive(...)` are column-granularly reactive inside DOM closures and plain synchronous reads outside.
+- **Callable `SingletonHandle` & `LiveValue`:** `req.state.filters().status`, `client.db.ui().chord`, `client.status().online`, `client.status().pendingMutations`, `mounted.count()`, `mounted.loading()`, `mounted.hasMore()`, `room.peers()` / `room.count()` / `room.others()`, `undo.canUndo()` / `undo.canRedo()`, `router.params().projectId`, `router.query()`, and `router.isActive(...)` are auto-tracked natively inside DOM closures and plain synchronous reads outside.
 - **Auto-tracked `effect(fn)`:** runs a reactive side effect over any UIVM values/streams or Solid signals, runs returned cleanups before re-run or owner teardown, and skips during Node SSR.
-- **Direct `LiveStream`, `localTable`, & unwrapped readers:** `h.list(() => issue().comments, ...)` auto-untracks nested `include()` streams; `h.list(client.db.toasts, ...)` renders a `localTable` directly with 0 views; `mounted.values()`, `mounted.value(key)`, and `mounted.first()` return unwrapped `Success` rows reactively.
+- **Direct `LiveStream`, `localTable`, cold-load skeletons & infinite scroll:** `h.list(() => issue().comments, ...)` auto-untracks nested `include()` streams; `h.list(client.db.toasts, ...)` renders a `localTable` directly with 0 views; `h.list(mounted, { loading, empty, render })` renders a skeleton while `mounted.loading()` is true instead of flashing `empty`; `h.intersect(onVisible, opts)` attaches an auto-cleaned `IntersectionObserver` for `mounted.hasMore()` + `loadMore()`; `mounted.values()`, `mounted.value(key)`, and `mounted.first()` return unwrapped `Success` rows reactively.
+- **Fault isolation (`h.catchError`):** backed by SolidJS 2.0 `Errored` (plus sync `try/catch` in Node SSR); catches both sync and reactive throws in `children()` without halting the reactive graph and renders `fallback({ error, reset })`.
+- **Accessible modal dialogs (`h.dialog`):** built on `h.portal` with `role="dialog"`, `aria-modal="true"`, LIFO `Escape` stack across nested dialogs, backdrop click dismissal, `Tab`/`Shift+Tab` focus trap, `initialFocus`, and focus restoration on close.
+- **Isomorphic document `<head>` (`useHead` & `renderToHtmlWithHead`):** `useHead(() => ({ title, titleTemplate, meta, links }))` reconciles `document.title` and `data-uivm-head` tags in the browser (restoring previous values on cleanup) and feeds `renderToHtmlWithHead` / `renderToHtmlStream({ onHead })` in `@doeixd/uivm/ssr` with strict XSS escaping and `javascript:`/`data:` URL rejection.
 - **Derived collections & scalar values:** `defineDerivedView` (client-side `filter`/`map` with 0 extra server cuts) and `defineDerivedValue` (memoized scalar `LiveValue<Out>` mountable via `client.mount(dv)` or `defineSurface({ values: { ... } })`).
-- **`createDraft(singletonHandle, options?)` & validated `createTxState`:** `draft.field("title")`, `draft.select("priority")`, `draft.error("title")`, `draft.insert(req.writes.projects, candidate, { reset })`, `draft.submit(...)`, and `txState.patch(req.writes.issues, cur, { title })` / `txState.insert(...)` validate directly against the bound table's schema and populate inline field errors automatically.
-- **DevTools (`@doeixd/uivm/devtools`):** surfaces server cuts alongside client-derived views/values (`0 server cuts`), live `client.status()` online/offline/queue metrics, and local table trait tags (`singleton`, `persist`, `broadcast`).
+- **`createDraft(singletonHandle, options?)` & validated `createTxState`:** `draft.field("title")`, `draft.select("priority")`, `draft.formAttrs("/api/uivm/form/issue", onSubmit)` (progressive no-JS POST + client submit interception), `draft.error("title")`, `draft.isDirty()`, `draft.dirtyFields()`, `draft.setInitial(next)`, `draft.insert(req.writes.projects, candidate, { reset })`, `draft.submit(...)`; `txState.patch(req.writes.issues, cur, { title })`, `txState.insert(...)`, `txState.conflict()`, and `txState.resolveConflict("takeTheirs" | { target, key, merge })`.
+- **Input bindings:** `h.bindInput(value, onInput, { debounceMs?, flushOnBlur? })`, `h.bindCheckbox`, and `h.bindSelect`.
+- **DevTools (`@doeixd/uivm/devtools`):** surfaces server cuts alongside client-derived views/values (`0 server cuts`), live `client.status()` online/offline/queue metrics, local table trait tags (`singleton`, `persist`, `broadcast`), and `action:send` / `action:ack` / `session:reset` / conflict events.
 - **`h.bindSelect(value, onChange)`:** pairs with `h.bindInput` and `h.bindCheckbox`.
 - **`useValue(source)` & `useStream(source)`:** optional explicit bridge helpers (still exported for custom subscribables), alongside `untrack` and owner-safe `onCleanup`.
 - **`h.matchOne(mountedOrStream, { onEmpty?, onInitial?, onFailure?, onSuccess })`** — renders the first row of a `MountedView` or `LiveStream` reactively without a list wrapper (ideal for detail pages and aggregate summaries).

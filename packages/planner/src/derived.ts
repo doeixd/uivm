@@ -445,6 +445,29 @@ export function mountDerivedView<BaseRow, OutRow>(
     },
   );
 
+  const readLoading = (): boolean => {
+    if (disposed) return false;
+    if (parent.loading.get()) return true;
+    for (const [, m] of withEntries) {
+      if (m.loading.get()) return true;
+    }
+    return false;
+  };
+  const loading: LiveValue<boolean> = createLiveValue(readLoading, (l) => {
+    const subs = [
+      parent.loading.subscribe(() => l(readLoading())),
+      ...withEntries.map(([, m]) => m.loading.subscribe(() => l(readLoading()))),
+    ];
+    return () => {
+      for (const s of subs) s();
+    };
+  });
+
+  const hasMore: LiveValue<boolean> = createLiveValue(
+    () => (disposed ? false : parent.hasMore.get()),
+    (l) => parent.hasMore.subscribe((v) => l(disposed ? false : v)),
+  );
+
   return {
     cutId: `derived:${def.name}:${parent.cutId}`,
     view: def.from,
@@ -458,6 +481,8 @@ export function mountDerivedView<BaseRow, OutRow>(
     },
     one,
     count,
+    loading,
+    hasMore,
     result: parent.result,
     tx: parent.tx,
     get watermark() {

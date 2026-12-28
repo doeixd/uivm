@@ -101,22 +101,32 @@ const dispose = createRoot((d) => {
 await harness.flush();
 await Promise.resolve();
 
-console.log("Initial paged rows (limit 2):", viewHandle.rows().map((r) => r.id));
+console.log(
+  "Initial paged rows (limit 2):",
+  viewHandle.rows().map((r) => r.id),
+  "| hasMore:",
+  viewHandle.mounted.hasMore(),
+);
 viewHandle.mounted.loadMore(2);
 await harness.flush();
 await Promise.resolve();
-console.log("After loadMore(2):", viewHandle.rows().map((r) => r.id));
+console.log(
+  "After loadMore(2):",
+  viewHandle.rows().map((r) => r.id),
+  "| hasMore:",
+  viewHandle.mounted.hasMore(),
+);
 
 const history = createUndoHistory(harness.client);
 const first = viewHandle.rows()[0];
 await history.patch(issues, first.id, first, { title: "Alpha (edited)" }).settled;
 await harness.flush();
 await Promise.resolve();
-console.log("After patch:", viewHandle.rows()[0].title);
+console.log("After patch:", viewHandle.rows()[0].title, "| canUndo:", history.canUndo(), "| canRedo:", history.canRedo());
 await history.undo().settled;
 await harness.flush();
 await Promise.resolve();
-console.log("After undo:", viewHandle.rows()[0].title);
+console.log("After undo:", viewHandle.rows()[0].title, "| canUndo:", history.canUndo(), "| canRedo:", history.canRedo());
 
 dispose();
 flush();

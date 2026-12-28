@@ -1,10 +1,13 @@
 export * from "@doeixd/uivm-planner/router";
 export {
+  blockNavigation,
   mountRouterOutlet,
   routerLink,
   routerOutlet,
+  type BlockNavigationOptions,
   type DeclarativeRouterOutletHandle,
   type DeclarativeRouterOutletOptions,
+  type RouterErrorFallbackContext,
   type RouterLayerLike,
   type RouterLike,
   type RouterLinkOptions,

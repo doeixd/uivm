@@ -2,6 +2,7 @@
  * Reversible Undo/Redo History + Optimistic Remote-Edit Conflict Detection
  * over `@doeixd/uivm` transactions.
  */
+import { createLiveValue, type LiveValue } from "@doeixd/uivm-core";
 import type { IvmClient, TxResult } from "./client.js";
 import type { Table } from "./query.js";
 
@@ -56,10 +57,14 @@ export interface UndoHistoryHandle {
   undo(): TxResult | undefined;
   /** Re-apply the most recently undone mutation. */
   redo(): TxResult | undefined;
-  canUndo(): boolean;
-  canRedo(): boolean;
-  undoStack(): readonly UndoEntry[];
-  redoStack(): readonly UndoEntry[];
+  /** Auto-tracked reactive flag: true when the undo stack is non-empty. */
+  readonly canUndo: LiveValue<boolean>;
+  /** Auto-tracked reactive flag: true when the redo stack is non-empty. */
+  readonly canRedo: LiveValue<boolean>;
+  /** Auto-tracked snapshot of the undo stack. */
+  readonly undoStack: LiveValue<readonly UndoEntry[]>;
+  /** Auto-tracked snapshot of the redo stack. */
+  readonly redoStack: LiveValue<readonly UndoEntry[]>;
   /** Watch a row being edited and emit `onConflict` if its server version changes remotely. */
   trackEditing(
     table: string,
@@ -124,6 +129,27 @@ export function createUndoHistory(
     );
   };
 
+  const subRaw = (l: () => void) => {
+    listeners.add(l);
+    return () => listeners.delete(l);
+  };
+  const canUndo = createLiveValue<boolean>(
+    () => undoItems.length > 0,
+    (l) => subRaw(() => l(undoItems.length > 0)),
+  );
+  const canRedo = createLiveValue<boolean>(
+    () => redoItems.length > 0,
+    (l) => subRaw(() => l(redoItems.length > 0)),
+  );
+  const undoStack = createLiveValue<readonly UndoEntry[]>(
+    () => [...undoItems],
+    (l) => subRaw(() => l([...undoItems])),
+  );
+  const redoStack = createLiveValue<readonly UndoEntry[]>(
+    () => [...redoItems],
+    (l) => subRaw(() => l([...redoItems])),
+  );
+
   return {
     insert(table, row, label) {
       pushEntry({ table, key: String(row.id ?? ""), before: undefined, after: { ...row }, ...(label ? { label } : {}) });
@@ -140,10 +166,10 @@ export function createUndoHistory(
     record: pushEntry,
     undo: () => step(undoItems, redoItems, true),
     redo: () => step(redoItems, undoItems, false),
-    canUndo: () => undoItems.length > 0,
-    canRedo: () => redoItems.length > 0,
-    undoStack: () => [...undoItems],
-    redoStack: () => [...redoItems],
+    canUndo,
+    canRedo,
+    undoStack,
+    redoStack,
     trackEditing(table, key, baseRow, checkCurrentRow) {
       const baseJson = JSON.stringify(baseRow);
       let notified = false;

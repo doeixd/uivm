@@ -21,6 +21,18 @@ import {
   type KeyPath,
   type ValidationIssue,
 } from "@doeixd/uivm-core";
+import {
+  defineAction,
+  implementAction,
+  validateActionSchema,
+  type ActionAuthorizeContext,
+  type ActionDef,
+  type ActionHandlerContext,
+  type ActionImpl,
+  type ActionSchemaInput,
+  type DefineActionConfig,
+  type ImplementActionOptions,
+} from "./action.js";
 import type { PersistenceMutationOp, ServerPersistenceAdapter } from "./drizzle.js";
 import type { IvmPubSubBridge, PubSubMutationOp } from "./pubsub.js";
 import {
@@ -47,6 +59,19 @@ import {
 } from "./plan.js";
 import { getTableMeta, type Table, type TableMeta, type ViewDef } from "./query.js";
 import type { ClientMessage, ServerMessage, Transport } from "./transport.js";
+
+export {
+  defineAction,
+  implementAction,
+  validateActionSchema,
+  type ActionAuthorizeContext,
+  type ActionDef,
+  type ActionHandlerContext,
+  type ActionImpl,
+  type ActionSchemaInput,
+  type DefineActionConfig,
+  type ImplementActionOptions,
+};
 
 export type ServerDevEvent =
   | {
@@ -80,6 +105,12 @@ export type ServerDevEvent =
       readonly key: string;
       readonly ok: boolean;
       readonly clientSeq?: number;
+    }
+  | {
+      readonly type: "action";
+      readonly action: string;
+      readonly ok: boolean;
+      readonly clientSeq?: number;
     };
 
 export interface ServerInspectSnapshot {
@@ -105,6 +136,8 @@ export interface ServerConfig {
     | { readonly tableList: readonly Table<any, any, any>[] };
   readonly initialData?: Record<string, readonly any[]>;
   readonly session?: unknown;
+  /** Optional typed non-CRUD server actions created via `implementAction(actionDef, { authorize?, handler })`. */
+  readonly actions?: readonly ActionImpl<any, any>[];
   readonly authorize?: (ctx: {
     readonly op: "insert" | "update" | "delete";
     readonly table: string;
@@ -138,12 +171,17 @@ export interface ServerConfig {
   readonly onEvent?: (event: ServerDevEvent) => void;
 }
 
+export interface ServerMutationOptions {
+  /** Override session for per-request authorization (e.g. `createFormHandler`, HTTP routes). */
+  readonly session?: unknown;
+}
+
 export interface IvmServer {
-  insert<Row extends object>(table: Table<Row, "server", any>, row: Row): void;
-  insert(table: string, row: Record<string, unknown>): void;
-  update<Row extends object>(table: Table<Row, "server", any>, key: string, row: Row): void;
-  update(table: string, key: string, row: Record<string, unknown>): void;
-  delete(table: Table<any, "server", any> | string, key: string): void;
+  insert<Row extends object>(table: Table<Row, "server", any>, row: Row, options?: ServerMutationOptions): void;
+  insert(table: string, row: Record<string, unknown>, options?: ServerMutationOptions): void;
+  update<Row extends object>(table: Table<Row, "server", any>, key: string, row: Row, options?: ServerMutationOptions): void;
+  update(table: string, key: string, row: Record<string, unknown>, options?: ServerMutationOptions): void;
+  delete(table: Table<any, "server", any> | string, key: string, options?: ServerMutationOptions): void;
   stats(): {
     subscribeCount: number;
     activeCuts: number;
@@ -1002,11 +1040,27 @@ class CutSession {
     const lsn = this.ctx.getLsn();
     const deltas = this.pending.map((delta) => makeDelta(delta, lsn));
     this.pending = [];
+    const baseLimit = this.ctx.plan.server.limit;
+    const effectiveLimit = this.limitOverride ?? baseLimit?.count;
+    let hasMore: boolean | undefined;
+    if (effectiveLimit !== undefined) {
+      const rootCount = this.current?.rootRows.size ?? 0;
+      const overscan = baseLimit?.overscan ?? 0;
+      if (rootCount > effectiveLimit) {
+        hasMore = true;
+      } else if (overscan === 0 && rootCount === effectiveLimit) {
+        const rootTable = this.ctx.tables.get(this.ctx.plan.root);
+        hasMore = (rootTable?.collection.size ?? 0) > effectiveLimit;
+      } else {
+        hasMore = false;
+      }
+    }
     const frame: DeltaFrame = {
       cutId: this.ctx.cutId,
       watermark: lsn,
       deltas,
       ...(this.paramEpoch > 0 ? { paramEpoch: this.paramEpoch } : {}),
+      ...(hasMore !== undefined ? { hasMore } : {}),
     };
     this.ctx.send({ type: "frame", frame });
   }
@@ -1067,7 +1121,13 @@ export function createServer(config: ServerConfig): IvmServer {
     : (config.tables as { readonly tableList: readonly Table<any, any, any>[] }).tableList;
   const tables = new Map<string, ManualCollection<any>>();
   const viewsByName = new Map<string, ViewDef<any, any>>();
+  const actionsByName = new Map<string, ActionImpl<any, any>>();
   for (const view of views) viewsByName.set(view.name, view);
+  for (const impl of config.actions ?? []) {
+    if (impl && impl.def && typeof impl.def.name === "string") {
+      actionsByName.set(impl.def.name, impl);
+    }
+  }
   for (const tableDef of tableDefs) {
     const meta = getTableMeta(tableDef);
     if (meta.kind !== "server") continue;
@@ -1184,11 +1244,12 @@ export function createServer(config: ServerConfig): IvmServer {
     op: "insert" | "update" | "delete",
     key: string,
     row: unknown,
+    effectiveSession: unknown = session,
   ) => ({
     op,
     key,
     ...(row !== undefined ? { row } : {}),
-    session,
+    session: effectiveSession,
   });
 
   const checkAuthorize = async (
@@ -1221,9 +1282,10 @@ export function createServer(config: ServerConfig): IvmServer {
     op: "insert" | "update" | "delete",
     key: string,
     row: unknown,
+    effectiveSession: unknown = session,
   ): boolean => {
     if (meta.authorize) {
-      const result = meta.authorize(authorizeCtx(meta, op, key, row) as any) as
+      const result = meta.authorize(authorizeCtx(meta, op, key, row, effectiveSession) as any) as
         | boolean
         | Promise<boolean>;
       if (result && typeof (result as Promise<boolean>).then === "function") {
@@ -1237,7 +1299,7 @@ export function createServer(config: ServerConfig): IvmServer {
         table: tableName,
         key,
         row,
-        session,
+        session: effectiveSession,
       });
       if (result && typeof (result as Promise<boolean>).then === "function") {
         throw new Error("Asynchronous authorize handlers are only supported for client mutations");
@@ -1401,6 +1463,57 @@ export function createServer(config: ServerConfig): IvmServer {
     send({ type: "frame", frame });
   };
 
+  const sendActionResult = (
+    clientSeq: number,
+    actionName: string,
+    ok: boolean,
+    value: unknown,
+    clientId?: string,
+  ) => {
+    const frame: DeltaFrame = {
+      cutId: "@action",
+      watermark: lsn,
+      ...(clientId !== undefined ? { clientId } : {}),
+      deltas: [
+        {
+          path: [actionName],
+          value: ok ? success(value, false) : failure(value),
+          weight: 1,
+          clock: clock(lsn, 0),
+          ackClientSeq: clientSeq,
+        },
+      ],
+    };
+    rememberAck(ackCacheKey(clientSeq, clientId), frame);
+    send({ type: "frame", frame });
+  };
+
+  const checkVersionConflict = (
+    tableName: string,
+    meta: TableMeta<any, any>,
+    key: string,
+    existing: AnyRow,
+    baseVersion: string | number | undefined,
+  ): void => {
+    const versionCol = meta.versionColumn;
+    if (!versionCol || baseVersion === undefined) return;
+    const actualVersion = existing[versionCol];
+    if (actualVersion === baseVersion) return;
+    const visible = isRowVisible(tableName, meta, existing);
+    throw new IvmConflictError({
+      message: `Conflict on ${tableName}:${key} (expected version ${String(baseVersion)}, found ${String(actualVersion)})`,
+      table: tableName,
+      key,
+      ...(typeof baseVersion === "string" || typeof baseVersion === "number"
+        ? { expectedVersion: baseVersion }
+        : {}),
+      ...(typeof actualVersion === "string" || typeof actualVersion === "number"
+        ? { actualVersion }
+        : {}),
+      ...(visible ? { currentRow: cleanRow(existing) } : {}),
+    });
+  };
+
   const applyAuthorizedMutation = (
     tableName: string,
     table: ManualCollection<any>,
@@ -1415,6 +1528,9 @@ export function createServer(config: ServerConfig): IvmServer {
         throw makeValidationError(tableName, keyInput, "insert requires a row object");
       }
       const incoming = cleanRow(rowInput as AnyRow);
+      if (meta.versionColumn && incoming[meta.versionColumn] === undefined) {
+        incoming[meta.versionColumn] = 1;
+      }
       const validated = validateRow(
         tableName,
         meta,
@@ -1440,6 +1556,9 @@ export function createServer(config: ServerConfig): IvmServer {
         });
       }
       const clean = cleanRow(validated);
+      if (meta.versionColumn && clean[meta.versionColumn] === undefined) {
+        clean[meta.versionColumn] = 1;
+      }
       table.apply([{ type: "insert", key, value: clean }]);
       return { key, row: clean };
     }
@@ -1457,14 +1576,19 @@ export function createServer(config: ServerConfig): IvmServer {
           `Update row key "${validatedKey}" does not match target key "${keyInput}"`,
         );
       }
-      if (!table.collection.has(keyInput)) {
+      const existingRaw = table.collection.get(keyInput);
+      if (!existingRaw) {
         throw new IvmNotFoundError({
           message: `Missing row ${keyInput} in table ${tableName}`,
           table: tableName,
           key: keyInput,
         });
       }
+      const existing = cleanRow(existingRaw as AnyRow);
       const clean = cleanRow(validated);
+      if (meta.versionColumn && typeof existing[meta.versionColumn] === "number") {
+        clean[meta.versionColumn] = Number(existing[meta.versionColumn]) + 1;
+      }
       table.apply([{ type: "update", key: keyInput, value: clean }]);
       return { key: keyInput, row: clean };
     }
@@ -1674,6 +1798,7 @@ export function createServer(config: ServerConfig): IvmServer {
     rowInput: unknown,
     clientSeq?: number,
     clientId?: string,
+    baseVersion?: string | number,
   ): Promise<{ key: string; row?: AnyRow }> => {
     const meta = table.meta;
     const authRow = resolveAuthRow(table, op, keyInput, rowInput);
@@ -1696,6 +1821,9 @@ export function createServer(config: ServerConfig): IvmServer {
         throw makeValidationError(tableName, keyInput, "insert requires a row object");
       }
       const incoming = cleanRow(rowInput as AnyRow);
+      if (meta.versionColumn && incoming[meta.versionColumn] === undefined) {
+        incoming[meta.versionColumn] = 1;
+      }
       const validated = validateRow(tableName, meta, safeKeyOf(meta, incoming), incoming);
       stagedKey = String(meta.getKey(validated));
       if (stagedKey === "" || stagedKey === "undefined" || stagedKey === "null") {
@@ -1716,6 +1844,9 @@ export function createServer(config: ServerConfig): IvmServer {
         });
       }
       stagedRow = cleanRow(validated);
+      if (meta.versionColumn && stagedRow[meta.versionColumn] === undefined) {
+        stagedRow[meta.versionColumn] = 1;
+      }
     } else if (op === "update") {
       if (!rowInput || typeof rowInput !== "object" || Array.isArray(rowInput)) {
         throw makeValidationError(tableName, keyInput, "update requires a row object");
@@ -1730,20 +1861,31 @@ export function createServer(config: ServerConfig): IvmServer {
           `Update row key "${validatedKey}" does not match target key "${keyInput}"`,
         );
       }
-      if (!table.collection.has(keyInput)) {
+      const existingRaw = table.collection.get(keyInput);
+      if (!existingRaw) {
         throw new IvmNotFoundError({
           message: `Missing row ${keyInput} in table ${tableName}`,
           table: tableName,
           key: keyInput,
         });
       }
+      const existing = cleanRow(existingRaw as AnyRow);
+      checkVersionConflict(tableName, meta, keyInput, existing, baseVersion);
       stagedRow = cleanRow(validated);
-    } else if (!table.collection.has(keyInput)) {
-      throw new IvmNotFoundError({
-        message: `Missing row ${keyInput} in table ${tableName}`,
-        table: tableName,
-        key: keyInput,
-      });
+      if (meta.versionColumn && typeof existing[meta.versionColumn] === "number") {
+        stagedRow[meta.versionColumn] = Number(existing[meta.versionColumn]) + 1;
+      }
+    } else {
+      const existingRaw = table.collection.get(keyInput);
+      if (!existingRaw) {
+        throw new IvmNotFoundError({
+          message: `Missing row ${keyInput} in table ${tableName}`,
+          table: tableName,
+          key: keyInput,
+        });
+      }
+      const existing = cleanRow(existingRaw as AnyRow);
+      checkVersionConflict(tableName, meta, keyInput, existing, baseVersion);
     }
 
     if (config.persistence) {
@@ -1849,6 +1991,15 @@ export function createServer(config: ServerConfig): IvmServer {
         if (stage && stage.has(key)) return stage.get(key) !== null;
         return tbl.collection.has(key);
       };
+      const getInStage = (tableName: string, tbl: ManualCollection<any>, key: string): AnyRow | undefined => {
+        const stage = stagedRows.get(tableName);
+        if (stage && stage.has(key)) {
+          const val = stage.get(key);
+          return val === null ? undefined : val;
+        }
+        const raw = tbl.collection.get(key);
+        return raw ? cleanRow(raw as AnyRow) : undefined;
+      };
       const setStage = (tableName: string, key: string, value: AnyRow | null) => {
         let stage = stagedRows.get(tableName);
         if (!stage) stagedRows.set(tableName, (stage = new Map()));
@@ -1871,6 +2022,9 @@ export function createServer(config: ServerConfig): IvmServer {
             throw makeValidationError(op.table, op.key, "insert requires a row object");
           }
           const incoming = cleanRow(op.row as AnyRow);
+          if (meta.versionColumn && incoming[meta.versionColumn] === undefined) {
+            incoming[meta.versionColumn] = 1;
+          }
           const validated = validateRow(op.table, meta, safeKeyOf(meta, incoming), incoming);
           const key = String(meta.getKey(validated));
           if (key === "" || key === "undefined" || key === "null") {
@@ -1891,6 +2045,9 @@ export function createServer(config: ServerConfig): IvmServer {
             });
           }
           const clean = cleanRow(validated);
+          if (meta.versionColumn && clean[meta.versionColumn] === undefined) {
+            clean[meta.versionColumn] = 1;
+          }
           setStage(op.table, key, clean);
           pushChange(op.table, { type: "insert", key, value: clean });
           results.push({ table: op.table, op: "insert", key, row: clean });
@@ -1908,25 +2065,32 @@ export function createServer(config: ServerConfig): IvmServer {
               `Update row key "${validatedKey}" does not match target key "${op.key}"`,
             );
           }
-          if (!hasInStage(op.table, tbl, op.key)) {
+          const existing = getInStage(op.table, tbl, op.key);
+          if (!existing) {
             throw new IvmNotFoundError({
               message: `Missing row ${op.key} in table ${op.table}`,
               table: op.table,
               key: op.key,
             });
           }
+          checkVersionConflict(op.table, meta, op.key, existing, op.baseVersion);
           const clean = cleanRow(validated);
+          if (meta.versionColumn && typeof existing[meta.versionColumn] === "number") {
+            clean[meta.versionColumn] = Number(existing[meta.versionColumn]) + 1;
+          }
           setStage(op.table, op.key, clean);
           pushChange(op.table, { type: "update", key: op.key, value: clean });
           results.push({ table: op.table, op: "update", key: op.key, row: clean });
         } else if (op.op === "delete") {
-          if (!hasInStage(op.table, tbl, op.key)) {
+          const existing = getInStage(op.table, tbl, op.key);
+          if (!existing) {
             throw new IvmNotFoundError({
               message: `Missing row ${op.key} in table ${op.table}`,
               table: op.table,
               key: op.key,
             });
           }
+          checkVersionConflict(op.table, meta, op.key, existing, op.baseVersion);
           setStage(op.table, op.key, null);
           pushChange(op.table, { type: "delete", key: op.key });
           results.push({ table: op.table, op: "delete", key: op.key });
@@ -2026,7 +2190,16 @@ export function createServer(config: ServerConfig): IvmServer {
       return;
     }
     try {
-      await performMutation(msg.table, table, msg.op, msg.key, msg.row, msg.clientSeq, msg.clientId);
+      await performMutation(
+        msg.table,
+        table,
+        msg.op,
+        msg.key,
+        msg.row,
+        msg.clientSeq,
+        msg.clientId,
+        msg.baseVersion,
+      );
       if (closed) return;
       emitEvent({
         type: "mutation",
@@ -2049,6 +2222,68 @@ export function createServer(config: ServerConfig): IvmServer {
         clientSeq: msg.clientSeq,
       });
       sendAck(msg.clientSeq, msg.table, msg.key, false, error, msg.clientId);
+    }
+  };
+
+  const handleAction = async (msg: Extract<ClientMessage, { type: "action" }>) => {
+    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId));
+    if (cached) {
+      send({ type: "frame", frame: cached });
+      return;
+    }
+    const actionName = typeof msg.action === "string" ? msg.action : "";
+    const pathName = actionName || "@unknown";
+    const impl = actionsByName.get(actionName);
+    if (!impl) {
+      const error = new IvmNotFoundError({
+        message: `Unknown action "${actionName}"`,
+        table: "@action",
+        key: actionName,
+      });
+      emitEvent({ type: "action", action: actionName, ok: false, clientSeq: msg.clientSeq });
+      sendActionResult(msg.clientSeq, pathName, false, error, msg.clientId);
+      return;
+    }
+    try {
+      const validatedInput = await validateActionSchema(
+        impl.def.input,
+        msg.input,
+        `action "${actionName}" input`,
+      );
+      if (closed) return;
+      if (impl.authorize) {
+        const allowed = await impl.authorize({ input: validatedInput, session });
+        if (closed) return;
+        if (!allowed) {
+          throw new IvmAuthError({
+            message: `Unauthorized action "${actionName}"`,
+            table: "@action",
+            key: actionName,
+          });
+        }
+      }
+      const rawOutput = await impl.handler({
+        input: validatedInput,
+        server,
+        session,
+      });
+      if (closed) return;
+      const validatedOutput = await validateActionSchema(
+        impl.def.output,
+        rawOutput,
+        `action "${actionName}" output`,
+      );
+      if (closed) return;
+      // CRITICAL CAUSAL ORDERING INVARIANT: flush all cut DeltaFrames produced
+      // during `handler` BEFORE emitting the `@action` response frame!
+      flushAll();
+      emitEvent({ type: "action", action: actionName, ok: true, clientSeq: msg.clientSeq });
+      sendActionResult(msg.clientSeq, pathName, true, validatedOutput, msg.clientId);
+    } catch (error) {
+      if (closed) return;
+      flushAll();
+      emitEvent({ type: "action", action: actionName, ok: false, clientSeq: msg.clientSeq });
+      sendActionResult(msg.clientSeq, pathName, false, error, msg.clientId);
     }
   };
 
@@ -2213,6 +2448,8 @@ export function createServer(config: ServerConfig): IvmServer {
       enqueueMutation(() => handleMutate(msg));
     } else if (msg.type === "mutateBatch") {
       enqueueMutation(() => handleMutateBatch(msg));
+    } else if (msg.type === "action") {
+      enqueueMutation(() => handleAction(msg));
     }
   });
 
@@ -2397,7 +2634,11 @@ export function createServer(config: ServerConfig): IvmServer {
   };
 
   const server: IvmServer = {
-    insert(tableOrName: Table<any, any, any> | string, row: Record<string, unknown>) {
+    insert(
+      tableOrName: Table<any, any, any> | string,
+      row: Record<string, unknown>,
+      options?: ServerMutationOptions,
+    ) {
       const { tableName, table } = resolveTable(tableOrName);
       if (!table) {
         throw new IvmNotFoundError({
@@ -2408,7 +2649,8 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       const key = safeKeyOf(table.meta, row);
       const authRow = row;
-      if (!checkAuthorizeSync(tableName, table.meta, "insert", key, authRow)) {
+      const effectiveSession = options && "session" in options ? options.session : session;
+      if (!checkAuthorizeSync(tableName, table.meta, "insert", key, authRow, effectiveSession)) {
         throw makeAuthError(tableName, key);
       }
       const result = applyAuthorizedMutation(tableName, table, "insert", key, row);
@@ -2421,6 +2663,7 @@ export function createServer(config: ServerConfig): IvmServer {
       tableOrName: Table<any, any, any> | string,
       key: string,
       row: Record<string, unknown>,
+      options?: ServerMutationOptions,
     ) {
       const { tableName, table } = resolveTable(tableOrName);
       if (!table) {
@@ -2430,7 +2673,8 @@ export function createServer(config: ServerConfig): IvmServer {
           key,
         });
       }
-      if (!checkAuthorizeSync(tableName, table.meta, "update", key, row)) {
+      const effectiveSession = options && "session" in options ? options.session : session;
+      if (!checkAuthorizeSync(tableName, table.meta, "update", key, row, effectiveSession)) {
         throw makeAuthError(tableName, key);
       }
       const res = applyAuthorizedMutation(tableName, table, "update", key, row);
@@ -2438,7 +2682,11 @@ export function createServer(config: ServerConfig): IvmServer {
       publishPubSub([{ table: tableName, op: "update", key, ...(res.row ? { row: res.row } : {}) }]);
       emitEvent({ type: "mutation", source: "server", table: tableName, op: "update", key, ok: true });
     },
-    delete(tableOrName: Table<any, any, any> | string, key: string) {
+    delete(
+      tableOrName: Table<any, any, any> | string,
+      key: string,
+      options?: ServerMutationOptions,
+    ) {
       const { tableName, table } = resolveTable(tableOrName);
       if (!table) {
         throw new IvmNotFoundError({
@@ -2449,7 +2697,8 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       const existing = table.collection.get(key);
       const authRow = existing ? cleanRow(existing as AnyRow) : undefined;
-      if (!checkAuthorizeSync(tableName, table.meta, "delete", key, authRow)) {
+      const effectiveSession = options && "session" in options ? options.session : session;
+      if (!checkAuthorizeSync(tableName, table.meta, "delete", key, authRow, effectiveSession)) {
         throw makeAuthError(tableName, key);
       }
       applyAuthorizedMutation(tableName, table, "delete", key, undefined);

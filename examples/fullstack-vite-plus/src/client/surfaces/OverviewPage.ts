@@ -1,5 +1,5 @@
 import { defineSurface } from "@doeixd/uivm/client";
-import { createDraft, h } from "@doeixd/uivm/dom";
+import { createDraft, h, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { projectModal, projects } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
@@ -34,6 +34,11 @@ export const OverviewPage = defineSurface(
     },
   },
   (req) => {
+    useHead(() => ({
+      title: "Workspace Overview — Pulse",
+      meta: [{ name: "description", content: "Live Drizzle + SQLite workspace overview." }],
+    }));
+
     let nameInputEl: HTMLInputElement | undefined;
     let descInputEl: HTMLInputElement | undefined;
 
@@ -168,6 +173,7 @@ export const OverviewPage = defineSurface(
         h.list(req.views.projects, {
           tag: "div",
           attrs: h.Class("project-grid"),
+          loading: () => h.div([h.Class("empty-box")], ["Loading projects…"]),
           empty: () =>
             EmptyState({
               icon: OverviewGridIcon(16),
@@ -208,115 +214,107 @@ export const OverviewPage = defineSurface(
             ),
         }),
 
-        // Create Project Modal rendered into document.body via h.portal
-        h.when(
-          () => modal().open,
-          () =>
-            h.portal(document.body, () =>
-              h.div(
-                [
-                  h.Class("modal-backdrop"),
-                  h.OnClick((e) => {
-                    if (e.target === e.currentTarget) modal.set({ open: false });
-                  }),
-                ],
-                [
-                  h.form(
-                    [h.Class("modal-card"), h.Novalidate(true), h.OnSubmit(createProject)],
+        // Create Project Modal via accessible h.dialog primitive
+        h.dialog({
+          open: () => modal().open,
+          onClose: () => modal.set({ open: false }),
+          backdropClass: "modal-backdrop",
+          ariaLabel: "New Project",
+          initialFocus: () => nameInputEl,
+          content: () =>
+            h.form(
+              [h.Class("modal-card"), h.Novalidate(true), h.OnSubmit(createProject)],
+              [
+                h.div([h.Class("modal-header")], [
+                  h.h2([], ["New Project"]),
+                  h.button(
                     [
-                      h.div([h.Class("modal-header")], [
-                        h.h2([], ["New Project"]),
-                        h.button(
-                          [
-                            h.Type("button"),
-                            h.Class("btn-icon"),
-                            h.Attr("aria-label", "Close modal"),
-                            h.OnClick(() => modal.set({ open: false })),
-                          ],
-                          [CloseIcon(14)],
-                        ),
-                      ]),
-                      h.div([h.Class("modal-body")], [
-                        h.label([h.Class("field")], [
-                          h.span([], ["Project Name"]),
-                          h.input([
-                            h.Type("text"),
-                            h.Class(() => ({
-                              input: true,
-                              "input-invalid": Boolean(modal.error("name")),
-                            })),
-                            h.Placeholder("e.g. Mobile App"),
-                            h.ref((el) => {
-                              nameInputEl = el as HTMLInputElement;
-                            }),
-                            ...modal.field("name"),
-                          ]),
-                          h.when(
-                            () => Boolean(modal.error("name")),
-                            () =>
-                              h.span([h.Class("field-error-inline"), h.Role("alert")], [
-                                AlertCircleIcon(12),
-                                h.text(() => modal.error("name") ?? ""),
-                              ]),
-                          ),
-                        ]),
-                        h.label([h.Class("field")], [
-                          h.span([], ["Description"]),
-                          h.input([
-                            h.Type("text"),
-                            h.Class("input"),
-                            h.Placeholder("What is this project tracking?"),
-                            h.ref((el) => {
-                              descInputEl = el as HTMLInputElement;
-                            }),
-                            ...modal.field("description"),
-                          ]),
-                        ]),
-                        h.div([h.Class("field")], [
-                          h.span([], ["Accent"]),
-                          h.div(
-                            [h.Class("color-picker")],
-                            COLORS.map((color) =>
-                              h.button(
-                                [
-                                  h.Type("button"),
-                                  h.Class(() => ({
-                                    "color-swatch": true,
-                                    active: modal().color === color,
-                                  })),
-                                  h.Style({ background: color }),
-                                  h.OnClick(() => modal.set({ color })),
-                                ],
-                                [],
-                              ),
-                            ),
-                          ),
-                        ]),
-                      ]),
-                      h.div([h.Class("modal-actions")], [
-                        h.button(
-                          [
-                            h.Type("button"),
-                            h.Class("btn btn-ghost"),
-                            h.OnClick(() => modal.set({ open: false })),
-                          ],
-                          ["Cancel"],
-                        ),
-                        h.button(
-                          [
-                            h.Type("submit"),
-                            h.Class("btn btn-primary"),
-                            h.Attr("aria-busy", () => (modal.pending() ? "true" : "false")),
-                          ],
-                          [() => (modal.pending() ? SpinnerIcon(12) : null), "Create Project"],
-                        ),
-                      ]),
+                      h.Type("button"),
+                      h.Class("btn-icon"),
+                      h.Attr("aria-label", "Close modal"),
+                      h.OnClick(() => modal.set({ open: false })),
                     ],
+                    [CloseIcon(14)],
                   ),
-                ],
-              ),
+                ]),
+                h.div([h.Class("modal-body")], [
+                  h.label([h.Class("field")], [
+                    h.span([], ["Project Name"]),
+                    h.input([
+                      h.Type("text"),
+                      h.Class(() => ({
+                        input: true,
+                        "input-invalid": Boolean(modal.error("name")),
+                      })),
+                      h.Placeholder("e.g. Mobile App"),
+                      h.ref((el) => {
+                        nameInputEl = el as HTMLInputElement;
+                      }),
+                      ...modal.field("name"),
+                    ]),
+                    h.when(
+                      () => Boolean(modal.error("name")),
+                      () =>
+                        h.span([h.Class("field-error-inline"), h.Role("alert")], [
+                          AlertCircleIcon(12),
+                          h.text(() => modal.error("name") ?? ""),
+                        ]),
+                    ),
+                  ]),
+                  h.label([h.Class("field")], [
+                    h.span([], ["Description"]),
+                    h.input([
+                      h.Type("text"),
+                      h.Class("input"),
+                      h.Placeholder("What is this project tracking?"),
+                      h.ref((el) => {
+                        descInputEl = el as HTMLInputElement;
+                      }),
+                      ...modal.field("description"),
+                    ]),
+                  ]),
+                  h.div([h.Class("field")], [
+                    h.span([], ["Accent"]),
+                    h.div(
+                      [h.Class("color-picker")],
+                      COLORS.map((color) =>
+                        h.button(
+                          [
+                            h.Type("button"),
+                            h.Class(() => ({
+                              "color-swatch": true,
+                              active: modal().color === color,
+                            })),
+                            h.Style({ background: color }),
+                            h.OnClick(() => modal.set({ color })),
+                          ],
+                          [],
+                        ),
+                      ),
+                    ),
+                  ]),
+                ]),
+                h.div([h.Class("modal-actions")], [
+                  h.button(
+                    [
+                      h.Type("button"),
+                      h.Class("btn btn-ghost"),
+                      h.OnClick(() => modal.set({ open: false })),
+                    ],
+                    ["Cancel"],
+                  ),
+                  h.button(
+                    [
+                      h.Type("submit"),
+                      h.Class("btn btn-primary"),
+                      h.Attr("aria-busy", () => (modal.pending() ? "true" : "false")),
+                    ],
+                    [() => (modal.pending() ? SpinnerIcon(12) : null), "Create Project"],
+                  ),
+                ]),
+              ],
             ),
-        ),
+        }),
       ]),
     ]);
   },

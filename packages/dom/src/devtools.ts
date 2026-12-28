@@ -18,7 +18,10 @@ export interface DevtoolsClientEvent {
   readonly table?: string;
   readonly op?: string;
   readonly key?: string;
+  readonly action?: string;
   readonly ok?: boolean;
+  readonly conflict?: boolean;
+  readonly errorTag?: string;
   readonly fromPreload?: boolean;
 }
 
@@ -137,11 +140,37 @@ function summarizeEvent(event: DevtoolsClientEvent): string {
       return `${event.view ?? event.cutId ?? ""}`;
     case "mutation:send":
       return `#${event.clientSeq ?? "?"} ${event.op ?? ""} ${event.table ?? ""}:${event.key ?? ""}`;
-    case "mutation:ack":
-      return `#${event.clientSeq ?? "?"} ${event.ok ? "OK" : "REJECT"} ${event.table ?? ""}:${event.key ?? ""} @wm ${String(event.watermark ?? 0n)}`;
+    case "mutation:ack": {
+      const outcome = event.ok
+        ? "OK"
+        : event.conflict || event.errorTag === "IvmConflictError"
+          ? "CONFLICT"
+          : "REJECT";
+      return `#${event.clientSeq ?? "?"} ${outcome} ${event.table ?? ""}:${event.key ?? ""} @wm ${String(event.watermark ?? 0n)}`;
+    }
+    case "action:send":
+      return `#${event.clientSeq ?? "?"} ${event.action ?? ""}`;
+    case "action:ack": {
+      const outcome = event.ok
+        ? "OK"
+        : event.errorTag
+          ? `ERR:${event.errorTag}`
+          : "REJECT";
+      return `#${event.clientSeq ?? "?"} ${outcome} ${event.action ?? ""} @wm ${String(event.watermark ?? 0n)}`;
+    }
+    case "session:reset":
+      return "Session reset & caches cleared";
     default:
       return JSON.stringify(event);
   }
+}
+
+function eventTypeColor(event: DevtoolsClientEvent): string {
+  if (event.type === "session:reset") return "#fbbf24";
+  if (event.type === "action:send") return "#c084fc";
+  if (event.type === "action:ack") return event.ok ? "#a78bfa" : "#f87171";
+  if (event.type === "mutation:ack" && event.ok === false) return "#f87171";
+  return "#38bdf8";
 }
 
 export function mountDevtools(
@@ -454,7 +483,7 @@ export function mountDevtools(
                             ],
                             [
                               h.span([h.Style({ color: "#64748b" })], [item.time]),
-                              h.span([h.Style({ color: "#38bdf8", fontWeight: "600" })], [item.event.type]),
+                              h.span([h.Style({ color: eventTypeColor(item.event), fontWeight: "600" })], [item.event.type]),
                               h.span([h.Style({ color: "#cbd5e1" })], [summarizeEvent(item.event)]),
                             ],
                           ),

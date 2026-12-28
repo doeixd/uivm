@@ -21,26 +21,38 @@ import {
 - `key?: (keyof Row & string) | ((row: Row) => string | number)` — primary key column name (defaults to `"id"`) or extractor function.
 - `keyColumn?: keyof Row & string` — explicit key column name (useful when `key` is a custom extractor).
 - `schema?: StandardSchemaV1<InputRow, Row>` — any Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1(...)`, Zod, Valibot, ArkType). Forwarded to TanStack DB and executed synchronously on server writes; failures emit `IvmValidationError`.
-- `validate?: (row: Row) => void | boolean` — lightweight sync predicate (`false` or thrown error → `IvmValidationError`).
+- `validate?: (row: Row) => void | boolean | string | readonly ValidationIssue[]` — lightweight sync validator (`false`, non-empty string, `ValidationIssue[]`, or thrown error → `IvmValidationError` with structured field `issues`).
 - `authorize?: ({ op, key, row, session }) => boolean | Promise<boolean>` — server write gate; returning `false` rejects with `IvmAuthError` *before* validation or mutation.
 - `scope?: ({ session }) => (row: Readonly<Row>) => boolean` — read-side row-level security predicate applied *before* `limit` on live cuts, joins, includes, and `dehydrateCut`.
+- `versionColumn?: keyof Row & string` — opt in to optimistic concurrency: inserts initialize numeric version to `1`, updates auto-increment `+1`, clients automatically send `baseVersion`, and stale writes reject with RLS-safe `IvmConflictError({ expectedVersion, actualVersion, currentRow })`.
+- `defaultId?: () => string` — optional automatic client-side key generator (pair with `createId()`) invoked by `client.tx.insert` / `upsert` / `batch` when the key column is omitted or empty.
+- **Local-only traits (`localTable` / `localSingleton`):**
+  - `persist?: boolean | string` — opt in to `localStorage` persistence (`true` uses `"uivm:local:<name>"`, or pass a custom storage key); auto-wired by `db.createClient({ persist })` (pass `persist: false` in SSR).
+  - `broadcast?: boolean` — opt in to multi-tab `BroadcastChannel` sync (tab-local by default when omitted/false); auto-wired by `db.createClient({ broadcast })` and `attachBroadcastSync(client)`.
 
 ### `localSingleton` / `localAtom`
-Zero-key-boilerplate browser state that is still a genuine `localTable` (so it joins directly into `defineView` and drives parameterized server cuts):
+Zero-key-boilerplate browser state that is still a genuine `localTable` (so it joins directly into `defineView` and drives parameterized server cuts). Its handle is **callable and auto-tracked** inside `@doeixd/uivm/dom` (`h.*` and `effect()`):
 
 ```ts
 export const route = localSingleton("route", { projectId: "p1", filter: "all" as "all" | "open" });
-// Optional custom internal key (defaults to "singleton"):
-export const prefs = localAtom("prefs", { compact: false }, { key: "active" });
+export const theme = localAtom("theme", { mode: "dark" as "dark" | "light" }, {
+  persist: "app:theme",
+  broadcast: true,
+});
 
 // On client:
-const routeHandle = client.singleton(route);
-routeHandle.get();                       // Readonly<{ projectId: string; filter: "all" | "open" }> (strips `id`)
-routeHandle.set({ projectId: "p2" });    // partial merge
-routeHandle.replace({ projectId: "p2", filter: "open" });
-routeHandle.update((prev) => ({ ...prev, filter: "open" }));
-const unsub = routeHandle.subscribe((state) => console.log(state));
+const themeState = client.singleton(theme);
+themeState().mode;                       // auto-tracked column-granular read in DOM / sync read outside!
+themeState.get();                        // equivalent to themeState()
+themeState.set({ mode: "light" });       // partial merge
+themeState.replace({ mode: "dark" });
+themeState.update((prev) => ({ ...prev, mode: prev.mode === "dark" ? "light" : "dark" }));
+const unsub = themeState.subscribe((state) => console.log(state));
 ```
+
+### Direct `LiveStream` on Local Tables & Built-In `client.status`
+- `client.localStream(toasts)` / `client.db.toasts.stream` returns an auto-tracked `LiveStream<Row>` directly over a `localTable` — pass `client.db.toasts` straight into `h.list(client.db.toasts, ...)` with **0 views**.
+- `client.status` is a callable, column-granular auto-tracked `LiveValue<ClientStatus>` (`online`, `queuedMutations`, `pendingMutations`, `activeCuts`, `watermark`), automatically wired to `OfflineTransport.onStatusChange` / `onQueueChange`.
 
 ---
 
@@ -53,10 +65,12 @@ import { createDb } from "@doeixd/uivm/client";
 
 export const db = createDb({ todos, comments, route });
 
-// Browser: auto-wires localTables, seeds localSingletons, and attaches `client.db`:
+// Browser: auto-wires localTables, seeds localSingletons, wires `persist` & `broadcast` traits, and attaches `client.db`:
 const client = db.createClient({
   transport: transport.client,
   views: [projectTodos],
+  broadcast: "my-app:sync", // optional: syncs local tables marked `broadcast: true`
+  persist: true,            // default true (pass `false` in SSR)
 });
 
 client.db.todos.insert({ id: "t2", projectId: "p1", title: "Ship", done: false });
@@ -64,7 +78,10 @@ client.db.todos.patch("t2", { done: true });
 client.db.todos.update("t2", (row) => ({ ...row, title: row.title.toUpperCase() }));
 client.db.todos.upsert({ id: "t2", projectId: "p1", title: "Updated", done: true });
 client.db.todos.delete("t2");
-client.db.route.set({ projectId: "p2" }); // LocalSingleton binds to SingletonHandle!
+client.db.todos.table;                   // underlying Table<Todo> descriptor (used by txState.patch / draft.insert)
+client.db.route().projectId;             // callable auto-tracked SingletonHandle!
+client.db.route.set({ projectId: "p2" });
+client.db.toasts.stream;                 // direct LiveStream<Toast> for localTable!
 
 // Or bind to an already-created client:
 const bound = db.bind(existingClient);
@@ -89,14 +106,79 @@ const server = createServer({ transport: transport.server, views: [projectTodos]
 - Strips TanStack DB `$*` virtual keys (`$key`, `$hasPendingWrites`).
 - Converts every nested `include(...)` `Collection<ChildRow>` into `LiveStream<NormalizeViewRow<ChildRow>>`.
 
-### Single-Row, Count & Aggregate Views
+### Single-Row, Unwrapped Value Readers, Count & Aggregate Views
 Every `MountedView<Row>` exposes:
-- `mounted.rows` — `LiveStream<Row>` (for `h.keyedList` / `h.list`).
-- `mounted.one` — `LiveValue<Entry<Row, unknown> | undefined>` tracking the first visible entry (`get()` + `subscribe()`). Ideal for detail pages and scalar aggregate queries; pair with `h.matchOne(mounted, ...)`.
-- `mounted.count` — `LiveValue<number>` tracking visible row count (`get()` + `subscribe()`).
+- `mounted.rows` — auto-tracked `LiveStream<Row>` (`keys()`, `get(key)`, `entries()`, `values()`, `value(key)`).
+- `mounted.values()` / `mounted.value(key)` / `mounted.first()` — auto-tracked unwrapped `Success` row readers (eliminates boilerplate `AsyncResult.isSuccess` unwrap loops).
+- `mounted.one` — callable auto-tracked `LiveValue<Entry<Row, unknown> | undefined>` (`mounted.one()`). Ideal for detail pages and scalar aggregate queries; pair with `h.matchOne(mounted, ...)`.
+- `mounted.count` — callable auto-tracked `LiveValue<number>` (`mounted.count()`).
+- `mounted.loading` — callable auto-tracked `LiveValue<boolean>`: `true` only before the first confirmed frame lands on a cold remote cut (`false` for local views, hydrated cuts, and param switches).
+- `mounted.hasMore` — callable auto-tracked `LiveValue<boolean>`: `true` when `.limit(K)` has additional rows on the server beyond `windowLimit()`.
+- **Declarative `params` in `defineView`:** Pass `params: { projectId: param.string("p-core") }` to auto-bind an internal `__uivm_route` singleton as `t.$params` inside `query: (q, t) => q.from(...).innerJoin({ $params: t.$params }, ...)` without creating a manual `route` table.
+
+### Typed Non-CRUD Server Actions (`defineAction` / `implementAction`)
+Multiplex imperative domain commands over the same transport with Standard Schema validation, `authorize`, causal watermark ordering (all cut frames emitted before `@action` resolves), and non-idempotent offline safety (`IvmOfflineError` when offline unless `idempotent: true`):
+
+```ts
+// Shared (@doeixd/uivm/client):
+export const inviteMember = defineAction({
+  name: "org.inviteMember",
+  input: Schema.Struct({ email: Schema.String }),
+  output: Schema.Struct({ inviteId: Schema.String }),
+});
+
+// Server (@doeixd/uivm/server):
+createServer({
+  transport, tables, views,
+  actions: [
+    implementAction(inviteMember, {
+      authorize: ({ session }) => (session as any)?.role === "admin",
+      handler: async ({ input, server }) => ({ inviteId: createId() }),
+    }),
+  ],
+});
+
+// Client (@doeixd/uivm/client) or inside defineSurface({ actions: { inviteMember } }):
+const res = await txState.track(client.action(inviteMember, { email: "ada@example.com" }));
+```
 - `mounted.params()` / `mounted.updateParams(params)` — inspect or explicitly override cut params.
 - `mounted.stats()` — `{ active, entries, visible, nestedStreams, nestedEntries, mirrorRows, resultRows }`.
 - `mounted.watermark` — latest server LSN seen by this cut (`bigint`).
+
+### Client-Side Derived Views & Derived Scalar Values (`defineDerivedView` / `defineDerivedValue`)
+Refine, filter, enrich, or aggregate existing views purely right of the cut line with **0 extra server cuts** and **0 round-trips** on local filter edits (preserving `AsyncResult` `waiting`, `Failure`, and nested streams):
+
+```ts
+import { defineDerivedView, defineDerivedValue } from "@doeixd/uivm/client";
+
+// Filtered collection reusing `projectIssuesView` (exposes `.parent` for unfiltered `parent.count()`):
+export const filteredIssuesView = defineDerivedView({
+  name: "filteredIssues",
+  from: projectIssuesView,
+  state: { filters },
+  filter: (row, { filters: f }) =>
+    (f.status === "all" || row.status === f.status) &&
+    row.title.toLowerCase().includes(f.search.trim().toLowerCase()),
+});
+
+// Enriched collection joining a secondary aggregate view:
+export const overviewProjectsView = defineDerivedView({
+  name: "overviewProjects",
+  from: allProjectsView,
+  with: { stats: projectStatsView },
+  map: (project, { stats }) => ({
+    ...project,
+    issueCount: Number(stats.find((s) => s.projectId === project.id)?.total ?? 0),
+  }),
+});
+
+// Derived scalar KPI (`LiveValue<number>` mountable via `client.mount(totalIssuesValue)` or `defineSurface({ values })`):
+export const totalIssuesValue = defineDerivedValue({
+  name: "totalIssues",
+  from: { stats: projectStatsView },
+  compute: ({ stats }) => stats.reduce((sum, s) => sum + Number(s.total), 0),
+});
+```
 
 Example aggregate view:
 ```ts
@@ -177,7 +259,7 @@ const narrow = TodoRowFragment.mask(widerRow, { strict: true });
 
 ## 5. Composable Surfaces & Typed DI (`defineSurface` / `withRequirements`)
 
-Declare upward-composable UI requirements (`views`, `writes`, `state`, `services`) for automatic multi-view preloading, SSR dehydration, and zero-prop-drilling dependency injection:
+Declare upward-composable UI requirements (`views`, `values`, `writes`, `state`, `services`) for automatic shared-cut deduplication, multi-view preloading, SSR dehydration, and zero-prop-drilling dependency injection:
 
 ```ts
 import {
@@ -193,9 +275,10 @@ const Theme = service<"light" | "dark">("Theme", "light"); // optional defaultVa
 
 const TodoListSurface = defineSurface(
   {
-    views: { todos: projectTodos },
-    writes: { todos },       // resolved to BoundTableHandle<Todo>
-    state: { route },        // resolved to SingletonHandle<RouteState>
+    views: { todos: filteredTodosView }, // accepts ViewDef or DerivedViewDef (auto-reuses shared base cuts!)
+    values: { total: totalTodosValue },  // accepts DerivedValueDef -> auto-tracked LiveValue<Out>
+    writes: { todos },                   // resolved to BoundTableHandle<Todo> (with `.table` metadata)
+    state: { filters },                  // resolved to callable SingletonHandle<FilterState>
     services: { analytics: Analytics, theme: Theme },
   },
   (req, props: { heading: string }) =>

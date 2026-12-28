@@ -240,9 +240,18 @@ export function createPulseApp(
     },
   );
 
-  // Declarative zero-flicker nested router outlet (auto-disposes on owner cleanup!)
+  // Declarative zero-flicker nested router outlet with held transitions & route-level fault isolation!
   const outlet = routerOutlet(router, {
     services: { client, router, controls, feedback },
+    transitionHoldMs: 100,
+    errorFallback: ({ error, reset }) =>
+      h.div([h.Class("page")], [
+        h.div([h.Class("empty-box"), h.Role("alert")], [
+          AlertCircleIcon(16),
+          h.p([], [`Route error: ${error instanceof Error ? error.message : String(error)}`]),
+          h.button([h.Type("button"), h.Class("btn btn-sm"), h.OnClick(reset)], ["Retry"]),
+        ]),
+      ]),
   });
 
   onCleanup(() => {
@@ -398,177 +407,165 @@ export function createPulseApp(
     // Main content column hosting declarative nested router outlet
     h.main([h.Class("main")], [outlet.el]),
 
-    // Command Palette Modal (Cmd/Ctrl + K) via h.portal
-    h.when(
-      () => uiState().paletteOpen,
-      () =>
-        h.portal(document.body, () =>
-          h.div(
-            [
-              h.Class("modal-backdrop"),
-              h.Attr("data-command-palette", "true"),
-              h.OnClick((e) => {
-                if (e.target === e.currentTarget) uiState.set({ paletteOpen: false });
+    // Command Palette Modal (Cmd/Ctrl + K) via accessible `h.dialog`
+    h.dialog({
+      open: () => uiState().paletteOpen,
+      onClose: () => uiState.set({ paletteOpen: false }),
+      backdropClass: "modal-backdrop",
+      ariaLabel: "Command Palette",
+      initialFocus: () => paletteInputEl,
+      content: () =>
+        h.div([h.Class("palette-card"), h.Attr("data-command-palette", "true")], [
+          h.div([h.Class("palette-search-row")], [
+            SearchIcon(14),
+            h.input([
+              h.Type("text"),
+              h.Class("palette-input"),
+              h.Attr("data-palette-input", "true"),
+              h.Placeholder("Type a command or jump to a project…"),
+              h.ref((el) => {
+                paletteInputEl = el as HTMLInputElement;
               }),
-            ],
-            [
-              h.div([h.Class("palette-card")], [
-                h.div([h.Class("palette-search-row")], [
-                  SearchIcon(14),
-                  h.input([
-                    h.Type("text"),
-                    h.Class("palette-input"),
-                    h.Attr("data-palette-input", "true"),
-                    h.Placeholder("Type a command or jump to a project…"),
-                    h.ref((el) => {
-                      paletteInputEl = el as HTMLInputElement;
-                    }),
-                    h.bindInput(
-                      () => uiState().paletteQuery,
-                      (paletteQuery) => uiState.set({ paletteQuery, paletteIndex: 0 }),
-                    ),
-                    h.OnKeyDown((e) => {
-                      const items = buildCommands();
-                      if (e.key === "ArrowDown") {
-                        e.preventDefault();
-                        if (items.length > 0) {
-                          uiState.update((prev) => ({
-                            ...prev,
-                            paletteIndex: (prev.paletteIndex + 1) % items.length,
-                          }));
-                        }
-                      } else if (e.key === "ArrowUp") {
-                        e.preventDefault();
-                        if (items.length > 0) {
-                          uiState.update((prev) => ({
-                            ...prev,
-                            paletteIndex: (prev.paletteIndex - 1 + items.length) % items.length,
-                          }));
-                        }
-                      } else if (e.key === "Enter") {
-                        e.preventDefault();
-                        const chosen = items[uiState().paletteIndex];
-                        if (chosen) {
-                          uiState.set({ paletteOpen: false });
-                          chosen.run();
-                        }
-                      }
-                    }),
-                  ]),
-                  h.span([h.Class("kbd")], ["esc"]),
-                ]),
-                h.ul([h.Class("palette-list")], [
-                  () => {
-                    const items = buildCommands();
-                    if (items.length === 0) {
-                      return h.li([h.Class("empty-box")], ["No matching commands."]);
-                    }
-                    return items.map((cmd, idx) =>
-                      h.li([], [
-                        h.button(
-                          [
-                            h.Type("button"),
-                            h.Class(() => ({
-                              "palette-item": true,
-                              active: uiState().paletteIndex === idx,
-                            })),
-                            h.OnMouseEnter(() => uiState.set({ paletteIndex: idx })),
-                            h.OnClick(() => {
-                              uiState.set({ paletteOpen: false });
-                              cmd.run();
-                            }),
-                          ],
-                          [
-                            h.span([h.Class("palette-item-left")], [cmd.label]),
-                            h.span([h.Class("palette-group")], [cmd.group]),
-                            cmd.shortcut ? h.span([h.Class("kbd")], [cmd.shortcut]) : null,
-                          ],
-                        ),
-                      ]),
-                    );
-                  },
-                ]),
-              ]),
-            ],
-          ),
-        ),
-    ),
-
-    // Keyboard & Vim Shortcuts Cheat-Sheet Modal (?) via h.portal
-    h.when(
-      () => uiState().shortcutsOpen,
-      () =>
-        h.portal(document.body, () =>
-          h.div(
-            [
-              h.Class("modal-backdrop"),
-              h.Attr("data-shortcuts-modal", "true"),
-              h.OnClick((e) => {
-                if (e.target === e.currentTarget) uiState.set({ shortcutsOpen: false });
+              h.bindInput(
+                () => uiState().paletteQuery,
+                (paletteQuery) => uiState.set({ paletteQuery, paletteIndex: 0 }),
+              ),
+              h.OnKeyDown((e) => {
+                const items = buildCommands();
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  if (items.length > 0) {
+                    uiState.update((prev) => ({
+                      ...prev,
+                      paletteIndex: (prev.paletteIndex + 1) % items.length,
+                    }));
+                  }
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  if (items.length > 0) {
+                    uiState.update((prev) => ({
+                      ...prev,
+                      paletteIndex: (prev.paletteIndex - 1 + items.length) % items.length,
+                    }));
+                  }
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  const chosen = items[uiState().paletteIndex];
+                  if (chosen) {
+                    uiState.set({ paletteOpen: false });
+                    chosen.run();
+                  }
+                }
               }),
-            ],
-            [
-              h.div([h.Class("modal-card"), h.Style({ width: "520px" })], [
-                h.div([h.Class("modal-header")], [
-                  h.h2([], ["Keyboard & Vim Shortcuts"]),
+            ]),
+            h.span([h.Class("kbd")], ["esc"]),
+          ]),
+          h.ul([h.Class("palette-list")], [
+            () => {
+              const items = buildCommands();
+              if (items.length === 0) {
+                return h.li([h.Class("empty-box")], ["No matching commands."]);
+              }
+              return items.map((cmd, idx) =>
+                h.li([], [
                   h.button(
                     [
                       h.Type("button"),
-                      h.Class("btn-icon"),
-                      h.Attr("aria-label", "Close shortcuts"),
-                      h.OnClick(() => uiState.set({ shortcutsOpen: false })),
+                      h.Class(() => ({
+                        "palette-item": true,
+                        active: uiState().paletteIndex === idx,
+                      })),
+                      h.OnMouseEnter(() => uiState.set({ paletteIndex: idx })),
+                      h.OnClick(() => {
+                        uiState.set({ paletteOpen: false });
+                        cmd.run();
+                      }),
                     ],
-                    [CloseIcon(14)],
+                    [
+                      h.span([h.Class("palette-item-left")], [cmd.label]),
+                      h.span([h.Class("palette-group")], [cmd.group]),
+                      cmd.shortcut ? h.span([h.Class("kbd")], [cmd.shortcut]) : null,
+                    ],
                   ),
                 ]),
-                h.div([h.Class("shortcuts-grid")], [
-                  h.div([h.Class("shortcuts-col")], [
-                    h.div([h.Class("shortcuts-heading")], ["Global & Navigation"]),
-                    ...[
-                      ["Go to Overview", ["g", "o"]],
-                      ["Go to Issues", ["g", "i"]],
-                      ["Go to Settings", ["g", "s"]],
-                      ["Jump to Project 1–3", ["1", "3"]],
-                      ["Command Palette", ["⌘", "K"]],
-                      ["Toggle Theme", ["t"]],
-                      ["Shortcuts Help", ["?"]],
-                    ].map(([label, keys]) =>
-                      h.div([h.Class("shortcut-row")], [
-                        h.span([], [label as string]),
-                        h.span(
-                          [h.Class("shortcut-keys")],
-                          (keys as string[]).map((k) => h.span([h.Class("kbd")], [k])),
-                        ),
-                      ]),
+              );
+            },
+          ]),
+        ]),
+    }),
+
+    // Keyboard & Vim Shortcuts Cheat-Sheet Modal (?) via accessible `h.dialog`
+    h.dialog({
+      open: () => uiState().shortcutsOpen,
+      onClose: () => uiState.set({ shortcutsOpen: false }),
+      backdropClass: "modal-backdrop",
+      ariaLabel: "Keyboard & Vim Shortcuts",
+      content: () =>
+        h.div(
+          [
+            h.Class("modal-card"),
+            h.Attr("data-shortcuts-modal", "true"),
+            h.Style({ width: "520px" }),
+          ],
+          [
+            h.div([h.Class("modal-header")], [
+              h.h2([], ["Keyboard & Vim Shortcuts"]),
+              h.button(
+                [
+                  h.Type("button"),
+                  h.Class("btn-icon"),
+                  h.Attr("aria-label", "Close shortcuts"),
+                  h.OnClick(() => uiState.set({ shortcutsOpen: false })),
+                ],
+                [CloseIcon(14)],
+              ),
+            ]),
+            h.div([h.Class("shortcuts-grid")], [
+              h.div([h.Class("shortcuts-col")], [
+                h.div([h.Class("shortcuts-heading")], ["Global & Navigation"]),
+                ...[
+                  ["Go to Overview", ["g", "o"]],
+                  ["Go to Issues", ["g", "i"]],
+                  ["Go to Settings", ["g", "s"]],
+                  ["Jump to Project 1–3", ["1", "3"]],
+                  ["Command Palette", ["⌘", "K"]],
+                  ["Toggle Theme", ["t"]],
+                  ["Shortcuts Help", ["?"]],
+                ].map(([label, keys]) =>
+                  h.div([h.Class("shortcut-row")], [
+                    h.span([], [label as string]),
+                    h.span(
+                      [h.Class("shortcut-keys")],
+                      (keys as string[]).map((k) => h.span([h.Class("kbd")], [k])),
                     ),
                   ]),
-                  h.div([h.Class("shortcuts-col")], [
-                    h.div([h.Class("shortcuts-heading")], ["Issues & Detail (Vim)"]),
-                    ...[
-                      ["Next / Prev issue (holdable)", ["j", "k"]],
-                      ["Top / Bottom", ["g g", "G"]],
-                      ["Open focused issue", ["o", "↵"]],
-                      ["Toggle done", ["x"]],
-                      ["Cycle status", ["s"]],
-                      ["Delete focused", ["d"]],
-                      ["New issue / Search", ["c", "/"]],
-                      ["Back from detail", ["u", "esc"]],
-                    ].map(([label, keys]) =>
-                      h.div([h.Class("shortcut-row")], [
-                        h.span([], [label as string]),
-                        h.span(
-                          [h.Class("shortcut-keys")],
-                          (keys as string[]).map((k) => h.span([h.Class("kbd")], [k])),
-                        ),
-                      ]),
-                    ),
-                  ]),
-                ]),
+                ),
               ]),
-            ],
-          ),
+              h.div([h.Class("shortcuts-col")], [
+                h.div([h.Class("shortcuts-heading")], ["Issues & Detail (Vim)"]),
+                ...[
+                  ["Next / Prev issue (holdable)", ["j", "k"]],
+                  ["Top / Bottom", ["g g", "G"]],
+                  ["Open focused issue", ["o", "↵"]],
+                  ["Toggle done", ["x"]],
+                  ["Cycle status", ["s"]],
+                  ["Delete focused", ["d"]],
+                  ["New issue / Search", ["c", "/"]],
+                  ["Back from detail", ["u", "esc"]],
+                ].map(([label, keys]) =>
+                  h.div([h.Class("shortcut-row")], [
+                    h.span([], [label as string]),
+                    h.span(
+                      [h.Class("shortcut-keys")],
+                      (keys as string[]).map((k) => h.span([h.Class("kbd")], [k])),
+                    ),
+                  ]),
+                ),
+              ]),
+            ]),
+          ],
         ),
-    ),
+    }),
 
     // Pending Vim chord indicator (`g …`)
     h.when(

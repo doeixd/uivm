@@ -1,5 +1,5 @@
 import { defineSurface } from "@doeixd/uivm/client";
-import { createDraft, createTxState, effect, h } from "@doeixd/uivm/dom";
+import { createDraft, createTxState, effect, h, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { commentDraft, comments, issues, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
@@ -43,6 +43,10 @@ export const IssueDetailPage = defineSurface(
     },
   },
   (req) => {
+    useHead(() => ({
+      title: `${req.views.detail.first()?.key ?? "Issue"} · ${req.views.detail.first()?.title ?? "Detail"} — Pulse`,
+    }));
+
     let commentInputEl: HTMLInputElement | undefined;
     let authorInputEl: HTMLInputElement | undefined;
 
@@ -297,14 +301,7 @@ export const IssueDetailPage = defineSurface(
                 }),
                 h.form(
                   [
-                    h.Attr("method", "post"),
-                    h.Attr("action", "/api/uivm/form/comment"),
-                    h.Class(() => ({
-                      "comment-composer": true,
-                      "has-error": Boolean(commentForm.errorMessage()),
-                    })),
-                    h.OnSubmit((e) => {
-                      e.preventDefault();
+                    ...commentForm.formAttrs("/api/uivm/form/comment", () => {
                       const candidate = {
                         id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
                         issueId: issue().id,
@@ -321,6 +318,10 @@ export const IssueDetailPage = defineSurface(
                       }
                       if (commentInputEl) commentInputEl.value = "";
                     }),
+                    h.Class(() => ({
+                      "comment-composer": true,
+                      "has-error": Boolean(commentForm.errorMessage()),
+                    })),
                   ],
                   [
                     h.input([

@@ -25,10 +25,16 @@ const targets = [
     maxGzipKb: 15,
   },
   {
-    name: "@doeixd/uivm/client (own code)",
+    name: "@doeixd/uivm/client (full barrel)",
     entry: fromRoot("packages/planner/dist/client-entry.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 30,
+    maxGzipKb: 35,
+  },
+  {
+    name: "@doeixd/uivm/client (tree-shaken)",
+    virtualCode: `export { table, defineView, createClient } from ${JSON.stringify(fromRoot("packages/planner/dist/client-entry.js"))};`,
+    external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
+    maxGzipKb: 24,
   },
   {
     name: "@doeixd/uivm/rpc (own code)",
@@ -40,7 +46,7 @@ const targets = [
     name: "@doeixd/uivm/devtools (own code)",
     entry: fromRoot("packages/dom/dist/devtools.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 10,
+    maxGzipKb: 12,
   },
   {
     name: "@doeixd/uivm/router (own code)",
@@ -58,21 +64,38 @@ const targets = [
     name: "@doeixd/uivm/ssr (own code)",
     entry: fromRoot("packages/dom/dist/ssr.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 10,
+    maxGzipKb: 12,
   },
 ];
 
 let failed = false;
 console.log("Bundle size report (minified / gzipped):");
 for (const target of targets) {
+  const virtualSpec = "virtual:uivm-size-entry";
+  const resolvedVirtualId = "\0uivm-size-entry";
   const result = await build({
     logLevel: "silent",
     resolve: { conditions: ["browser"] },
+    plugins: target.virtualCode
+      ? [
+          {
+            name: "uivm-virtual-size-entry",
+            enforce: "pre",
+            resolveId(id) {
+              if (id === virtualSpec || id.endsWith(virtualSpec)) return resolvedVirtualId;
+              return null;
+            },
+            load(id) {
+              return id === resolvedVirtualId ? target.virtualCode : null;
+            },
+          },
+        ]
+      : [],
     build: {
       write: false,
       minify: true,
       lib: {
-        entry: target.entry,
+        entry: target.virtualCode ? virtualSpec : target.entry,
         formats: ["es"],
         fileName: "bundle",
       },

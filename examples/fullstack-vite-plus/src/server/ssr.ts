@@ -6,7 +6,7 @@
  * - Leaves zero leaked clients, routers, or Solid owners after each request
  */
 import { hydrateClient, type ConfirmedSnapshot } from "@doeixd/uivm/client";
-import { renderToHtml, renderToHtmlStream } from "@doeixd/uivm/ssr";
+import { renderToHtmlStream, renderToHtmlWithHead } from "@doeixd/uivm/ssr";
 import { pulseDb } from "../shared/tables.js";
 import { allPulseViews } from "../shared/views.js";
 import { createPulseApp } from "../client/App.js";
@@ -15,6 +15,7 @@ import type { DemoRole, PulseServerRuntime } from "./runtime.js";
 
 export interface PulseSsrResult {
   readonly html: string;
+  readonly headHtml: string;
   readonly snapshot: ConfirmedSnapshot;
   readonly role: DemoRole;
 }
@@ -68,8 +69,10 @@ export function renderPulsePageHtml(
     urlOrPath,
   );
   try {
-    const html = renderToHtml(() => createPulseApp(ssrClient, ssrRouter, controls));
-    return { html, snapshot, role };
+    const { html, headHtml } = renderToHtmlWithHead(() =>
+      createPulseApp(ssrClient, ssrRouter, controls),
+    );
+    return { html, headHtml, snapshot, role };
   } finally {
     cleanup();
   }

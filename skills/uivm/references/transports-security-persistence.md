@@ -62,6 +62,8 @@ const transport = createSseTransport({
   reconnect: true,                 // exponential backoff (default: true)
   reconnectDelayMs: 500,           // initial delay (default: 500ms)
   maxReconnectDelayMs: 30_000,     // cap (default: 30s)
+  reconnectOnVisible: true,        // auto-resync/reconnect after laptop sleep/tab hide (default: true in browser)
+  staleAfterMs: 15_000,            // hidden threshold before visibility resync (default: 15_000)
   onError: (err, kind) => { /* kind: "sse" | "send" | "decode" */ },
 });
 // Automatically tracks `lastWatermark` (from `Last-Event-ID` & frames) and appends
@@ -109,27 +111,33 @@ const offline = createOfflineTransport(baseTransport, {
   resubscribeOnReconnect: true,        // re-sends active `subscribe` cuts on reconnect
   retryUnackedOnDrop: true,            // moves in-flight unacked mutations to front on drop
   maxQueueSize: 500,                   // default: 500
+  autoDetectOnline: true,              // default true in browser when initialOnline omitted (auto-hooks window online/offline!)
   initialOnline: navigator.onLine,     // optional explicit starting state
 });
 
-window.addEventListener("online", () => offline.setOnline(true));
-window.addEventListener("offline", () => offline.setOnline(false));
+// Offline action safety: non-idempotent `defineAction` calls reject immediately with `IvmOfflineError`
+// when offline (never queued); actions marked `{ idempotent: true }` queue FIFO and replay on reconnect!
 
 offline.queuedCount();
 offline.queuedMutations();
 offline.flushQueue();
-const unsub = offline.onQueueChange((count) => console.log("queued:", count));
+const unsubQ = offline.onQueueChange((count) => console.log("queued:", count));
+const unsubS = offline.onStatusChange((status) => console.log("status:", status));
+// Note: `client.status()` (`online`, `queuedMutations`, `pendingMutations`, `activeCuts`, `watermark`)
+// automatically wires to `offline.onStatusChange` & `offline.onQueueChange` with zero manual glue!
 ```
 - **Guaranteed FIFO + Idempotency:** `createOfflineTransport` never bypasses a non-empty queue, and `createServer` caches the last 512 `@ack` frames by `clientSeq` so replaying an already-committed mutation after a dropped ack returns the cached ack without throwing `IvmConflictError`.
 
-### Multi-Tab Local Sync (`attachBroadcastSync`)
-Mirrors `localTable` / `localSingleton` mutations across tabs over `BroadcastChannel` with automatic loop prevention:
+### Multi-Tab Local Sync (`attachBroadcastSync` & Declarative `broadcast` / `persist` Traits)
+Mark local tables/singletons declaratively with `persist: true | "<key>"` and/or `broadcast: true`, and `db.createClient({ persist, broadcast })` wires and tears them down automatically on `client.dispose()`. Or attach manually:
 ```ts
 import { attachBroadcastSync } from "@doeixd/uivm/client";
 
 const sync = attachBroadcastSync(client, {
   channelName: "uivm:local", // default
-  tables: [route],           // optional subset; defaults to all local tables on `client`
+  // Optional subset; when omitted, automatically syncs local tables marked `broadcast: true`
+  // (falling back to all local tables only if none declared `broadcast: true`).
+  tables: [theme],
 });
 sync.close();
 ```
@@ -190,8 +198,36 @@ Execution order on every mutation:
    - Direct synchronous `server.insert/update/delete` only allows synchronous `authorize` (throwing if a Promise is returned).
 2. **`cleanRow`** — strips `$*` virtual keys and prototype-pollution keys (`__proto__`, `constructor`, `prototype`); `sanitizeParams` does the same for cut params.
 3. **Standard Schema v1 `schema`** (e.g. Effect `Schema.toStandardSchemaV1(...)`, Zod, Valibot, ArkType) — runs synchronously; issues map to `IvmValidationError`.
-4. **`validate(row)`** — optional sync predicate (`false` or throw → `IvmValidationError`).
+4. **`validate(row)`** — optional sync validator (`false`, non-empty `string`, `ValidationIssue[]`, or throw → `IvmValidationError` with structured field `issues`).
 5. **Key integrity & existence checks** — duplicate insert → `IvmConflictError`; missing update/delete → `IvmNotFoundError`; validated key mismatch → `IvmValidationError`.
+
+### Session Switch & Logout Hygiene (`client.resetSession`)
+Evicts all warm BFCache cuts, clears hydration/mirror caches, optionally wipes or re-prefixes persisted local tables (`persistLocalTable` `storagePrefix`), and resubscribes active cuts under the new session:
+```ts
+client.resetSession({
+  clearLocal: { keep: [theme] },    // wipe user-scoped local tables, keep theme preference
+  storagePrefix: `uivm:${userId}:`, // isolate future localStorage keys per account
+});
+```
+
+### Progressively Enhanced Server Form Handler (`createFormHandler` on `@doeixd/uivm/server`)
+Pair `draft.formAttrs("/api/uivm/form/issue", onSubmit)` with `createFormHandler(server, { forms })` so `<form method="post">` works even with JS disabled (`303 See Other` PRG redirect with `safeRedirectUrl` open-redirect protection, or JSON for `Accept: application/json`), reusing your table `schema`/`validate`/`authorize` or `ActionImpl` handlers directly:
+```ts
+import { createFormHandler } from "@doeixd/uivm/server";
+
+const forms = createFormHandler(server, {
+  basePath: "/api/uivm/form",
+  getSession: (req) => readSession(req),
+  forms: {
+    issue: { table: issues, parse: (fields) => ({ ... }), redirectTo: "/issues" },
+    invite: inviteActionImpl,
+  },
+});
+// In your Web Standard Request router: if (forms.matches(req)) return forms.handle(req);
+```
+
+### App-Level Testing Helpers (`@doeixd/uivm/testing`)
+Use `createTestApp(options)` or `resolveTestSurface(surface, options)` (`mountTestSurface` alias) to spin up an in-memory server + offline transport + client + surface in one call, toggle `setOnline(false)`, and automatically assert zero leaked cuts on `dispose({ assertClean: true })`.
 
 ### Server Backpressure
 `createServer({ maxQueueSize: 1000, ... })` caps the server's outbound frame queue (default `1000`). If a slow transport overflows `maxQueueSize`, the server clears the queue and closes cleanly.

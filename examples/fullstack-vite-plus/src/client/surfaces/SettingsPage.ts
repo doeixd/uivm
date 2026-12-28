@@ -1,5 +1,5 @@
 import { defineSurface } from "@doeixd/uivm/client";
-import { createTxState, h } from "@doeixd/uivm/dom";
+import { createTxState, h, useHead } from "@doeixd/uivm/dom";
 import { projects, runtime, theme } from "../../shared/tables.js";
 import { activeProjectView } from "../../shared/views.js";
 import { AlertCircleIcon, WifiIcon, WifiOffIcon } from "../icons.js";
@@ -17,6 +17,10 @@ export const SettingsPage = defineSurface(
     },
   },
   (req) => {
+    useHead(() => ({
+      title: `${req.views.project.first()?.name ?? "Settings"} · Settings — Pulse`,
+    }));
+
     const saveTx = createTxState({
       onError: (_err, message) => req.services.feedback.notify("error", message),
     });

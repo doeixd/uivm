@@ -27,10 +27,10 @@ Built-in codecs: `urlParam.string`, `urlParam.number`, `urlParam.boolean`, `urlP
 
 ## 2. Built-in Nested Router (`@doeixd/uivm/router`)
 
-Zero-dependency (`4.80 KB gz`) strictly typed nested router with persistent layouts, parallel async `loader()`s, hover/intent prefetching, live BFCache (`client.park()`), scroll restoration, and one-line SSR `dehydrate()`:
+Zero-dependency (`5.90 KB gz`) strictly typed nested router with persistent layouts, parallel async `loader()`s, hover/intent prefetching, live BFCache (`client.park()`), scroll restoration, auto-tracked `router.current()` / `router.params()` / `router.query()` / `router.isActive()`, declarative `routerOutlet`, and one-line SSR `dehydrate()`:
 
 ```ts
-import { defineRoute, defineRouter, mountRouterOutlet, routerLink } from "@doeixd/uivm/router";
+import { defineRoute, defineRouter, routerLink, routerOutlet } from "@doeixd/uivm/router";
 
 const routerDef = defineRouter({
   routes: [
@@ -51,21 +51,38 @@ const routerDef = defineRouter({
       ],
     }),
   ] as const,
-  routeTable: route,
+  routeTable: route,                              // optional: when omitted, defineRouter owns `routerDef.routeTable` automatically
+  defaultParams: { projectId: "p-core" },         // merged into `router.params()` when absent from URL
   queryTables: [filtersUrl],
   globalViews: [allProjectsView],
   cache: { parkMs: 30_000, maxParked: 12, prefetchTtlMs: 8_000, restoreScroll: true },
 });
+
+// Deduplicated base ViewDefs unwrapped from all route surfaces (including DerivedView & DerivedValue):
+const allViews = routerDef.views;
 
 // Server SSR (1 line):
 const snap = routerDef.dehydrate(server, req.url);
 
 // Browser:
 const router = routerDef.createClientRouter(client);
-mountRouterOutlet(outletEl, router, { services });
+const outlet = routerOutlet(router, { services }); // returns `{ el, isTransitioning, match, dispose }` (auto-disposes on cleanup)
 
-// Compile-time checked <a href> with hover/focus intent prefetching:
-h.a([...routerLink(router, "issueDetail", { projectId: "p1", issueId: "i1" })], ["Open"]);
+// Auto-tracked route state inside DOM closures or `effect()`:
+router.params().projectId;
+router.query();
+router.isActive("issues");
+
+// Compile-time checked <a href> with hover/focus intent prefetching & multi-ID active matching:
+h.a(
+  [
+    ...routerLink(router, "issues", { projectId: "p1" }, undefined, {
+      activeClass: "active",
+      activeIds: ["issues", "issueDetail"],
+    }),
+  ],
+  ["Issues"],
+);
 
 // Parallel neighbor prefetching:
 router.prefetchAll([
@@ -73,6 +90,16 @@ router.prefetchAll([
   router.href("issueDetail", { projectId: "p1", issueId: "i3" }),
 ]);
 ```
+
+### Route Guards, Redirects, 404s, Error Surfaces, Head & Unsaved-Changes Blockers
+- **`beforeEnter(ctx)` on `defineRoute`:** Runs top-down (layouts → leaf) before mounting cuts/surfaces. Return `redirect("/login", { status: 302 })`, `notFound()`, `false` (abort), or `void`/`true` (allow); supports sync fast-path and async cancellation (`AbortSignal` + monotonic `navSeq`), with `MAX_REDIRECTS = 8` loop protection.
+- **`notFoundSurface` on `defineRouter`:** Renders a dedicated 404 surface (and returns `{ kind: "notFound", status: 404 }` from `routerDef.resolve`) instead of falling back to `fallbackId`.
+- **Isomorphic SSR resolution:** `await routerDef.resolve(server, req.url, { session })` runs `beforeEnter` guards, returns `{ kind: "redirect", status, location }`, `{ kind: "notFound", status: 404, match, snapshot, head }`, or `{ kind: "ok", status: 200, match, snapshot, head }`.
+- **Unsaved-changes blocker:** `router.block(guard)` (or owner-auto-cleaned `blockNavigation(router, () => draft.isDirty(), { confirm })`) hooks `window.beforeunload` and restores URL on blocked `popstate` transitions.
+- **Route fault isolation:** Declare `errorSurface` on any route (or `errorFallback` on `routerOutlet`) to wrap surfaces in `h.catchError` and disable BFCache parking (`parkMs: 0`) for errored layers.
+- **Route `head`:** Declare static or param-driven `head: ({ params }) => ({ titleTemplate: "%s — Pulse" })` on `defineRoute`; merged across matched layers on `router.head()` and `routerDef.resolve()`.
+- **Stale-while-revalidate loader refresh:** `await router.invalidateLoader(routeId?)` keeps active `loader()` data visible with `waiting: true` while re-fetching in parallel, and evicts inactive cached loaders.
+- **Held navigation transitions:** Pass `transitionHoldMs: 120` to `routerOutlet(router, { transitionHoldMs: 120 })` to keep the previous route mounted briefly while cold cuts/loaders settle (0ms synchronous swap on warm/BFCache hits; auto-disposes superseded navigations cleanly).
 
 ### Live BFCache (`client.park()`)
 - When a route surface unmounts in `mountRouterOutlet`, its cuts park via `client.park(mounted, { ttlMs: parkMs, maxParked })` BEFORE `routeTable` changes (`onBeforeCommit`) so parked cuts retain their original params and keep receiving live `DeltaFrame`s!

@@ -171,6 +171,8 @@ export function createDb<TTables extends Record<string, Table<any, any, any>>>(
             ...(typeof meta.persist === "string" ? { key: meta.persist } : {}),
             ...(storage ? { storage } : {}),
           });
+          (client as unknown as { __ivmRegisterPersistence?: (name: string, h: typeof handle) => void })
+            .__ivmRegisterPersistence?.(meta.name, handle);
           client.onDispose(() => handle.close());
         }
       }

@@ -111,7 +111,6 @@ const mounted = client.mount(projectTodos);
 
 ### 3. Render with SolidJS 2.0 `h` Proxy
 ```ts
-import { untrack } from "solid-js";
 import { AsyncResult } from "@doeixd/uivm/core";
 import { h, mount } from "@doeixd/uivm/dom";
 
@@ -141,7 +140,7 @@ const handle = mount("#app", () =>
               h.input(h.bindCheckbox(() => todo().done, (done) => client.db.todos.patch(key, { done }))),
               h.span([h.text(() => todo().title)]),
               h.small([h.text(() => (res().waiting ? "saving…" : "saved"))]),
-              h.keyedList(untrack(() => todo().comments), {
+              h.list(() => todo().comments, {
                 tag: "ul",
                 render: (c) => h.li([h.matchEntry(c, { onSuccess: (v) => h.text(() => v().body) })]),
               }),
@@ -164,7 +163,7 @@ mounted.dispose();
 
 ## Choosing Transports, Composition & Persistence
 
-- **Start simple, scale optionally:** Raw `defineView` + `client.mount` + `mount` is the complete core. Opt into `createDb` for table-bound mutations (`client.db.todos.patch`), `defineDerivedView` / `defineDerivedValue` for zero-extra-cut client projections & KPIs, `fragment` / `includeFragment` for Fate/GraphQL-style co-located field selection under one cut, and `defineSurface` (`views`, `values`, `writes`, `state`, `services`) / `mountSurface` for upward-composed multi-view `preload`, SSR `dehydrate`, and typed DI. Use `effect()` for auto-tracked side effects, `mounted.values()` / `.first()` for unwrapped row reads, and `txState.patch` / `draft.insert` for schema-validated writes.
+- **Start simple, scale optionally:** Raw `defineView` + `client.mount` + `mount` is the complete core. Opt into `createDb` for table-bound mutations (`client.db.todos.patch`), `defineDerivedView` / `defineDerivedValue` for zero-extra-cut client projections & KPIs, `defineAction` / `implementAction` for typed non-CRUD server commands (with causal watermark ordering), `versionColumn` for RLS-safe optimistic concurrency, `fragment` / `includeFragment` for co-located field selection under one cut, and `defineSurface` (`views`, `values`, `writes`, `state`, `services`, `actions`) / `mountSurface` for upward-composed multi-view `preload`, SSR `dehydrate`, and typed DI. Use `effect()`, `useHead()`, `h.catchError()`, `h.dialog()`, `h.list({ loading, empty, render })` + `h.intersect()`, `mounted.loading()` / `.hasMore()` / `.values()` / `.first()`, `txState.patch` / `.conflict()` / `.resolveConflict()`, and `draft.insert` / `.isDirty()`.
 - **Transport selection:**
   - Tests / local demos → `createInMemoryTransport()` (or `createMemoryHarness` from `@doeixd/uivm/testing`).
   - Standard HTTP/serverless (Node, Bun, Deno, Workers, Next/Hono) → `createSseTransportHandler` + `createSseTransport` (automatic backoff reconnect + `Last-Event-ID` / `?lastWatermark=` resume).
@@ -178,7 +177,8 @@ mounted.dispose();
 ## Key Architectural Rules ("Why" Matters)
 
 - **Why `table` vs `localTable` splits the cut line:** `defineView` analyzes TanStack DB's IR once. Equi-joins (`eq(server.col, local.col)`) become parameterized server cut predicates (`params`), pushing pure-server filters, server joins, correlated `include()`s, and root-column `orderBy + limit (+ overscan)` onto the server so only matching rows cross the wire in **1 multiplexed `DeltaFrame` stream** (never N+1).
-- **Why `untrack(() => todo().comments)` is used for nested `h.keyedList`:** `h.matchEntry` backs `Success` object rows with a column-granular SolidJS 2.0 `createProjection` store (marking nested `LiveStream` instances with `markRaw`). Wrapping the one-time lookup of the stable child `LiveStream` in `untrack(...)` avoids subscribing to projection reads at setup time so the nested list stays mounted across parent field updates and auto-disposes when its parent key leaves.
+- **Why `h.list(() => todo().comments, ...)` auto-untracks nested streams:** `h.matchEntry` backs `Success` object rows with a column-granular SolidJS 2.0 `createProjection` store (marking nested `LiveStream` instances with `markRaw`). Passing a thunk `() => todo().comments` to `h.list` / `h.keyedList` automatically untracks the one-time lookup of the stable child `LiveStream` so the nested list stays mounted across parent field updates and auto-disposes when its parent key leaves (no manual `untrack(...)` needed).
+- **Why UIVM handles auto-track natively:** `@doeixd/uivm/dom` registers a reactive bridge on `@doeixd/uivm/core` guarded by Solid 2.0's `getObserver()`. Calling `singleton()`, `client.status()`, `mounted.count()`, `mounted.values()`, `mounted.first()`, `router.params()`, or `stream.keys()` inside a reactive closure (`h.text`, `h.Class`, `h.when`, `effect()`) subscribes automatically with column-granular tracking and ref-counted cleanup — while reads outside tracking scopes remain plain synchronous calls.
 - **Why Node scripts using `@doeixd/uivm/dom` need `--conditions=browser`:** `solid-js` 2.0 exports a non-reactive SSR stub under default Node export conditions and its reactive runtime under `"browser"`. Vite/browsers resolve `"browser"` automatically; standalone `node` scripts with Happy-DOM must run `node --conditions=browser script.mjs`.
 - **Why RLS `scope` filters before `limit`:** Server cuts inject `scope` as a `rootFilter` (`fnWhere`) inside the root live query *before* `orderBy`/`limit`. Filtering after `limit` would starve Tenant B's page whenever Tenant A owns the top-K rows.
 - **Why `tx.batch` commits under 1 LSN:** `client.tx.batch(tx => ...)` emits one `mutateBatch` message. The server runs all async `authorize` hooks first, then validates and commits all table changes synchronously under **1 LSN increment** and 1 `@ack` frame—eliminating TOCTOU races and rolling back all optimistic overlays atomically on any failure.
@@ -191,10 +191,10 @@ mounted.dispose();
 | Task / Topic | Read Reference |
 |---|---|
 | Cut-line planner (`CutPlan`, `overscan`, `params`), wire `DeltaFrame` codecs, `AsyncResult` lifts, `Ivm*Error`, SSR hydration, `preload`, TLA+ invariants (`paramEpoch`, `clientSeq` idempotency, batch atomicity) | [references/architecture-and-protocol.md](references/architecture-and-protocol.md) |
-| `table`, `localTable`, `localSingleton`/`localAtom`, `createDb`, `defineView`, aggregates (`groupBy`/`count`/`sum`), `mounted.one`/`count`, `fragment`/`includeFragment`, `defineSurface`/`withRequirements`/`service`, `tx.patch`/`upsert`/`batch`, escape hatches | [references/queries-fragments-surfaces.md](references/queries-fragments-surfaces.md) |
-| SolidJS 2.0 `h` proxy API, column-granular `createProjection` rows, `h.keyedList`/`h.list`/`h.matchEntry`/`h.matchOne`/`h.matchError`/`h.when`/`h.portal`/`h.Ref`/`h.bindInput`/`h.bindCheckbox`, `mount`/`mountSurface`/`flush`, `@doeixd/uivm/devtools`, Solid 2.0 gotchas | [references/dom-and-devtools.md](references/dom-and-devtools.md) |
-| In-memory / WebSocket / SSE (`createSseTransport` + `onAuthExpired` + `@resync`), `@doeixd/uivm/rpc`, `createOfflineTransport`, `attachBroadcastSync`, `createDrizzlePersistence`, lazy `loadSubset`, multi-node `pubsub`, `client.presence`, `createUndoHistory`, `mounted.loadMore`, RLS/Effect Schema v4 | [references/transports-security-persistence.md](references/transports-security-persistence.md) |
-| Nested `@doeixd/uivm/router` (persistent layouts, parallel `loader()`s, `routerLink`, live BFCache `client.park()`, scroll restore, SSR `dehydrate`), `@doeixd/uivm/solid-router` (`@solidjs/router` 2.x bridge), typed URL state (`defineUrlState`, `urlParam`, `syncUrlTable`) | [references/routing-bfcache-url.md](references/routing-bfcache-url.md) |
+| `table` (`versionColumn`, `defaultId`), `createId`, `localTable`, `localSingleton`/`localAtom` (`persist`/`broadcast`), `createDb`, `defineView` (`params: { k: param.string() }`), `defineDerivedView`, `defineDerivedValue`, `defineAction`/`implementAction`, `mounted.one`/`count`/`loading`/`hasMore`/`values`/`first`, `client.status`/`resetSession`, `fragment`, `defineSurface`, `tx.batch` | [references/queries-fragments-surfaces.md](references/queries-fragments-surfaces.md) |
+| SolidJS 2.0 `h` proxy API, auto-tracked reactive bridge, `effect()`, `useHead()`, `renderToHtmlWithHead()`, `h.catchError()`, `h.dialog()`, `h.intersect()`, `h.list({ loading, empty })`, `createDraft` (`formAttrs`/`isDirty`/`dirtyFields`), `createTxState` (`patch`/`insert`/`conflict`/`resolveConflict`), debounced `h.bindInput`, `@doeixd/uivm/devtools` | [references/dom-and-devtools.md](references/dom-and-devtools.md) |
+| In-memory / WebSocket / SSE (`createSseTransport` + `reconnectOnVisible` + `onAuthExpired`), `createFormHandler` (no-JS progressive `FormData` -> `303`), `@doeixd/uivm/rpc`, `createOfflineTransport` (`autoDetectOnline` + non-idempotent action offline rejection), `attachBroadcastSync`, `client.resetSession()`, `createDrizzlePersistence`, `loadSubset`, `pubsub`, auto-tracked `client.presence` & `createUndoHistory`, `versionColumn` RLS conflicts, `@doeixd/uivm/testing` (`resolveTestSurface`) | [references/transports-security-persistence.md](references/transports-security-persistence.md) |
+| Nested `@doeixd/uivm/router` (`beforeEnter`, `redirect()`, `notFound()`, `notFoundSurface`, `routerDef.resolve()`, `router.block` / `blockNavigation`, `errorSurface`, route `head`, parallel `loader()`s + `router.invalidateLoader()`, held transitions `transitionHoldMs`, `routerOutlet`, `routerLink`, live BFCache `client.park()`, scroll restore, SSR `dehydrate`), `@doeixd/uivm/solid-router`, typed URL state | [references/routing-bfcache-url.md](references/routing-bfcache-url.md) |
 
 ---
 

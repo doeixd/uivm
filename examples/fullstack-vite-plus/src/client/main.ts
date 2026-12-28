@@ -6,6 +6,7 @@ import {
 } from "@doeixd/uivm/client";
 import { hydrate } from "@doeixd/uivm/dom";
 import { mountDevtools } from "@doeixd/uivm/devtools";
+import { switchRoleAction } from "../shared/actions.js";
 import { pulseDb } from "../shared/tables.js";
 import { createPulseApp } from "./App.js";
 import { createPulseRouter, pulseClientRouterDef, type AppControls } from "./router.js";
@@ -56,12 +57,8 @@ const router = createPulseRouter(client);
 const controls: AppControls = {
   setOnline: (online) => offlineTransport.setOnline(online),
   async setRole(role) {
-    const res = await fetch("/api/uivm/role", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ role }),
-    });
-    if (res.ok) client.db.runtime.set({ role });
+    const res = await client.action(switchRoleAction, { role });
+    client.db.runtime.set({ role: res.role });
   },
 };
 

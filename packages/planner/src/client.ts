@@ -11,6 +11,7 @@ import {
   Option,
   clock,
   createLiveValue,
+  isIvmConflictError,
   trackLiveStream,
   trackLiveValue,
   type Delta,
@@ -58,9 +59,32 @@ import {
   type TableMeta,
   type ViewDef,
 } from "./query.js";
+import type { ActionDef } from "./action.js";
+import type { LocalPersistenceHandle } from "./sync.js";
 import type { BatchMutationOp, ServerMessage, Transport } from "./transport.js";
 
 type AnyRow = Record<string, any>;
+
+export interface ActionResult<Output = unknown> {
+  readonly settled: Promise<Output>;
+  then<TResult1 = Output, TResult2 = never>(
+    onfulfilled?: ((value: Output) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2>;
+  catch<TResult = never>(
+    onrejected?: ((reason: any) => TResult | PromiseLike<TResult>) | null,
+  ): Promise<Output | TResult>;
+}
+
+export interface ResetSessionOptions {
+  /**
+   * Clear local tables & persisted storage on logout/account switch
+   * (pass `true` to clear all local tables, or `{ keep: [theme] }` to preserve selected tables).
+   */
+  readonly clearLocal?: boolean | { readonly keep?: readonly Table<any, "local", any>[] };
+  /** Re-prefix future `persist: true` localStorage keys (e.g. `uivm:user_42:`). */
+  readonly storagePrefix?: string;
+}
 
 export interface TxResult {
   readonly tx: any;
@@ -157,7 +181,14 @@ export interface MountStats {
 export interface PresenceRoomHandle<TData extends Record<string, unknown> = Record<string, unknown>> {
   readonly room: string;
   readonly peerId: string;
-  peers(): ReadonlyMap<string, Readonly<TData>>;
+  /** Auto-tracked map of all active peers in this room (including self). */
+  readonly peers: LiveValue<ReadonlyMap<string, Readonly<TData>>>;
+  /** Auto-tracked count of active peers in this room. */
+  readonly count: LiveValue<number>;
+  /** Auto-tracked array of all active peer payloads. */
+  list(): readonly Readonly<TData>[];
+  /** Auto-tracked array of other peers' payloads (excluding self). */
+  others(): readonly Readonly<TData>[];
   set(data: Partial<TData>): void;
   subscribe(listener: (peers: ReadonlyMap<string, Readonly<TData>>) => void): () => void;
   leave(): void;
@@ -181,6 +212,15 @@ export interface MountedView<RowType = unknown> {
   readonly one: LiveValue<Entry<RowType, unknown> | undefined>;
   /** Live count of visible rows in this mounted view. */
   readonly count: LiveValue<number>;
+  /**
+   * True only before the first confirmed server frame arrives for a cold remote cut
+   * (false for local-only views, SSR-hydrated cuts, and subsequent param switches).
+   */
+  readonly loading: LiveValue<boolean>;
+  /**
+   * True when the view uses `.limit(K)` and more rows exist on the server beyond `windowLimit()`.
+   */
+  readonly hasMore: LiveValue<boolean>;
   readonly result: Collection<any, string>;
   readonly tx: ClientTx;
   readonly watermark: bigint;
@@ -236,6 +276,25 @@ export type ClientDevEvent =
       readonly key: string;
       readonly ok: boolean;
       readonly watermark: bigint;
+      readonly conflict?: boolean;
+      readonly errorTag?: string;
+    }
+  | {
+      readonly type: "action:send";
+      readonly clientSeq: number;
+      readonly action: string;
+    }
+  | {
+      readonly type: "action:ack";
+      readonly clientSeq: number;
+      readonly action: string;
+      readonly ok: boolean;
+      readonly watermark: bigint;
+      readonly conflict?: boolean;
+      readonly errorTag?: string;
+    }
+  | {
+      readonly type: "session:reset";
     };
 
 export interface ClientInspectSnapshot {
@@ -306,6 +365,17 @@ export interface IvmClient {
   };
   /** Typed ergonomic handle for a `localSingleton` / `localAtom` table. */
   singleton<State extends object>(table: LocalSingleton<State>): SingletonHandle<State>;
+  /** Invoke a typed non-CRUD server action (`defineAction`) over the active transport. */
+  action<Input, Output>(
+    actionDef: ActionDef<Input, Output>,
+    input: Input,
+  ): ActionResult<Output>;
+  /**
+   * Atomically evict warm BFCache cuts, clear hydrated/mirror caches, optionally
+   * wipe or re-prefix persisted local tables, and resubscribe active cuts under
+   * a new session (for login, logout, or tenant switching).
+   */
+  resetSession(options?: ResetSessionOptions): void;
   /** Register a cleanup callback that runs automatically on `client.dispose()`. */
   onDispose(fn: () => void): void;
   /** Ephemeral presence room multiplexed over the active transport (auto-leaves on `dispose()`). */
@@ -666,6 +736,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   };
   readonly one: LiveValue<Entry<RowType, unknown> | undefined>;
   readonly count: LiveValue<number>;
+  readonly loading: LiveValue<boolean>;
+  readonly hasMore: LiveValue<boolean>;
   readonly tx: ClientTx;
 
   values(): readonly RowType[] {
@@ -700,8 +772,12 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private readonly listeners = new Set<(deltas: readonly Delta<RowType, unknown>[]) => void>();
   private readonly oneListeners = new Set<(entry: Entry<RowType, unknown> | undefined) => void>();
   private readonly countListeners = new Set<(count: number) => void>();
+  private readonly loadingListeners = new Set<(loading: boolean) => void>();
+  private readonly hasMoreListeners = new Set<(hasMore: boolean) => void>();
   private lastOneEntry: Entry<RowType, unknown> | undefined;
   private lastCountValue = 0;
+  private loadingValue = false;
+  private hasMoreValue = false;
   private readonly rejections = new Map<string, Cause.Cause<unknown>>();
   private readonly nested = new Map<string, Map<string, CollectionLiveStream>>();
   private nestedCount = 0;
@@ -958,6 +1034,27 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       },
     );
 
+    const hydratedRoot = this.remote && client.isTableHydrated(this.rootMeta.name);
+    this.loadingValue = this.remote && !hydratedRoot;
+    this.hasMoreValue =
+      this.currentLimit !== undefined && this.rootMirror.collection.size > this.currentLimit;
+
+    this.loading = createLiveValue(
+      () => (this.disposed ? false : this.loadingValue),
+      (listener) => {
+        this.loadingListeners.add(listener);
+        return () => this.loadingListeners.delete(listener);
+      },
+    );
+
+    this.hasMore = createLiveValue(
+      () => (this.disposed ? false : this.hasMoreValue),
+      (listener) => {
+        this.hasMoreListeners.add(listener);
+        return () => this.hasMoreListeners.delete(listener);
+      },
+    );
+
     this.tx = client.txFor(this);
     this.currentParams = initialParams ?? client.computeParamsFor(view);
 
@@ -1020,13 +1117,21 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         return;
       }
       await Promise.all(
-        (transaction.mutations ?? []).map((m: any) =>
-          this.client.sendMutation(this, meta, {
-            op: (m.type ?? op) as "insert" | "update" | "delete",
+        (transaction.mutations ?? []).map((m: any) => {
+          const effOp = (m.type ?? op) as "insert" | "update" | "delete";
+          const verCol = meta.versionColumn;
+          const orig = m.original as AnyRow | undefined;
+          const baseVersion =
+            verCol && effOp !== "insert" && orig && verCol in orig
+              ? (orig[verCol] as string | number)
+              : undefined;
+          return this.client.sendMutation(this, meta, {
+            op: effOp,
             key: String(m.key),
-            row: m.type === "delete" ? undefined : cleanRow((m.modified ?? {}) as AnyRow),
-          }),
-        ),
+            row: effOp === "delete" ? undefined : cleanRow((m.modified ?? {}) as AnyRow),
+            ...(baseVersion !== undefined ? { baseVersion } : {}),
+          });
+        }),
       );
     };
     return createManualCollection(meta, {
@@ -1455,6 +1560,39 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         this.refreshKeys(keys);
       }
     }
+
+    if (!isEarlierEpoch) {
+      this.setLoading(false);
+      if (frame.hasMore !== undefined) {
+        this.setHasMore(frame.hasMore);
+      } else if (this.currentLimit !== undefined) {
+        this.setHasMore(this.rootMirror.collection.size > this.currentLimit);
+      }
+    }
+  }
+
+  private setLoading(next: boolean): void {
+    if (this.loadingValue === next) return;
+    this.loadingValue = next;
+    for (const l of [...this.loadingListeners]) {
+      try {
+        l(next);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private setHasMore(next: boolean): void {
+    if (this.hasMoreValue === next) return;
+    this.hasMoreValue = next;
+    for (const l of [...this.hasMoreListeners]) {
+      try {
+        l(next);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   // ---- rejections ---------------------------------------------------------
@@ -1515,6 +1653,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
       if (changes.length) mirror.apply(changes);
     }
+    if (tables.has(this.rootMeta.name)) {
+      this.setLoading(false);
+    }
   }
 
   loadMore(delta: number): void {
@@ -1530,6 +1671,29 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   windowLimit(): number | undefined {
     return this.currentLimit;
+  }
+
+  resetForSession(): void {
+    if (this.disposed || !this.remote) return;
+    this.applyingFrame = true;
+    try {
+      for (const mirror of this.allMirrors()) {
+        const removals: Array<{ readonly type: "delete"; readonly key: string }> = [];
+        for (const row of mirror.collection.toArray as AnyRow[]) {
+          removals.push({ type: "delete", key: String(mirror.meta.getKey(row)) });
+        }
+        if (removals.length > 0) mirror.apply(removals);
+      }
+    } finally {
+      this.applyingFrame = false;
+    }
+    this.rejections.clear();
+    this.pendingKeys.clear();
+    if (this.bufChanges.length > 0) {
+      this.applyChanges(this.bufChanges.splice(0));
+    }
+    this.setLoading(true);
+    this.resubscribe();
   }
 
   resubscribe(): void {
@@ -1587,6 +1751,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.listeners.clear();
     this.oneListeners.clear();
     this.countListeners.clear();
+    this.loadingListeners.clear();
+    this.hasMoreListeners.clear();
     this.exposed.clear();
     this.waitingKeys = undefined;
     this.rKey2Key.clear();
@@ -1659,6 +1825,16 @@ class ClientRuntime implements IvmClient {
   private readonly knownServerTables = new Set<string>();
 
   private readonly pendingAcks = new Map<number, PendingAck>();
+  private readonly pendingActions = new Map<
+    number,
+    {
+      readonly action: string;
+      readonly resolve: (value: any) => void;
+      readonly reject: (error: unknown) => void;
+    }
+  >();
+  private readonly persistenceHandles = new Map<string, LocalPersistenceHandle>();
+  private readonly localSingletonInitials = new Map<string, { readonly key: string; readonly keyColumn: string; readonly initial: AnyRow }>();
   private readonly presenceRooms = new Map<
     string,
     {
@@ -1712,6 +1888,11 @@ class ClientRuntime implements IvmClient {
       localMetas.set(meta.name, meta);
       if (isLocalSingleton(tableDef)) {
         const s = getSingletonMeta(tableDef);
+        this.localSingletonInitials.set(meta.name, {
+          key: s.key,
+          keyColumn: meta.keyColumn,
+          initial: { ...s.initial },
+        });
         singletonSeeds.set(meta.name, { ...s.initial, [meta.keyColumn]: s.key });
       }
     };
@@ -1740,7 +1921,7 @@ class ClientRuntime implements IvmClient {
       () => ({
         online: this.transportOnline,
         queuedMutations: this.transportQueued,
-        pendingMutations: this.pendingAcks.size,
+        pendingMutations: this.pendingAcks.size + this.pendingActions.size,
         activeCuts: this.mounts.size,
         watermark: this.lastWatermark,
       }),
@@ -1778,6 +1959,12 @@ class ClientRuntime implements IvmClient {
       value: access,
       enumerable: false,
     });
+    Object.defineProperty(this, "__ivmRegisterPersistence", {
+      value: (name: string, handle: LocalPersistenceHandle) => {
+        this.persistenceHandles.set(name, handle);
+      },
+      enumerable: false,
+    });
   }
 
   private registerViewTables(view: ViewDef<any, any>): void {
@@ -1809,6 +1996,14 @@ class ClientRuntime implements IvmClient {
 
   getHydratedRows(tableName: string): readonly AnyRow[] | undefined {
     return this.hydratedTables.get(tableName);
+  }
+
+  isTableHydrated(tableName: string): boolean {
+    return this.hydratedTables.has(tableName);
+  }
+
+  expireHydration(): void {
+    this.hydratedTables.clear();
   }
 
   getHydratedWatermark(): bigint {
@@ -2265,6 +2460,13 @@ class ClientRuntime implements IvmClient {
     preferredRuntime?: MountRuntime,
   ): TxResult {
     const cleanValue = clean(row);
+    const meta = this.resolveServerMeta(table) ?? this.localMetas.get(tableNameOf(table));
+    if (
+      meta?.defaultId &&
+      (cleanValue[meta.keyColumn] === undefined || cleanValue[meta.keyColumn] === "")
+    ) {
+      cleanValue[meta.keyColumn] = meta.defaultId();
+    }
     const direct = this.localOrNative(table);
     if (direct) return attemptTx(() => direct.insert(cleanValue as any));
     const target = this.findTargetFor(table, preferredRuntime);
@@ -2272,7 +2474,6 @@ class ClientRuntime implements IvmClient {
       target.runtime.clearRejection(String(target.meta.getKey(cleanValue)));
       return attemptTx(() => target.manual.collection.insert(cleanValue as any));
     }
-    const meta = this.resolveServerMeta(table);
     const key = meta ? String(meta.getKey(cleanValue)) : String(cleanValue.id ?? "");
     return txResultFromPromise(this.sendMutation(undefined, tableNameOf(table), { op: "insert", key, row: cleanValue }));
   }
@@ -2292,7 +2493,18 @@ class ClientRuntime implements IvmClient {
     }
     const meta = this.resolveServerMeta(table);
     const prev = (meta ? this.findServerRow(meta, key) : undefined) ?? {};
-    return txResultFromPromise(this.sendMutation(undefined, tableNameOf(table), { op: "update", key, row: clean(fn(prev)) }));
+    const baseVersion =
+      meta?.versionColumn && meta.versionColumn in prev
+        ? (prev[meta.versionColumn] as string | number)
+        : undefined;
+    return txResultFromPromise(
+      this.sendMutation(undefined, tableNameOf(table), {
+        op: "update",
+        key,
+        row: clean(fn(prev)),
+        ...(baseVersion !== undefined ? { baseVersion } : {}),
+      }),
+    );
   }
 
   private txUpsert(
@@ -2371,10 +2583,27 @@ class ClientRuntime implements IvmClient {
 
       if (item.kind === "insert" || item.kind === "upsert") {
         const cleaned = clean(item.row);
+        if (
+          meta?.defaultId &&
+          (cleaned[meta.keyColumn] === undefined || cleaned[meta.keyColumn] === "")
+        ) {
+          cleaned[meta.keyColumn] = meta.defaultId();
+        }
         const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
-        const isUpdate = item.kind === "upsert" && readServerRow(name, key) !== undefined;
+        const prevRow = readServerRow(name, key);
+        const isUpdate = item.kind === "upsert" && prevRow !== undefined;
+        const baseVersion =
+          isUpdate && meta?.versionColumn && prevRow && meta.versionColumn in prevRow
+            ? (prevRow[meta.versionColumn] as string | number)
+            : undefined;
         writeStage(name, key, cleaned);
-        wireOps.push({ table: name, op: isUpdate ? "update" : "insert", key, row: cleaned });
+        wireOps.push({
+          table: name,
+          op: isUpdate ? "update" : "insert",
+          key,
+          row: cleaned,
+          ...(baseVersion !== undefined ? { baseVersion } : {}),
+        });
         if (target) {
           touchedRuntimes.push({ runtime: target.runtime, key });
           optimisticApplies.push(() =>
@@ -2384,16 +2613,37 @@ class ClientRuntime implements IvmClient {
           );
         }
       } else if (item.kind === "update") {
-        const next = clean(item.fn(readServerRow(name, item.key) ?? {}));
+        const prevRow = readServerRow(name, item.key) ?? {};
+        const baseVersion =
+          meta?.versionColumn && meta.versionColumn in prevRow
+            ? (prevRow[meta.versionColumn] as string | number)
+            : undefined;
+        const next = clean(item.fn(prevRow));
         writeStage(name, item.key, next);
-        wireOps.push({ table: name, op: "update", key: item.key, row: next });
+        wireOps.push({
+          table: name,
+          op: "update",
+          key: item.key,
+          row: next,
+          ...(baseVersion !== undefined ? { baseVersion } : {}),
+        });
         if (target) {
           touchedRuntimes.push({ runtime: target.runtime, key: item.key });
           optimisticApplies.push(() => this.txUpdate(item.table, item.key, () => next, target.runtime));
         }
       } else {
+        const prevRow = readServerRow(name, item.key);
+        const baseVersion =
+          meta?.versionColumn && prevRow && meta.versionColumn in prevRow
+            ? (prevRow[meta.versionColumn] as string | number)
+            : undefined;
         writeStage(name, item.key, null);
-        wireOps.push({ table: name, op: "delete", key: item.key });
+        wireOps.push({
+          table: name,
+          op: "delete",
+          key: item.key,
+          ...(baseVersion !== undefined ? { baseVersion } : {}),
+        });
         if (target) {
           touchedRuntimes.push({ runtime: target.runtime, key: item.key });
           optimisticApplies.push(() => this.txDelete(item.table, item.key, target.runtime));
@@ -2477,7 +2727,19 @@ class ClientRuntime implements IvmClient {
       target.runtime.clearRejection(key);
       return attemptTx(() => target.manual.collection.delete(key));
     }
-    return txResultFromPromise(this.sendMutation(undefined, tableNameOf(table), { op: "delete", key }));
+    const meta = this.resolveServerMeta(table);
+    const prev = meta ? this.findServerRow(meta, key) : undefined;
+    const baseVersion =
+      meta?.versionColumn && prev && meta.versionColumn in prev
+        ? (prev[meta.versionColumn] as string | number)
+        : undefined;
+    return txResultFromPromise(
+      this.sendMutation(undefined, tableNameOf(table), {
+        op: "delete",
+        key,
+        ...(baseVersion !== undefined ? { baseVersion } : {}),
+      }),
+    );
   }
 
   private findServerRow(meta: TableMeta, key: string): AnyRow | undefined {
@@ -2498,6 +2760,7 @@ class ClientRuntime implements IvmClient {
       readonly op: "insert" | "update" | "delete";
       readonly key: string;
       readonly row?: AnyRow;
+      readonly baseVersion?: string | number;
     },
   ): Promise<unknown> {
     const table = typeof meta === "string" ? meta : meta.name;
@@ -2533,6 +2796,7 @@ class ClientRuntime implements IvmClient {
           op: message.op,
           key: message.key,
           ...(message.row !== undefined ? { row: message.row } : {}),
+          ...(message.baseVersion !== undefined ? { baseVersion: message.baseVersion } : {}),
         });
       } catch (error) {
         this.pendingAcks.delete(clientSeq);
@@ -2540,6 +2804,128 @@ class ClientRuntime implements IvmClient {
         reject(error);
       }
     });
+  }
+
+  action<Input, Output>(
+    actionDef: ActionDef<Input, Output>,
+    input: Input,
+  ): ActionResult<Output> {
+    if (this.disposed) {
+      const rejected = Promise.reject(new Error("Client is disposed"));
+      rejected.catch(() => {});
+      return {
+        settled: rejected,
+        then: (f, r) => rejected.then(f, r),
+        catch: (r) => rejected.catch(r),
+      };
+    }
+    const clientSeq = ++this.clientSeq;
+    const settled = new Promise<Output>((resolve, reject) => {
+      // Register BEFORE transport.send so synchronous offline rejections resolve cleanly.
+      this.pendingActions.set(clientSeq, {
+        action: actionDef.name,
+        resolve,
+        reject,
+      });
+      this.notifyStatus();
+      this.emitEvent({
+        type: "action:send",
+        clientSeq,
+        action: actionDef.name,
+      });
+      try {
+        this.transport.send({
+          type: "action",
+          clientSeq,
+          clientId: this.clientInstanceId,
+          action: actionDef.name,
+          input,
+          ...(actionDef.idempotent ? { idempotent: true } : {}),
+        });
+      } catch (error) {
+        this.pendingActions.delete(clientSeq);
+        this.notifyStatus();
+        reject(error);
+      }
+    });
+    settled.catch(() => {});
+    return {
+      settled,
+      then: (onfulfilled, onrejected) => settled.then(onfulfilled, onrejected),
+      catch: (onrejected) => settled.catch(onrejected),
+    };
+  }
+
+  resetSession(options: ResetSessionOptions = {}): void {
+    if (this.disposed) return;
+    // 1. Evict ALL parked BFCache / preloaded cuts immediately (zero cross-user leakage!)
+    for (const key of [...this.preloads.keys()]) {
+      this.cancelPreload(key);
+    }
+    // 2. Clear hydration cache
+    this.hydratedTables.clear();
+    this.hydratedWatermark = 0n;
+
+    // 3. Optionally wipe local tables and/or re-prefix persisted local storage
+    const keepNames = new Set<string>();
+    if (options.clearLocal && typeof options.clearLocal === "object") {
+      for (const tbl of options.clearLocal.keep ?? []) {
+        keepNames.add(tableNameOf(tbl));
+      }
+    }
+    if (options.clearLocal) {
+      for (const [name, coll] of this.localCollections) {
+        if (keepNames.has(name)) continue;
+        const meta = this.localMetas.get(name);
+        for (const row of [...(coll.toArray as AnyRow[])]) {
+          try {
+            const k = meta ? String(meta.getKey(row)) : String(row.id ?? "");
+            coll.delete(k);
+          } catch {
+            /* ignore */
+          }
+        }
+        const singletonInfo = this.localSingletonInitials.get(name);
+        if (singletonInfo) {
+          try {
+            coll.insert({
+              ...singletonInfo.initial,
+              [singletonInfo.keyColumn]: singletonInfo.key,
+            } as any);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      // Clear persisted storage AFTER resetting local collections so subscribeChanges
+      // doesn't re-write default/empty rows back into the old storage key!
+      for (const [name, handle] of this.persistenceHandles) {
+        if (!keepNames.has(name)) handle.clear();
+      }
+    }
+    if (options.storagePrefix !== undefined) {
+      for (const [name, handle] of this.persistenceHandles) {
+        if (!keepNames.has(name)) handle.setPrefix(options.storagePrefix);
+      }
+    }
+
+    // 4. Clear server mirror caches & resubscribe all active cuts under the new session
+    for (const runtime of [...this.mounts.values()]) {
+      if (!this.isUnadoptedPreload(runtime)) runtime.resetForSession();
+    }
+
+    // 5. Trigger transport reconnect if supported (e.g. SSE with updated auth cookie/header)
+    const reconnect = (this.transport as { reconnect?: () => void }).reconnect;
+    if (typeof reconnect === "function") {
+      try {
+        reconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+
+    this.notifyStatus();
+    this.emitEvent({ type: "session:reset" });
   }
 
   private sendPresence(room: string, op: "join" | "update" | "leave", data?: AnyRow): void {
@@ -2569,10 +2955,32 @@ class ClientRuntime implements IvmClient {
       state.joined = true;
       this.sendPresence(room, "join", { ...state.ownData });
     }
+    const subscribePeers = (listener: (peers: ReadonlyMap<string, Readonly<TData>>) => void) => {
+      state!.listeners.add(listener as any);
+      return () => state!.listeners.delete(listener as any);
+    };
+    const readPeers = () => new Map(state!.peers) as ReadonlyMap<string, Readonly<TData>>;
+    const peersLive = createLiveValue<ReadonlyMap<string, Readonly<TData>>>(
+      readPeers,
+      subscribePeers,
+    );
+    const countLive = createLiveValue<number>(
+      () => state!.peers.size,
+      (l) => subscribePeers((m) => l(m.size)),
+    );
     return {
       room,
       peerId,
-      peers: () => new Map(state!.peers) as ReadonlyMap<string, Readonly<TData>>,
+      peers: peersLive,
+      count: countLive,
+      list: () => [...peersLive().values()],
+      others: () => {
+        const out: Readonly<TData>[] = [];
+        for (const [id, data] of peersLive()) {
+          if (id !== peerId) out.push(data);
+        }
+        return out;
+      },
       set: (partial) => {
         if (this.disposed) return;
         state!.ownData = { ...state!.ownData, ...partial };
@@ -2581,15 +2989,14 @@ class ClientRuntime implements IvmClient {
         const snap = new Map(state!.peers);
         for (const l of [...state!.listeners]) l(snap);
       },
-      subscribe: (listener) => {
-        state!.listeners.add(listener as any);
-        return () => state!.listeners.delete(listener as any);
-      },
+      subscribe: subscribePeers,
       leave: () => {
         if (!state!.joined) return;
         state!.joined = false;
         state!.peers.delete(peerId);
         this.sendPresence(room, "leave");
+        const snap = new Map(state!.peers);
+        for (const l of [...state!.listeners]) l(snap);
         if (state!.listeners.size === 0) this.presenceRooms.delete(room);
       },
     };
@@ -2619,6 +3026,10 @@ class ClientRuntime implements IvmClient {
       this.handleAck(frame);
       return;
     }
+    if (frame.cutId === "@action") {
+      this.handleActionFrame(frame);
+      return;
+    }
     if (frame.cutId === "@resync") {
       for (const runtime of [...this.mounts.values()]) {
         if (!this.isUnadoptedPreload(runtime)) runtime.resubscribe();
@@ -2644,6 +3055,15 @@ class ClientRuntime implements IvmClient {
       this.pendingAcks.delete(seq);
       this.notifyStatus();
       const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
+      let conflict = false;
+      let errorTag: string | undefined;
+      if (!ok && AsyncResult.isFailure(delta.value)) {
+        const err = causeError(delta.value.cause as Cause.Cause<unknown>);
+        conflict = isIvmConflictError(err);
+        if (err && typeof err === "object" && "_tag" in err) {
+          errorTag = String((err as { _tag?: unknown })._tag);
+        }
+      }
       this.emitEvent({
         type: "mutation:ack",
         clientSeq: seq,
@@ -2652,6 +3072,8 @@ class ClientRuntime implements IvmClient {
         key: pending.key,
         ok,
         watermark: frame.watermark,
+        ...(conflict ? { conflict: true } : {}),
+        ...(errorTag ? { errorTag } : {}),
       });
       if (ok) {
         pending.onSuccess?.((delta.value as AsyncResult.Success<unknown, unknown>).value);
@@ -2666,12 +3088,53 @@ class ClientRuntime implements IvmClient {
     }
   }
 
+  private handleActionFrame(frame: DeltaFrame): void {
+    if (frame.clientId !== undefined && frame.clientId !== this.clientInstanceId) {
+      return;
+    }
+    this.noteWatermark(frame.watermark);
+    for (const delta of frame.deltas) {
+      const seq = delta.ackClientSeq;
+      if (seq === undefined) continue;
+      const pending = this.pendingActions.get(seq);
+      if (!pending) continue;
+      this.pendingActions.delete(seq);
+      this.notifyStatus();
+      const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
+      let conflict = false;
+      let errorTag: string | undefined;
+      if (!ok && AsyncResult.isFailure(delta.value)) {
+        const err = causeError(delta.value.cause as Cause.Cause<unknown>);
+        conflict = isIvmConflictError(err);
+        if (err && typeof err === "object" && "_tag" in err) {
+          errorTag = String((err as { _tag?: unknown })._tag);
+        }
+      }
+      this.emitEvent({
+        type: "action:ack",
+        clientSeq: seq,
+        action: pending.action,
+        ok,
+        watermark: frame.watermark,
+        ...(conflict ? { conflict: true } : {}),
+        ...(errorTag ? { errorTag } : {}),
+      });
+      if (ok) {
+        pending.resolve((delta.value as AsyncResult.Success<unknown, unknown>).value);
+      } else if (AsyncResult.isFailure(delta.value)) {
+        pending.reject(causeError(delta.value.cause as Cause.Cause<unknown>));
+      } else {
+        pending.resolve(undefined);
+      }
+    }
+  }
+
   activeCuts(): number {
     return this.mounts.size;
   }
 
   pendingMutations(): number {
-    return this.pendingAcks.size;
+    return this.pendingAcks.size + this.pendingActions.size;
   }
 
   inspect(): ClientInspectSnapshot {
@@ -2749,6 +3212,8 @@ class ClientRuntime implements IvmClient {
     this.localStreams.clear();
     this.statusListeners.clear();
     this.pendingAcks.clear();
+    this.pendingActions.clear();
+    this.persistenceHandles.clear();
     this.eventListeners.clear();
     for (const c of this.localCollections.values()) safeCleanupCollection(c as any);
     this.localCollections.clear();

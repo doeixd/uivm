@@ -45,7 +45,12 @@ export class IvmNotFoundError extends Schema.TaggedError<IvmNotFoundError>()(
 ) {}
 export class IvmConflictError extends Schema.TaggedError<IvmConflictError>()(
   "IvmConflictError",
-  ErrorFields,
+  {
+    ...ErrorFields,
+    expectedVersion: Schema.optionalKey(Schema.Union([Schema.String, Schema.Number])),
+    actualVersion: Schema.optionalKey(Schema.Union([Schema.String, Schema.Number])),
+    currentRow: Schema.optionalKey(Schema.Unknown),
+  },
 ) {}
 export class IvmOfflineError extends Schema.TaggedError<IvmOfflineError>()(
   "IvmOfflineError",
@@ -137,6 +142,7 @@ export const DeltaFrameSchema = Schema.Struct({
   paramEpoch: Schema.optionalKey(Schema.Number),
   clientId: Schema.optionalKey(Schema.String),
   protocolVersion: Schema.optionalKey(Schema.Number),
+  hasMore: Schema.optionalKey(Schema.Boolean),
 });
 
 export type DeltaFrame = {
@@ -146,6 +152,7 @@ export type DeltaFrame = {
   readonly paramEpoch?: number;
   readonly clientId?: string;
   readonly protocolVersion?: number;
+  readonly hasMore?: boolean;
 };
 
 export const DeltaFrameWireCodec = Schema.toCodecJson(DeltaFrameSchema);

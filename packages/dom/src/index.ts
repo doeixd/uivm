@@ -36,8 +36,10 @@ import {
   ATTR_BRAND,
   type AttrDescriptor,
   type AttrsInput,
+  type BindInputOptions,
   type ClassValue,
   type DomChild,
+  type ErrorBoundaryContext,
   type Html,
   type KeyedListOptions,
   type LiveValueLike,
@@ -53,6 +55,8 @@ import {
 
 export * from "./types.js";
 export * from "./ux.js";
+export * from "./head.js";
+export { createDialog } from "./dialog.js";
 export { flush, untrack };
 
 /** Registers a cleanup callback on the active Solid owner (no-op if called outside an owner). */
@@ -179,16 +183,50 @@ function registerUnownedDisposer(node: Node, dispose: () => void): void {
 }
 
 const SSR_FLAG = Symbol.for("uivm.ssr.active");
+const CAUGHT_ERROR_SENTINEL = Symbol("uivm.caughtError");
+let activeErrorHandler: ((err: unknown) => void) | undefined;
+
+function withErrorHandler<T>(handler: ((err: unknown) => void) | undefined, fn: () => T): T {
+  const prev = activeErrorHandler;
+  activeErrorHandler = handler;
+  try {
+    return fn();
+  } finally {
+    activeErrorHandler = prev;
+  }
+}
 
 /** Internal helper: uses `createRenderEffect` during Node SSR (since Solid 2.0 server skips `createEffect` apply) and `createEffect` in the browser. */
 export function runDomEffect<T>(
   compute: () => T,
   apply: (next: T) => void | (() => void),
 ): void {
+  const handler = activeErrorHandler;
+  const wrappedCompute = handler
+    ? () => {
+        try {
+          return withErrorHandler(handler, compute);
+        } catch (err) {
+          handler(err);
+          return CAUGHT_ERROR_SENTINEL as unknown as T;
+        }
+      }
+    : compute;
+  const wrappedApply = handler
+    ? (next: T) => {
+        if ((next as unknown) === CAUGHT_ERROR_SENTINEL) return;
+        try {
+          return withErrorHandler(handler, () => apply(next));
+        } catch (err) {
+          handler(err);
+          return;
+        }
+      }
+    : apply;
   if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-    createRenderEffect(compute as any, apply as any);
+    createRenderEffect(wrappedCompute as any, wrappedApply as any);
   } else {
-    createEffect(compute as any, apply as any);
+    createEffect(wrappedCompute as any, wrappedApply as any);
   }
 }
 
@@ -217,6 +255,7 @@ export function effect(fn: () => void | (() => void)): () => void {
   };
 
   const attach = () => {
+    const handler = activeErrorHandler;
     solidOnCleanup(() => {
       disposed = true;
       runCleanup();
@@ -225,7 +264,13 @@ export function effect(fn: () => void | (() => void)): () => void {
       () => {
         runCleanup();
         if (disposed) return undefined;
-        return fn();
+        if (!handler) return fn();
+        try {
+          return withErrorHandler(handler, fn);
+        } catch (err) {
+          handler(err);
+          return undefined;
+        }
       },
       (cleanup) => {
         if (disposed) {
@@ -573,9 +618,10 @@ function mountBranch(
   build: () => DomChild,
 ): () => void {
   let nodes: Node[] = [];
+  const handler = activeErrorHandler;
   const disposeBranch = runWithOwner(owner, () =>
     createRoot((disposeRoot) => {
-      nodes = materializeNodes(build());
+      nodes = materializeNodes(withErrorHandler(handler, build));
       return disposeRoot;
     }),
   );
@@ -781,15 +827,22 @@ class KeyedListMount<A, E> {
   private lastOrder: string[] = [];
   private lastOrderVer: number | undefined;
   private emptyCleanup: (() => void) | undefined;
+  private emptyMode: "none" | "loading" | "empty" = "none";
+  private readonly loadingSource?: LiveValueLike<boolean>;
+  private readonly errorHandler: ((err: unknown) => void) | undefined;
+  private unsubLoading: (() => void) | undefined;
 
   constructor(
     el: HTMLElement,
     stream: LiveStream<A, E>,
     options: KeyedListOptions<A, E, any>,
+    loadingSource?: LiveValueLike<boolean>,
   ) {
     this.el = el;
     this.stream = stream;
     this.options = options;
+    this.loadingSource = loadingSource;
+    this.errorHandler = activeErrorHandler;
     this.owner = getOwner();
     mountedLists.set(el, this);
     activeLists.add(this);
@@ -798,6 +851,13 @@ class KeyedListMount<A, E> {
       onCleanup(() => this.dispose());
     }
     this.unsubscribe = stream.subscribe((deltas) => this.onDeltas(deltas));
+    if (this.loadingSource && this.options.loading) {
+      this.unsubLoading = this.loadingSource.subscribe(() => {
+        if (this.disposed) return;
+        this.syncEmpty();
+        if (unmountDepth === 0 && getOwner() === null) flush();
+      });
+    }
     untrack(() => {
       for (const key of stream.keys()) {
         const entry = stream.get(key);
@@ -832,7 +892,9 @@ class KeyedListMount<A, E> {
       createRoot((disposeRoot) => {
         const [entry, setter] = createSignal<Entry<A, E>>(initialEntry, { equals: false });
         setEntry = setter;
-        nodes = materializeNodes(this.options.render(entry, key));
+        nodes = materializeNodes(
+          withErrorHandler(this.errorHandler, () => this.options.render(entry, key)),
+        );
         return disposeRoot;
       }),
     );
@@ -917,37 +979,50 @@ class KeyedListMount<A, E> {
   }
 
   private syncEmpty(): void {
-    if (this.disposed || !this.options.empty) return;
-    if (this.slots.size === 0) {
-      if (this.emptyCleanup) return;
-      let nodes: Node[] = [];
-      const disposeEmpty = runWithOwner(this.owner, () =>
-        createRoot((disposeRoot) => {
-          nodes = materializeNodes(this.options.empty!());
-          return disposeRoot;
-        }),
-      );
-      for (const node of nodes) this.el.appendChild(node);
-      this.emptyCleanup = () => {
-        try {
-          disposeEmpty();
-        } catch {
-          /* ignore */
-        }
-        for (const node of nodes) {
-          try {
-            node.parentNode?.removeChild(node);
-          } catch {
-            /* ignore */
-          }
-        }
-        nodes = [];
-      };
-    } else if (this.emptyCleanup) {
+    if (this.disposed || (!this.options.empty && !this.options.loading)) return;
+    const isLoading = Boolean(
+      this.options.loading && this.loadingSource && untrack(() => this.loadingSource!.get()),
+    );
+    const desiredMode: "none" | "loading" | "empty" =
+      this.slots.size > 0
+        ? "none"
+        : isLoading
+          ? "loading"
+          : this.options.empty
+            ? "empty"
+            : "none";
+    if (desiredMode === this.emptyMode) return;
+    if (this.emptyCleanup) {
       const cleanup = this.emptyCleanup;
       this.emptyCleanup = undefined;
       cleanup();
     }
+    this.emptyMode = desiredMode;
+    if (desiredMode === "none") return;
+    const renderFallback = desiredMode === "loading" ? this.options.loading! : this.options.empty!;
+    let nodes: Node[] = [];
+    const disposeFallback = runWithOwner(this.owner, () =>
+      createRoot((disposeRoot) => {
+        nodes = materializeNodes(renderFallback());
+        return disposeRoot;
+      }),
+    );
+    for (const node of nodes) this.el.appendChild(node);
+    this.emptyCleanup = () => {
+      try {
+        disposeFallback();
+      } catch {
+        /* ignore */
+      }
+      for (const node of collectExpandedNodes(nodes)) {
+        try {
+          node.parentNode?.removeChild(node);
+        } catch {
+          /* ignore */
+        }
+      }
+      nodes = [];
+    };
   }
 
   private desiredKeys(): string[] {
@@ -990,6 +1065,13 @@ class KeyedListMount<A, E> {
       /* ignore */
     }
     this.unsubscribe = undefined;
+    try {
+      this.unsubLoading?.();
+    } catch {
+      /* ignore */
+    }
+    this.unsubLoading = undefined;
+    this.emptyMode = "none";
     if (this.emptyCleanup) {
       const cleanup = this.emptyCleanup;
       this.emptyCleanup = undefined;
@@ -1033,6 +1115,20 @@ function resolveStream<A, E>(source: StreamOrView<A, E>): LiveStream<A, E> {
   return unwrapped as LiveStream<A, E>;
 }
 
+function resolveLoadingSource<A, E>(source: StreamOrView<A, E>): LiveValueLike<boolean> | undefined {
+  const unwrapped = typeof source === "function" ? untrack(source) : source;
+  const candidate = (unwrapped as { loading?: unknown } | undefined)?.loading;
+  if (
+    candidate &&
+    (typeof candidate === "object" || typeof candidate === "function") &&
+    typeof (candidate as { get?: unknown }).get === "function" &&
+    typeof (candidate as { subscribe?: unknown }).subscribe === "function"
+  ) {
+    return candidate as LiveValueLike<boolean>;
+  }
+  return undefined;
+}
+
 function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">(
   stream: StreamOrView<A, E>,
   options: KeyedListOptions<A, E, TTag>,
@@ -1040,7 +1136,12 @@ function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">
   const tag = (options.tag ?? "div") as string;
   const el = document.createElement(tag) as HTMLElementTagNameMap[TTag] & HTMLElement;
   applyAttrs(el, options.attrs);
-  new KeyedListMount(el, resolveStream(stream), options as KeyedListOptions<A, E, any>);
+  new KeyedListMount(
+    el,
+    resolveStream(stream),
+    options as KeyedListOptions<A, E, any>,
+    resolveLoadingSource(stream),
+  );
   return el;
 }
 
@@ -1048,7 +1149,7 @@ function createList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">(
   source: StreamOrView<A, E>,
   options: KeyedListOptions<A, E, TTag>,
 ): HTMLElementTagNameMap[TTag] {
-  return createKeyedList(resolveStream(source), options);
+  return createKeyedList(source, options);
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,6 +1406,148 @@ function createPortal(target: Element | string, child: () => DomChild): Node {
   return anchor;
 }
 
+function createCatchError(
+  children: () => DomChild,
+  fallback: (ctx: ErrorBoundaryContext) => DomChild,
+): Node {
+  const anchor = document.createComment("");
+  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
+    let nodes: Node[] = [];
+    try {
+      nodes = materializeNodes(children());
+    } catch (error) {
+      nodes = materializeNodes(fallback({ error, reset: () => {} }));
+    }
+    anchorOwnedNodes.set(anchor, nodes);
+    return anchor;
+  }
+
+  const outerHandler = activeErrorHandler;
+  const attachBoundary = () => {
+    const owner = getOwner();
+    const [caught, setCaught] = createSignal<{ readonly error: unknown } | undefined>(undefined, {
+      equals: false,
+      ownedWrite: true,
+    } as any);
+    const [retry, setRetry] = createSignal(0, { ownedWrite: true } as any);
+
+    let activeCleanup: (() => void) | undefined;
+    let disposed = false;
+
+    const cleanupActive = () => {
+      const c = activeCleanup;
+      activeCleanup = undefined;
+      if (c) c();
+    };
+
+    const onBoundaryError = (error: unknown) => {
+      if (disposed) return;
+      scheduleBridgeWrite(() => {
+        if (!disposed) setCaught({ error });
+      });
+    };
+
+    const reset = () => {
+      if (disposed) return;
+      scheduleBridgeWrite(() => {
+        if (!disposed) {
+          setCaught(undefined);
+          setRetry((n) => n + 1);
+        }
+      });
+    };
+
+    const mountActive = (err: { readonly error: unknown } | undefined) => {
+      cleanupActive();
+      if (disposed) return;
+      if (err !== undefined) {
+        activeCleanup = mountBranch(anchor, owner, () =>
+          withErrorHandler(outerHandler, () => fallback({ error: err.error, reset })),
+        );
+        return;
+      }
+      // Mount protected subtree synchronously (untracked) so initial mount / hydration /
+      // routerOutlet staging always receives real DOM nodes in the same frame!
+      let syncError: { readonly error: unknown } | undefined;
+      activeCleanup = mountBranch(anchor, owner, () =>
+        untrack(() =>
+          withErrorHandler(onBoundaryError, () => {
+            try {
+              return children();
+            } catch (e) {
+              syncError = { error: e };
+              return null;
+            }
+          }),
+        ),
+      );
+      if (syncError !== undefined) {
+        cleanupActive();
+        activeCleanup = mountBranch(anchor, owner, () =>
+          withErrorHandler(outerHandler, () => fallback({ error: syncError!.error, reset })),
+        );
+      }
+    };
+
+    // Synchronous initial mount!
+    mountActive(undefined);
+
+    solidOnCleanup(() => {
+      disposed = true;
+      cleanupActive();
+    });
+
+    // Only re-mount when `caught` or `retry` changes after initial mount.
+    let firstRun = true;
+    createManagedEffect(
+      anchor,
+      () => ({ err: caught(), attempt: retry() }),
+      ({ err }: { err: { readonly error: unknown } | undefined; attempt: number }) => {
+        if (firstRun) {
+          firstRun = false;
+          return;
+        }
+        mountActive(err);
+      },
+    );
+  };
+
+  if (getOwner()) {
+    attachBoundary();
+  } else {
+    const dispose = createRoot((d) => {
+      attachBoundary();
+      return d;
+    });
+    registerUnownedDisposer(anchor, dispose);
+  }
+  return anchor;
+}
+
+function createIntersect(
+  onVisible: () => void,
+  options?: IntersectionObserverInit,
+): AttrDescriptor {
+  return descriptor("ref", (el: Element) => {
+    if (
+      (globalThis as Record<PropertyKey, unknown>)[SSR_FLAG] ||
+      typeof IntersectionObserver === "undefined"
+    ) {
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          onVisible();
+          break;
+        }
+      }
+    }, options);
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
+}
+
 function createRef<El extends Element = Element>(
   callback: (el: El) => void | (() => void),
 ): AttrDescriptor {
@@ -1314,8 +1557,50 @@ function createRef<El extends Element = Element>(
 function bindInput(
   value: MaybeAccessor<string | number | null | undefined>,
   onInput: (value: string, event: Event) => void,
+  options?: BindInputOptions,
 ): readonly AttrDescriptor[] {
-  return [descriptor("prop", value, "value"), descriptor("event", onInput, "input")];
+  const debounceMs = options?.debounceMs ?? 0;
+  if (!debounceMs || debounceMs <= 0) {
+    return [descriptor("prop", value, "value"), descriptor("event", onInput, "input")];
+  }
+  const flushOnBlur = options?.flushOnBlur !== false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pending: { readonly value: string; readonly event: Event } | undefined;
+  const cancel = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    pending = undefined;
+  };
+  const flushPending = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (!pending) return;
+    const p = pending;
+    pending = undefined;
+    onInput(p.value, p.event);
+  };
+  if (getOwner()) solidOnCleanup(cancel);
+
+  const attrs: AttrDescriptor[] = [
+    descriptor("prop", value, "value"),
+    descriptor(
+      "event",
+      (nextVal: string, e: Event) => {
+        pending = { value: nextVal, event: e };
+        if (timer !== undefined) clearTimeout(timer);
+        timer = setTimeout(flushPending, debounceMs);
+      },
+      "input",
+    ),
+  ];
+  if (flushOnBlur) {
+    attrs.push(descriptor("event", () => flushPending(), "blur"));
+  }
+  return attrs;
 }
 
 function bindCheckbox(
@@ -1339,6 +1624,8 @@ function bindSelect<V extends string = string>(
   ];
 }
 
+import { createDialog } from "./dialog.js";
+
 const hTarget: Record<string, unknown> = {
   keyedList: createKeyedList,
   list: createList,
@@ -1346,6 +1633,9 @@ const hTarget: Record<string, unknown> = {
   matchOne,
   matchError,
   portal: createPortal,
+  dialog: createDialog,
+  catchError: createCatchError,
+  intersect: createIntersect,
   ref: createRef,
   bindInput,
   bindCheckbox,
@@ -1473,7 +1763,7 @@ export function mount(
     rootNode = typeof root === "function" ? root() : root;
     adoptUnownedSubtree(rootNode);
     if (!shouldReplace) {
-      containerEl.appendChild(rootNode);
+      appendDomChild(containerEl, rootNode);
     }
     return dispose;
   });
@@ -1484,7 +1774,7 @@ export function mount(
     // Atomic off-DOM swap: live Solid 2.0 tree is already rendered & hydrated -> zero flash!
     while (containerEl.firstChild) containerEl.removeChild(containerEl.firstChild);
     containerEl.removeAttribute?.("data-uivm-ssr");
-    containerEl.appendChild(rootNode);
+    appendDomChild(containerEl, rootNode);
   }
 
   const collectStats = (): MountStats => {

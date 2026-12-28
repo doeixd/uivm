@@ -11,7 +11,7 @@ import {
   runWithOwner,
   type Accessor,
 } from "solid-js";
-import { isIvmValidationError, type ValidationIssue } from "@doeixd/uivm-core";
+import { isIvmConflictError, isIvmValidationError, type ValidationIssue } from "@doeixd/uivm-core";
 import {
   h,
   mountSurface,
@@ -32,6 +32,15 @@ export interface TxStateOptions {
   readonly onError?: (error: unknown, message: string, label?: string) => void;
 }
 
+export interface ConflictDetails {
+  readonly message: string;
+  readonly table?: string;
+  readonly key?: string;
+  readonly expectedVersion?: string | number;
+  readonly actualVersion?: string | number;
+  readonly currentRow?: unknown;
+}
+
 export interface TxState {
   readonly pending: Accessor<boolean>;
   readonly pendingCount: Accessor<number>;
@@ -39,6 +48,22 @@ export interface TxState {
   readonly error: Accessor<unknown>;
   readonly errorMessage: Accessor<string | undefined>;
   readonly fieldErrors: Accessor<Readonly<Record<string, string>>>;
+  /** Structured optimistic-concurrency conflict when a tracked mutation rejects with `IvmConflictError`. */
+  readonly conflict: Accessor<ConflictDetails | undefined>;
+  /**
+   * Resolve an active conflict: pass `"takeTheirs"` to clear the conflict and keep
+   * the synced server row, or `{ target, key, merge }` to re-apply a merged patch!
+   */
+  resolveConflict<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+    strategy:
+      | "takeTheirs"
+      | {
+          readonly target: BoundWriteHandleLike<Row, T>;
+          readonly key: string;
+          readonly merge: Partial<Row>;
+          readonly label?: string;
+        },
+  ): T | undefined;
   fieldError(path: string): string | undefined;
   /** Populate structured validation errors (e.g. from client-side `validateTableRow`). */
   setValidationIssues(issues: readonly ValidationIssue[], message?: string): void;
@@ -104,6 +129,7 @@ export function createTxState(options: TxStateOptions = {}): TxState {
   const [error, setError] = createSignal<unknown>(undefined, { equals: false });
   const [errorMessage, setErrorMessage] = createSignal<string | undefined>(undefined);
   const [fieldErrors, setFieldErrors] = createSignal<Readonly<Record<string, string>>>({}, { equals: false });
+  const [conflict, setConflict] = createSignal<ConflictDetails | undefined>(undefined, { equals: false });
 
   const safeWrite = (fn: () => void) => {
     runWithOwner(null, fn);
@@ -115,6 +141,7 @@ export function createTxState(options: TxStateOptions = {}): TxState {
       setError(undefined);
       setErrorMessage(undefined);
       setFieldErrors({});
+      setConflict(undefined);
       if (pendingCount() === 0) setStatus("idle");
     });
   };
@@ -140,6 +167,7 @@ export function createTxState(options: TxStateOptions = {}): TxState {
       setError(undefined);
       setErrorMessage(undefined);
       setFieldErrors({});
+      setConflict(undefined);
     });
     tx.settled.then(
       () => {
@@ -152,12 +180,29 @@ export function createTxState(options: TxStateOptions = {}): TxState {
       },
       (err: unknown) => {
         const details = extractErrorDetails(err);
+        const conflictDetails: ConflictDetails | undefined = isIvmConflictError(err)
+          ? {
+              message: err.message,
+              ...(err.table !== undefined ? { table: err.table } : {}),
+              ...(err.key !== undefined ? { key: err.key } : {}),
+              ...((err as any).expectedVersion !== undefined
+                ? { expectedVersion: (err as any).expectedVersion }
+                : {}),
+              ...((err as any).actualVersion !== undefined
+                ? { actualVersion: (err as any).actualVersion }
+                : {}),
+              ...((err as any).currentRow !== undefined
+                ? { currentRow: (err as any).currentRow }
+                : {}),
+            }
+          : undefined;
         safeWrite(() => {
           const next = Math.max(0, pendingCount() - 1);
           setPendingCount(next);
           setError(err);
           setErrorMessage(details.message);
           setFieldErrors(details.fieldErrors);
+          setConflict(conflictDetails);
           setStatus("error");
         });
         options.onError?.(err, details.message, meta?.label);
@@ -173,6 +218,27 @@ export function createTxState(options: TxStateOptions = {}): TxState {
     error,
     errorMessage,
     fieldErrors,
+    conflict,
+    resolveConflict<Row extends object, T extends { readonly settled: Promise<unknown> }>(
+      strategy:
+        | "takeTheirs"
+        | {
+            readonly target: BoundWriteHandleLike<Row, T>;
+            readonly key: string;
+            readonly merge: Partial<Row>;
+            readonly label?: string;
+          },
+    ): T | undefined {
+      if (strategy === "takeTheirs") {
+        clear();
+        return undefined;
+      }
+      clear();
+      return track(
+        strategy.target.patch(strategy.key, strategy.merge),
+        strategy.label ? { label: strategy.label } : undefined,
+      );
+    },
     fieldError: (path: string) => fieldErrors()[path],
     setValidationIssues,
     clear,
@@ -253,6 +319,12 @@ export interface DraftHandle<State extends object> {
   get(): Readonly<State>;
   set(partial: Partial<State>): void;
   reset(overrides?: Partial<State>): void;
+  /** Auto-tracked reactive boolean: true when any field differs from the initial baseline. */
+  isDirty(): boolean;
+  /** Auto-tracked array of field names currently differing from the initial baseline. */
+  dirtyFields(): readonly (keyof State & string)[];
+  /** Rebase the clean baseline snapshot (e.g. after saving an edited record). */
+  setInitial(next: State): void;
   readonly pending: Accessor<boolean>;
   readonly errorMessage: Accessor<string | undefined>;
   error(field: string): string | undefined;
@@ -262,6 +334,8 @@ export interface DraftHandle<State extends object> {
   field<K extends keyof State & string>(name: K): readonly AttrDescriptor[];
   /** Strictly typed `<select>` binding (`Name`, `Value`, `OnChange`). */
   select<K extends keyof State & string>(name: K): readonly AttrDescriptor[];
+  /** Progressively enhanced `<form>` attributes (`Method("post")`, `Action`, `Novalidate`, intercepted `OnSubmit`). */
+  formAttrs(actionUrl: string, onSubmit: (event: SubmitEvent) => void): readonly AttrDescriptor[];
   /**
    * Validates `candidate` against the table's Standard Schema & `validate` hook,
    * populates inline field errors on failure, or runs `commit(valid)` + tracks
@@ -357,13 +431,31 @@ export function createDraft<State extends object>(
   singleton: DraftSingletonLike<State>,
   options: DraftOptions<State> = {},
 ): DraftHandle<State> {
-  const initialSnapshot: State = { ...(options.initial ?? singleton.get()) };
+  let initialSnapshot: State = { ...(options.initial ?? singleton.get()) };
+  const [baselineVer, setBaselineVer] = createSignal(0, { ownedWrite: true } as any);
   const tx = createTxState(options);
 
   const read = (): Readonly<State> => singleton();
   const reset = (overrides?: Partial<State>) => {
     singleton.set({ ...initialSnapshot, ...(overrides ?? {}) });
   };
+  const setInitial = (next: State) => {
+    initialSnapshot = { ...next };
+    runWithOwner(null, () => setBaselineVer((n) => n + 1));
+    if (getOwner() === null) flush();
+  };
+  const dirtyFields = (): readonly (keyof State & string)[] => {
+    baselineVer();
+    const cur = singleton() as Record<string, unknown>;
+    const base = initialSnapshot as Record<string, unknown>;
+    const keys = new Set([...Object.keys(base), ...Object.keys(cur)]);
+    const out: Array<keyof State & string> = [];
+    for (const k of keys) {
+      if (!Object.is(cur[k], base[k])) out.push(k as keyof State & string);
+    }
+    return out;
+  };
+  const isDirty = (): boolean => dirtyFields().length > 0;
 
   return Object.assign(read, {
     get: () => singleton.get(),
@@ -371,6 +463,9 @@ export function createDraft<State extends object>(
       singleton.set(partial);
     },
     reset,
+    isDirty,
+    dirtyFields,
+    setInitial,
     pending: tx.pending,
     errorMessage: tx.errorMessage,
     error: (field: string) => tx.fieldError(field),
@@ -399,6 +494,17 @@ export function createDraft<State extends object>(
             if (tx.errorMessage()) tx.clear();
           },
         ),
+      ];
+    },
+    formAttrs(actionUrl: string, onSubmit: (event: SubmitEvent) => void): readonly AttrDescriptor[] {
+      return [
+        h.Method("post"),
+        h.Action(actionUrl),
+        h.Novalidate(true),
+        h.OnSubmit((e) => {
+          e.preventDefault();
+          onSubmit(e);
+        }),
       ];
     },
     submit<Row extends object, T extends { readonly settled: Promise<unknown> }>(

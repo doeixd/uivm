@@ -3,7 +3,16 @@
  * synchronization (#7) for `@doeixd/uivm`.
  */
 import { deepEquals } from "@tanstack/db";
-import { decodeDeltaFrame, stringifyDeltaFrame, parseDeltaFrame, type DeltaFrame } from "@doeixd/uivm-core";
+import {
+  AsyncResult,
+  IvmOfflineError,
+  Option,
+  clock,
+  decodeDeltaFrame,
+  parseDeltaFrame,
+  stringifyDeltaFrame,
+  type DeltaFrame,
+} from "@doeixd/uivm-core";
 import { cleanRow } from "./collections.js";
 import type { IvmClient } from "./client.js";
 import { getTableMeta, type Table } from "./query.js";
@@ -19,10 +28,18 @@ export interface StorageLike {
   removeItem?(key: string): void;
 }
 
-export type QueuedMutationMessage = Extract<
-  ClientMessage,
-  { type: "mutate" } | { type: "mutateBatch" }
->;
+export interface ActionClientMessageLike {
+  readonly type: "action";
+  readonly clientSeq: number;
+  readonly clientId?: string;
+  readonly action: string;
+  readonly input: unknown;
+  readonly idempotent?: boolean;
+}
+
+export type QueuedMutationMessage =
+  | Extract<ClientMessage, { type: "mutate" } | { type: "mutateBatch" }>
+  | ActionClientMessageLike;
 
 export interface OfflineTransportOptions {
   /** Optional persistent backing store (e.g. `localStorage`). */
@@ -37,6 +54,11 @@ export interface OfflineTransportOptions {
   readonly maxQueueSize?: number;
   /** Start in an explicit online/offline state (defaults to checking `base.status`). */
   readonly initialOnline?: boolean;
+  /**
+   * Automatically listen to browser `window` `"online"` / `"offline"` events when
+   * `typeof window !== "undefined"` and `initialOnline` is omitted. Defaults to `true`.
+   */
+  readonly autoDetectOnline?: boolean;
 }
 
 export interface OfflineTransport extends Transport {
@@ -94,7 +116,13 @@ const upsertLocal = (coll: any, key: string, cleaned: Record<string, unknown>): 
   }
 };
 
-const isMutationMessage = (msg: ClientMessage): msg is QueuedMutationMessage =>
+const isActionMessage = (msg: unknown): msg is ActionClientMessageLike =>
+  msg !== null &&
+  typeof msg === "object" &&
+  (msg as { type?: unknown }).type === "action" &&
+  typeof (msg as { clientSeq?: unknown }).clientSeq === "number";
+
+const isMutationMessage = (msg: ClientMessage | ActionClientMessageLike): msg is QueuedMutationMessage =>
   msg.type === "mutate" || msg.type === "mutateBatch";
 
 export function createOfflineTransport(
@@ -136,10 +164,17 @@ export function createOfflineTransport(
     }
   }
 
+  const shouldAutoDetect =
+    options.autoDetectOnline !== false &&
+    options.initialOnline === undefined &&
+    typeof window !== "undefined" &&
+    typeof window.addEventListener === "function";
+
   let online =
     options.initialOnline !== undefined
       ? options.initialOnline
-      : base.status === undefined || base.status === "open";
+      : (base.status === undefined || base.status === "open") &&
+        (!shouldAutoDetect || typeof navigator === "undefined" || navigator.onLine !== false);
   let closed = false;
 
   const persistQueue = () => {
@@ -174,11 +209,36 @@ export function createOfflineTransport(
     const key = mutationKey(msg.clientSeq, msg.clientId);
     inFlight.set(key, msg);
     try {
-      base.send(msg);
+      base.send(msg as unknown as ClientMessage);
     } catch {
       inFlight.delete(key);
       enqueue(msg, true);
     }
+  };
+
+  const synthesizeOfflineActionError = (msg: ActionClientMessageLike) => {
+    const wm = base.lastWatermark ?? 0n;
+    const frame: DeltaFrame = {
+      cutId: "@action",
+      watermark: wm,
+      ...(msg.clientId !== undefined ? { clientId: msg.clientId } : {}),
+      deltas: [
+        {
+          path: [msg.action || "@action"],
+          value: AsyncResult.fail(
+            new IvmOfflineError({
+              message: "Action requires an active network connection",
+            }),
+            { waiting: false, previousSuccess: Option.none() },
+          ),
+          weight: -1,
+          clock: clock(wm, msg.clientSeq),
+          ackClientSeq: msg.clientSeq,
+        },
+      ],
+    };
+    const serverMsg: ServerMessage = { type: "frame", frame };
+    for (const listener of [...listeners]) listener(serverMsg);
   };
 
   const flushQueue = () => {
@@ -236,7 +296,11 @@ export function createOfflineTransport(
 
   const unsubBase = base.onMessage((message: ServerMessage) => {
     if (closed) return;
-    if (message && message.type === "frame" && message.frame.cutId === "@ack") {
+    if (
+      message &&
+      message.type === "frame" &&
+      (message.frame.cutId === "@ack" || message.frame.cutId === "@action")
+    ) {
       const ackClientId = message.frame.clientId;
       for (const delta of message.frame.deltas) {
         if (delta.ackClientSeq === undefined) continue;
@@ -257,9 +321,52 @@ export function createOfflineTransport(
     handleOnlineTransition(status === "open");
   });
 
+  let unsubWindow: (() => void) | undefined;
+  if (shouldAutoDetect) {
+    const onWindowOnline = () => handleOnlineTransition(true);
+    const onWindowOffline = () => handleOnlineTransition(false);
+    window.addEventListener("online", onWindowOnline);
+    window.addEventListener("offline", onWindowOffline);
+    unsubWindow = () => {
+      try {
+        window.removeEventListener("online", onWindowOnline);
+        window.removeEventListener("offline", onWindowOffline);
+      } catch {
+        /* ignore */
+      }
+    };
+  }
+
   return {
     send(message) {
       if (closed) return;
+      if (isActionMessage(message)) {
+        if (!online) {
+          if (message.idempotent === true) {
+            enqueue(message);
+          } else {
+            synthesizeOfflineActionError(message);
+          }
+          return;
+        }
+        if (message.idempotent === true) {
+          if (queue.length === 0) {
+            sendLiveMutation(message);
+          } else {
+            enqueue(message);
+            flushQueue();
+          }
+        } else {
+          // Non-idempotent actions are never placed in `inFlight` or queued on drop
+          // to prevent double-executing side effects after reconnect.
+          try {
+            base.send(message as unknown as ClientMessage);
+          } catch {
+            synthesizeOfflineActionError(message);
+          }
+        }
+        return;
+      }
       const msg = message as ClientMessage;
       if (msg.type === "subscribe") {
         activeCuts.set(msg.cutId, {
@@ -326,6 +433,7 @@ export function createOfflineTransport(
       notifyStatus();
       unsubBase();
       unsubStatus?.();
+      unsubWindow?.();
       listeners.clear();
       queueListeners.clear();
       statusListeners.clear();
@@ -597,7 +705,7 @@ export function createBroadcastTabTransport(
     const frame = message.frame;
     if (lastWatermark === undefined || frame.watermark > lastWatermark) lastWatermark = frame.watermark;
 
-    if (frame.cutId === "@ack") {
+    if (frame.cutId === "@ack" || frame.cutId === "@action") {
       const leaderDeltas = [];
       const followerBuckets = new Map<string, (typeof frame.deltas)[number][]>();
       for (const delta of frame.deltas) {
@@ -656,10 +764,10 @@ export function createBroadcastTabTransport(
       const upstreamCutId = prefixCut(packet.tabId, msg.cutId);
       followerCuts.get(packet.tabId)?.delete(upstreamCutId);
       upstream.send({ ...msg, cutId: upstreamCutId });
-    } else if (msg.type === "mutate" || msg.type === "mutateBatch") {
+    } else if (msg.type === "mutate" || msg.type === "mutateBatch" || isActionMessage(msg)) {
       const mappedSeq = ++leaderSeqOffset;
       followerSeqMap.set(mappedSeq, { tabId: packet.tabId, followerSeq: msg.clientSeq });
-      upstream.send({ ...msg, clientSeq: mappedSeq });
+      upstream.send({ ...msg, clientSeq: mappedSeq } as ClientMessage);
     }
   };
   channel.addEventListener("message", onChannel);
@@ -696,6 +804,20 @@ export interface PersistLocalTableOptions {
   readonly storage?: StorageLike;
   /** Storage key (defaults to `"uivm:local:<tableName>"`). */
   readonly key?: string;
+  /** Optional prefix prepended to `key` (e.g. `"uivm:user_42:"`). */
+  readonly storagePrefix?: string;
+}
+
+export interface LocalPersistenceHandle {
+  /** Detach persistence listeners. */
+  close(): void;
+  /** Remove the currently active persisted storage key. */
+  clear(): void;
+  /**
+   * Re-prefix future reads/writes (e.g. during `client.resetSession`) and
+   * hydrate any rows already persisted under the new prefixed key.
+   */
+  setPrefix(prefix: string): void;
 }
 
 /**
@@ -707,7 +829,7 @@ export function persistLocalTable(
   client: IvmClient,
   table: Table<any, "local", any> | string,
   options: PersistLocalTableOptions = {},
-): { close(): void; clear(): void } {
+): LocalPersistenceHandle {
   const name = typeof table === "string" ? table : getTableMeta(table).name;
   const meta = typeof table === "string" ? undefined : getTableMeta(table);
   const storage =
@@ -715,50 +837,60 @@ export function persistLocalTable(
     (typeof globalThis !== "undefined" && "localStorage" in globalThis
       ? (globalThis.localStorage as StorageLike)
       : undefined);
-  const storageKey = options.key ?? `uivm:local:${name}`;
+  const baseKey = options.key ?? `uivm:local:${name}`;
+  let prefix = options.storagePrefix ?? "";
+  const fullKey = () => `${prefix}${baseKey}`;
   const coll = client.localTable(name);
 
   if (!storage || !coll) {
     return {
       close() {},
-      clear: () => clearStorageKey(storage, storageKey),
+      clear: () => clearStorageKey(storage, fullKey()),
+      setPrefix(nextPrefix: string) {
+        prefix = nextPrefix;
+      },
     };
   }
 
   let applying = false;
   let closed = false;
 
-  try {
-    const raw = storage.getItem(storageKey);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      const rows: Record<string, unknown>[] = Array.isArray(parsed)
-        ? parsed
-        : parsed && typeof parsed === "object"
-          ? [parsed as Record<string, unknown>]
-          : [];
-      if (rows.length > 0) {
-        applying = true;
-        try {
-          for (const item of rows) {
-            if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-            const cleaned = cleanRow(item);
-            const rowKey = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "singleton");
-            if (rowKey && rowKey !== "undefined") upsertLocal(coll, rowKey, cleaned);
+  const hydrateFromStorage = () => {
+    if (closed) return;
+    try {
+      const raw = storage.getItem(fullKey());
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const rows: Record<string, unknown>[] = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === "object"
+            ? [parsed as Record<string, unknown>]
+            : [];
+        if (rows.length > 0) {
+          applying = true;
+          try {
+            for (const item of rows) {
+              if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+              const cleaned = cleanRow(item);
+              const rowKey = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "singleton");
+              if (rowKey && rowKey !== "undefined") upsertLocal(coll, rowKey, cleaned);
+            }
+          } finally {
+            applying = false;
           }
-        } finally {
-          applying = false;
         }
       }
+    } catch {
+      /* ignore corrupt storage */
     }
-  } catch {
-    /* ignore corrupt storage */
-  }
+  };
+
+  hydrateFromStorage();
 
   const save = () => {
     if (closed || applying) return;
     try {
-      storage.setItem(storageKey, JSON.stringify(coll.toArray.map((r) => cleanRow(r as Record<string, unknown>))));
+      storage.setItem(fullKey(), JSON.stringify(coll.toArray.map((r) => cleanRow(r as Record<string, unknown>))));
     } catch {
       /* ignore quota errors */
     }
@@ -771,6 +903,10 @@ export function persistLocalTable(
       closed = true;
       unsubSafe(sub);
     },
-    clear: () => clearStorageKey(storage, storageKey),
+    clear: () => clearStorageKey(storage, fullKey()),
+    setPrefix(nextPrefix: string) {
+      prefix = nextPrefix;
+      hydrateFromStorage();
+    },
   };
 }

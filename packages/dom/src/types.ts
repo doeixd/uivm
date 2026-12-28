@@ -199,10 +199,40 @@ export interface KeyedListOptions<
   readonly attrs?: AttrsInput;
   /** Called ONCE per mounted key. Read `entry()` inside reactive closures or `h.matchEntry`. */
   readonly render: (entry: Accessor<Entry<A, E>>, key: string) => DomChild;
-  /** Optional fallback rendered while the stream has 0 keys; auto-disposed when rows arrive. */
+  /** Optional skeleton/loading fallback rendered when a cold remote cut has 0 keys and `loading() === true`. */
+  readonly loading?: () => DomChild;
+  /** Optional fallback rendered while the stream has 0 keys (and is not in initial cold load); auto-disposed when rows arrive. */
   readonly empty?: () => DomChild;
   /** Whether unmounting this list calls `stream.dispose?.()` (defaults to `true`; set `false` when sharing a stream across lists or `h.when` branches). */
   readonly disposeStream?: boolean;
+}
+
+export interface ErrorBoundaryContext {
+  readonly error: unknown;
+  /** Re-mounts the protected subtree cleanly from scratch. */
+  readonly reset: () => void;
+}
+
+export interface DialogOptions {
+  readonly open: () => boolean;
+  readonly onClose: () => void;
+  readonly target?: Element | string;
+  readonly initialFocus?: () => HTMLElement | null | undefined;
+  readonly backdropClass?: string;
+  readonly dialogClass?: string;
+  readonly ariaLabel?: string;
+  readonly ariaLabelledBy?: string;
+  readonly closeOnBackdrop?: boolean;
+  readonly closeOnEscape?: boolean;
+  readonly trapFocus?: boolean;
+  readonly content: () => DomChild;
+}
+
+export interface BindInputOptions {
+  /** Debounce `onInput` emissions in ms (DOM input stays instant; flushes on blur by default). */
+  readonly debounceMs?: number;
+  /** Flush any pending debounced write on `blur` (defaults to `true`). */
+  readonly flushOnBlur?: boolean;
 }
 
 export type BaseStreamOrView<A, E = unknown> =
@@ -284,12 +314,22 @@ export type Html = HtmlTagBuilders &
     ): DomChild;
     /** Mounts `child()` into `target` (Element or CSS selector) and cleans it up on owner disposal. */
     portal(target: Element | string, child: () => DomChild): Node;
+    /** Accessible modal dialog built on `h.portal` with LIFO Escape stack, focus trap, and focus restoration. */
+    dialog(options: DialogOptions): Node;
+    /** Fault-isolating error boundary (catches sync + reactive throws in `children()` and renders `fallback` with `reset()`). */
+    catchError(
+      children: () => DomChild,
+      fallback: (ctx: ErrorBoundaryContext) => DomChild,
+    ): Node;
+    /** IntersectionObserver attribute helper (ideal for infinite scroll sentinels; auto-disconnects on cleanup). */
+    intersect(onVisible: () => void, options?: IntersectionObserverInit): AttrDescriptor;
     /** Imperative DOM ref helper (alias for `h.Ref`). */
     ref<El extends Element = Element>(callback: (el: El) => void | (() => void)): AttrDescriptor;
-    /** One-liner controlled text/textarea binding (`[h.Value(value), h.OnInput(onInput)]`). */
+    /** One-liner controlled text/textarea binding (`[h.Value(value), h.OnInput(onInput)]`, with optional `{ debounceMs, flushOnBlur }`). */
     bindInput(
       value: MaybeAccessor<string | number | null | undefined>,
       onInput: (value: string, event: Event) => void,
+      options?: BindInputOptions,
     ): readonly AttrDescriptor[];
     /** One-liner controlled checkbox binding (`[h.Type("checkbox"), h.Checked(checked), h.OnChange(onChange)]`). */
     bindCheckbox(

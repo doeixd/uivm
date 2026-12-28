@@ -97,6 +97,10 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly name: string;
   readonly keyColumn: string;
   readonly getKey: (row: Row) => string;
+  /** Optional optimistic concurrency version column (numeric counter auto-incremented on server, or string etag/timestamp). */
+  readonly versionColumn?: string;
+  /** Optional client-side ID generator for optimistic inserts (e.g. `createId`). */
+  readonly defaultId?: () => string;
   /** Optional Standard Schema v1 validator (Effect `Schema.toStandardSchemaV1`, Zod, Valibot, ArkType) forwarded natively to TanStack DB and run on server writes. */
   readonly schema?: StandardSchemaV1<InputRow, Row>;
   /**
@@ -129,6 +133,10 @@ export type TableSchemaInput<Row extends object, InputRow extends object = Row> 
 export interface TableOptions<Row extends object, InputRow extends object = Row> {
   readonly key?: (keyof Row & string) | ((row: Row) => string | number);
   readonly keyColumn?: keyof Row & string;
+  /** Optional optimistic concurrency version column (integer counter or string etag/timestamp). */
+  readonly versionColumn?: keyof Row & string;
+  /** Optional client-side ID generator for optimistic inserts (e.g. `createId`). */
+  readonly defaultId?: () => string;
   /** Standard Schema v1 (Zod, Valibot, ArkType, `Schema.toStandardSchemaV1`) or an Effect `Schema` directly. */
   readonly schema?: TableSchemaInput<Row, InputRow>;
   readonly validate?: (row: Row) => TableValidateResult;
@@ -191,6 +199,8 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
     name,
     keyColumn: String(keyColumn),
     getKey,
+    ...(options?.versionColumn !== undefined ? { versionColumn: String(options.versionColumn) } : {}),
+    ...(options?.defaultId ? { defaultId: options.defaultId } : {}),
     ...(normalizedSchema ? { schema: normalizedSchema } : {}),
     ...(options?.validate ? { validate: options.validate } : {}),
     ...(options?.authorize ? { authorize: options.authorize } : {}),
@@ -200,6 +210,54 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
   };
   return { __ivmTable: meta } as Table<Row, Kind, InputRow>;
 }
+
+/**
+ * Generates a unique client-side ID suitable for optimistic inserts.
+ * Uses `globalThis.crypto.randomUUID()` when available, with a timestamp + random fallback.
+ */
+export function createId(): string {
+  const cryptoObj = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  const ts = Date.now().toString(36);
+  const rand1 = Math.random().toString(36).slice(2, 10);
+  const rand2 = Math.random().toString(36).slice(2, 6);
+  return `${ts}-${rand1}-${rand2}`;
+}
+
+export interface ParamFieldDef<T = unknown> {
+  readonly __ivmParam: true;
+  readonly kind: "string" | "number" | "boolean";
+  readonly defaultValue: T;
+}
+
+/**
+ * Declarative parameter helpers for `defineView({ params: { ... } })`.
+ * Automatically binds `t.$params` to the `__uivm_route` local singleton.
+ */
+export const param = {
+  string(defaultValue = ""): ParamFieldDef<string> {
+    return { __ivmParam: true, kind: "string", defaultValue };
+  },
+  number(defaultValue = 0): ParamFieldDef<number> {
+    return { __ivmParam: true, kind: "number", defaultValue };
+  },
+  boolean(defaultValue = false): ParamFieldDef<boolean> {
+    return { __ivmParam: true, kind: "boolean", defaultValue };
+  },
+} as const;
+
+export type ParamValuesOf<TParams extends Record<string, ParamFieldDef<any>>> = {
+  readonly [K in keyof TParams]: TParams[K] extends ParamFieldDef<infer V> ? V : unknown;
+};
+
+export type ViewTablesWithParams<
+  TTables extends Record<string, Table<any, any, any>>,
+  TParams extends Record<string, ParamFieldDef<any>> | undefined,
+> = TParams extends Record<string, ParamFieldDef<any>>
+  ? TTables & { readonly $params: LocalSingleton<ParamValuesOf<TParams>> }
+  : TTables;
 
 export const table = <Row extends object, InputRow extends object = Row>(
   name: string,
@@ -332,10 +390,20 @@ export interface ViewDef<
 export interface DefineViewConfig<
   TTables extends Record<string, Table<any, any, any>>,
   TQuery extends QueryBuilder<any>,
+  TParams extends Record<string, ParamFieldDef<any>> | undefined = undefined,
 > {
   readonly name: string;
   readonly tables: TTables;
-  readonly query: (q: InitialQueryBuilder, t: BoundCollections<TTables>) => TQuery;
+  /**
+   * Declarative view parameters (e.g. `{ projectId: param.string("p-core") }`).
+   * Automatically creates an internal `__uivm_route` `localSingleton` merged
+   * into `view.tables` as `$params` so `t.$params` is strongly typed in `query`.
+   */
+  readonly params?: TParams;
+  readonly query: (
+    q: InitialQueryBuilder,
+    t: BoundCollections<ViewTablesWithParams<TTables, TParams>>,
+  ) => TQuery;
   readonly overscan?: number;
   /**
    * Controls which source-table columns are streamed over the wire:
@@ -387,9 +455,19 @@ function buildView<
 
 export function defineView<
   TTables extends Record<string, Table<any, any, any>>,
+  TParams extends Record<string, ParamFieldDef<any>>,
   TQuery extends QueryBuilder<any>,
 >(
-  config: DefineViewConfig<TTables, TQuery>,
+  config: DefineViewConfig<TTables, TQuery, TParams> & { readonly params: TParams },
+): ViewDef<
+  TTables & { readonly $params: LocalSingleton<ParamValuesOf<TParams>> },
+  InferViewRow<TQuery>
+>;
+export function defineView<
+  TTables extends Record<string, Table<any, any, any>>,
+  TQuery extends QueryBuilder<any>,
+>(
+  config: DefineViewConfig<TTables, TQuery, undefined>,
 ): ViewDef<TTables, InferViewRow<TQuery>>;
 export function defineView<
   TTables extends Record<string, Table<any, any, any>>,
@@ -401,7 +479,7 @@ export function defineView<
   options?: { readonly overscan?: number; readonly wireProjection?: WireProjection },
 ): ViewDef<TTables, InferViewRow<TQuery>>;
 export function defineView(
-  configOrName: DefineViewConfig<any, any> | string,
+  configOrName: DefineViewConfig<any, any, any> | string,
   maybeTables?: Record<string, Table<any, any, any>>,
   maybeQuery?: (q: InitialQueryBuilder, t: any) => QueryBuilder<any>,
   options?: { readonly overscan?: number; readonly wireProjection?: WireProjection },
@@ -418,9 +496,18 @@ export function defineView(
       options?.wireProjection ?? "full",
     );
   }
+  let mergedTables = configOrName.tables;
+  if (configOrName.params && Object.keys(configOrName.params).length > 0) {
+    const initial: Record<string, unknown> = {};
+    for (const [k, fieldDef] of Object.entries(configOrName.params as Record<string, ParamFieldDef<any>>)) {
+      initial[k] = fieldDef.defaultValue;
+    }
+    const paramsSingleton = localSingleton("__uivm_route", initial);
+    mergedTables = { ...configOrName.tables, $params: paramsSingleton };
+  }
   return buildView(
     configOrName.name,
-    configOrName.tables,
+    mergedTables,
     configOrName.query,
     configOrName.overscan ?? 0,
     configOrName.wireProjection ?? "full",

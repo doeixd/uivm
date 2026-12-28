@@ -9,6 +9,23 @@
  *   and zero-flash client `hydrate("#app", ...)`!
  */
 import { flush, mount } from "./index.js";
+import {
+  beginSsrHeadCapture,
+  endSsrHeadCapture,
+  mergeHeadDescriptors,
+  renderHeadToHtml,
+  type HeadDescriptor,
+  type HeadLinkTag,
+  type HeadMetaTag,
+} from "./head.js";
+
+export {
+  mergeHeadDescriptors,
+  renderHeadToHtml,
+  type HeadDescriptor,
+  type HeadLinkTag,
+  type HeadMetaTag,
+};
 
 const VOID_ELEMENTS = new Set([
   "area",
@@ -432,6 +449,7 @@ class SsrElement extends SsrNode {
 }
 
 export interface SsrDocument {
+  readonly head: SsrElement;
   readonly body: SsrElement;
   readonly documentElement: SsrElement;
   createElement(tag: string): SsrElement;
@@ -445,9 +463,12 @@ export interface SsrDocument {
 /** Creates an isolated, zero-dependency in-memory SSR DOM document. */
 export function createSsrDocument(): SsrDocument {
   const documentElement = new SsrElement("html");
+  const head = new SsrElement("head");
   const body = new SsrElement("body");
+  documentElement.appendChild(head);
   documentElement.appendChild(body);
   return {
+    head,
     body,
     documentElement,
     createElement: (tag: string) => new SsrElement(tag),
@@ -455,7 +476,7 @@ export function createSsrDocument(): SsrDocument {
     createTextNode: (text: string) => new SsrText(text),
     createComment: (text: string) => new SsrComment(text),
     createDocumentFragment: () => new SsrDocumentFragment(),
-    querySelector: (sel: string) => (sel === "body" ? body : null),
+    querySelector: (sel: string) => (sel === "body" ? body : sel === "head" ? head : null),
   };
 }
 
@@ -505,11 +526,43 @@ export function renderToHtml(
   }
 }
 
+export interface RenderToHtmlWithHeadResult {
+  readonly html: string;
+  readonly head: HeadDescriptor;
+  readonly headHtml: string;
+}
+
+/**
+ * Renders a `@doeixd/uivm/dom` tree to HTML while collecting all `useHead` calls,
+ * merging them in mount order, and returning `{ html, head, headHtml }`.
+ */
+export function renderToHtmlWithHead(
+  root: () => Node,
+  options?: RenderToHtmlOptions,
+): RenderToHtmlWithHeadResult {
+  beginSsrHeadCapture();
+  let html = "";
+  let collected: HeadDescriptor[] = [];
+  try {
+    html = renderToHtml(root, options);
+  } finally {
+    collected = endSsrHeadCapture();
+  }
+  const head = mergeHeadDescriptors(collected);
+  const headHtml = renderHeadToHtml(head);
+  return { html, head, headHtml };
+}
+
 export interface HtmlStreamShell {
   /** Opening HTML chunk sent immediately before the rendered app markup (e.g. `<!doctype html>...<div id="app" data-uivm-ssr="true">`). */
   readonly before: string;
   /** Closing HTML chunk sent immediately after the rendered app markup (e.g. `</div><script>...</script></body></html>`). */
   readonly after: string;
+}
+
+export interface RenderStreamOptions extends RenderToHtmlOptions {
+  /** Optional callback invoked with the collected & escaped head HTML and merged descriptor. */
+  readonly onHead?: (headHtml: string, head: HeadDescriptor) => void;
 }
 
 /**
@@ -520,20 +573,28 @@ export interface HtmlStreamShell {
 export function renderToHtmlStream(
   renderFn: () => Node | Promise<Node>,
   shell: HtmlStreamShell,
-  options?: RenderToHtmlOptions,
+  options?: RenderStreamOptions,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
         controller.enqueue(encoder.encode(shell.before));
-        const html = renderToHtml(() => {
+        const run = () => {
           const out = renderFn();
           if (out && typeof (out as Promise<Node>).then === "function") {
             throw new Error("Use async work before renderToHtmlStream's synchronous renderFn");
           }
           return out as Node;
-        }, options);
+        };
+        let html: string;
+        if (options?.onHead) {
+          const result = renderToHtmlWithHead(run, options);
+          options.onHead(result.headHtml, result.head);
+          html = result.html;
+        } else {
+          html = renderToHtml(run, options);
+        }
         controller.enqueue(encoder.encode(html));
         controller.enqueue(encoder.encode(shell.after));
         controller.close();

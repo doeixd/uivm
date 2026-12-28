@@ -1,6 +1,7 @@
 import { AsyncResult, Cause, Option, isIvmAuthError } from "@doeixd/uivm/core";
 import {
   createDb,
+  createId,
   createInMemoryTransport,
   defineView,
   eq,
@@ -10,7 +11,7 @@ import {
   type Transport,
 } from "@doeixd/uivm/client";
 import { createServer } from "@doeixd/uivm/server";
-import { activeKeyedListCount, h, mount } from "@doeixd/uivm/dom";
+import { activeKeyedListCount, createDraft, h, mount } from "@doeixd/uivm/dom";
 import { mountDevtools } from "@doeixd/uivm/devtools";
 
 interface Todo {
@@ -26,8 +27,8 @@ interface Comment {
 }
 
 const route = localSingleton("route", { projectId: "alpha" });
+const todoDraft = localSingleton("todoDraft", { title: "" });
 const demo = localSingleton("demo", {
-  draftTitle: "",
   latencyMs: 350,
   blockDeletes: false,
   totalRenders: 0,
@@ -35,12 +36,19 @@ const demo = localSingleton("demo", {
 
 const todos = table<Todo>("todos", {
   key: "id",
-  validate: (row) => row.title.trim().length > 0 && !row.title.toUpperCase().includes("BAD"),
+  defaultId: createId,
+  validate: (row) => {
+    if (row.title.trim().length === 0) return [{ path: "title", message: "Enter a todo title." }];
+    if (row.title.toUpperCase().includes("BAD")) {
+      return [{ path: "title", message: 'Titles cannot contain "BAD".' }];
+    }
+    return true;
+  },
   authorize: ({ op }) => !(client?.db.demo().blockDeletes && op === "delete"),
 });
-const comments = table<Comment>("comments", { key: "id" });
+const comments = table<Comment>("comments", { key: "id", defaultId: createId });
 
-const db = createDb({ todos, comments, route, demo });
+const db = createDb({ todos, comments, route, todoDraft, demo });
 
 const projectTodos = defineView({
   name: "projectTodos",
@@ -120,19 +128,21 @@ const mounted = client.mount(projectTodos);
 let nextId = 100;
 
 mount("#app", () => {
-  const { route: routeState, demo: demoState } = client.db;
+  const { route: routeState, demo: demoState, todoDraft: todoDraftState } = client.db;
+  const draft = createDraft(todoDraftState);
 
   const addTodo = () => {
-    const title = demoState().draftTitle.trim();
-    if (!title) return;
     const projectId = routeState().projectId;
-    client.db.todos.insert({
-      id: `${projectId.slice(0, 1)}-${++nextId}`,
-      projectId,
-      title,
-      done: false,
-    });
-    demoState.set({ draftTitle: "" });
+    draft.insert(
+      client.db.todos,
+      {
+        id: "",
+        projectId,
+        title: draft().title.trim(),
+        done: false,
+      },
+      { reset: { title: "" } },
+    );
   };
 
   return h.div([h.Class("shell")], [
@@ -191,14 +201,22 @@ mount("#app", () => {
       h.div([h.Class("controls")], [
         h.input([
           h.Type("text"),
-          h.Placeholder('New todo (include "BAD" to test rollback)'),
-          h.bindInput(
-            () => demoState().draftTitle,
-            (draftTitle) => demoState.set({ draftTitle }),
-          ),
+          h.Placeholder('New todo (include "BAD" to test validation)'),
+          ...draft.field("title"),
         ]),
-        h.button([h.Type("button"), h.OnClick(addTodo)], ["Add Todo"]),
+        h.button(
+          [
+            h.Type("button"),
+            h.Disabled(() => !draft.isDirty()),
+            h.OnClick(addTodo),
+          ],
+          ["Add Todo"],
+        ),
       ]),
+      h.when(
+        () => Boolean(draft.error("title")),
+        () => h.div([h.Class("error-banner"), h.Role("alert")], [h.text(() => draft.error("title") ?? "")]),
+      ),
       h.div([h.Class("stats")], [
         h.span([], ["Server Cuts: ", h.strong([], [h.text(() => (mounted.count(), server.stats().subscribeCount))])]),
         h.span([], ["Keyed Lists: ", h.strong([], [h.text(() => (mounted.count(), activeKeyedListCount()))])]),
@@ -206,10 +224,14 @@ mount("#app", () => {
       ]),
     ]),
 
-    h.list(mounted, {
-      tag: "ul",
-      attrs: h.Class("todo-list"),
-      render: (entry, key) => {
+    h.catchError(
+      () =>
+        h.list(mounted, {
+          tag: "ul",
+          attrs: h.Class("todo-list"),
+          loading: () => h.li([h.Class("row")], ["Loading live cut…"]),
+          empty: () => h.li([h.Class("row")], ["No todos in this project yet."]),
+          render: (entry, key) => {
         const myRenderCount = 1;
         demoState.update((d) => ({ ...d, totalRenders: d.totalRenders + 1 }));
         return h.li(
@@ -308,6 +330,12 @@ mount("#app", () => {
         );
       },
     }),
+      ({ error, reset }) =>
+        h.div([h.Class("error-banner"), h.Role("alert")], [
+          `Demo error: ${error instanceof Error ? error.message : String(error)} `,
+          h.button([h.Type("button"), h.OnClick(reset)], ["Retry"]),
+        ]),
+    ),
   ]);
 });
 

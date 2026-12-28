@@ -1,6 +1,6 @@
 import { AsyncResult } from "@doeixd/uivm/core";
 import { defineSurface } from "@doeixd/uivm/client";
-import { createDraft, createTxState, h } from "@doeixd/uivm/dom";
+import { createDraft, createTxState, h, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { comments, filters, issueDraft, issues, ui } from "../../shared/tables.js";
 import { bindHotkeys } from "../hotkeys.js";
@@ -46,6 +46,10 @@ export const IssuesPage = defineSurface(
     },
   },
   (req) => {
+    useHead(() => ({
+      title: `${req.views.project.first()?.name ?? "Issues"} · Issues — Pulse`,
+    }));
+
     let titleInputEl: HTMLInputElement | undefined;
     let searchInputEl: HTMLInputElement | undefined;
     let formEl: HTMLFormElement | undefined;
@@ -252,18 +256,13 @@ export const IssuesPage = defineSurface(
       h.div([h.Class("issues-toolbar")], [
         h.form(
           [
-            h.Attr("method", "post"),
-            h.Attr("action", "/api/uivm/form/issue"),
+            ...draft.formAttrs("/api/uivm/form/issue", () => handleCreate(false)),
             h.Class(() => ({
               "create-bar": true,
               "has-error": Boolean(draft.errorMessage()),
             })),
             h.ref((el) => {
               formEl = el as HTMLFormElement;
-            }),
-            h.OnSubmit((e) => {
-              e.preventDefault();
-              handleCreate(false);
             }),
           ],
           [
@@ -384,6 +383,7 @@ export const IssuesPage = defineSurface(
             listEl = el as HTMLUListElement;
           }),
         ],
+        loading: () => h.li([h.Class("empty-box")], ["Loading issues…"]),
         empty: () =>
           req.views.issues.parent.count() === 0
             ? h.li(

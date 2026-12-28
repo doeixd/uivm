@@ -5,6 +5,7 @@ export interface BatchMutationOp {
   readonly op: "insert" | "update" | "delete";
   readonly key: string;
   readonly row?: unknown;
+  readonly baseVersion?: string | number;
 }
 
 /** Client -> server wire messages. */
@@ -47,12 +48,21 @@ export type ClientMessage =
       readonly op: "insert" | "update" | "delete";
       readonly key: string;
       readonly row?: unknown;
+      readonly baseVersion?: string | number;
     }
   | {
       readonly type: "mutateBatch";
       readonly clientSeq: number;
       readonly clientId?: string;
       readonly ops: readonly BatchMutationOp[];
+    }
+  | {
+      readonly type: "action";
+      readonly clientSeq: number;
+      readonly clientId?: string;
+      readonly action: string;
+      readonly input: unknown;
+      readonly idempotent?: boolean;
     };
 
 /** Server -> client wire messages. Cut frames and @ack frames share DeltaFrame. */
@@ -400,7 +410,8 @@ export function createSseTransportHandler(
         frameWatermark !== undefined &&
         eventId !== undefined &&
         isFrameMessage(message) &&
-        message.frame.cutId !== "@ack"
+        message.frame.cutId !== "@ack" &&
+        message.frame.cutId !== "@action"
       ) {
         frameHistory.push({ watermark: frameWatermark, encoded, eventId });
         if (frameHistory.length > maxHistoryFrames) {
@@ -572,6 +583,7 @@ export function createSseTransportHandler(
       t === "unsubscribe" ||
       t === "mutate" ||
       t === "mutateBatch" ||
+      t === "action" ||
       t === "presence" ||
       t === "resync"
     );
@@ -700,6 +712,14 @@ export interface SseClientTransportOptions {
   readonly reconnectDelayMs?: number;
   /** Maximum reconnect delay in ms. Defaults to `30_000`. */
   readonly maxReconnectDelayMs?: number;
+  /**
+   * Reconnect / resync proactively when the browser tab returns visible after
+   * being hidden for `>= staleAfterMs` (or when `window` `online` fires while
+   * disconnected). Defaults to `true` in browser environments.
+   */
+  readonly reconnectOnVisible?: boolean;
+  /** Duration in ms a tab must stay hidden before visibility return triggers recovery. Defaults to `15_000`. */
+  readonly staleAfterMs?: number;
   /** Custom wire codec (defaults to Effect Schema DeltaFrame codec). */
   readonly codec?: SocketCodec;
   /**
@@ -737,6 +757,12 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
   const autoReconnect = options.reconnect ?? true;
   const baseDelay = Math.max(10, options.reconnectDelayMs ?? 500);
   const maxDelay = Math.max(baseDelay, options.maxReconnectDelayMs ?? 30_000);
+  const hasDocument =
+    typeof document !== "undefined" && typeof document.addEventListener === "function";
+  const hasWindow =
+    typeof window !== "undefined" && typeof window.addEventListener === "function";
+  const reconnectOnVisible = options.reconnectOnVisible ?? hasDocument;
+  const staleAfterMs = Math.max(0, options.staleAfterMs ?? 15_000);
 
   const listeners = new Set<(message: any) => void>();
   const statusListeners = new Set<(status: TransportStatus) => void>();
@@ -746,6 +772,8 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let attempt = 0;
   let closed = false;
+  let hiddenAt: number | undefined =
+    hasDocument && document.visibilityState === "hidden" ? Date.now() : undefined;
   let dynamicHeaders: Record<string, string> = { ...(options.headers ?? {}) };
   let authRefreshInFlight: Promise<void> | undefined;
   const pendingPosts: unknown[] = [];
@@ -932,6 +960,40 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
       });
   };
 
+  const handleVisibilityChange = () => {
+    if (closed) return;
+    const state = typeof document !== "undefined" ? document.visibilityState : "visible";
+    if (state === "hidden") {
+      if (hiddenAt === undefined) hiddenAt = Date.now();
+      return;
+    }
+    if (state === "visible") {
+      const elapsed = hiddenAt !== undefined ? Date.now() - hiddenAt : 0;
+      hiddenAt = undefined;
+      if (elapsed >= staleAfterMs || status !== "open") {
+        clearTimer();
+        attempt = 0;
+        connect();
+      }
+    }
+  };
+
+  const handleOnline = () => {
+    if (closed) return;
+    if (status !== "open") {
+      clearTimer();
+      attempt = 0;
+      connect();
+    }
+  };
+
+  if (reconnectOnVisible && hasDocument) {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
+  if (hasWindow && autoReconnect) {
+    window.addEventListener("online", handleOnline);
+  }
+
   connect();
 
   return {
@@ -960,6 +1022,12 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
     close() {
       if (closed) return;
       closed = true;
+      if (reconnectOnVisible && hasDocument) {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (hasWindow && autoReconnect) {
+        window.removeEventListener("online", handleOnline);
+      }
       pendingPosts.length = 0;
       clearTimer();
       teardownSource();

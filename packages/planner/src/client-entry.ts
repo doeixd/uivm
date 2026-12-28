@@ -1,4 +1,11 @@
 export * from "./query.js";
+export {
+  defineAction,
+  isActionDef,
+  type ActionDef,
+  type ActionSchemaInput,
+  type DefineActionConfig,
+} from "./action.js";
 export * from "./fragment.js";
 export {
   analyzeCutPlan,

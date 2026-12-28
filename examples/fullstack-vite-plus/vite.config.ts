@@ -32,12 +32,14 @@ function pulseFullstackPlugin() {
       if (!runtime) return html;
       const originalUrl = ctx.originalUrl ?? "/";
       let appHtml = "";
+      let headHtml = "";
       let snap = runtime.ssrSnapshotForPath(new URL(originalUrl, "http://localhost").pathname);
       let role = runtime.getRole();
       try {
         const ssrMod = await viteServer.ssrLoadModule("/src/server/ssr.ts");
         const rendered = ssrMod.renderPulsePageHtml(runtime, originalUrl);
         appHtml = rendered.html;
+        headHtml = rendered.headHtml ?? "";
         snap = rendered.snapshot;
         role = rendered.role;
       } catch (err) {
@@ -47,9 +49,15 @@ function pulseFullstackPlugin() {
         snapshot: snap,
         role,
       }).replace(/</g, "\\u003c")};</script>`;
-      return html
+      let out = html
         .replace("<!--uivm-ssr-->", ssrScript)
         .replace("<!--uivm-ssr-html-->", appHtml);
+      if (headHtml) {
+        out = headHtml.includes("<title>")
+          ? out.replace("<title>Pulse — Workspace</title>", headHtml).replace("<!--uivm-ssr-head-->", "")
+          : out.replace("<!--uivm-ssr-head-->", headHtml);
+      }
+      return out;
     },
   };
 }

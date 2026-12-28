@@ -7,7 +7,7 @@
  * - Live Back/Forward Cut Cache (`client.park()`) + per-entry scroll restoration
  * - One-line isomorphic SSR `router.dehydrate(server, url)`
  */
-import { AsyncResult, Cause, createLiveValue, type LiveValue } from "@doeixd/uivm-core";
+import { AsyncResult, Cause, Option, createLiveValue, type LiveValue } from "@doeixd/uivm-core";
 import type { IvmClient } from "./client.js";
 import {
   unwrapDerivedValueViews,
@@ -74,6 +74,119 @@ type CleanMerge<A, B> = {
       : never;
 };
 
+export interface RouteRedirect {
+  readonly __ivmRedirect: true;
+  readonly to: string;
+  readonly status: 301 | 302 | 303 | 307 | 308;
+  readonly replace?: boolean;
+}
+
+export interface RouteNotFound {
+  readonly __ivmNotFound: true;
+  readonly status: 404;
+  readonly message?: string;
+}
+
+export function redirect(
+  to: string,
+  opts?: {
+    readonly status?: 301 | 302 | 303 | 307 | 308;
+    readonly replace?: boolean;
+  },
+): RouteRedirect {
+  return {
+    __ivmRedirect: true,
+    to,
+    status: opts?.status ?? 302,
+    ...(opts?.replace !== undefined ? { replace: opts.replace } : {}),
+  };
+}
+
+export function notFound(message?: string): RouteNotFound {
+  return {
+    __ivmNotFound: true,
+    status: 404,
+    ...(message !== undefined ? { message } : {}),
+  };
+}
+
+export function isRouteRedirect(v: unknown): v is RouteRedirect {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    (v as { __ivmRedirect?: unknown }).__ivmRedirect === true
+  );
+}
+
+export function isRouteNotFound(v: unknown): v is RouteNotFound {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    (v as { __ivmNotFound?: unknown }).__ivmNotFound === true
+  );
+}
+
+export interface RouteGuardContext<
+  TParams = Readonly<Record<string, string>>,
+  TQuery = Readonly<Record<string, unknown>>,
+> {
+  readonly params: TParams;
+  readonly query: TQuery;
+  readonly url: string;
+  readonly pathname: string;
+  readonly session?: unknown;
+  readonly client?: IvmClient;
+  readonly signal: AbortSignal;
+}
+
+export interface NavigationBlockerContext {
+  readonly from: RouteMatch<any>;
+  readonly to: RouteMatch<any>;
+  readonly action: "push" | "replace" | "pop";
+}
+
+export interface HeadMetaTag {
+  readonly name?: string;
+  readonly property?: string;
+  readonly httpEquiv?: string;
+  readonly content: string;
+}
+
+export interface HeadLinkTag {
+  readonly rel: string;
+  readonly href: string;
+  readonly type?: string;
+}
+
+export interface HeadDescriptor {
+  readonly title?: string;
+  readonly titleTemplate?: string;
+  readonly meta?: readonly HeadMetaTag[];
+  readonly links?: readonly HeadLinkTag[];
+}
+
+export type RouteResolveResult<Id extends string = string> =
+  | {
+      readonly kind: "ok";
+      readonly status: 200;
+      readonly match: RouteMatch<Id>;
+      readonly snapshot: ConfirmedSnapshot;
+      readonly head: HeadDescriptor;
+    }
+  | {
+      readonly kind: "redirect";
+      readonly status: 301 | 302 | 303 | 307 | 308;
+      readonly location: string;
+    }
+  | {
+      readonly kind: "notFound";
+      readonly status: 404;
+      readonly match: RouteMatch<Id>;
+      readonly snapshot: ConfirmedSnapshot;
+      readonly head: HeadDescriptor;
+      readonly message?: string;
+    };
+
 export interface RouteLoaderContext<
   TParams = Readonly<Record<string, string>>,
   TQuery = Readonly<Record<string, unknown>>,
@@ -98,8 +211,32 @@ export interface RouteDef<
   readonly query?: TQuery;
   /** Optional `Surface` mounted for this route (layout if it has `children`, page if leaf). */
   readonly surface?: Surface<any, any, any>;
+  /** Optional route-level error surface mounted when this route (or a descendant without its own) throws. */
+  readonly errorSurface?: Surface<any, any, any>;
   /** Extra views to prefetch / SSR-dehydrate alongside `surface.requires.views`. */
   readonly views?: readonly ViewDef<any, any>[];
+  /**
+   * Runs top-down (parent layouts -> leaf) BEFORE committing the route or mounting surfaces.
+   * Return `void | true` to allow, `false` to abort, `redirect(...)` to redirect, or `notFound()` for 404.
+   */
+  readonly beforeEnter?: (
+    ctx: RouteGuardContext<
+      ExtractPathParams<Path> & Readonly<Record<string, string>>,
+      QueryOutputOf<TQuery> & Readonly<Record<string, unknown>>
+    >,
+  ) =>
+    | void
+    | boolean
+    | RouteRedirect
+    | RouteNotFound
+    | Promise<void | boolean | RouteRedirect | RouteNotFound>;
+  /** Optional static or param/query-driven document `<head>` metadata (merged outer -> inner across the matched chain). */
+  readonly head?:
+    | HeadDescriptor
+    | ((ctx: {
+        readonly params: Readonly<Record<string, string>>;
+        readonly query: Readonly<Record<string, unknown>>;
+      }) => HeadDescriptor);
   /**
    * Optional parallel async data loader (executes concurrently across ALL matched
    * layout & leaf layers via `Promise.all` — zero parent-before-child waterfall!).
@@ -210,6 +347,8 @@ export interface RouteMatch<
   readonly pathname: string;
   readonly params: TParams;
   readonly query: TQuery;
+  /** True when the route is a 404 match (from `notFoundSurface` or `notFound()`). */
+  readonly notFound?: boolean;
   /** Ordered `[outerLayout, ..., leafPage]` matched chain. */
   readonly chain: readonly MatchedRouteLayer[];
 }
@@ -361,6 +500,8 @@ export interface RouterConfig<
   readonly globalViews?: readonly ViewDef<any, any>[];
   /** Fallback route ID if a URL matches no pattern. Defaults to the first route. */
   readonly fallbackId?: RouteIdOf<Routes>;
+  /** Explicit 404 surface (when set, unmatched URLs produce a synthetic `notFound` match instead of falling back). */
+  readonly notFoundSurface?: Surface<any, any, any>;
   /** Optional base path prefix. */
   readonly basePath?: string;
   /** BFCache, prefetch TTL, and scroll restoration tuning. */
@@ -397,8 +538,17 @@ export interface IvmRouter<Routes extends readonly RouteDef<any, any, any, any>[
   readonly params: LiveValue<Readonly<Record<string, string>>>;
   /** Auto-tracked reactive route query params (`router.query()`). */
   readonly query: LiveValue<Readonly<Record<string, unknown>>>;
+  /** Auto-tracked merged document `<head>` descriptor computed from the active matched route chain. */
+  readonly head: LiveValue<HeadDescriptor>;
   /** The router's backing `localSingleton` (user-provided `routeTable` or router-owned default). */
   readonly routeTable: LocalSingleton<any>;
+  /**
+   * Blocks navigation while `guard(ctx)` returns `true` (or resolves to `true`).
+   * Hooks `window.beforeunload` while at least one blocker is registered (auto-cleaned on `dispose()`).
+   */
+  block(
+    guard: (ctx: NavigationBlockerContext) => boolean | Promise<boolean>,
+  ): () => void;
   /** Subscribe to route transitions (fires after `routeTable` has updated). */
   subscribe(listener: (match: RouteMatch<RouteIdOf<Routes>>) => void): () => void;
   /** Subscribe right BEFORE `routeTable` updates on a transition (lets outlets park exiting cuts under original params). */
@@ -431,6 +581,14 @@ export interface IvmRouter<Routes extends readonly RouteDef<any, any, any, any>[
   getLoaderState(loaderKey: string): AsyncResult.AsyncResult<unknown, unknown>;
   /** Subscribe to updates for a layer's parallel `loader()`. */
   subscribeLoader(loaderKey: string, listener: () => void): () => void;
+  /**
+   * Invalidate cached route `loader()` results for `routeId` (or all routes when omitted):
+   * - Currently active matched layers re-run their `loader()` in-place with stale-while-revalidate
+   *   semantics (preserving previous `Success` data with `waiting: true` while refreshing).
+   * - Inactive cached entries matching `routeId` (or all inactive entries) are aborted and evicted.
+   * Resolves once all re-triggered active loaders settle.
+   */
+  invalidateLoader(routeId?: RouteIdOf<Routes>): Promise<void>;
   /** Trigger browser/adapter Back navigation. */
   back(): void;
   /** Trigger browser/adapter Forward navigation. */
@@ -467,6 +625,16 @@ export interface RouterDefinition<Routes extends readonly RouteDef<any, any, any
     urlOrPath: string,
     options?: { readonly session?: unknown },
   ): ConfirmedSnapshot;
+  /**
+   * Isomorphic SSR resolution: matches `urlOrPath`, runs `beforeEnter` guards top-down
+   * (following up to 8 redirect hops), dehydrates matched views + `globalViews`, and
+   * computes merged route `<head>` metadata.
+   */
+  resolve(
+    server: IvmServer,
+    urlOrPath: string,
+    options?: { readonly session?: unknown; readonly signal?: AbortSignal },
+  ): Promise<RouteResolveResult<RouteIdOf<Routes>>>;
   /** Run all matched route `loader()` functions in parallel on server or client (zero waterfall). */
   load(
     urlOrPath: string,
@@ -477,6 +645,82 @@ export interface RouterDefinition<Routes extends readonly RouteDef<any, any, any
     client: IvmClient,
     options?: { readonly adapter?: UrlAdapter },
   ): IvmRouter<Routes>;
+}
+
+const MAX_REDIRECTS = 8;
+
+function isPromiseLike<T = unknown>(v: unknown): v is PromiseLike<T> {
+  return (
+    (typeof v === "object" || typeof v === "function") &&
+    v !== null &&
+    typeof (v as { then?: unknown }).then === "function"
+  );
+}
+
+function isExternalUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url) || url.startsWith("//");
+}
+
+function computeRouteHead(match: RouteMatch): HeadDescriptor {
+  let rawTitle: string | undefined;
+  let titleTemplate: string | undefined;
+  const metaMap = new Map<string, HeadMetaTag>();
+  const metaUnkeyed: HeadMetaTag[] = [];
+  const linkMap = new Map<string, HeadLinkTag>();
+
+  for (const layer of match.chain) {
+    const rawHead = layer.route.head;
+    if (!rawHead) continue;
+    const desc =
+      typeof rawHead === "function"
+        ? rawHead({ params: match.params, query: match.query })
+        : rawHead;
+    if (!desc) continue;
+
+    if (desc.titleTemplate !== undefined) titleTemplate = desc.titleTemplate;
+    if (desc.title !== undefined) rawTitle = desc.title;
+    if (desc.meta) {
+      for (const tag of desc.meta) {
+        const key =
+          tag.name !== undefined
+            ? `name:${tag.name}`
+            : tag.property !== undefined
+              ? `property:${tag.property}`
+              : tag.httpEquiv !== undefined
+                ? `httpEquiv:${tag.httpEquiv}`
+                : undefined;
+        if (key !== undefined) {
+          metaMap.delete(key);
+          metaMap.set(key, tag);
+        } else {
+          metaUnkeyed.push(tag);
+        }
+      }
+    }
+    if (desc.links) {
+      for (const link of desc.links) {
+        const key = `${link.rel}:${link.href}`;
+        linkMap.delete(key);
+        linkMap.set(key, link);
+      }
+    }
+  }
+
+  const title =
+    rawTitle !== undefined
+      ? titleTemplate && titleTemplate.includes("%s")
+        ? titleTemplate.replace(/%s/g, rawTitle)
+        : rawTitle
+      : undefined;
+  const meta = [...metaMap.values(), ...metaUnkeyed];
+  const links = [...linkMap.values()];
+
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(titleTemplate !== undefined ? { titleTemplate } : {}),
+    ...(meta.length > 0 ? { meta } : {}),
+    ...(links.length > 0 ? { links } : {}),
+  };
 }
 
 function collectNodeViews(node: CompiledNode, fromLayerIndex = 0): ViewDef<any, any>[] {
@@ -541,6 +785,53 @@ export function defineRouter<
     return p === "/" ? basePath : `${basePath}${p}`;
   };
 
+  const createNotFoundNodeAndMatch = (
+    urlOrPath: string,
+    message?: string,
+  ): { node: CompiledNode; match: RouteMatch<RouteIdOf<Routes>> } => {
+    const parsed = new URL(urlOrPath, "http://uivm.local");
+    const pathname = stripBase(normalizePath(parsed.pathname));
+    const qs = parsed.searchParams.toString();
+    const nfRoute: RouteDef<any, any, any, any, any> = {
+      id: "__not_found__",
+      path: "*",
+      ...(config.notFoundSurface ? { surface: config.notFoundSurface } : {}),
+      ...(message !== undefined ? { meta: { notFoundMessage: message } } : {}),
+    };
+    const nfNode: CompiledNode = {
+      id: "__not_found__",
+      route: nfRoute,
+      fullPath: "*",
+      segments: [],
+      paramNames: [],
+      ownParamNames: [],
+      regex: /^.*$/,
+      chain: [],
+      queryCodecs: [],
+      isLeaf: true,
+    };
+    (nfNode as { chain: readonly CompiledNode[] }).chain = [nfNode];
+    const layer: MatchedRouteLayer = {
+      id: "__not_found__",
+      route: nfRoute,
+      fullPath: "*",
+      instanceKey: "__not_found__:",
+      loaderKey: qs ? `__not_found__:?${qs}` : "__not_found__:",
+      params: {},
+      query: {},
+    };
+    const match: RouteMatch<RouteIdOf<Routes>> = {
+      id: "__not_found__" as RouteIdOf<Routes>,
+      notFound: true,
+      url: `${withBase(pathname)}${qs ? `?${qs}` : ""}`,
+      pathname: withBase(pathname),
+      params: {},
+      query: {},
+      chain: [layer],
+    };
+    return { node: nfNode, match };
+  };
+
   const matchNode = (urlOrPath: string): { node: CompiledNode; match: RouteMatch<RouteIdOf<Routes>> } => {
     const parsed = new URL(urlOrPath, "http://uivm.local");
     const pathname = stripBase(normalizePath(parsed.pathname));
@@ -566,6 +857,9 @@ export function defineRouter<
     }
 
     if (!chosen) {
+      if (config.notFoundSurface) {
+        return createNotFoundNodeAndMatch(urlOrPath);
+      }
       const fallback = config.fallbackId ? byId.get(config.fallbackId) : all[all.length - 1];
       if (!fallback) throw new Error("defineRouter requires at least one route");
       chosen = fallback;
@@ -691,12 +985,12 @@ export function defineRouter<
     return out;
   };
 
-  const dehydrate = (
+  const dehydrateMatched = (
     server: IvmServer,
-    urlOrPath: string,
+    node: CompiledNode,
+    match: RouteMatch<RouteIdOf<Routes>>,
     options?: { readonly session?: unknown },
   ): ConfirmedSnapshot => {
-    const { node, match } = matchNode(urlOrPath);
     const views = [...(config.globalViews ?? []), ...collectNodeViews(node)];
     const seenViews = new Set<string>();
     const mergedTables: Record<string, Map<string, Record<string, unknown>>> = {};
@@ -723,6 +1017,122 @@ export function defineRouter<
       tables[name] = [...map.values()];
     }
     return { watermark: maxWm.toString(), tables };
+  };
+
+  const dehydrate = (
+    server: IvmServer,
+    urlOrPath: string,
+    options?: { readonly session?: unknown },
+  ): ConfirmedSnapshot => {
+    const { node, match } = matchNode(urlOrPath);
+    return dehydrateMatched(server, node, match, options);
+  };
+
+  const resolveServer = async (
+    server: IvmServer,
+    urlOrPath: string,
+    options?: { readonly session?: unknown; readonly signal?: AbortSignal },
+  ): Promise<RouteResolveResult<RouteIdOf<Routes>>> => {
+    const signal = options?.signal ?? new AbortController().signal;
+    let currentUrl = urlOrPath;
+    let hops = 0;
+    let lastRedirect: RouteRedirect | undefined;
+
+    while (true) {
+      const { node, match } = matchNode(currentUrl);
+      if (match.notFound) {
+        if (lastRedirect) {
+          return {
+            kind: "redirect",
+            status: lastRedirect.status,
+            location: lastRedirect.to,
+          };
+        }
+        const snapshot = dehydrateMatched(server, node, match, options);
+        return {
+          kind: "notFound",
+          status: 404,
+          match,
+          snapshot,
+          head: computeRouteHead(match),
+        };
+      }
+
+      const guardCtx: RouteGuardContext = {
+        params: match.params,
+        query: match.query,
+        url: match.url,
+        pathname: match.pathname,
+        ...(options?.session !== undefined ? { session: options.session } : {}),
+        signal,
+      };
+
+      let redirected: RouteRedirect | undefined;
+      for (const layer of match.chain) {
+        if (typeof layer.route.beforeEnter !== "function") continue;
+        const result = await layer.route.beforeEnter(guardCtx);
+        if (isRouteRedirect(result)) {
+          redirected = result;
+          break;
+        }
+        if (isRouteNotFound(result) || result === false) {
+          if (lastRedirect) {
+            return {
+              kind: "redirect",
+              status: lastRedirect.status,
+              location: lastRedirect.to,
+            };
+          }
+          const msg = isRouteNotFound(result) ? result.message : undefined;
+          const nf = createNotFoundNodeAndMatch(match.url, msg);
+          const snapshot = dehydrateMatched(server, nf.node, nf.match, options);
+          return {
+            kind: "notFound",
+            status: 404,
+            match: nf.match,
+            snapshot,
+            head: computeRouteHead(nf.match),
+            ...(msg !== undefined ? { message: msg } : {}),
+          };
+        }
+      }
+
+      if (redirected) {
+        hops++;
+        if (hops > MAX_REDIRECTS) {
+          throw new Error(
+            `Maximum router redirects (${MAX_REDIRECTS}) exceeded while resolving "${urlOrPath}"`,
+          );
+        }
+        lastRedirect = redirected;
+        if (isExternalUrl(redirected.to)) {
+          return {
+            kind: "redirect",
+            status: redirected.status,
+            location: redirected.to,
+          };
+        }
+        currentUrl = redirected.to;
+        continue;
+      }
+
+      if (lastRedirect) {
+        return {
+          kind: "redirect",
+          status: lastRedirect.status,
+          location: lastRedirect.to,
+        };
+      }
+
+      const snapshot = dehydrateMatched(server, node, match, options);
+      return {
+        kind: "ok",
+        status: 200,
+        match,
+        snapshot,
+        head: computeRouteHead(match),
+      };
+    }
   };
 
   const loadServer = async (
@@ -762,6 +1172,18 @@ export function defineRouter<
   for (const node of all) {
     for (const v of collectNodeViews(node)) addRouterView(v);
   }
+  if (config.notFoundSurface) {
+    const nfViews = config.notFoundSurface.requires?.views;
+    if (nfViews) {
+      for (const v of Object.values(nfViews) as AnyViewDef<any>[]) addRouterView(v);
+    }
+    const nfValues = config.notFoundSurface.requires?.values;
+    if (nfValues) {
+      for (const dv of Object.values(nfValues) as DerivedValueDef<any, any, any>[]) {
+        for (const base of unwrapDerivedValueViews(dv)) addRouterView(base);
+      }
+    }
+  }
 
   return {
     config,
@@ -770,6 +1192,7 @@ export function defineRouter<
     match: (urlOrPath) => matchNode(urlOrPath).match,
     href: (id, ...args: any[]) => formatHref(id, args[0], args[1]),
     dehydrate,
+    resolve: resolveServer,
     load: loadServer,
     createClientRouter(client, runtimeOptions) {
       const adapter = runtimeOptions?.adapter ?? createBrowserUrlAdapter();
@@ -819,6 +1242,54 @@ export function defineRouter<
         entry.timer = timer;
       };
 
+      const runLayerLoader = (
+        entry: LoaderCacheEntry,
+        layer: MatchedRouteLayer,
+        match: RouteMatch,
+        ttlMs: number,
+      ): Promise<unknown> => {
+        const loader = layer.route.loader!;
+        const controller = new AbortController();
+        entry.controller = controller;
+        scheduleLoaderExpiry(layer.loaderKey, entry, ttlMs);
+        const prevState = entry.state;
+
+        const promise = Promise.resolve()
+          .then(() =>
+            loader({
+              params: match.params,
+              query: match.query,
+              url: match.url,
+              pathname: match.pathname,
+              signal: controller.signal,
+              client,
+            }),
+          )
+          .then(
+            (value) => {
+              if (disposed || controller.signal.aborted || entry.controller !== controller) {
+                return value;
+              }
+              entry.state = AsyncResult.success(value);
+              notifyLoader(entry);
+              return value;
+            },
+            (err) => {
+              if (disposed || controller.signal.aborted || entry.controller !== controller) {
+                return undefined;
+              }
+              entry.state = AsyncResult.failureWithPrevious(Cause.fail(err), {
+                previous: Option.some(prevState),
+              });
+              notifyLoader(entry);
+              return undefined;
+            },
+          );
+
+        entry.promise = promise;
+        return promise;
+      };
+
       const ensureLayerLoad = (
         layer: MatchedRouteLayer,
         match: RouteMatch,
@@ -850,43 +1321,59 @@ export function defineRouter<
           }
         }
 
-        const controller = new AbortController();
         const entry: LoaderCacheEntry = {
           state: AsyncResult.initial(true),
           promise: Promise.resolve(),
-          controller,
+          controller: new AbortController(),
           listeners: new Set(),
         };
         loaderCache.set(key, entry);
-        scheduleLoaderExpiry(key, entry, ttlMs);
-
-        entry.promise = Promise.resolve()
-          .then(() =>
-            loader({
-              params: match.params,
-              query: match.query,
-              url: match.url,
-              pathname: match.pathname,
-              signal: controller.signal,
-              client,
-            }),
-          )
-          .then(
-            (value) => {
-              if (controller.signal.aborted) return value;
-              entry.state = AsyncResult.success(value);
-              notifyLoader(entry);
-              return value;
-            },
-            (err) => {
-              if (controller.signal.aborted) return undefined;
-              entry.state = AsyncResult.failure(Cause.fail(err));
-              notifyLoader(entry);
-              return undefined;
-            },
-          );
+        runLayerLoader(entry, layer, match, ttlMs);
 
         return entry;
+      };
+
+      const invalidateLoader = async (routeId?: RouteIdOf<Routes>): Promise<void> => {
+        if (disposed) return;
+        const targetMatch = currentMatch;
+        const activeLayers = targetMatch.chain.filter(
+          (layer) =>
+            typeof layer.route.loader === "function" &&
+            (routeId === undefined || layer.id === routeId),
+        );
+        const activeKeys = new Set(activeLayers.map((l) => l.loaderKey));
+
+        // Evict inactive cached entries matching `routeId` (or all inactive entries when omitted)
+        for (const [key, entry] of [...loaderCache.entries()]) {
+          if (activeKeys.has(key)) continue;
+          if (routeId !== undefined && !key.startsWith(`${routeId}:`)) continue;
+          if (entry.timer !== undefined) clearTimeout(entry.timer);
+          entry.controller.abort();
+          loaderCache.delete(key);
+        }
+
+        // Re-trigger targeted active layers in parallel with stale-while-revalidate UX
+        const ttlMs = Math.max(cache.parkMs, cache.prefetchTtlMs);
+        const promises: Promise<unknown>[] = [];
+        for (const layer of activeLayers) {
+          const key = layer.loaderKey;
+          const existing = loaderCache.get(key);
+          if (existing) {
+            existing.controller.abort();
+            existing.state = AsyncResult.waiting(existing.state);
+            loaderCache.delete(key);
+            loaderCache.set(key, existing);
+            notifyLoader(existing);
+            promises.push(runLayerLoader(existing, layer, targetMatch, ttlMs));
+          } else {
+            const created = ensureLayerLoad(layer, targetMatch, ttlMs);
+            if (created) promises.push(created.promise);
+          }
+        }
+
+        if (promises.length > 0) {
+          await Promise.all(promises);
+        }
       };
 
       const startChainLoadersInParallel = (
@@ -905,16 +1392,69 @@ export function defineRouter<
       let lastRestoredScrollY: number | undefined;
       let currentMatch = matchNode(adapter.getUrl()).match;
       let disposed = false;
+      let navSeq = 0;
+      let activeNavController: AbortController | undefined;
+      let ignoringAdapter = false;
+      let initialized = false;
+
+      const blockers = new Set<
+        (ctx: NavigationBlockerContext) => boolean | Promise<boolean>
+      >();
+      let beforeUnloadAttached = false;
+
+      const onBeforeUnload = (event: BeforeUnloadEvent) => {
+        if (blockers.size === 0) return;
+        const ctx = {
+          from: currentMatch,
+          to: currentMatch,
+          action: "pop" as const,
+          beforeUnload: true,
+        } as NavigationBlockerContext;
+        for (const blocker of [...blockers]) {
+          try {
+            const res = blocker(ctx);
+            if (res === true || isPromiseLike(res)) {
+              event.preventDefault();
+              event.returnValue = "";
+              return;
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      };
+
+      const syncBeforeUnload = () => {
+        if (typeof window === "undefined") return;
+        if (blockers.size > 0 && !beforeUnloadAttached) {
+          window.addEventListener("beforeunload", onBeforeUnload);
+          beforeUnloadAttached = true;
+        } else if (blockers.size === 0 && beforeUnloadAttached) {
+          window.removeEventListener("beforeunload", onBeforeUnload);
+          beforeUnloadAttached = false;
+        }
+      };
+
+      const block = (
+        guard: (ctx: NavigationBlockerContext) => boolean | Promise<boolean>,
+      ): (() => void) => {
+        if (disposed) return () => {};
+        blockers.add(guard);
+        syncBeforeUnload();
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          blockers.delete(guard);
+          syncBeforeUnload();
+        };
+      };
 
       const syncRouteTable = (match: RouteMatch) => {
         if (!routeSingleton) return;
         const nextState = deriveRouteTableState(match) as RouteTableState;
         routeSingleton.replace(nextState);
       };
-
-      // Hydrate `routeTable` synchronously AND kick off all initial route loaders in parallel!
-      syncRouteTable(currentMatch);
-      startChainLoadersInParallel(currentMatch);
 
       const notify = () => {
         for (const listener of [...listeners]) listener(currentMatch);
@@ -929,31 +1469,268 @@ export function defineRouter<
         }
       };
 
-      const commitUrl = (nextUrl: string, fromPopState: boolean, navOpts?: RouterNavigationOptions) => {
+      const restorePopUrl = () => {
         if (disposed) return;
+        ignoringAdapter = true;
+        try {
+          adapter.push(currentMatch.url);
+        } finally {
+          ignoringAdapter = false;
+        }
+      };
+
+      const finalizeCommit = (
+        next: RouteMatch<RouteIdOf<Routes>>,
+        fromPopState: boolean,
+        navOpts: RouterNavigationOptions | undefined,
+        forcedReplace: boolean,
+        isInitial: boolean,
+      ) => {
+        if (disposed) return;
+        activeNavController = undefined;
+
         if (!fromPopState) {
-          saveCurrentScroll();
-          const mode = navOpts?.history ?? "push";
-          if (mode === "push") adapter.push(nextUrl);
-          else adapter.replace(nextUrl);
+          if (!isInitial) saveCurrentScroll();
+          const mode = forcedReplace ? "replace" : (navOpts?.history ?? "push");
+          ignoringAdapter = true;
+          try {
+            if (mode === "push") adapter.push(next.url);
+            else adapter.replace(next.url);
+          } finally {
+            ignoringAdapter = false;
+          }
           lastRestoredScrollY = navOpts?.scroll === false ? undefined : 0;
         } else {
-          lastRestoredScrollY = cache.restoreScroll ? scrollPositions.get(nextUrl) : undefined;
+          lastRestoredScrollY = cache.restoreScroll ? scrollPositions.get(next.url) : undefined;
         }
 
-        const next = matchNode(nextUrl).match;
-        const same = next.url === currentMatch.url && next.id === currentMatch.id;
+        const same =
+          !isInitial &&
+          next.url === currentMatch.url &&
+          next.id === currentMatch.id &&
+          Boolean(next.notFound) === Boolean(currentMatch.notFound);
+
         if (!same) {
+          if (!isInitial) {
+            (client as { expireHydration?: () => void }).expireHydration?.();
+          }
           for (const listener of [...beforeCommitListeners]) listener(next);
           // Launch ALL entering route loaders in parallel BEFORE mounting DOM (zero waterfall!)
           startChainLoadersInParallel(next);
         }
         currentMatch = next;
         syncRouteTable(next);
-        if (!same) notify();
+        if (!same && (initialized || !isInitial)) notify();
       };
 
-      const unsubAdapter = adapter.subscribe((url) => commitUrl(url, true));
+      const runGuardsAndCommit = (
+        targetUrl: string,
+        fromPopState: boolean,
+        navOpts: RouterNavigationOptions | undefined,
+        seq: number,
+        hops: number,
+        forcedReplace: boolean,
+        isInitial: boolean,
+      ): void => {
+        if (disposed || seq !== navSeq) return;
+        const { match: candidate } = matchNode(targetUrl);
+
+        if (candidate.notFound) {
+          finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+          return;
+        }
+
+        const hasGuard = candidate.chain.some((l) => typeof l.route.beforeEnter === "function");
+        if (!hasGuard) {
+          finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+          return;
+        }
+
+        if (!activeNavController) activeNavController = new AbortController();
+        const signal = activeNavController.signal;
+        const guardCtx: RouteGuardContext = {
+          params: candidate.params,
+          query: candidate.query,
+          url: candidate.url,
+          pathname: candidate.pathname,
+          client,
+          signal,
+        };
+
+        const handleGuardResult = (
+          result: unknown,
+        ):
+          | "continue"
+          | "stop"
+          | { readonly redirect: RouteRedirect }
+          | { readonly notFound: RouteNotFound } => {
+          if (result === false) {
+            if (fromPopState && !isInitial) restorePopUrl();
+            return "stop";
+          }
+          if (isRouteRedirect(result)) return { redirect: result };
+          if (isRouteNotFound(result)) return { notFound: result };
+          return "continue";
+        };
+
+        const applyRedirect = (redir: RouteRedirect) => {
+          const nextHops = hops + 1;
+          if (nextHops > MAX_REDIRECTS) {
+            throw new Error(
+              `Maximum router redirects (${MAX_REDIRECTS}) exceeded while navigating to "${targetUrl}"`,
+            );
+          }
+          const nextReplace = Boolean(redir.replace || fromPopState || isInitial || forcedReplace);
+          runGuardsAndCommit(
+            redir.to,
+            false,
+            {
+              ...navOpts,
+              history: nextReplace ? "replace" : navOpts?.history,
+            },
+            seq,
+            nextHops,
+            nextReplace,
+            isInitial,
+          );
+        };
+
+        const applyNotFound = (nf: RouteNotFound) => {
+          const { match: nfMatch } = createNotFoundNodeAndMatch(candidate.url, nf.message);
+          finalizeCommit(nfMatch, fromPopState, navOpts, forcedReplace, isInitial);
+        };
+
+        for (let i = 0; i < candidate.chain.length; i++) {
+          const guard = candidate.chain[i]!.route.beforeEnter;
+          if (typeof guard !== "function") continue;
+          const res = guard(guardCtx);
+          if (isPromiseLike(res)) {
+            void (async () => {
+              let curRes = await res;
+              if (disposed || seq !== navSeq || signal.aborted) return;
+              let step = handleGuardResult(curRes);
+              if (step === "stop") return;
+              if (typeof step === "object") {
+                if ("redirect" in step) applyRedirect(step.redirect);
+                else applyNotFound(step.notFound);
+                return;
+              }
+              for (let j = i + 1; j < candidate.chain.length; j++) {
+                const nextGuard = candidate.chain[j]!.route.beforeEnter;
+                if (typeof nextGuard !== "function") continue;
+                curRes = await nextGuard(guardCtx);
+                if (disposed || seq !== navSeq || signal.aborted) return;
+                step = handleGuardResult(curRes);
+                if (step === "stop") return;
+                if (typeof step === "object") {
+                  if ("redirect" in step) applyRedirect(step.redirect);
+                  else applyNotFound(step.notFound);
+                  return;
+                }
+              }
+              finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+            })();
+            return;
+          }
+          const step = handleGuardResult(res);
+          if (step === "stop") return;
+          if (typeof step === "object") {
+            if ("redirect" in step) applyRedirect(step.redirect);
+            else applyNotFound(step.notFound);
+            return;
+          }
+        }
+
+        finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+      };
+
+      // Hydrate `routeTable` synchronously AND kick off all initial route loaders in parallel!
+      const initialHasGuard =
+        !currentMatch.notFound &&
+        currentMatch.chain.some((l) => typeof l.route.beforeEnter === "function");
+      if (initialHasGuard) {
+        runGuardsAndCommit(currentMatch.url, true, undefined, ++navSeq, 0, true, true);
+      } else {
+        syncRouteTable(currentMatch);
+        startChainLoadersInParallel(currentMatch);
+      }
+      initialized = true;
+
+      const commitUrl = (
+        nextUrl: string,
+        fromPopState: boolean,
+        navOpts?: RouterNavigationOptions,
+      ) => {
+        if (disposed) return;
+        const seq = ++navSeq;
+        if (activeNavController) {
+          activeNavController.abort();
+          activeNavController = undefined;
+        }
+
+        const initialTarget = matchNode(nextUrl).match;
+        const sameTarget =
+          initialTarget.url === currentMatch.url &&
+          initialTarget.id === currentMatch.id &&
+          Boolean(initialTarget.notFound) === Boolean(currentMatch.notFound);
+
+        if (blockers.size > 0 && !sameTarget) {
+          const action: NavigationBlockerContext["action"] = fromPopState
+            ? "pop"
+            : (navOpts?.history ?? "push");
+          const blockerCtx: NavigationBlockerContext = {
+            from: currentMatch,
+            to: initialTarget,
+            action,
+          };
+          const blockerList = [...blockers];
+          for (let i = 0; i < blockerList.length; i++) {
+            const res = blockerList[i]!(blockerCtx);
+            if (isPromiseLike(res)) {
+              void (async () => {
+                try {
+                  let blocked = Boolean(await res);
+                  if (disposed || seq !== navSeq) return;
+                  if (!blocked) {
+                    for (let j = i + 1; j < blockerList.length; j++) {
+                      const nextRes = await blockerList[j]!(blockerCtx);
+                      if (disposed || seq !== navSeq) return;
+                      if (nextRes) {
+                        blocked = true;
+                        break;
+                      }
+                    }
+                  }
+                  if (blocked) {
+                    if (fromPopState) restorePopUrl();
+                    return;
+                  }
+                  runGuardsAndCommit(nextUrl, fromPopState, navOpts, seq, 0, false, false);
+                } catch {
+                  if (!disposed && seq === navSeq && fromPopState) restorePopUrl();
+                }
+              })();
+              return;
+            }
+            if (res === true) {
+              if (fromPopState) restorePopUrl();
+              return;
+            }
+          }
+        }
+
+        if (sameTarget) {
+          finalizeCommit(initialTarget, fromPopState, navOpts, false, false);
+          return;
+        }
+
+        runGuardsAndCommit(nextUrl, fromPopState, navOpts, seq, 0, false, false);
+      };
+
+      const unsubAdapter = adapter.subscribe((url) => {
+        if (ignoringAdapter) return;
+        commitUrl(url, true);
+      });
 
       const prefetchUrl = (url: string): (() => void) => {
         if (disposed) return () => {};
@@ -1042,6 +1819,11 @@ export function defineRouter<
         undefined,
         true,
       );
+      const readHead = (): HeadDescriptor => computeRouteHead(currentMatch);
+      const headLive = createLiveValue<HeadDescriptor>(
+        readHead,
+        (l) => subscribeRouter(() => l(readHead())),
+      );
 
       return {
         client,
@@ -1049,7 +1831,9 @@ export function defineRouter<
         current: currentLive,
         params: paramsLive,
         query: queryLive,
+        head: headLive,
         routeTable: ownedRouteTable,
+        block,
         subscribe: subscribeRouter,
         onBeforeCommit(listener) {
           beforeCommitListeners.add(listener);
@@ -1092,6 +1876,7 @@ export function defineRouter<
             entry.listeners.delete(listener);
           };
         },
+        invalidateLoader,
         back() {
           if ("back" in adapter && typeof (adapter as { back?: () => void }).back === "function") {
             (adapter as { back: () => void }).back();
@@ -1114,6 +1899,12 @@ export function defineRouter<
         dispose() {
           if (disposed) return;
           disposed = true;
+          if (activeNavController) {
+            activeNavController.abort();
+            activeNavController = undefined;
+          }
+          blockers.clear();
+          syncBeforeUnload();
           unsubAdapter();
           for (const sync of querySyncs.splice(0)) sync.dispose();
           for (const entry of loaderCache.values()) {
