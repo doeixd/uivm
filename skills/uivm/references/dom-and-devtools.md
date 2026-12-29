@@ -13,13 +13,31 @@ import { h, mount, mountSurface, flush, activeKeyedListCount } from "@doeixd/uiv
 ### Element Tag Builders (HTML + SVG)
 Every lowercase property on `h` builds a real HTML element (or SVG element in the `http://www.w3.org/2000/svg` namespace for `svg`, `path`, `circle`, `rect`, `g`, `line`, `polygon`, `polyline`, `ellipse`, `defs`, `symbol`, `use`, `text`, `tspan`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `mask`, `pattern`, `filter`, `feGaussianBlur`, `marker`, `foreignObject`).
 
-Every tag builder has 4 strictly typed overloads:
+Every tag builder supports **both** ordinary HTML props-object + variadic children AND the existing descriptor-array API (100% backwards-compatible, zero JSX transform):
 ```ts
-h.br();                              // 0 args: empty element
-h.input([h.Type("text")]);           // 1 arg (AttrDescriptor or AttrDescriptor[]): attrs only
-h.div(["Hello ", h.strong(["world"])]); // 1 arg (DomChildren): children only
-h.div([h.Class("card")], ["Body"]);  // 2 args: (attrs, children)
+// Ordinary HTML props-object + variadic children (recommended for new code):
+h.hr();
+h.h1("Issues");
+h.h2(() => issue().title); // direct reactive primitive child (updates Text node in place)
+h.button(
+  { type: "button", class: "btn", disabled: saving, onClick: () => save() },
+  () => (saving() ? "Saving…" : "Save"),
+);
+h.input({ type: "search", placeholder: "Filter…", bind: req.state.filters.field("search") });
+h.input({ type: "checkbox", checked: () => issue().done, onChange: (done) => toggle(done) });
+h.a({ class: "link", attrs: routerLink(router, "issueDetail", () => ({ projectId, issueId })) }, () => issue().title);
+
+// Existing descriptor-array forms (still 100% supported):
+h.input([h.Type("text")]);
+h.div([h.Class("card")], ["Body"]);
 ```
+- **Props rules:** Plain objects in first position are typed per tag (no `Partial<HTMLElement>` or blanket index signature — typos like `{ disabeld: true }` and children on void elements like `h.input({ type: "text" }, "x")` are compile-time errors!). `attrs` composes descriptor bundles (`routerLink`, `draft.field`, `draft.formAttrs`), `bind` lowers to `bindInput`/`bindCheckbox`/`bindSelect`, neither is ever emitted as an HTML attribute, `type` is established before `value`/`checked`, and single-owner conflicts (`bind` + `value`, duplicate `href`/`onClick`) fail fast with clear diagnostics.
+- **`h.for` / `h.list` props support:** `attrs` and `itemAttrs` accept either descriptor arrays OR plain props objects (`attrs: { class: "issue-list" }`, `itemAttrs: (id) => ({ "data-issue-row": id, class: () => ... })`).
+- **Higher-order components, passive tracing & experimental templates (`@doeixd/uivm/dom`):**
+  - `defineComponent<P>(name?, body)` returns a plain callable DOM function `Comp(props)` AND `Comp.with(builder, props)` for lexical builder injection (`withDevtools(h, recorder)`, SSR, or test builders — zero mutable global renderer state, never double-invokes accessors).
+  - `withDevtools(h, recorder, options?)` decorates any `h` builder with passive single-pass DOM attribution (`WeakMap<Node, DomBindingAttribution>`, zero strong DOM node refs, zero captured values). Pair with `createDevtoolsRecorder({ maxEvents? })`, `getNodeAttribution(node)` (walks ancestors), `getDirectNodeAttribution(node)`, and `trackFieldReads(accessor, onFieldRead?)` to record exact field paths (`issue().title`, `issue().comments.keys()`) in one compute pass.
+  - Experimental `h.template<P>((t, slot) => ...)` / `createTemplate` compiles an inert pure-structure DOM skeleton cached per `(definition, document, generation)` with `slot.text`/`attr`/`class`/`prop`/`on` cloned per instance (SSR-safe, zero captured first-row closures; cache control via `getTemplateGeneration()` / `invalidateTemplateCache()`).
+- **Headless form & filter renderers + `createAsyncView`:** `h.formFor(form, { submitLabel, controls })`, `h.field(form.fields.title)`, `h.submit(form, "Save")`, `h.filterBar(filters)`, `h.search(filters.search)`, `h.selectField(filters.status)`, `h.resetFilters(filters)`, `defineControls(...)` (all structural, SSR-safe, zero planner/TanStack runtime dep in `@doeixd/uivm/dom`); and `createAsyncView(mountedView, { mode?, suspend? })` for opt-in Solid 2.0 `<Loading>` / `<Errored>` integration sharing 1 subscription without suspending on optimistic `waiting: true` writes.
 Falsy items (`false`, `null`, `undefined`) inside attrs arrays or children arrays are ignored cleanly (making conditional attrs/children trivial).
 
 ### Attribute, Property, Event & Ref Helpers (PascalCase on `h`)
@@ -36,20 +54,62 @@ Falsy items (`false`, `null`, `undefined`) inside attrs arrays or children array
 | `h.Ref(cb)` / `h.ref(cb)` | Imperative element ref `(el) => void \| (() => void)`. Any returned cleanup function is automatically registered with `onCleanup`. |
 | `h.Key(k)` | Branded descriptor (ignored on DOM so no stray `key` attribute leaks). |
 
-### Two-Way Form Sugar
+### Two-Way Form Sugar & `WritableField<T>`
+Every `SingletonHandle` exposes `.field(key)` returning a typed `WritableField<T>` (`{ get(), set(next) }`) that binds directly into `h.bindInput`, `h.bindCheckbox`, and `h.bindSelect` (while existing `(getter, setter)` overloads continue working identically):
 ```ts
-h.input(h.bindInput(() => draft().title, (title) => client.db.draft.set({ title })));
-// Expands to: [h.Value(...), h.OnInput(...)]
+// Direct WritableField<T> binding (type-checked against field type!):
+h.input(h.bindInput(req.state.filters.field("search"), { debounceMs: 150 }));
+h.input(h.bindCheckbox(req.state.prefs.field("compact")));
+h.select(h.bindSelect(req.state.filters.field("status")), [...]);
 
+// Or explicit (getter, setter):
+h.input(h.bindInput(() => draft().title, (title) => client.db.draft.set({ title })));
 h.input(h.bindCheckbox(() => todo().done, (done) => client.db.todos.patch(key, { done })));
-// Expands to: [h.Type("checkbox"), h.Checked(...), h.OnChange(...)]
 ```
 
 ---
 
-## 2. Keyed Lists & Column-Granular `matchEntry`
+## 2. SolidJS 2.0 Control Flow (`h.for`, `h.repeat`, `h.show`, `h.switch`, `h.matchTag`) & `row()` Lens
 
-### `h.keyedList` & `h.list`
+All Solid 2.0 control-flow helpers are registered directly on the `h` proxy target (never interpreted as HTML tags) and support both fine-grained DOM reconciliation and Node SSR (`@doeixd/uivm/ssr`):
+
+- **`h.for`** — single public iteration helper supporting **4 modes**:
+  1. **Value-keyed array** (default): `h.for(() => items(), (item, index) => h.li([h.text(() => `${index()}:${item.title}`)]))` — preserves DOM nodes & input focus on reorder.
+  2. **Custom-keyed array**: `h.for(() => rows(), { keyed: (r) => r.id, fallback: () => h.li(["Empty"]), render: (row, index) => h.li([h.text(() => row().title)]) })` — preserves DOM node & unsaved `<input>` state when an object with the same key is replaced.
+  3. **Positional array**: `h.for(() => cells(), { keyed: false, render: (cell, index) => h.td([h.text(() => cell())]) })` — preserves node by slot index `index`.
+  4. **Live UIVM view / `LiveStream` / native TanStack DB `Collection`**: lowers directly to `keyedList` + `matchEntry`, preserving `O(1)` `orderVersion` reconciliation and exact native numeric/string keys:
+     ```ts
+     h.for(req.views.issues, {
+       tag: "ul",
+       itemTag: "li",
+       attrs: [h.Class("issue-list")],
+       itemAttrs: (id) => [h.Attr("data-issue-row", id)],
+       loading: () => h.li(["Loading…"]),
+       empty: () => h.li(["No issues"]),
+       onInitial: () => h.span(["Loading row…"]),
+       onFailure: (cause, res) => h.span([h.matchError(cause, { _: (e) => String(e) })]),
+       render: (issue, id, res) => [h.span([h.text(() => issue().title)])],
+     });
+     ```
+- **`h.repeat`** — `h.repeat(countOrAccessor, (i) => DomChild)` or `h.repeat({ count, from?, render, fallback? })` for counted ranges (skeletons, pagination, stars); preserves existing nodes when growing/shrinking.
+- **`h.show`** — admits numeric `0` as truthy (only `null`, `undefined`, `false`, `""` are falsy):
+  - Retained (default): `h.show(() => draft.error("title"), (msg) => h.div([h.text(msg)]), fallback)` — updates `msg()` in place without remounting DOM.
+  - Keyed remount: `h.show({ when: () => selectedId(), keyed: true, render: (id) => Editor(id), fallback })` — remounts branch cleanly with `onCleanup` only when `id` changes.
+- **`h.switch` & `h.match`**:
+  - Exhaustive finite-union discriminant table: `h.switch(() => issue().status, { backlog: () => ..., in_progress: () => ..., done: () => ... }, fallback?)`.
+  - Short-circuiting ordered match branches: `h.switch([h.match(whenA, (a) => ...), h.match(whenB, (b) => ...)], fallback?)` — inactive branches do no work and losing branches clean up once.
+- **`h.matchTag`** — exhaustive matcher over Effect-style `_tag` discriminated unions that retains the active branch across same-tag payload updates (`Edit A -> Edit B`) and narrows the accessor type:
+  ```ts
+  h.matchTag(mode, {
+    Edit: (m) => h.input([h.Value(() => m().draft)]),
+    Confirm: (m) => h.span([h.text(() => `Delete ${m().count} items?`)]),
+  });
+  ```
+- **Reactive `row(source, keyOrAccessor)` lens** — works on **both** native TanStack DB `Collection`s AND UIVM `MountedView`/`LiveStream`:
+  - `lens()` / `lens.value()`, `lens.entry()` (full `AsyncResult` with `waiting` & `Failure` rollback state), `lens.exists()`, `lens.loading()`, `lens.dispose()`.
+  - Handles numeric key `0` cleanly, detaches cleanly when a reactive key accessor returns `undefined` (preventing keyboard shortcuts from silently retargeting when a selected row disappears under a filter), and auto-cleans up on owner disposal.
+
+### `h.keyedList` & `h.list` (Low-Level Entry Access)
 `h.list(source, options)` is a shorthand for `h.keyedList` that accepts either a `MountedView` (automatically reading `source.rows`) or a raw `LiveStream`:
 
 ```ts
@@ -110,6 +170,7 @@ All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactiv
   );
   ```
   Treats `null`, `undefined`, `false`, and `""` as falsy and passes a reactive `Accessor<NonNullable<T>>` (`msg`) into `render`. **Preserves the mounted DOM node** across consecutive truthy updates (changing `"Too short"` → `"Already taken"` updates `msg()` in place without tearing down/remounting `<div role="alert">`), and works identically in both browser DOM and Node SSR (`@doeixd/uivm/ssr`).
+- **Direct TanStack DB `Collection` rendering & reactive `row()` lens:** Pass any resolved TanStack DB `Collection` directly to `h.list(collection, { loading, empty, render })` or `h.matchOne(collection, ...)` (zero `@tanstack/db` runtime dependency in `@doeixd/uivm/dom`, zero second store copy, ref-counted single `subscribeChanges` listener, `O(1)` in-place updates on 10k+ rows, reversible numeric/string keys; throws clearly if given an unresolved `CollectionOptions` descriptor). Use `row(collection, keyOrAccessor)` for a reactive single-row lens (`pin()`, `pin.entry()`, `pin.exists()`, `pin.loading()`, `pin.dispose()`) that detaches the previous key's listener on key change and auto-cleans up on owner disposal.
 - **Direct `LiveStream`, `localTable`, cold-load skeletons & infinite scroll:** `h.list(() => issue().comments, ...)` auto-untracks nested `include()` streams; `h.list(client.db.toasts, ...)` renders a `localTable` directly with 0 views; `h.list(mounted, { loading, empty, render })` renders a skeleton while `mounted.loading()` is true instead of flashing `empty`; `h.intersect(onVisible, opts)` attaches an auto-cleaned `IntersectionObserver` for `mounted.hasMore()` + `loadMore()`; `mounted.values()`, `mounted.value(key)`, and `mounted.first()` return unwrapped `Success` rows reactively.
 - **Fault isolation (`h.catchError`):** backed by SolidJS 2.0 `Errored` (plus sync `try/catch` in Node SSR); catches both sync and reactive throws in `children()` without halting the reactive graph and renders `fallback({ error, reset })`.
 - **Accessible modal dialogs (`h.dialog`):** built on `h.portal` with `role="dialog"`, `aria-modal="true"`, LIFO `Escape` stack across nested dialogs, backdrop click dismissal, `Tab`/`Shift+Tab` focus trap, `initialFocus`, and focus restoration on close.
@@ -174,7 +235,72 @@ All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactiv
 
 ---
 
-## 4. Mounting, Unmounting & Diagnostics
+## 4. First-Class Router-Free SolidJS 2.0 JSX Adapter (`@doeixd/uivm/solid`)
+
+Zero runtime dependency on `@tanstack/db`, `@doeixd/uivm-planner`, `@solidjs/router`, DOM `h` helpers, or Vite — depends only on `solid-js` and `@doeixd/uivm-core` via structural contracts:
+
+```tsx
+import { For, Show } from "solid-js";
+import {
+  UivmProvider,
+  useClient,
+  useView,
+  adaptMountedView,
+  useSurface,
+  createSolidForm,
+} from "@doeixd/uivm/solid";
+
+// 1. Provide client (borrowed by default: `owned: false`; pass `owned: true` to dispose on unmount):
+<UivmProvider client={client}>
+  <IssuesBoard projectId="p-core" />
+</UivmProvider>
+
+// 2. Incremental keyed view hook (shares compatible mounts via ref-counting, parks on onCleanup):
+function IssuesBoard(props: { projectId: string }) {
+  const client = useClient();
+  const issues = useView(projectIssuesView, {
+    params: () => ({ projectId: props.projectId }),
+    parkMs: 30_000,         // default 30_000 (0 = dispose immediately)
+    maxParked: 12,          // default 12
+    keepPreviousData: false, // default false (prevents cross-scope row bleed)
+  });
+
+  // Fine-grained O(1) rendering (1-row edit notifies ONLY `issues.row(id)` — `successKeys()` stays stable!):
+  return (
+    <Show when={issues.ready()} fallback={<p>{issues.error() ? String(issues.error()) : "Loading…"}</p>}>
+      <ul>
+        <For each={issues.successKeys()}>
+          {(id) => {
+            const cell = issues.row(id); // { value, entry, waiting, error }
+            return <li>{cell.value()?.title} {cell.waiting() ? "(saving…)" : ""}</li>;
+          }}
+        </For>
+      </ul>
+      <button onClick={() => issues.retry()}>Retry</button>
+    </Show>
+  );
+  // Or ergonomic array access: `<For each={issues.rows()}>`, plus `entries()`, `allKeys()`,
+  // `one()`, `value()`, `count()`, `refreshing()`, `waiting()`, `mounted`, `stats()`, `dispose()`.
+}
+
+// 3. Wrap an existing MountedView without re-mounting:
+const handle = adaptMountedView(mounted, { ownsMounted: false });
+
+// 4. Data-only Surface or RouteContract resolution (NEVER invokes any `h` renderer!):
+const { views, values, writes, state, collections, actions, pending, submissions, params, tx } =
+  useSurface(IssuesRouteContract, { params: () => ({ projectId: props.projectId }) });
+
+// 5. JSX-native spread props adapter for Drizzle `ModelFormDef` or `HeadlessForm`:
+const form = createSolidForm(quickCreateForm, {
+  context: { projectId: () => props.projectId },
+  submit: ({ input }) => client.db.issues.insert(input),
+});
+// <form {...form.props()}><input {...form.context.projectId.props()} /><input {...form.fields.title.props()} /></form>
+```
+
+---
+
+## 5. Mounting, Unmounting & Diagnostics
 
 ```ts
 // Standard mount (pass a factory `() => Node` so everything runs inside the root owner):
@@ -198,9 +324,9 @@ activeKeyedListCount();
 
 ---
 
-## 5. DevTools Overlay (`@doeixd/uivm/devtools`)
+## 6. DevTools Overlay & Passive `TraceEvent` v1 Protocol (`@doeixd/uivm/devtools`)
 
-Zero-dependency floating overlay (framework-agnostic, ~7.4 KB gz), tree-shaken out of production unless imported:
+Zero-dependency floating overlay (framework-agnostic), tree-shaken out of production unless imported (or zero-cost stubbed via `virtual:uivm/devtools` in production Vite builds):
 
 ```ts
 if (import.meta.env.DEV) {
@@ -211,20 +337,59 @@ if (import.meta.env.DEV) {
     maxEvents: 100,              // rolling event waterfall cap (default: 100)
     position: "bottom-right",    // "bottom-right" | "bottom-left"
     theme: "dark",               // "dark" | "light" | "system" (persisted in localStorage)
+    recorder,                    // optional shared TraceRecorder for Vite DevTools / CLI hosts
   });
-  // Controls: dt.refresh(), dt.setOpen(true), dt.isOpen(), dt.setTheme("light"), dt.getTheme(), dt.unmount()
+  // Controls: dt.recorder, dt.refresh(), dt.setOpen(true), dt.isOpen(),
+  //           dt.setTheme("light"), dt.getTheme(), dt.inspectNode(el), dt.exportTrace(), dt.unmount()
 }
 ```
-Displays three live tabs powered by `client.inspect()` and `client.subscribeEvents()` (Tailwind Zinc light/dark theme toggle, draggable launcher & header with viewport clamping + position persistence, Escape to close, width toggle `⤢`, Copy JSON, lazy row sampling, and O(1) incremental event prepending):
+
+### Passive `TraceEvent` v1 Protocol, Redaction, DOM Attribution & Explainer
+All protocol primitives are exported from `@doeixd/uivm/devtools` with zero external deps and private-by-default redaction (strips passwords, tokens, cookies, auth headers, secrets, raw SQL, and raw payloads; never invokes accessor getters):
+
+```ts
+import {
+  createTraceRecorder,
+  redactTraceValue,
+  isSensitiveTraceKey,
+  registerDomAttribution,
+  inspectDomNode,
+  explainClientState,
+  createViteDevtoolsAdapter,
+} from "@doeixd/uivm/devtools";
+
+// Bounded count + byte ring buffer (`maxEvents: 500`, `maxBytes: 512_000`) with cursor streaming:
+const recorder = createTraceRecorder(client, { maxEvents: 500, maxBytes: 512_000 });
+recorder.startProfiling();
+const summary = recorder.stopProfiling();
+const bundle = recorder.exportRedactedTrace(); // JSON-safe v1 bundle consumable by `uivm profile --trace`
+
+// WeakMap DOM attribution (zero strong Node references — powers the header Element Picker):
+registerDomAttribution(el, { component: "IssueRow", view: "projectIssues", table: "issues", key: "i-1" });
+const chain = inspectDomNode(clickedEl); // walks ancestors -> { target, nearest, chain, resolved }
+
+// Structured client state explainer (`confidence: "observed" | "inferred" | "unknown"`):
+const why = explainClientState(client.inspect(), recorder.getEventsSince(0).events, {
+  kind: "row-disappeared", // or "why-not-updated" | "why-refetched"
+  table: "issues",
+  key: "i-1",
+});
+
+// Read-only Vite DevTools Kit / CLI host adapter:
+const adapter = createViteDevtoolsAdapter(client, recorder);
+// adapter.snapshot(), adapter.subscribeFrom(cursor, cb), adapter.inspectNode(el), adapter.explain(query), adapter.exportRedactedTrace()
+```
+
+Displays three live tabs plus header **Element Picker** (`[data-uivm-dt-picker]`), **Record / Stop Profiler** (`[data-uivm-dt-profile]`), and **Export Redacted Trace** (`[data-uivm-dt-export]`) — powered by `client.inspect()`, `client.subscribeEvents()`, and `TraceEvent` v1 (Tailwind Zinc light/dark theme toggle, draggable launcher & header, Escape to close, width toggle `⤢`, Copy JSON, lazy row sampling, and O(1) incremental event prepending):
 1. **Views** (`cuts`) — searchable list of active server/split/local views (placement badge, `root`, active params, row & nested counts) and client-derived views/values (`0 server cuts`, inline value preview); click any card to inspect query split stats and live sample rows JSON.
 2. **State** (`state`) — live online/offline sync banner (watermark, pending, queued, preloaded), pending optimistic writes, and all local tables/singletons with trait badges (`singleton`, `persist`, `broadcast`), inline singleton key-value chips, and click-to-expand JSON preview.
 3. **Activity** (`events`) — filterable (`All` / `Writes` / `Views` / `Errors`) and clearable waterfall of `cut:*`, `mutation:*`, `action:*`, and `session:reset` events; click any row to inspect the full event payload JSON.
 
 ---
 
-## 6. SolidJS 2.0 Guardrails, Pitfalls & Workarounds
+## 7. SolidJS 2.0 Guardrails, Pitfalls & Workarounds
 
-1. **Never use `createSignal`, `useValue`, `useStream`, or `untrack` in UIVM apps:** Every UIVM reactive primitive (`localSingleton`, `client.status`, `mounted.*`, `router.*`, `client.presence`, `createUndoHistory`, `h.list(() => todo().comments, ...)`, `h.show`) auto-tracks and auto-untracks natively inside `h.*` and `effect()`. Put browser UI state in `localSingleton` / `localTable` instead of raw Solid signals.
+1. **Use UIVM for shared/relational/persisted state, and `solid-js` directly for local ephemeral presentation state:** Every UIVM reactive primitive (`localSingleton`, `client.status`, `mounted.*`, `router.*`, `client.presence`, `createUndoHistory`, `row()`, `h.for`/`h.list(() => todo().comments, ...)`, `h.show`) auto-tracks and auto-untracks natively inside `h.*` and `effect()`. For purely local, non-relational presentation state (hover, disclosure, transient input state), import `createSignal`, `createMemo`, `createEffect`, and `onCleanup` directly from `solid-js`; for opt-in Solid 2 `<Loading>` / `<Errored>` boundaries over mounted views, use `createAsyncView(mountedView)` or `@doeixd/uivm/solid` alongside UIVM's `h.catchError`.
 2. **Vite & headless Node `"browser"` export condition:** `solid-js` 2.0 ships a non-reactive SSR build under the default Node export condition and the reactive runtime under `"browser"`. Use `uivmVitePlugin()` from `@doeixd/uivm/vite` in Vite apps (auto-injects `"browser"` conditions + `resolve.dedupe`), and run standalone Node + Happy-DOM scripts with `node --conditions=browser script.mjs`.
 3. **Microtask effect batching (`flush()`):** SolidJS 2.0 defers split-phase `createEffect` execution to microtasks. `@doeixd/uivm/dom` automatically calls `flush()` after `mount()`, `keyedList` deltas, `matchOne` updates, and DevTools clicks. If you read the DOM synchronously after a reactive update in tests, call `flush()` from `@doeixd/uivm/dom` first.
 4. **Never read `entry()` or `todo().field` eagerly in `render`:** `keyedList`'s `render(entry, key)` executes once per key. Any field read outside a thunk (`() => ...`) or `h.matchEntry` captures only the initial snapshot and will never reactively update.

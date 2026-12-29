@@ -17,17 +17,30 @@ import {
   type LiveStream,
   type LiveValue,
 } from "@doeixd/uivm-core";
-import type { IvmClient, MountedView, MountStats } from "./client.js";
+import type { IvmClient, MountedView, MountStats, MountViewOptions } from "./client.js";
+import { cleanRow } from "./collections.js";
 import type { LocalSingleton, ViewDef } from "./query.js";
+import {
+  getSourceId,
+  isComposableViewSource,
+  isNativeSource,
+  type AnyCollection,
+  type NativeSource,
+  type RowOfSource,
+} from "./sources.js";
 import type { SingletonState, ViewRowOf } from "./surface.js";
 
 type NonEmptyObj<T> = [T] extends [undefined] ? {} : T;
 
+export type DerivedSourceDef = AnyViewDef<any> | NativeSource;
+
+type DerivedSourceRow<S> = S extends NativeSource ? RowOfSource<S> : ViewRowOf<S>;
+
 export type DerivedContext<
-  TWith extends Record<string, AnyViewDef<any>> | undefined,
+  TWith extends Record<string, DerivedSourceDef> | undefined,
   TState extends Record<string, LocalSingleton<any>> | undefined,
 > = {
-  readonly [K in keyof NonEmptyObj<TWith>]: readonly ViewRowOf<NonEmptyObj<TWith>[K]>[];
+  readonly [K in keyof NonEmptyObj<TWith>]: readonly DerivedSourceRow<NonEmptyObj<TWith>[K]>[];
 } & {
   readonly [K in keyof NonEmptyObj<TState>]: Readonly<SingletonState<NonEmptyObj<TState>[K]>>;
 };
@@ -35,7 +48,7 @@ export type DerivedContext<
 export interface DerivedViewConfig<
   BaseRow,
   OutRow = BaseRow,
-  TWith extends Record<string, ViewDef<any, any>> = Record<string, never>,
+  TWith extends Record<string, ViewDef<any, any> | NativeSource> = Record<string, never>,
   TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
 > {
   readonly name: string;
@@ -51,7 +64,7 @@ export interface DerivedViewConfig<
 export interface DerivedViewDef<
   BaseRow = any,
   OutRow = BaseRow,
-  TWith extends Record<string, ViewDef<any, any>> = Record<string, never>,
+  TWith extends Record<string, ViewDef<any, any> | NativeSource> = Record<string, never>,
   TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
 > extends DerivedViewConfig<BaseRow, OutRow, TWith, TState> {
   readonly __ivmDerived: true;
@@ -121,7 +134,7 @@ export type AnyViewDef<Row = any> = ViewDef<any, Row> | DerivedViewDef<any, Row,
 
 export interface DerivedValueConfig<
   Out,
-  TFrom extends Record<string, AnyViewDef<any>> = Record<string, never>,
+  TFrom extends Record<string, DerivedSourceDef> = Record<string, never>,
   TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
 > {
   readonly name: string;
@@ -133,7 +146,7 @@ export interface DerivedValueConfig<
 
 export interface DerivedValueDef<
   Out = any,
-  TFrom extends Record<string, AnyViewDef<any>> = Record<string, never>,
+  TFrom extends Record<string, DerivedSourceDef> = Record<string, never>,
   TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
 > extends DerivedValueConfig<Out, TFrom, TState> {
   readonly __ivmDerivedValue: true;
@@ -158,7 +171,8 @@ export function unwrapDerivedValueViews(def: DerivedValueDef<any, any, any>): re
   const seen = new Set<string>();
   const out: ViewDef<any, any>[] = [];
   if (def.from) {
-    for (const v of Object.values(def.from) as AnyViewDef<any>[]) {
+    for (const v of Object.values(def.from) as DerivedSourceDef[]) {
+      if (isNativeSource(v)) continue;
       for (const base of unwrapViewDefs(v)) {
         if (!seen.has(base.name)) {
           seen.add(base.name);
@@ -172,12 +186,13 @@ export function unwrapDerivedValueViews(def: DerivedValueDef<any, any, any>): re
 
 /**
  * Declares a client-side derived scalar value (e.g. a KPI sum, summary metric,
- * or cross-view computation) backed by one or more views and/or local singletons.
- * Produces an auto-tracked `LiveValue<Out>` with 0 extra server cuts.
+ * or cross-view computation) backed by one or more views, native TanStack DB
+ * collections, and/or local singletons. Produces an auto-tracked `LiveValue<Out>`
+ * with 0 extra server cuts.
  */
 export function defineDerivedValue<
   Out,
-  const TFrom extends Record<string, AnyViewDef<any>> = Record<string, never>,
+  const TFrom extends Record<string, DerivedSourceDef> = Record<string, never>,
   const TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
 >(
   config: DerivedValueConfig<Out, TFrom, TState>,
@@ -198,23 +213,45 @@ export function isDerivedView(value: unknown): value is DerivedViewDef<any, any,
 
 /** Collects all underlying server/local `ViewDef`s referenced by a `ViewDef` or `DerivedViewDef`. */
 export function unwrapViewDefs(view: AnyViewDef<any>): readonly ViewDef<any, any>[] {
-  if (!isDerivedView(view)) return [view];
-  const out: ViewDef<any, any>[] = [view.from];
-  if (view.with) {
-    for (const v of Object.values(view.with) as ViewDef<any, any>[]) out.push(v);
-  }
+  const seen = new Set<string>();
+  const out: ViewDef<any, any>[] = [];
+  const visit = (v: AnyViewDef<any>) => {
+    if (isDerivedView(v)) {
+      visit(v.from);
+      if (v.with) {
+        for (const w of Object.values(v.with) as Array<ViewDef<any, any> | NativeSource>) {
+          if (!isNativeSource(w)) visit(w);
+        }
+      }
+      return;
+    }
+    let hasComposableParent = false;
+    if (v.tables) {
+      for (const tbl of Object.values(v.tables)) {
+        if (isComposableViewSource(tbl)) {
+          hasComposableParent = true;
+          visit(tbl);
+        }
+      }
+    }
+    if (!hasComposableParent && !seen.has(v.name)) {
+      seen.add(v.name);
+      out.push(v);
+    }
+  };
+  visit(view);
   return out;
 }
 
 /**
  * Declares a client-side derived view over a parent `ViewDef`, optional
- * secondary `with` views (e.g. grouped aggregates), and `state` singletons
- * (e.g. live search/status filters).
+ * secondary `with` views or native TanStack DB collections, and `state`
+ * singletons (e.g. live search/status filters).
  */
 export function defineDerivedView<
   BaseRow,
   OutRow = BaseRow,
-  const TWith extends Record<string, ViewDef<any, any>> = Record<string, never>,
+  const TWith extends Record<string, ViewDef<any, any> | NativeSource> = Record<string, never>,
   const TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
 >(
   config: DerivedViewConfig<BaseRow, OutRow, TWith, TState>,
@@ -235,22 +272,36 @@ export function mountDerivedView<BaseRow, OutRow>(
   options?: {
     readonly reuse?: ReadonlyMap<string, MountedView<any>>;
     readonly owned?: boolean;
+    readonly mountOptions?: MountViewOptions;
   },
 ): MountedDerivedView<OutRow, BaseRow> {
   const ownedMounts: MountedView<any>[] = [];
-  const acquire = <R>(v: ViewDef<any, R>): MountedView<R> => {
+  const acquire = <R>(v: ViewDef<any, R>, mountOpts?: MountViewOptions): MountedView<R> => {
     const existing = options?.reuse?.get(v.name);
     if (existing) return existing as MountedView<R>;
-    const mounted = client.mount(v);
+    const mounted = client.mount(v, mountOpts);
     ownedMounts.push(mounted);
     return mounted;
   };
 
-  const parent = acquire(def.from);
+  const parent = acquire(def.from, options?.mountOptions);
   const withEntries: Array<[string, MountedView<any>]> = [];
+  const withNativeEntries: Array<[string, AnyCollection]> = [];
+  const withSourceNames: string[] = [];
   if (def.with) {
-    for (const [alias, v] of Object.entries(def.with) as Array<[string, ViewDef<any, any>]>) {
-      withEntries.push([alias, acquire(v)]);
+    for (const [alias, v] of Object.entries(def.with) as Array<[string, ViewDef<any, any> | NativeSource]>) {
+      if (isNativeSource(v)) {
+        const coll = client.resolveCollection(v, alias);
+        withNativeEntries.push([alias, coll]);
+        withSourceNames.push(getSourceId(v, alias));
+      } else {
+        const withMountOpts =
+          options?.mountOptions?.params && v.plan.params.length > 0
+            ? { params: options.mountOptions.params }
+            : undefined;
+        withEntries.push([alias, acquire(v, withMountOpts)]);
+        withSourceNames.push(v.name);
+      }
     }
   }
   const stateEntries: Array<[string, ReturnType<IvmClient["singleton"]>]> = [];
@@ -280,6 +331,9 @@ export function mountDerivedView<BaseRow, OutRow>(
         if (e && AsyncResult.isSuccess(e)) vals.push(e.value);
       }
       ctx[alias] = vals;
+    }
+    for (const [alias, coll] of withNativeEntries) {
+      ctx[alias] = (coll.toArray as Record<string, unknown>[]).map((r) => cleanRow(r));
     }
     for (const [alias, s] of stateEntries) {
       ctx[alias] = s.get();
@@ -359,6 +413,10 @@ export function mountDerivedView<BaseRow, OutRow>(
 
   const unsubs: Array<() => void> = [parent.rows.subscribe(() => recompute(true))];
   for (const [, m] of withEntries) unsubs.push(m.rows.subscribe(() => recompute(true)));
+  for (const [, coll] of withNativeEntries) {
+    const sub = coll.subscribeChanges(() => recompute(true), { includeInitialState: false }) as any;
+    unsubs.push(() => (typeof sub === "function" ? sub() : sub?.unsubscribe?.()));
+  }
   for (const [, s] of stateEntries) unsubs.push(s.subscribe(() => recompute(true)));
 
   const unregisterDerived = registerClientDerived(client, {
@@ -366,7 +424,7 @@ export function mountDerivedView<BaseRow, OutRow>(
     kind: "view",
     sources: [
       def.from.name,
-      ...(def.with ? (Object.values(def.with) as ViewDef<any, any>[]).map((v) => v.name) : []),
+      ...withSourceNames,
       ...(def.state
         ? (Object.values(def.state) as LocalSingleton<any>[])
             .map((s) => s.__ivmTable?.name)
@@ -545,26 +603,33 @@ export function mountDerivedValue<Out>(
   const ownedMounts: MountedView<any>[] = [];
   const ownedDerived: MountedDerivedView<any, any>[] = [];
   const fromEntries: Array<[string, MountedView<any>]> = [];
+  const fromNativeEntries: Array<[string, AnyCollection]> = [];
   const sourceNames: string[] = [];
 
   if (def.from) {
-    for (const [alias, v] of Object.entries(def.from) as Array<[string, AnyViewDef<any>]>) {
-      sourceNames.push(v.name);
-      if (isDerivedView(v)) {
-        const d = mountDerivedView(client, v, {
-          reuse: options?.reuse,
-          owned: options?.owned,
-        });
-        ownedDerived.push(d);
-        fromEntries.push([alias, d]);
+    for (const [alias, v] of Object.entries(def.from) as Array<[string, DerivedSourceDef]>) {
+      if (isNativeSource(v)) {
+        const coll = client.resolveCollection(v, alias);
+        fromNativeEntries.push([alias, coll]);
+        sourceNames.push(getSourceId(v, alias));
       } else {
-        const existing = options?.reuse?.get(v.name);
-        if (existing) {
-          fromEntries.push([alias, existing]);
+        sourceNames.push(v.name);
+        if (isDerivedView(v)) {
+          const d = mountDerivedView(client, v, {
+            reuse: options?.reuse,
+            owned: options?.owned,
+          });
+          ownedDerived.push(d);
+          fromEntries.push([alias, d]);
         } else {
-          const mounted = client.mount(v);
-          ownedMounts.push(mounted);
-          fromEntries.push([alias, mounted]);
+          const existing = options?.reuse?.get(v.name);
+          if (existing) {
+            fromEntries.push([alias, existing]);
+          } else {
+            const mounted = client.mount(v);
+            ownedMounts.push(mounted);
+            fromEntries.push([alias, mounted]);
+          }
         }
       }
     }
@@ -592,6 +657,9 @@ export function mountDerivedValue<Out>(
       }
       ctx[alias] = vals;
     }
+    for (const [alias, coll] of fromNativeEntries) {
+      ctx[alias] = (coll.toArray as Record<string, unknown>[]).map((r) => cleanRow(r));
+    }
     for (const [alias, s] of stateEntries) {
       ctx[alias] = s.get();
     }
@@ -610,6 +678,10 @@ export function mountDerivedValue<Out>(
 
   const unsubs: Array<() => void> = [];
   for (const [, m] of fromEntries) unsubs.push(m.rows.subscribe(recompute));
+  for (const [, coll] of fromNativeEntries) {
+    const sub = coll.subscribeChanges(() => recompute(), { includeInitialState: false }) as any;
+    unsubs.push(() => (typeof sub === "function" ? sub() : sub?.unsubscribe?.()));
+  }
   for (const [, s] of stateEntries) unsubs.push(s.subscribe(recompute));
 
   const unregisterDerived = registerClientDerived(client, {

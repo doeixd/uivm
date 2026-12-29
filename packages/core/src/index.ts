@@ -203,6 +203,8 @@ export interface StreamSubscribable {
 export interface ReactiveBridge {
   readValue<T>(source: LiveSubscribable<T>, cacheKey?: object, granular?: boolean): T;
   trackStream(source: StreamSubscribable): void;
+  /** Optional reactive effect runner (wired by `@doeixd/uivm/dom`) for tracking Solid signals/accessors in planner APIs. */
+  observe?(fn: () => void): () => void;
 }
 
 export interface LiveValue<T> extends LiveSubscribable<T> {
@@ -231,6 +233,15 @@ export function trackLiveValue<T>(
 /** Tracks a `LiveStream` dependency if a DOM bridge is active. */
 export function trackLiveStream(source: StreamSubscribable): void {
   activeReactiveBridge?.trackStream(source);
+}
+
+/** Runs `fn` reactively if a DOM bridge with `observe` is active, otherwise invokes `fn()` once and returns a no-op disposer. */
+export function observeReactive(fn: () => void): () => void {
+  if (activeReactiveBridge?.observe) {
+    return activeReactiveBridge.observe(fn);
+  }
+  fn();
+  return () => {};
 }
 
 /** Builds a callable, auto-tracked `LiveValue<T>` backed by `getRaw` + `subscribe`. */

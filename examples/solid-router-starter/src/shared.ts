@@ -1,11 +1,14 @@
 import {
-  createDb,
+  defineContractRouter,
+  defineDb,
   defineUrlState,
-  defineView,
   eq,
-  localSingleton,
-  table,
+  param,
+  route,
+  server,
+  singleton,
   urlParam,
+  view,
 } from "@doeixd/uivm/client";
 
 export interface Project {
@@ -20,33 +23,38 @@ export interface Issue {
   done: boolean;
 }
 
-export const projects = table<Project>("projects", { key: "id" });
-export const issues = table<Issue>("issues", { key: "id" });
-export const route = localSingleton("route", { projectId: "p-core", issueId: "" });
-export const filters = localSingleton("filters", {
-  status: "all" as "all" | "open" | "done",
+// 1. Declarative schema (no manual `route` localSingleton boilerplate!)
+export const db = defineDb({
+  projects: server<Project>({ key: "id" }),
+  issues: server<Issue>({ key: "id" }),
+  filters: singleton({
+    status: "all" as "all" | "open" | "done",
+  }),
 });
+
+export const { projects, issues, filters } = db;
 
 export const filtersUrl = defineUrlState(filters, {
   query: { status: urlParam.enum(["all", "open", "done"] as const, "all") },
 });
 
-export const db = createDb({ projects, issues, route, filters });
-
-export const allProjectsView = defineView({
-  name: "srStarterProjects",
-  tables: { projects },
-  query: (q, t) =>
-    q.from({ projects: t.projects }).select(({ projects: p }) => ({ id: p.id, name: p.name })),
-});
-
-export const projectIssuesView = defineView({
-  name: "srStarterIssues",
-  tables: { issues, route },
+// 2. Unified relational views with declarative reactive params (`param.string(...)`)
+export const allProjectsView = view("srStarterProjects", {
+  from: { projects },
   query: (q, t) =>
     q
+      .from({ projects: t.projects })
+      .select(({ projects: p }) => ({ id: p.id, name: p.name }))
+      .orderBy(({ projects: p }) => p.id),
+});
+
+export const projectIssuesView = view("srStarterIssues", {
+  from: { issues },
+  params: { projectId: param.string("p-core") },
+  query: (q, t, p) =>
+    q
       .from({ issues: t.issues })
-      .innerJoin({ route: t.route }, ({ issues: i, route: r }) => eq(i.projectId, r.projectId))
+      .where(({ issues: i }) => eq(i.projectId, p.projectId))
       .select(({ issues: i }) => ({
         id: i.id,
         projectId: i.projectId,
@@ -57,13 +65,13 @@ export const projectIssuesView = defineView({
       .limit(20),
 });
 
-export const issueDetailView = defineView({
-  name: "srStarterIssueDetail",
-  tables: { issues, route },
-  query: (q, t) =>
+export const issueDetailView = view("srStarterIssueDetail", {
+  from: { issues },
+  params: { issueId: param.string("") },
+  query: (q, t, p) =>
     q
       .from({ issues: t.issues })
-      .innerJoin({ route: t.route }, ({ issues: i, route: r }) => eq(i.id, r.issueId))
+      .where(({ issues: i }) => eq(i.id, p.issueId))
       .select(({ issues: i }) => ({
         id: i.id,
         projectId: i.projectId,
@@ -73,3 +81,23 @@ export const issueDetailView = defineView({
 });
 
 export const allViews = [allProjectsView, projectIssuesView, issueDetailView] as const;
+
+// 3. Browser-safe unified route contracts (single source of truth for paths, query codecs & views)
+export const overviewRoute = route("/")
+  .id("overview")
+  .views({ projects: allProjectsView });
+
+export const projectIssuesRoute = route("/projects/:projectId/issues")
+  .id("project-issues")
+  .query({ status: urlParam.enum(["all", "open", "done"] as const, "all") })
+  .views({ issues: projectIssuesView });
+
+export const issueDetailRoute = route("/projects/:projectId/issues/:issueId")
+  .id("issue-detail")
+  .views({ issue: issueDetailView });
+
+export const appRouter = defineContractRouter({
+  routes: [overviewRoute, projectIssuesRoute, issueDetailRoute],
+  defaultParams: { projectId: "p-core", issueId: "" },
+  globalViews: [allProjectsView],
+});

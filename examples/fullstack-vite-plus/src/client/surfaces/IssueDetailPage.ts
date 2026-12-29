@@ -131,7 +131,8 @@ export const IssueDetailPage = defineSurface(
       },
     });
 
-    return h.div([h.Class("page")], [
+    return h.div(
+      { class: "page" },
       h.matchOne(req.views.detail, {
         onEmpty: () =>
           EmptyState({
@@ -140,158 +141,160 @@ export const IssueDetailPage = defineSurface(
             description: "This issue may have been deleted or moved to another project.",
             testId: "issue-not-found",
             action: h.button(
-              [h.Type("button"), h.Class("btn btn-sm"), h.OnClick(() => goBack())],
-              [ChevronLeftIcon(13), h.span([], ["Back to Issues"]), h.span([h.Class("kbd")], ["u"])],
+              { type: "button", class: "btn btn-sm", onClick: () => goBack() },
+              ChevronLeftIcon(13),
+              h.span("Back to Issues"),
+              h.span({ class: "kbd" }, "u"),
             ),
           }),
         onSuccess: (issue, res) => [
-          h.div([h.Class("breadcrumb")], [
+          h.div(
+            { class: "breadcrumb" },
             h.a(
-              [
-                h.Class("link-btn"),
-                ...routerLink(req.services.router, "issues", () => ({
+              {
+                class: "link-btn",
+                attrs: routerLink(req.services.router, "issues", () => ({
                   projectId: req.services.router.params().projectId || "p-core",
                 })),
-              ],
-              [ChevronLeftIcon(14), h.span([], ["Issues"]), h.span([h.Class("kbd")], ["u"])],
+              },
+              ChevronLeftIcon(14),
+              h.span("Issues"),
+              h.span({ class: "kbd" }, "u"),
             ),
-            h.span([h.Class("crumb-sep")], ["/"]),
-            h.span([h.Class("issue-key")], [h.text(() => issue().key)]),
-            h.when(
+            h.span({ class: "crumb-sep" }, "/"),
+            h.span({ class: "issue-key" }, () => issue().key),
+            h.show(
               () => getSiblingPosition().total > 1,
               () =>
-                h.div([h.Class("detail-stepper"), h.Attr("data-issue-stepper", "true")], [
+                h.div(
+                  { class: "detail-stepper", "data-issue-stepper": "true" },
                   h.button(
-                    [
-                      h.Type("button"),
-                      h.Class("stepper-btn"),
-                      h.Attr("data-prev-issue", "true"),
-                      h.Attr("aria-label", "Previous issue"),
-                      h.Title("Previous issue (k — hold to scan)"),
-                      h.Disabled(() => !getSiblingPosition().prevId),
-                      h.OnClick(() => stepSibling(-1)),
-                    ],
-                    ["‹"],
+                    {
+                      type: "button",
+                      class: "stepper-btn",
+                      "data-prev-issue": "true",
+                      "aria-label": "Previous issue",
+                      title: "Previous issue (k — hold to scan)",
+                      disabled: () => !getSiblingPosition().prevId,
+                      onClick: () => stepSibling(-1),
+                    },
+                    "‹",
                   ),
-                  h.span([h.Class("stepper-pos")], [
-                    h.text(() => {
-                      const { index, total } = getSiblingPosition();
-                      return index >= 0 ? `${index + 1} / ${total}` : `– / ${total}`;
-                    }),
-                  ]),
+                  h.span({ class: "stepper-pos" }, () => {
+                    const { index, total } = getSiblingPosition();
+                    return index >= 0 ? `${index + 1} / ${total}` : `– / ${total}`;
+                  }),
                   h.button(
-                    [
-                      h.Type("button"),
-                      h.Class("stepper-btn"),
-                      h.Attr("data-next-issue", "true"),
-                      h.Attr("aria-label", "Next issue"),
-                      h.Title("Next issue (j — hold to scan)"),
-                      h.Disabled(() => !getSiblingPosition().nextId),
-                      h.OnClick(() => stepSibling(1)),
-                    ],
-                    ["›"],
+                    {
+                      type: "button",
+                      class: "stepper-btn",
+                      "data-next-issue": "true",
+                      "aria-label": "Next issue",
+                      title: "Next issue (j — hold to scan)",
+                      disabled: () => !getSiblingPosition().nextId,
+                      onClick: () => stepSibling(1),
+                    },
+                    "›",
                   ),
-                ]),
+                ),
             ),
-            h.span([h.Class("sync-tag breadcrumb-sync")], [
-              h.span([
-                h.Class(() => ({
+            h.span(
+              { class: "sync-tag breadcrumb-sync" },
+              h.span({
+                class: () => ({
                   "sync-dot": true,
                   waiting: res().waiting || editTx.pending(),
-                })),
-              ]),
-              h.text(() => (res().waiting || editTx.pending() ? "syncing…" : "saved to SQLite")),
-            ]),
-          ]),
+                }),
+              }),
+              () => (res().waiting || editTx.pending() ? "syncing…" : "saved to SQLite"),
+            ),
+          ),
 
-          h.div([h.Class("detail-split")], [
-            h.div([h.Class("detail-main")], [
-              h.input([
-                h.Type("text"),
-                h.Class("detail-title-input"),
-                h.Attr("data-detail-title", "true"),
-                h.Placeholder("Issue title"),
-                ...editTx.field(req.writes.issues, issue, "title", { trim: true }),
-              ]),
+          h.div(
+            { class: "detail-split" },
+            h.div(
+              { class: "detail-main" },
+              h.input({
+                type: "text",
+                class: "detail-title-input",
+                "data-detail-title": "true",
+                placeholder: "Issue title",
+                attrs: editTx.field(req.writes.issues, issue, "title", { trim: true }),
+              }),
               h.show(
                 () => editTx.fieldError("title"),
                 (msg) =>
-                  h.div([h.Class("field-error"), h.Role("alert")], [
-                    AlertCircleIcon(14),
-                    h.text(msg),
-                  ]),
+                  h.div({ class: "field-error", role: "alert" }, AlertCircleIcon(14), msg),
               ),
 
-              h.textarea([
-                h.Class("detail-textarea detail-description"),
-                h.Rows(5),
-                h.Placeholder("Add a description…"),
-                ...editTx.field(req.writes.issues, issue, "description"),
-              ]),
+              h.textarea({
+                class: "detail-textarea detail-description",
+                rows: 5,
+                placeholder: "Add a description…",
+                attrs: editTx.field(req.writes.issues, issue, "description"),
+              }),
 
-              h.div([h.Class("detail-divider")]),
+              h.div({ class: "detail-divider" }),
 
               // Nested live comments thread — `() => issue().comments` auto-untracks!
-              h.div([h.Class("comments-section")], [
-                h.div([h.Class("section-header")], [
-                  h.h2([h.Class("section-title")], ["Discussion"]),
-                ]),
-                h.list(() => issue().comments, {
+              h.div(
+                { class: "comments-section" },
+                h.div(
+                  { class: "section-header" },
+                  h.h2({ class: "section-title" }, "Discussion"),
+                ),
+                h.for(() => issue().comments, {
                   tag: "ul",
-                  attrs: h.Class("comment-list"),
+                  itemTag: "li",
+                  attrs: { class: "comment-list" },
+                  itemAttrs: (cId) => ({ class: "comment-card", "data-comment-id": cId }),
                   empty: () =>
                     h.li(
-                      [],
-                      [
-                        EmptyState({
-                          icon: CommentIcon(15),
-                          title: "No discussion yet",
-                          description: "Leave a note or status update to start the conversation.",
-                          compact: true,
-                          testId: "comments-empty",
-                          action: h.button(
-                            [
-                              h.Type("button"),
-                              h.Class("btn btn-sm"),
-                              h.OnClick(() => commentInputEl?.focus()),
-                            ],
-                            [h.span([], ["Write a comment"]), h.span([h.Class("kbd")], ["c"])],
-                          ),
-                        }),
-                      ],
-                    ),
-                  render: (cEntry, cId) =>
-                    h.li([h.Class("comment-card"), h.Attr("data-comment-id", cId)], [
-                      h.matchEntry(cEntry, {
-                        onSuccess: (c, cRes) => [
-                          h.div([h.Class("comment-header")], [
-                            h.span([h.Class("avatar-circle")], [
-                              h.text(() => initialsOf(c().author)),
-                            ]),
-                            h.span([h.Class("comment-author")], [h.text(() => c().author)]),
-                            h.span([h.Class("comment-time")], [
-                              h.text(() =>
-                                cRes().waiting ? "sending…" : c().createdAt.slice(0, 10),
-                              ),
-                            ]),
-                            h.button(
-                              [
-                                h.Type("button"),
-                                h.Class("btn-icon danger"),
-                                h.Attr("aria-label", "Delete comment"),
-                                h.OnClick(() => editTx.track(req.writes.comments.delete(cId))),
-                              ],
-                              [TrashIcon(12)],
-                            ),
-                          ]),
-                          h.p([h.Class("comment-body")], [h.text(() => c().body)]),
-                        ],
+                      EmptyState({
+                        icon: CommentIcon(15),
+                        title: "No discussion yet",
+                        description: "Leave a note or status update to start the conversation.",
+                        compact: true,
+                        testId: "comments-empty",
+                        action: h.button(
+                          {
+                            type: "button",
+                            class: "btn btn-sm",
+                            onClick: () => commentInputEl?.focus(),
+                          },
+                          h.span("Write a comment"),
+                          h.span({ class: "kbd" }, "c"),
+                        ),
                       }),
-                    ]),
+                    ),
+                  render: (c, cId, cRes) => [
+                    h.div(
+                      { class: "comment-header" },
+                      h.span({ class: "avatar-circle" }, () => initialsOf(c().author)),
+                      h.span({ class: "comment-author" }, () => c().author),
+                      h.span({ class: "comment-time" }, () =>
+                        cRes().waiting ? "sending…" : c().createdAt.slice(0, 10),
+                      ),
+                      h.button(
+                        {
+                          type: "button",
+                          class: "btn-icon danger",
+                          "aria-label": "Delete comment",
+                          onClick: () => editTx.track(req.writes.comments.delete(cId)),
+                        },
+                        TrashIcon(12),
+                      ),
+                    ),
+                    h.p({ class: "comment-body" }, () => c().body),
+                  ],
                 }),
                 h.form(
-                  [
-                    ...commentForm.formAttrs("/api/uivm/form/comment", () => {
+                  {
+                    class: () => ({
+                      "comment-composer": true,
+                      "has-error": Boolean(commentForm.errorMessage()),
+                    }),
+                    attrs: commentForm.formAttrs("/api/uivm/form/comment", () => {
                       const tx = commentForm.insert(
                         req.writes.comments,
                         {
@@ -307,142 +310,149 @@ export const IssueDetailPage = defineSurface(
                       }
                       if (commentInputEl) commentInputEl.value = "";
                     }),
-                    h.Class(() => ({
-                      "comment-composer": true,
-                      "has-error": Boolean(commentForm.errorMessage()),
-                    })),
-                  ],
-                  [
-                    h.input([
-                      h.Type("hidden"),
-                      h.Name("projectId"),
-                      h.Value(() => issue().projectId),
-                    ]),
-                    h.input([
-                      h.Type("hidden"),
-                      h.Name("issueId"),
-                      h.Value(() => issue().id),
-                    ]),
-                    h.input([
-                      h.Type("text"),
-                      h.Class("input author-input"),
-                      h.Placeholder("Author"),
-                      ...commentForm.field("author"),
-                    ]),
-                    h.input([
-                      h.Type("text"),
-                      h.Class("comment-composer-input"),
-                      h.Attr("data-comment-input", "true"),
-                      h.Placeholder("Leave a comment… (press c)"),
-                      h.ref((el) => {
-                        commentInputEl = el as HTMLInputElement;
-                      }),
-                      ...commentForm.field("body"),
-                    ]),
-                    h.button(
-                      [
-                        h.Type("submit"),
-                        h.Class("btn btn-primary btn-sm"),
-                        h.Attr("data-add-comment", "true"),
-                        h.Attr("aria-busy", () => (commentForm.pending() ? "true" : "false")),
-                      ],
-                      [() => (commentForm.pending() ? SpinnerIcon(12) : null), "Comment"],
+                  },
+                  h.input({
+                    type: "hidden",
+                    name: "projectId",
+                    value: () => issue().projectId,
+                  }),
+                  h.input({
+                    type: "hidden",
+                    name: "issueId",
+                    value: () => issue().id,
+                  }),
+                  h.input({
+                    type: "text",
+                    class: "input author-input",
+                    placeholder: "Author",
+                    attrs: commentForm.field("author"),
+                  }),
+                  h.input({
+                    type: "text",
+                    class: "comment-composer-input",
+                    "data-comment-input": "true",
+                    placeholder: "Leave a comment… (press c)",
+                    ref: (el) => {
+                      commentInputEl = el;
+                    },
+                    attrs: commentForm.field("body"),
+                  }),
+                  h.button(
+                    {
+                      type: "submit",
+                      class: "btn btn-primary btn-sm",
+                      "data-add-comment": "true",
+                      "aria-busy": () => (commentForm.pending() ? "true" : "false"),
+                    },
+                    h.show(
+                      () => commentForm.pending(),
+                      () => SpinnerIcon(12),
                     ),
-                  ],
+                    "Comment",
+                  ),
                 ),
                 h.show(
                   () => commentForm.error("body") ?? commentForm.errorMessage(),
                   (msg) =>
-                    h.div([h.Class("field-error"), h.Role("alert")], [
-                      AlertCircleIcon(14),
-                      h.text(msg),
-                    ]),
+                    h.div({ class: "field-error", role: "alert" }, AlertCircleIcon(14), msg),
                 ),
-              ]),
-            ]),
+              ),
+            ),
 
             // Right Properties Rail
-            h.aside([h.Class("properties-rail")], [
-              h.h2([h.Class("section-title")], ["Properties"]),
-              h.div([h.Class("prop-list")], [
-                h.div([h.Class("prop-row")], [
-                  h.span([h.Class("prop-label")], ["Status"]),
-                  h.div([h.Class("prop-control")], [
+            h.aside(
+              { class: "properties-rail" },
+              h.h2({ class: "section-title" }, "Properties"),
+              h.div(
+                { class: "prop-list" },
+                h.div(
+                  { class: "prop-row" },
+                  h.span({ class: "prop-label" }, "Status"),
+                  h.div(
+                    { class: "prop-control" },
                     StatusIcon(() => issue().status, 14),
                     h.select(
-                      [
-                        h.Class("select prop-select"),
-                        h.Attr("aria-label", "Status"),
-                        ...h.bindSelect(
-                          () => issue().status,
-                          (status: "backlog" | "in_progress" | "done") =>
-                            editTx.track(
-                              req.writes.issues.patch(issue().id, { status, done: status === "done" }),
-                            ),
-                        ),
-                      ],
-                      [
-                        h.option([h.Value("backlog")], ["Backlog"]),
-                        h.option([h.Value("in_progress")], ["In Progress"]),
-                        h.option([h.Value("done")], ["Done"]),
-                      ],
+                      {
+                        class: "select prop-select",
+                        "aria-label": "Status",
+                        value: () => issue().status,
+                        onChange: (status) => {
+                          const next = status as "backlog" | "in_progress" | "done";
+                          editTx.track(
+                            req.writes.issues.patch(issue().id, {
+                              status: next,
+                              done: next === "done",
+                            }),
+                          );
+                        },
+                      },
+                      h.option({ value: "backlog" }, "Backlog"),
+                      h.option({ value: "in_progress" }, "In Progress"),
+                      h.option({ value: "done" }, "Done"),
                     ),
-                  ]),
-                ]),
-                h.div([h.Class("prop-row")], [
-                  h.span([h.Class("prop-label")], ["Priority"]),
-                  h.div([h.Class("prop-control")], [
+                  ),
+                ),
+                h.div(
+                  { class: "prop-row" },
+                  h.span({ class: "prop-label" }, "Priority"),
+                  h.div(
+                    { class: "prop-control" },
                     PriorityIcon(() => issue().priority, 13),
                     h.select(
-                      [
-                        h.Class("select prop-select"),
-                        h.Attr("aria-label", "Priority"),
-                        ...h.bindSelect(
-                          () => issue().priority,
-                          (priority: "low" | "medium" | "high") =>
-                            editTx.track(req.writes.issues.patch(issue().id, { priority })),
-                        ),
-                      ],
-                      [
-                        h.option([h.Value("low")], ["Low"]),
-                        h.option([h.Value("medium")], ["Medium"]),
-                        h.option([h.Value("high")], ["High"]),
-                      ],
+                      {
+                        class: "select prop-select",
+                        "aria-label": "Priority",
+                        value: () => issue().priority,
+                        onChange: (priority) =>
+                          editTx.track(
+                            req.writes.issues.patch(issue().id, {
+                              priority: priority as "low" | "medium" | "high",
+                            }),
+                          ),
+                      },
+                      h.option({ value: "low" }, "Low"),
+                      h.option({ value: "medium" }, "Medium"),
+                      h.option({ value: "high" }, "High"),
                     ),
-                  ]),
-                ]),
-                h.div([h.Class("prop-row")], [
-                  h.span([h.Class("prop-label")], ["Assignee"]),
-                  h.div([h.Class("prop-control")], [
-                    h.span([h.Class("avatar-circle avatar-sm")], [
-                      h.text(() => initialsOf(issue().assignee)),
-                    ]),
-                    h.span([h.Class("prop-value")], [h.text(() => issue().assignee)]),
-                  ]),
-                ]),
-                h.div([h.Class("prop-row")], [
-                  h.span([h.Class("prop-label")], ["Sync"]),
-                  h.div([h.Class("prop-control")], [
-                    h.span([
-                      h.Class(() => ({
+                  ),
+                ),
+                h.div(
+                  { class: "prop-row" },
+                  h.span({ class: "prop-label" }, "Assignee"),
+                  h.div(
+                    { class: "prop-control" },
+                    h.span({ class: "avatar-circle avatar-sm" }, () =>
+                      initialsOf(issue().assignee),
+                    ),
+                    h.span({ class: "prop-value" }, () => issue().assignee),
+                  ),
+                ),
+                h.div(
+                  { class: "prop-row" },
+                  h.span({ class: "prop-label" }, "Sync"),
+                  h.div(
+                    { class: "prop-control" },
+                    h.span({
+                      class: () => ({
                         "sync-dot": true,
                         waiting: res().waiting,
-                      })),
-                    ]),
-                    h.span([h.Class("prop-value muted")], [
-                      h.text(() => (res().waiting ? "Syncing" : "Confirmed")),
-                    ]),
-                  ]),
-                ]),
-                h.div([h.Class("prop-row")], [
-                  h.span([h.Class("prop-label")], ["Issue ID"]),
-                  h.span([h.Class("prop-value mono muted")], [h.text(() => issue().key)]),
-                ]),
-              ]),
-            ]),
-          ]),
+                      }),
+                    }),
+                    h.span({ class: "prop-value muted" }, () =>
+                      res().waiting ? "Syncing" : "Confirmed",
+                    ),
+                  ),
+                ),
+                h.div(
+                  { class: "prop-row" },
+                  h.span({ class: "prop-label" }, "Issue ID"),
+                  h.span({ class: "prop-value mono muted" }, () => issue().key),
+                ),
+              ),
+            ),
+          ),
         ],
       }),
-    ]);
+    );
   },
 );

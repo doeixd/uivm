@@ -1,4 +1,11 @@
 export * from "./query.js";
+export * from "./sources.js";
+export * from "./declarative.js";
+export * from "./view-builder.js";
+export * from "./schema-queries.js";
+export * from "./pagination.js";
+export * from "./commands-and-tracking.js";
+export * from "./route-contract.js";
 export {
   defineAction,
   isActionDef,

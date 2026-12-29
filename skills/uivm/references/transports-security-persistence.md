@@ -1,6 +1,6 @@
 # Transports, Security (RLS & Validation), Persistence & Observability
 
-> **Bundle-boundary guardrail:** Never import `@doeixd/uivm/server`, `@doeixd/uivm/node`, `@doeixd/uivm/ssr`, `@doeixd/uivm/drizzle`, or `@doeixd/uivm/vite` in browser modules.
+> **Bundle-boundary guardrail:** Never import `@doeixd/uivm/server`, `@doeixd/uivm/node`, `@doeixd/uivm/ssr`, `@doeixd/uivm/vite`, `@doeixd/uivm/compiler`, or server-only persistence helpers (`createSqlitePersistence`, `createDrizzlePersistence`) in browser modules (`uivmVitePlugin` enforces `UIVM103`). Structural schema helpers on `@doeixd/uivm/drizzle` (`fromDrizzle`, `createForm`, `createFilters`, `defineResource`) have zero Node/Drizzle runtime deps and are safe in shared/client modules.
 
 ## 1. One-Call Browser Bootstrap, Unified Fullstack Server, Node Server, SSR & Vite Plugin
 
@@ -154,8 +154,8 @@ const router = clientRouterDef.createClientRouter(client);
 hydrate("#app", () => renderAppShell(client, router, payload?.extra));
 ```
 
-### First-Party Vite Plugin (`uivmVitePlugin` on `@doeixd/uivm/vite`)
-Zero runtime `vite` dependency. Auto-configures SolidJS 2.0 `"browser"` resolve conditions (skipped for `env.isSsrBuild` or `browserConditions: false`), `resolve.dedupe` (`solid-js`, `@solidjs/signals`, `@tanstack/db`, `effect`, plus any extra `dedupe`), optional dev middleware (`toNodeHandler`), and live SSR `transformIndexHtml`:
+### First-Party Vite Plugin (`uivmVitePlugin` & `createDevRuntimeManager` on `@doeixd/uivm/vite`)
+Zero runtime `vite` or `@solidjs/vite-plugin` dependency (structural interfaces only). Configures SolidJS 2.0 `"browser"` resolve conditions (or clean `"integrated"` composition with `@solidjs/vite-plugin`), `resolve.dedupe` (`solid-js`, `@solidjs/signals`, `@tanstack/db`, `effect`, plus any extra `dedupe`), generational HMR dev-server runtime management (`createDevRuntimeManager`), `virtual:uivm/*` modules, zero-cost production DevTools no-op stubs, `UIVM103` browser→server build guards, and live SSR `transformIndexHtml`:
 
 ```ts
 // vite.config.ts
@@ -165,17 +165,88 @@ import { uivmVitePlugin } from "@doeixd/uivm/vite";
 export default defineConfig({
   plugins: [
     uivmVitePlugin({
+      // Composition mode with `@solidjs/vite-plugin`:
+      // - "standalone" (default): UIVM manages `"browser"` resolve conditions for client builds
+      // - "integrated": defers conditions to Solid's Vite plugin, merges `dedupe`, validates plugin presence in `configResolved`
+      solid: "standalone",
       devServer: {
-        entry: "/src/server/dev-entry.ts", // exports `UivmHandler` or `{ handler, ssr?, getSession?, getExtra? }`
+        entry: "/src/server/dev-entry.ts", // exports `UivmHandler` or `{ handler, ssr?, getSession?, getExtra?, dispose? }`
         // exportName: "default",          // default: "default"
         // ssr: true,                      // default: true when `entry.ssr` is exported
+        // drainTimeoutMs: 2_000,          // default: 2000ms lease drain before forcing retired generation teardown
+        // watchFiles: ["./src/db/schema.ts"], // extra files triggering generational invalidation
       },
+      app: "./src/uivm.app.ts",            // optional side-effect-free entry for static analysis & virtual modules
+      schema: "./src/db/schema.ts",        // optional schema entry
+      devtools: { host: "overlay", capture: "metadata", solid: "auto" }, // host: "overlay" | "vite" | "none"
+      compiler: { types: true, plans: "analyze", projections: "report", splitSurfaces: "explicit", dom: false },
+      diagnostics: { UIVM103: "error" },   // "error" | "warn" | "off" (blocks client builds importing /server, /node, or devServer.entry)
+      // virtualModules: { "virtual:uivm/plans": () => compiled.modules.plans.code },
       // dedupe: ["my-extra-pkg"],
       // browserConditions: true,
     }),
   ],
 });
 ```
+
+- **Generational dev runtime (`createDevRuntimeManager`):** Tracks monotonic load generations, shares one `ssrLoadModule` per generation, admits request leases (`acquireLease` / `tryAcquireLeaseSync`), stops admitting new requests immediately on HMR invalidation, drains active leases up to `drainTimeoutMs`, self-disposes stale loads, and invokes `entry.dispose()` (or fallback `handler.close()`) at most once per generation.
+- **Built-in `virtual:uivm/*` modules (`UIVM_VIRTUAL_MODULE_NAMES`):** `schema`, `validators`, `forms`, `db`, `collections`, `queries`, `actions`, `routes`, `plans`, and `devtools`. In production builds (`command === "build"`), `virtual:uivm/devtools` ALWAYS emits a zero-cost no-op stub (`enabled = false`).
+
+---
+
+## 1B. Portable Build-Only Static Compiler & CLI (`@doeixd/uivm/compiler`)
+
+Strictly zero dependency on Vite, DOM, browser APIs, or SQLite — uses only Node built-ins (`node:crypto`, `node:fs`, `node:path`) and supports pure in-memory analysis via `options.files`. **Never boots app code, SQLite, or user callbacks.**
+
+```ts
+import {
+  analyzeApplication,
+  explainView,
+  explainRoute,
+  diffGraphs,
+  compileApplication,
+  profileTrace,
+  runUivmCli,
+} from "@doeixd/uivm/compiler";
+
+const graph = analyzeApplication({
+  entry: "./src/uivm.app.ts", // side-effect-free declaration entry (or pass in-memory `files`)
+  diagnostics: { UIVM201: "error" }, // per-code overrides: "off" | "info" | "warn" | "error"
+});
+const viewPlan = explainView(graph, "projectIssues"); // ordered server/client/dom stages, tables, params, consumers
+const routePlan = explainRoute(graph, "issues");      // layoutChain, directViews, inheritedViews, candidateUnusedViews
+const diff = diffGraphs(prevGraph, graph);            // placementShifts, expandedProjections, breakingChanges
+const compiled = compileApplication(graph, { target: "client" }); // deterministic virtual:uivm/{schema,forms,queries,routes,plans}
+const report = profileTrace(exportedTraceJson);       // latency percentiles, bytes, rows, retainedBinds per definition
+```
+
+### Structured Diagnostics (`UIVM101`–`UIVM301`) & Inline Suppressions
+| Code | Checks |
+|---|---|
+| `UIVM101` | Missing projected fields, invalid relation `on` keys, unknown table/view references, or derived reads missing from parent projection. |
+| `UIVM102` | Form writes unpublished/read-only fields, omits required context, or has incomplete enum options. |
+| `UIVM103` | Client module transitively imports server-only module (`/server`, `/node`, `devServer.entry`) or shared module captures browser globals. |
+| `UIVM201` | Client-side local filter applied *after* server `.limit(N)` (risk of under-filled pages without overscan). |
+| `UIVM202` | Nested `include()` projects full child columns when consumers only read `.keys().length` (suggests `relCount` / grouped aggregate). |
+| `UIVM203` | Candidate unused route view, duplicate compatible subscriptions, or unbounded `include()`. |
+| `UIVM204` | Colliding `persist` storage keys or unbounded append-only `localTable` (missing `maxRows`/`retainLast` or `ttlMs`/`expireAfter`). |
+| `UIVM301` | Hydration/plan fingerprint mismatch or uncleaned `client.mount(...)` resource handle. |
+
+Suppress a specific finding inline (on the same line or up to 2 lines above) with a mandatory reason:
+```ts
+// uivm-ignore-next-line UIVM201: intentional small client filter over top-100 window
+```
+
+### Headless CLI (`runUivmCli(argv, options?)`)
+Commands:
+- `uivm inspect [--json] [--entry <path>]` — inspect analyzed application graph & fingerprint
+- `uivm explain <view> [--json] [--entry <path>]` — explain execution stages, placement & diagnostics
+- `uivm routes [--json] [--entry <path>]` — list routes, layouts, owned & candidate unused views
+- `uivm schema [--json] [--entry <path>]` — list tables, local state, columns & codecs
+- `uivm generate [--check] [--target client|server]` — generate or verify deterministic virtual modules
+- `uivm check [--strict] [--json] [--entry <path>]` — run static diagnostics (`UIVM101`–`UIVM301`)
+- `uivm analyze [--json] [--entry <path>]` — full static analysis report
+- `uivm profile --trace <file> [--json]` — analyze a redacted `TraceEvent` v1 JSON export
 
 ---
 
@@ -480,7 +551,10 @@ const server = createServer({
 - Bidirectional mutations (`client.tx.*`, `server.insert`/`update`/`delete`) apply cleanly into writable external collections with echo suppression (no duplicate broadcasts).
 - `server.close()` unsubscribes UIVM's listener without destroying the user-owned external collection.
 
-### Drizzle ORM Helpers (`tableFromDrizzle` & `createDrizzlePersistence`)
+### Drizzle ORM Derivation & Persistence (`fromDrizzle`, `tableFromDrizzle`, `createDrizzlePersistence`)
+
+- **Schema-first derivation (client- & server-safe):** `fromDrizzle(schema).configure({ entities })` normalizes Drizzle tables with private-by-default `publish` policies (`read`, `create`, `patch`, `filter`) to derive UIVM `tables`, lazy `collections` (`collectionFromDrizzle`), Effect/Standard `schemas`, typed `persistence.bindings`, headless forms (`pulse.form(...)` / `createForm` / `formDef.handler(...)`), filters (`pulse.filters(...)` / `createFilters`), grids (`pulse.grid(...)` / `toTanStackColumns`), `defineResource`, and deterministic `compileDrizzleArtifacts`. See [queries-fragments-surfaces.md](queries-fragments-surfaces.md) for usage examples.
+- **Direct table & SQL helpers:**
 
 ```ts
 import {
@@ -551,8 +625,29 @@ const typedRow: ViewRow<typeof projectTodos> = fixture(projectTodos, { ... });
 await h.dispose(); // cleanly disposes client, server, and drains transport
 ```
 
-### Observability (`onEvent`, `subscribeEvents`, `inspect()`)
-- **Client:** Pass `onEvent: (event: ClientDevEvent) => void` to `createClient`, or attach dynamically via `client.subscribeEvents(listener)`. Event types: `"cut:mount"`, `"cut:dispose"`, `"cut:params"`, `"cut:frame"`, `"mutation:send"`, `"mutation:ack"`.
-- **Client snapshot:** `client.inspect()` returns `{ lastWatermark, activeCuts, pendingMutations, localTables, preloadCount }`.
+### Multi-Client Network & Conflict Test Harness (`createMultiClientTestApp`)
+```ts
+import { createMultiClientTestApp } from "@doeixd/uivm/testing";
+
+const app = createMultiClientTestApp({
+  db,
+  views: [projectIssuesView],
+  commands,
+  initialData: { issues: [{ id: "i1", projectId: "p1", title: "v1", version: 1 }] },
+});
+const alice = app.client("alice");
+const bob = app.client("bob");
+
+alice.network.delayMutations();        // hold outbound mutations in a FIFO gate
+bob.network.disconnect();              // simulate offline tab (queues mutations)
+alice.network.releaseMutations(1);     // step mutations deterministically
+bob.network.reconnect();
+await app.settle();                    // flush server + all connected clients
+await app.dispose({ assertClean: true });
+```
+
+### Observability (`onEvent`, `subscribeEvents`, `inspect()`, `TraceEvent` v1)
+- **Client:** Pass `onEvent: (event: ClientDevEvent) => void` to `createClient`, or attach dynamically via `client.subscribeEvents(listener)`. Event types include `"cut:mount"`, `"cut:dispose"`, `"cut:params"`, `"cut:frame"`, `"mutation:write"`, `"mutation:send"`, `"mutation:ack"`, `"action:send"`, `"action:ack"`, and `"session:reset"`. Pair with `createTraceRecorder(client)` / `explainClientState(...)` from `@doeixd/uivm/devtools` for bounded redacted `TraceEvent` v1 profiling and CLI `uivm profile --trace`.
+- **Client snapshot:** `client.inspect()` returns `{ lastWatermark, status, activeCuts, derivedViews, pendingMutations, localTables, localTableDetails, preloadCount }`.
 - **Server:** Pass `onEvent: (event: ServerDevEvent) => void` to `createServer`. Event types: `"cut:subscribe"`, `"cut:updateParams"`, `"cut:unsubscribe"`, `"frame:send"`, `"mutation"`.
 - **Server snapshot:** `server.inspect()` returns `{ lsn, subscribeCount, frameCount, activeCuts, tables }`; `server.stats()` returns `{ subscribeCount, activeCuts, lsn, frameCount }`.

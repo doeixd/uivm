@@ -1,47 +1,82 @@
 /**
- * Real SQLite (`node:sqlite`) + Drizzle-schema persistence example (#6).
+ * Real SQLite (`node:sqlite`) + Drizzle-schema persistence showcase (`@doeixd/uivm` v0.3.3+).
  *
  * Demonstrates:
- *  1. Deriving typed `@doeixd/uivm` server tables from Drizzle table definitions
- *     via `tableFromDrizzle`.
- *  2. Translating TanStack DB `LoadSubsetOptions` (`drizzleLoadSubset`) into
- *     real parameterized SQLite queries.
- *  3. Persisting live mutations durably into SQLite and restarting `createServer`
- *     from disk/DB state so a fresh client receives all persisted rows + comments.
+ *  1. Deriving typed `@doeixd/uivm` server tables and transactional SQLite persistence
+ *     from Drizzle-shaped table metadata via `fromDrizzle(...).configure(...)` + `defineDb`.
+ *  2. Unified `view()` definitions with nested `include(...)` AND a server-side `count(...)`
+ *     aggregate view (`plan.serverAggregate === true`).
+ *  3. Translating TanStack DB `LoadSubsetOptions` (`drizzleLoadSubset`) into real
+ *     parameterized `node:sqlite` queries.
+ *  4. Native `createServer({ persistence, initialData })` storing single & multi-table
+ *     `tx.batch(...)` mutations transactionally in `node:sqlite` (zero transport monkey-patching).
+ *  5. Durable restart across two `createServer` sessions verifying persisted todos,
+ *     comments, and server-side aggregate counts.
  *
  * Run with: npm run example:sqlite
  */
+import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncResult } from "@doeixd/uivm/core";
-import { createClient, createInMemoryTransport, defineView, eq, include } from "@doeixd/uivm/client";
+import { count, createInMemoryTransport, defineDb, eq, include, view } from "@doeixd/uivm/client";
 import { createServer, dehydrateCut } from "@doeixd/uivm/server";
-import { drizzleLoadSubset, tableFromDrizzle } from "@doeixd/uivm/drizzle";
+import { drizzleLoadSubset, fromDrizzle } from "@doeixd/uivm/drizzle";
 import { IR } from "@tanstack/db";
 
-// 1. Drizzle-compatible table definitions (matches pgTable / sqliteTable shape)
+// 1. Drizzle-compatible table definitions (matches `drizzle-orm/sqlite-core` shape)
+const todoColumns = {
+  id: { name: "id", primary: true, notNull: true, dataType: "string", columnType: "SQLiteText", getSQLType: () => "text" },
+  title: { name: "title", primary: false, notNull: true, dataType: "string", columnType: "SQLiteText", getSQLType: () => "text" },
+  done: { name: "done", primary: false, notNull: true, dataType: "boolean", columnType: "SQLiteBoolean", getSQLType: () => "integer" },
+};
+
+const commentColumns = {
+  id: { name: "id", primary: true, notNull: true, dataType: "string", columnType: "SQLiteText", getSQLType: () => "text" },
+  todoId: { name: "todo_id", primary: false, notNull: true, dataType: "string", columnType: "SQLiteText", getSQLType: () => "text" },
+  body: { name: "body", primary: false, notNull: true, dataType: "string", columnType: "SQLiteText", getSQLType: () => "text" },
+};
+
 const drizzleTodos = {
   [Symbol.for("drizzle:Name")]: "todos",
-  id: { primary: true },
-  title: { primary: false },
-  done: { primary: false },
+  [Symbol.for("drizzle:IsDrizzleTable")]: true,
+  [Symbol.for("drizzle:Columns")]: todoColumns,
   $inferSelect: /** @type {{ id: string; title: string; done: boolean }} */ ({}),
   $inferInsert: /** @type {{ id: string; title: string; done?: boolean }} */ ({}),
+  ...todoColumns,
 };
 
 const drizzleComments = {
   [Symbol.for("drizzle:Name")]: "comments",
-  id: { primary: true },
-  todoId: { primary: false },
-  body: { primary: false },
+  [Symbol.for("drizzle:IsDrizzleTable")]: true,
+  [Symbol.for("drizzle:Columns")]: commentColumns,
   $inferSelect: /** @type {{ id: string; todoId: string; body: string }} */ ({}),
+  ...commentColumns,
 };
 
-const todos = tableFromDrizzle(drizzleTodos);
-const comments = tableFromDrizzle(drizzleComments);
+// 2. Derive typed tables & transactional SQLite persistence from Drizzle metadata
+const model = fromDrizzle({ todos: drizzleTodos, comments: drizzleComments }).configure({
+  entities: {
+    todos: {
+      publish: {
+        read: ["id", "title", "done"],
+        create: ["id", "title", "done"],
+        patch: ["title", "done"],
+      },
+    },
+    comments: {
+      publish: {
+        read: ["id", "todoId", "body"],
+        create: ["id", "todoId", "body"],
+      },
+    },
+  },
+});
 
-const todosWithComments = defineView({
-  name: "todosWithComments",
-  tables: { todos, comments },
+const db = defineDb(model.tables);
+
+// 3. Unified `view()` definitions: nested `include(...)` + pure-server `count(...)` aggregate
+const todosWithComments = view("todosWithComments", {
+  from: { todos: db.todos, comments: db.comments },
   query: (q, t) =>
     q
       .from({ todos: t.todos })
@@ -60,32 +95,35 @@ const todosWithComments = defineView({
       .orderBy(({ todos: todo }) => todo.id),
 });
 
-// 2. Open a real SQLite database (in-memory here; pass a file path for on-disk persistence)
+const todoCountsByStatus = view("todoCountsByStatus", {
+  from: { todos: db.todos },
+  query: (q, t) =>
+    q
+      .from({ todos: t.todos })
+      .groupBy(({ todos: todo }) => todo.done)
+      .select(({ todos: todo }) => ({
+        done: todo.done,
+        total: count(todo.id),
+      }))
+      .orderBy(({ todos: todo }) => todo.done),
+});
+assert.equal(todoCountsByStatus.plan.serverAggregate, true);
+
+// 4. Open `node:sqlite`, auto-migrate tables, and seed initial rows transactionally
 const sqlite = new DatabaseSync(":memory:");
-sqlite.exec(`
-  CREATE TABLE todos (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    done INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE TABLE comments (
-    id TEXT PRIMARY KEY,
-    todoId TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-    body TEXT NOT NULL
-  );
-`);
+const persistence = model.persistence.createSqlite(sqlite, { autoMigrate: true });
 
-const insertTodoSql = sqlite.prepare("INSERT INTO todos (id, title, done) VALUES (?, ?, ?)");
-const updateTodoSql = sqlite.prepare("UPDATE todos SET title = ?, done = ? WHERE id = ?");
-const deleteTodoSql = sqlite.prepare("DELETE FROM todos WHERE id = ?");
-const insertCommentSql = sqlite.prepare("INSERT INTO comments (id, todoId, body) VALUES (?, ?, ?)");
+persistence.seedIfEmpty({
+  todos: [
+    { id: "t1", title: "Back @doeixd/uivm with SQLite", done: false },
+    { id: "t2", title: "Translate loadSubset to SQL", done: true },
+  ],
+  comments: [
+    { id: "c1", todoId: "t1", body: "Persisted in node:sqlite!" },
+  ],
+});
 
-// Seed SQLite directly
-insertTodoSql.run("t1", "Back @doeixd/uivm with SQLite", 0);
-insertTodoSql.run("t2", "Translate loadSubset to SQL", 1);
-insertCommentSql.run("c1", "t1", "Persisted in node:sqlite!");
-
-// 3. Demonstrate drizzleLoadSubset -> parameterized SQLite query
+// 5. Demonstrate `drizzleLoadSubset` -> parameterized `node:sqlite` query
 const ALLOWED_COLS = new Set(["id", "title", "done"]);
 function queryTodosFromSqlite(loadSubsetOptions) {
   const plan = drizzleLoadSubset(loadSubsetOptions);
@@ -95,7 +133,7 @@ function queryTodosFromSqlite(loadSubsetOptions) {
     const col = String(f.field.at(-1));
     if (!ALLOWED_COLS.has(col)) throw new Error(`Disallowed column ${col}`);
     if (f.operator === "eq") {
-      clauses.push(`${col} = ?`);
+      clauses.push(`"${col}" = ?`);
       bindings.push(typeof f.value === "boolean" ? (f.value ? 1 : 0) : f.value);
     }
   }
@@ -105,12 +143,13 @@ function queryTodosFromSqlite(loadSubsetOptions) {
         .map((s) => {
           const col = String(s.field.at(-1));
           if (!ALLOWED_COLS.has(col)) throw new Error(`Disallowed sort column ${col}`);
-          return `${col} ${s.direction.toUpperCase()}`;
+          return `"${col}" ${s.direction.toUpperCase()}`;
         })
         .join(", ")}`
-    : "ORDER BY id ASC";
-  const limitSql = plan.limit !== undefined ? `LIMIT ${Number(plan.limit)}` : "";
-  const sql = `SELECT id, title, done FROM todos ${whereSql} ${orderSql} ${limitSql}`;
+    : 'ORDER BY "id" ASC';
+  const limitSql = plan.limit !== undefined ? "LIMIT ?" : "";
+  if (plan.limit !== undefined) bindings.push(Number(plan.limit));
+  const sql = `SELECT "id", "title", "done" FROM "todos" ${whereSql} ${orderSql} ${limitSql}`;
   return sqlite
     .prepare(sql)
     .all(...bindings)
@@ -121,82 +160,108 @@ const openRows = queryTodosFromSqlite({
   where: new IR.Func("eq", [new IR.PropRef(["todos", "done"], "todos"), new IR.Value(false)]),
   limit: 10,
 });
+assert.deepEqual(
+  openRows.map((r) => r.id),
+  ["t1"],
+);
 console.log("[1] drizzleLoadSubset -> SQLite open todos:", openRows);
 
-// Helper to hydrate server from SQLite and persist client mutations durably
+// Native `createServer({ persistence, initialData })` — zero transport monkey-patching!
 function startSqliteBackedServer(serverTransport) {
-  const initialTodos = queryTodosFromSqlite(undefined);
-  const initialComments = sqlite
-    .prepare("SELECT id, todoId, body FROM comments ORDER BY id ASC")
-    .all()
-    .map((r) => ({ id: r.id, todoId: r.todoId, body: r.body }));
-
-  // Intercept client mutate messages to persist to SQLite atomically
-  const persistedTransport = {
-    send: (msg) => serverTransport.send(msg),
-    onMessage: (listener) =>
-      serverTransport.onMessage((msg) => {
-        if (msg?.type === "mutate" && msg.table === "todos") {
-          if (msg.op === "insert") {
-            insertTodoSql.run(msg.row.id, msg.row.title, msg.row.done ? 1 : 0);
-          } else if (msg.op === "update") {
-            updateTodoSql.run(msg.row.title, msg.row.done ? 1 : 0, msg.key);
-          } else if (msg.op === "delete") {
-            deleteTodoSql.run(msg.key);
-          }
-        }
-        listener(msg);
-      }),
-  };
-
   return createServer({
-    transport: persistedTransport,
-    views: [todosWithComments],
-    tables: [todos, comments],
-    initialData: { todos: initialTodos, comments: initialComments },
+    transport: serverTransport,
+    views: [todosWithComments, todoCountsByStatus],
+    tables: db,
+    persistence,
+    initialData: persistence.loadInitial(),
   });
 }
 
-// 4. First server session: client mutates optimistically and persists to SQLite
+// 6. Session 1: live queries + atomic multi-table `tx.batch(...)` persisted to SQLite
 const transport1 = createInMemoryTransport();
 const server1 = startSqliteBackedServer(transport1.server);
-const client1 = createClient({ transport: transport1.client, views: [todosWithComments] });
-const m1 = client1.mount(todosWithComments);
-await transport1.idle();
-console.log("[2] Initial live rows from SQLite:", m1.rows.keys());
+const client1 = db.createClient({
+  transport: transport1.client,
+  views: [todosWithComments, todoCountsByStatus],
+  persist: false,
+});
 
-const tx1 = client1.tx.update(todos, "t1", (r) => ({ ...r, done: true }));
-const tx2 = client1.tx.insert(todos, { id: "t3", title: "Persisted across restart", done: false });
-await Promise.all([tx1.when("settled"), tx2.when("settled")]);
+const mTodos1 = client1.mount(todosWithComments);
+const mCounts1 = client1.mount(todoCountsByStatus);
+await transport1.idle();
+console.log(
+  "[2] Session 1 initial state:",
+  `todos=${JSON.stringify(mTodos1.rows.keys())},`,
+  `counts=${JSON.stringify(mCounts1.values())}`,
+);
+
+// Atomic multi-table batch executes in one SQLite `BEGIN IMMEDIATE` / `COMMIT` transaction
+const batchTx = client1.tx.batch((tx) => {
+  tx.patch(db.todos, "t1", { done: true });
+  tx.insert(db.todos, { id: "t3", title: "Persisted across restart", done: false });
+  tx.insert(db.comments, { id: "c2", todoId: "t3", body: "Committed atomically via tx.batch!" });
+});
+await batchTx.when("settled");
 await transport1.idle();
 
-m1.dispose();
+assert.deepEqual(mTodos1.rows.keys(), ["t1", "t2", "t3"]);
+assert.deepEqual(mCounts1.values(), [
+  { done: false, total: 1 },
+  { done: true, total: 2 },
+]);
+console.log(
+  "[3] Session 1 after transactional tx.batch:",
+  `todos=${JSON.stringify(mTodos1.rows.keys())},`,
+  `counts=${JSON.stringify(mCounts1.values())}`,
+);
+
+mCounts1.dispose();
+mTodos1.dispose();
 client1.dispose();
 server1.close();
 
-// 5. Second server session (fresh restart reading directly from SQLite!)
+// 7. Session 2: fresh server restart hydrating directly from `node:sqlite`
 const transport2 = createInMemoryTransport();
 const server2 = startSqliteBackedServer(transport2.server);
-const ssrSnap = dehydrateCut(server2, todosWithComments);
+
+const todosSnap = dehydrateCut(server2, todosWithComments);
+const countsSnap = dehydrateCut(server2, todoCountsByStatus);
 console.log(
-  "[3] After server restart, SQLite snapshot:",
-  ssrSnap.tables.todos.map((t) => `${t.id}:${t.done ? "done" : "open"}`),
+  "[4] After restart, SQLite snapshots:",
+  `todos=${JSON.stringify(todosSnap.tables.todos.map((t) => `${t.id}:${t.done ? "done" : "open"}`))},`,
+  `aggRows=${countsSnap.tables["__agg:todoCountsByStatus"].length}`,
 );
 
-const client2 = createClient({ transport: transport2.client, views: [todosWithComments] });
-const m2 = client2.mount(todosWithComments);
+const client2 = db.createClient({
+  transport: transport2.client,
+  views: [todosWithComments, todoCountsByStatus],
+  persist: false,
+});
+const mTodos2 = client2.mount(todosWithComments);
+const mCounts2 = client2.mount(todoCountsByStatus);
 await transport2.idle();
-const t1 = m2.rows.get("t1");
+
+const t1 = mTodos2.rows.get("t1");
+const t3 = mTodos2.rows.get("t3");
+assert.equal(AsyncResult.isSuccess(t1) && t1.value.done, true);
+assert.deepEqual(AsyncResult.isSuccess(t1) ? t1.value.comments.keys() : [], ["c1"]);
+assert.deepEqual(AsyncResult.isSuccess(t3) ? t3.value.comments.keys() : [], ["c2"]);
+assert.deepEqual(mCounts2.values(), [
+  { done: false, total: 1 },
+  { done: true, total: 2 },
+]);
+
 console.log(
-  "[4] Fresh client verified persisted state:",
-  m2.rows.keys(),
-  "| t1.done =",
-  AsyncResult.isSuccess(t1) && t1.value.done,
-  "| t1.comments =",
-  AsyncResult.isSuccess(t1) && t1.value.comments.keys(),
+  "[5] Fresh client verified durable state:",
+  `todos=${JSON.stringify(mTodos2.rows.keys())},`,
+  `t1.done=${t1.value.done},`,
+  `t1.comments=${JSON.stringify(t1.value.comments.keys())},`,
+  `t3.comments=${JSON.stringify(t3.value.comments.keys())},`,
+  `counts=${JSON.stringify(mCounts2.values())}`,
 );
 
-m2.dispose();
+mCounts2.dispose();
+mTodos2.dispose();
 client2.dispose();
 server2.close();
 sqlite.close();

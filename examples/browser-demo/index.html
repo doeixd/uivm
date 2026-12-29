@@ -39,7 +39,8 @@
         align-items: center;
         justify-content: space-between;
       }
-      .tabs, .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      .tabs, .controls, .pills { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      .pills { gap: 6px; }
       button {
         background: #1c2436;
         color: var(--text);
@@ -52,8 +53,10 @@
       }
       button:hover { border-color: var(--accent); }
       button.active { background: #1e3357; border-color: var(--accent); color: #fff; }
+      button.pill { border-radius: 999px; padding: 5px 11px; font-size: 0.82rem; }
       button.danger:hover { border-color: var(--err); color: var(--err); }
-      input[type="text"] {
+      input[type="text"],
+      input[type="search"] {
         background: #0d121d;
         color: var(--text);
         border: 1px solid var(--border);
@@ -65,6 +68,7 @@
       label { display: inline-flex; gap: 6px; align-items: center; font-size: 0.88rem; color: var(--muted); }
       .stats { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.85rem; color: var(--muted); }
       .stats strong { color: var(--accent); }
+      .hint { font-size: 0.8rem; color: var(--muted); }
       ul.todo-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
       li.row {
         background: var(--card);

@@ -2204,3 +2204,5 @@ export function createRouter<
 ): IvmRouter<Routes> {
   return defineRouter(config).createClientRouter(client, options);
 }
+
+export * from "./route-contract.js";

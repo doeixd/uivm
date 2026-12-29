@@ -150,6 +150,12 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     flush();
     await wait(80);
     expect(container.querySelectorAll("[data-issue-row]").length).toBe(3);
+    expect(
+      container.querySelector('[data-issue-row="i-102"] [data-comment-count]')?.textContent,
+    ).toBe("2");
+    expect(
+      container.querySelector('[data-issue-row="i-101"] [data-comment-count]')?.textContent,
+    ).toBe("0");
 
     // 4a. Validation UI: too-short title triggers structured inline error & does NOT create a row
     const input = container.querySelector("[data-new-issue-input]") as HTMLInputElement;
@@ -261,6 +267,9 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
     expect(runtime1.server.stats().subscribeCount).toBe(subsBeforeBack);
     expect(container.querySelectorAll("[data-issue-row]").length).toBe(5);
+    expect(
+      container.querySelector('[data-issue-row="i-102"] [data-comment-count]')?.textContent,
+    ).toBe("3");
 
     // 6. Navigate to nested Project Settings page -> test offline mode & RBAC role toggle
     (container.querySelector("[data-nav-settings]") as HTMLElement).click();
@@ -313,7 +322,23 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(reloaded.issues.some((i) => i.title === "Ship full-stack Vite+ template")).toBe(true);
     expect(reloaded.comments.some((c) => c.body === "Persisted straight into SQLite!")).toBe(true);
 
-    // 8. True HTML SSR + Progressive Enhancement (no-JS form POST + 303 redirect!)
+    // 8. List-only SSR dehydration excludes full comment bodies/authors (Follow-up 6 Milestone 1)
+    //    and Settings route omits unused `projectIssuesView`!
+    const listSnap = pulseRouterDef.dehydrate(runtime2.server, "/projects/p-core/issues");
+    expect(listSnap.tables.projects?.length).toBe(3);
+    expect(listSnap.tables.issues?.length).toBe(5);
+    expect(listSnap.tables["__agg:issueCommentCounts"]?.length).toBeGreaterThanOrEqual(2);
+    expect(listSnap.tables.comments).toBeUndefined();
+    const listSnapJson = JSON.stringify(listSnap);
+    expect(listSnapJson).not.toContain("Persisted straight into SQLite!");
+    expect(listSnapJson).not.toContain("Verified with tla-ts");
+
+    const settingsSnap = pulseRouterDef.dehydrate(runtime2.server, "/projects/p-core/settings");
+    expect(settingsSnap.tables.projects?.length).toBe(3);
+    expect(settingsSnap.tables.issues).toBeUndefined();
+    expect(settingsSnap.tables.comments).toBeUndefined();
+
+    // 9. True HTML SSR + Progressive Enhancement (no-JS form POST + 303 redirect!)
     const ssrRes = await runtime2.ssr.render(runtime2.server, "/projects/p-core/issues", {
       extra: { role: runtime2.getRole() },
     });

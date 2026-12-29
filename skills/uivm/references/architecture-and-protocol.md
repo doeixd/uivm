@@ -38,6 +38,7 @@ All wire frames use **Effect `Schema`** (`effect`) so `bigint` clocks/watermarks
 ### Core Schemas & Codecs
 ```ts
 import {
+  PROTOCOL_VERSION,
   ClockSchema,
   KeyPathSchema,
   EntrySchema,
@@ -54,12 +55,19 @@ import {
   pathKey,
   isPathPrefix,
   pathStartsWith,
+  createLiveValue,
+  setReactiveBridge,
+  trackLiveValue,
+  trackLiveStream,
+  observeReactive,
   type Clock,
   type KeyPath,
   type Entry,
   type Delta,
   type DeltaFrame,
   type LiveStream,
+  type LiveValue,
+  type ReactiveBridge,
 } from "@doeixd/uivm/core";
 ```
 
@@ -77,10 +85,13 @@ type Delta<A = unknown, E = unknown> = {
 };
 
 type DeltaFrame = {
-  readonly cutId: string;        // view cutId OR "@ack" for mutation acknowledgements
+  readonly cutId: string;        // view cutId OR "@ack" / "@action" / "@presence" / "@resync"
   readonly watermark: bigint;    // server LSN (serialized as decimal string in JSON)
   readonly deltas: ReadonlyArray<Delta>;
   readonly paramEpoch?: number;  // monotonic parameter epoch echoed by server
+  readonly clientId?: string;
+  readonly protocolVersion?: number; // PROTOCOL_VERSION = 1
+  readonly hasMore?: boolean;    // true when `.limit(K)` has additional rows on server
 };
 ```
 
@@ -92,13 +103,17 @@ type DeltaFrame = {
 
 ### Client & Server Wire Messages (`@doeixd/uivm/client` & `/server`)
 - **Client → Server (`ClientMessage`):**
-  - `{ type: "subscribe", cutId, view, params, paramEpoch? }`
+  - `{ type: "subscribe", cutId, view, params, paramEpoch?, limit? }`
   - `{ type: "updateParams", cutId, params, paramEpoch? }`
+  - `{ type: "setLimit", cutId, limit }`
   - `{ type: "unsubscribe", cutId }`
-  - `{ type: "mutate", clientSeq, table, op: "insert" | "update" | "delete", key, row? }`
+  - `{ type: "presence", room, op: "join" | "update" | "leave", data? }`
+  - `{ type: "resync", lastWatermark? }`
+  - `{ type: "mutate", clientSeq, table, op: "insert" | "update" | "delete", key, row?, baseVersion? }`
   - `{ type: "mutateBatch", clientSeq, ops: readonly BatchMutationOp[] }`
+  - `{ type: "action", clientSeq, action, input }`
 - **Server → Client (`ServerMessage`):**
-  - `{ type: "frame", frame: DeltaFrame }` (both cut updates and `@ack` responses share this single envelope)
+  - `{ type: "frame", frame: DeltaFrame }` (cut updates, `@ack`, `@action`, `@presence`, and `@resync` share this single envelope)
 
 ---
 
@@ -127,11 +142,11 @@ All six domain errors are Effect `Schema.TaggedError` classes with `{ message: s
 
 | Class | Guard | When Raised |
 |---|---|---|
-| `IvmAuthError` | `isIvmAuthError` | Table or server `authorize` returns `false` (runs before validation & mutation). |
-| `IvmValidationError` | `isIvmValidationError` | Standard Schema v1 `schema` or `validate` predicate fails, or key mismatch / malformed payload. |
+| `IvmAuthError` | `isIvmAuthError` | Table, action, or server `authorize` returns `false` (runs before validation & mutation). |
+| `IvmValidationError` | `isIvmValidationError` | Standard Schema v1 `schema`, field `rules`, or `validate` predicate fails, or key mismatch / malformed payload (carries optional `issues?: readonly ValidationIssue[]`). |
 | `IvmNotFoundError` | `isIvmNotFoundError` | Unknown table, or `update`/`delete` targeting a missing key. |
-| `IvmConflictError` | `isIvmConflictError` | `insert` with a duplicate primary key. |
-| `IvmOfflineError` | `isIvmOfflineError` | Offline/disconnected error domain tag for app/transport error handling. |
+| `IvmConflictError` | `isIvmConflictError` | `insert` with a duplicate primary key, OR `versionColumn` optimistic concurrency version mismatch (carries `expectedVersion`, `actualVersion`, and RLS-filtered `currentRow`). |
+| `IvmOfflineError` | `isIvmOfflineError` | Non-idempotent `client.action()` called while offline, or transport offline/disconnected errors. |
 | `IvmHydrationError` | `isIvmHydrationError` | Malformed `ConfirmedSnapshot` passed to `hydrateClient`. |
 
 Branch exhaustively in templates with `h.matchError(cause, { IvmAuthError, ... })` or programmatically with `Cause.findErrorOption(cause)` / `AsyncResult.builder(entry())`.

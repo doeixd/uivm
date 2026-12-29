@@ -1,6 +1,22 @@
-import { createDb, createId, localSingleton, localTable } from "@doeixd/uivm/client";
+import {
+  BasicIndex,
+  collectionOptions,
+  createDb,
+  createId,
+  localOnlyCollectionOptions,
+  localSingleton,
+  localTable,
+} from "@doeixd/uivm/client";
 import { tableFromDrizzle } from "@doeixd/uivm/drizzle";
-import { commentsTable, issuesTable, projectsTable } from "../db/schema.js";
+import {
+  commentsTable,
+  issuesTable,
+  priorities,
+  projectsTable,
+  statuses,
+  type IssuePriority,
+  type IssueStatus,
+} from "../db/schema.js";
 
 const slugify = (value: unknown): string =>
   String(value ?? "")
@@ -36,7 +52,7 @@ export const projects = tableFromDrizzle(projectsTable, {
 
 export const issues = tableFromDrizzle(issuesTable, {
   name: "issues",
-  defaultId: () => `i-${createId().slice(0, 8)}`,
+  defaultId: () => `i-n${createId().slice(0, 7)}`,
   defaults: (input) => {
     const prefix =
       String(input?.projectId ?? "p-core")
@@ -63,9 +79,9 @@ export const issues = tableFromDrizzle(issuesTable, {
       return true;
     },
     status: (s) =>
-      s === "backlog" || s === "in_progress" || s === "done" || "Invalid issue status.",
+      (statuses as readonly string[]).includes(s) || "Invalid issue status.",
     priority: (s) =>
-      s === "low" || s === "medium" || s === "high" || "Invalid issue priority.",
+      (priorities as readonly string[]).includes(s) || "Invalid issue priority.",
   },
 });
 
@@ -88,8 +104,8 @@ export const comments = tableFromDrizzle(commentsTable, {
 });
 
 export interface FilterState {
-  status: "all" | "backlog" | "in_progress" | "done";
-  priority: "all" | "low" | "medium" | "high";
+  status: "all" | IssueStatus;
+  priority: "all" | IssuePriority;
   search: string;
 }
 
@@ -168,7 +184,7 @@ export const projectModal = localSingleton<ProjectModalState>("projectModal", {
 
 export interface IssueDraftState {
   title: string;
-  priority: "low" | "medium" | "high";
+  priority: IssuePriority;
 }
 
 export const issueDraft = localSingleton<IssueDraftState>("issueDraft", {
@@ -186,10 +202,32 @@ export const commentDraft = localSingleton<CommentDraftState>("commentDraft", {
   author: "Ada",
 });
 
+export interface PinItem {
+  issueId: string;
+  projectId: string;
+  key: string;
+  title: string;
+  position: number;
+}
+
+/**
+ * First-class TanStack DB `collectionOptions()` descriptor — safe to import on
+ * both server and browser; materialized per client via `client.dbClient`.
+ */
+export const pins = collectionOptions("pulse:pins", () =>
+  localOnlyCollectionOptions<PinItem>({
+    id: "pulse:pins",
+    getKey: (p) => p.issueId,
+    autoIndex: "eager",
+    defaultIndexType: BasicIndex,
+  }),
+);
+
 export const pulseDb = createDb({
   projects,
   issues,
   comments,
+  pins,
   filters,
   theme,
   runtime,

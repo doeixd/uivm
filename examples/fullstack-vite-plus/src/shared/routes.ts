@@ -5,18 +5,20 @@
  */
 import { defineUrlState, urlParam } from "@doeixd/uivm/client";
 import { defineRoute, defineRouter } from "@doeixd/uivm/router";
+import { priorities, statuses } from "../db/schema.js";
 import { filters } from "./tables.js";
 import {
   activeProjectView,
   allProjectsView,
+  issueCommentCountsView,
   issueDetailView,
   projectIssuesView,
   projectStatsView,
 } from "./views.js";
 
 export const issueFilterQuery = {
-  status: urlParam.enum(["all", "backlog", "in_progress", "done"] as const, "all"),
-  priority: urlParam.enum(["all", "low", "medium", "high"] as const, "all"),
+  status: urlParam.enum(["all", ...statuses] as const, "all"),
+  priority: urlParam.enum(["all", ...priorities] as const, "all"),
   search: urlParam.string("", { key: "q" }),
 } as const;
 
@@ -40,13 +42,13 @@ export const pulseRoutes = [
         id: "projectIndex",
         path: "",
         query: issueFilterQuery,
-        views: [projectIssuesView],
+        views: [projectIssuesView, issueCommentCountsView],
       }),
       defineRoute({
         id: "issues",
         path: "issues",
         query: issueFilterQuery,
-        views: [projectIssuesView],
+        views: [projectIssuesView, issueCommentCountsView],
       }),
       defineRoute({
         id: "issueDetail",
@@ -56,7 +58,6 @@ export const pulseRoutes = [
       defineRoute({
         id: "settings",
         path: "settings",
-        views: [projectIssuesView],
       }),
     ],
   }),

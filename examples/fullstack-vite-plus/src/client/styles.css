@@ -2333,3 +2333,32 @@ a.seg-btn {
     left: 16px;
   }
 }
+
+/* Native TanStack DB Collection pinned-issues strip */
+.pinned-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.pinned-bar:empty {
+  display: none;
+}
+.pinned-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+.pinned-chip a {
+  color: inherit;
+  text-decoration: none;
+}
+.pinned-chip a:hover {
+  text-decoration: underline;
+}

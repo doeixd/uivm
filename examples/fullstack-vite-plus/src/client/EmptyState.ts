@@ -1,4 +1,4 @@
-import { h, type DomChild } from "@doeixd/uivm/dom";
+import { defineComponent, type DomChild, type Html } from "@doeixd/uivm/dom";
 
 export interface EmptyStateOptions {
   readonly icon: DomChild;
@@ -10,22 +10,25 @@ export interface EmptyStateOptions {
   readonly testId?: string;
 }
 
-/** Minimal Linear/Vercel-inspired empty state card with icon badge, copy & optional CTA. */
-export function EmptyState(opts: EmptyStateOptions): HTMLElement {
-  return h.div(
-    [
-      h.Class({
-        "empty-state": true,
-        "empty-state-compact": Boolean(opts.compact),
-        "empty-state-in-list": Boolean(opts.inList),
-      }),
-      ...(opts.testId ? [h.Attr("data-empty-state", opts.testId)] : []),
-    ],
-    [
-      h.div([h.Class("empty-state-icon")], [opts.icon]),
-      h.div([h.Class("empty-state-title")], [opts.title]),
-      h.p([h.Class("empty-state-desc")], [opts.description]),
-      opts.action ? h.div([h.Class("empty-state-actions")], [opts.action]) : null,
-    ],
-  );
-}
+/**
+ * Minimal Linear/Vercel-inspired empty state card built with `defineComponent`
+ * for lexical builder injection (DOM, SSR, or DevTools-traced rendering).
+ */
+export const EmptyState = defineComponent<EmptyStateOptions, Html, HTMLDivElement>(
+  "EmptyState",
+  (h, opts) =>
+    h.div(
+      {
+        class: {
+          "empty-state": true,
+          "empty-state-compact": Boolean(opts.compact),
+          "empty-state-in-list": Boolean(opts.inList),
+        },
+        ...(opts.testId ? { "data-empty-state": opts.testId } : {}),
+      },
+      h.div({ class: "empty-state-icon" }, opts.icon),
+      h.div({ class: "empty-state-title" }, opts.title),
+      h.p({ class: "empty-state-desc" }, opts.description),
+      opts.action ? h.div({ class: "empty-state-actions" }, opts.action) : null,
+    ),
+);

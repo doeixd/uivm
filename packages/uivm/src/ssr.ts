@@ -200,7 +200,7 @@ export function createSsrRenderer<
     return out;
   };
 
-  const renderResolvedSync = (
+  const renderResolvedAsync = async (
     resolved: {
       readonly kind: "ok" | "notFound";
       readonly status: 200 | 404;
@@ -211,25 +211,30 @@ export function createSsrRenderer<
     fullPath: string,
     session: unknown,
     extra: TExtra,
-    onCleanupRegister?: (cleanup: () => void) => void,
-  ): Extract<SsrRenderResult<TExtra>, { kind: "ok" | "notFound" }> => {
+    onCleanupRegister?: (cleanup: () => Promise<void>) => void,
+  ): Promise<Extract<SsrRenderResult<TExtra>, { kind: "ok" | "notFound" }>> => {
     let ssrClient: TClient | undefined;
     let ssrRouter: TRouter | undefined;
-    let cleaned = false;
+    let cleanupPromise: Promise<void> | undefined;
 
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      try {
-        ssrRouter?.dispose();
-      } catch {
-        /* ignore */
+    const cleanup = (): Promise<void> => {
+      if (!cleanupPromise) {
+        cleanupPromise = (async () => {
+          try {
+            ssrRouter?.dispose();
+          } catch {
+            /* ignore */
+          }
+          if (ssrClient) {
+            if (typeof ssrClient.disposeAsync === "function") {
+              await ssrClient.disposeAsync();
+            } else {
+              ssrClient.dispose();
+            }
+          }
+        })();
       }
-      try {
-        ssrClient?.dispose();
-      } catch {
-        /* ignore */
-      }
+      return cleanupPromise;
     };
 
     onCleanupRegister?.(cleanup);
@@ -301,7 +306,7 @@ export function createSsrRenderer<
         extra,
       };
     } finally {
-      cleanup();
+      await cleanup();
     }
   };
 
@@ -320,7 +325,7 @@ export function createSsrRenderer<
       };
     }
 
-    return renderResolvedSync(
+    return renderResolvedAsync(
       resolved,
       fullPath,
       opts?.session,
@@ -380,16 +385,16 @@ export function createSsrRenderer<
     }
 
     const encoder = new TextEncoder();
-    let activeCleanup: (() => void) | undefined;
+    let activeCleanup: (() => Promise<void>) | undefined;
 
     const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
+      async start(controller) {
         try {
           if (signal?.aborted) {
             controller.close();
             return;
           }
-          const result = renderResolvedSync(
+          const result = await renderResolvedAsync(
             resolved,
             fullPath,
             opts?.session,
@@ -422,13 +427,15 @@ export function createSsrRenderer<
         } catch (err) {
           controller.error(err);
         } finally {
-          activeCleanup?.();
+          const fn = activeCleanup;
           activeCleanup = undefined;
+          await fn?.();
         }
       },
-      cancel() {
-        activeCleanup?.();
+      async cancel() {
+        const fn = activeCleanup;
         activeCleanup = undefined;
+        await fn?.();
       },
     });
 

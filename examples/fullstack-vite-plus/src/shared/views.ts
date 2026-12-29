@@ -1,22 +1,21 @@
 import {
   count,
   defineDerivedValue,
-  defineDerivedView,
   defineView,
   eq,
   param,
+  view,
 } from "@doeixd/uivm/client";
 import {
   IssueDetailFragment,
   IssueRowFragment,
   ProjectCardFragment,
 } from "./fragments.js";
-import { comments, filters, issues, projects } from "./tables.js";
+import { comments, filters, issues, pins, projects } from "./tables.js";
 
 /** All projects in the workspace (drives the sidebar + overview grid). */
-export const allProjectsView = defineView({
-  name: "allProjects",
-  tables: { projects },
+export const allProjectsView = view("allProjects", {
+  from: { projects },
   query: (q, t) =>
     q
       .from({ projects: t.projects })
@@ -25,9 +24,8 @@ export const allProjectsView = defineView({
 });
 
 /** Live grouped aggregate: issue count per projectId (for workspace overview & sidebar badges). */
-export const projectStatsView = defineView({
-  name: "projectStats",
-  tables: { issues },
+export const projectStatsView = view("projectStats", {
+  from: { issues },
   query: (q, t) =>
     q
       .from({ issues: t.issues })
@@ -40,8 +38,7 @@ export const projectStatsView = defineView({
 });
 
 /** Client-derived overview projects enriched with live `issueCount` from `projectStatsView` (0 extra server cuts). */
-export const overviewProjectsView = defineDerivedView({
-  name: "overviewProjects",
+export const overviewProjectsView = view("overviewProjects", {
   from: allProjectsView,
   with: { stats: projectStatsView },
   map: (project, { stats }) => ({
@@ -57,36 +54,48 @@ export const totalIssuesValue = defineDerivedValue({
   compute: ({ stats }) => stats.reduce((sum, s) => sum + Number(s.total), 0),
 });
 
-/** Single active project bound automatically to `:projectId` via `defineView({ params })`. */
-export const activeProjectView = defineView({
-  name: "activeProject",
-  tables: { projects },
+/** Single active project bound automatically to `:projectId` via `view(..., { params })`. */
+export const activeProjectView = view("activeProject", {
+  from: { projects },
   params: { projectId: param.string("p-core") },
-  query: (q, t) =>
+  query: (q, t, p) =>
     q
       .from({ projects: t.projects })
-      .innerJoin({ $params: t.$params }, ({ projects: p, $params: r }) => eq(p.id, r.projectId))
-      .select(({ projects: p }) => ProjectCardFragment.select(q, p, t)),
+      .where(({ projects: proj }) => eq(proj.id, p.projectId))
+      .select(({ projects: proj }) => ProjectCardFragment.select(q, proj, t)),
 });
 
-/** Parameterized cut: issues + nested comments for the active `:projectId`. */
-export const projectIssuesView = defineView({
-  name: "projectIssues",
-  tables: { issues, comments },
+/** Parameterized cut: lean issues for the active `:projectId` (comment bodies/authors stay off the wire!). */
+export const projectIssuesView = view("projectIssues", {
+  from: { issues },
   params: { projectId: param.string("p-core") },
-  query: (q, t) =>
+  query: (q, t, p) =>
     q
       .from({ issues: t.issues })
-      .innerJoin({ $params: t.$params }, ({ issues: i, $params: r }) => eq(i.projectId, r.projectId))
+      .where(({ issues: i }) => eq(i.projectId, p.projectId))
       .select(({ issues: i }) => IssueRowFragment.select(q, i, t))
       .orderBy(({ issues: i }) => i.id)
       .limit(100),
 });
 
-/** Client-derived filtered issues shared by `IssuesPage` & `IssueDetailPage` (0 server round-trips on typing!). */
-export const filteredIssuesView = defineDerivedView({
-  name: "filteredIssues",
+/** Live grouped aggregate: comment count per issueId (pure-server aggregate; full comments never cross the wire for list views!). */
+export const issueCommentCountsView = view("issueCommentCounts", {
+  from: { comments },
+  query: (q, t) =>
+    q
+      .from({ comments: t.comments })
+      .groupBy(({ comments: c }) => c.issueId)
+      .select(({ comments: c }) => ({
+        issueId: c.issueId,
+        total: count(c.id),
+      }))
+      .orderBy(({ comments: c }) => c.issueId),
+});
+
+/** Client-derived filtered issues enriched with live `commentCount` from `issueCommentCountsView` (0 server round-trips on typing!). */
+export const filteredIssuesView = view("filteredIssues", {
   from: projectIssuesView,
+  with: { commentCounts: issueCommentCountsView },
   state: { filters },
   filter: (row, { filters: f }) => {
     if (f.status !== "all" && row.status !== f.status) return false;
@@ -99,16 +108,38 @@ export const filteredIssuesView = defineDerivedView({
     }
     return true;
   },
+  map: (row, { commentCounts }) => ({
+    ...row,
+    commentCount: Number(commentCounts.find((c) => c.issueId === row.id)?.total ?? 0),
+  }),
+});
+
+/** Native TanStack DB `collectionOptions` (`pins`) joined directly with UIVM server `issues`! */
+export const pinnedIssuesView = defineView({
+  name: "pinnedIssues",
+  tables: { issues, pins },
+  query: (q, t) =>
+    q
+      .from({ issue: t.issues })
+      .innerJoin({ pin: t.pins }, ({ issue, pin }) => eq(issue.id, pin.issueId))
+      .select(({ issue, pin }) => ({
+        id: issue.id,
+        projectId: issue.projectId,
+        key: issue.key,
+        title: issue.title,
+        status: issue.status,
+        position: pin.position,
+      }))
+      .orderBy(({ pin }) => pin.position),
 });
 
 /** Parameterized single-row cut: full detail + comments thread for `:issueId`. */
-export const issueDetailView = defineView({
-  name: "issueDetail",
-  tables: { issues, comments },
+export const issueDetailView = view("issueDetail", {
+  from: { issues, comments },
   params: { issueId: param.string("") },
-  query: (q, t) =>
+  query: (q, t, p) =>
     q
       .from({ issues: t.issues })
-      .innerJoin({ $params: t.$params }, ({ issues: i, $params: r }) => eq(i.id, r.issueId))
+      .where(({ issues: i }) => eq(i.id, p.issueId))
       .select(({ issues: i }) => IssueDetailFragment.select(q, i, t)),
 });

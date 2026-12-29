@@ -1,29 +1,46 @@
 /**
- * Minimal Node HTTP server exposing a `@doeixd/uivm/server` cut over
- * Web Standard Server-Sent Events (GET /events) + control POST (POST /control).
+ * Modern Node HTTP server exposing `@doeixd/uivm` v0.3.3+ over:
+ *   - GET  /api/uivm/events     (Server-Sent Events DeltaFrame stream + heartbeats)
+ *   - POST /api/uivm/control    (subscribe / updateParams / mutate)
+ *   - POST /api/uivm/form/todo  (progressive-enhancement HTML form & JSON POST)
+ *
+ * Uses `createUivmHandler` + `startNodeServer` — zero manual Node `req`/`res`
+ * Web Stream boilerplate, with built-in CORS and graceful `SIGINT`/`SIGTERM` shutdown.
  *
  * Run with: node examples/sse-server/server.mjs
  */
-import http from "node:http";
-import { createServer, createSseTransportHandler, defineView, table } from "@doeixd/uivm/server";
+import { createId, defineDb, server as serverTable, view } from "@doeixd/uivm/client";
+import { createServer, createUivmHandler } from "@doeixd/uivm/server";
+import { startNodeServer } from "@doeixd/uivm/node";
 
-const todos = table("todos", { key: "id" });
+// 1. Declarative schema with client/server defaults & validation
+const db = defineDb({
+  todos: serverTable({
+    key: "id",
+    defaultId: createId,
+    defaults: { done: false },
+    validate: (row) => typeof row.title === "string" && row.title.trim().length > 0,
+  }),
+});
 
-const allTodos = defineView({
-  name: "allTodos",
-  tables: { todos },
+// 2. Unified relational view
+const allTodos = view("allTodos", {
+  from: { todos: db.todos },
   query: (q, t) =>
     q
       .from({ todos: t.todos })
-      .select(({ todos: todo }) => ({ id: todo.id, title: todo.title, done: todo.done }))
+      .select(({ todos: todo }) => ({
+        id: todo.id,
+        title: todo.title,
+        done: todo.done,
+      }))
       .orderBy(({ todos: todo }) => todo.id),
 });
 
-const sse = createSseTransportHandler({ maxQueueSize: 1000, heartbeatMs: 15_000, cors: true });
+// 3. Boot UIVM server + unified Web Standard handler
 const ivmServer = createServer({
-  transport: sse.serverTransport,
   views: [allTodos],
-  tables: [todos],
+  tables: db,
   initialData: {
     todos: [
       { id: "t1", title: "Stream DeltaFrames over SSE", done: false },
@@ -32,43 +49,26 @@ const ivmServer = createServer({
   },
 });
 
+const handler = createUivmHandler({
+  server: ivmServer,
+  sse: { maxQueueSize: 1000, heartbeatMs: 15_000 },
+  cors: true,
+  forms: {
+    todo: { table: db.todos },
+  },
+});
+
+// 4. Start production Node HTTP server with built-in graceful SIGINT/SIGTERM shutdown
 const port = Number(process.env.PORT ?? 3456);
-const httpServer = http.createServer(async (req, res) => {
-  const url = `http://localhost:${port}${req.url ?? "/"}`;
-  const chunks = [];
-  if (req.method === "POST") {
-    for await (const chunk of req) chunks.push(chunk);
-  }
-  const webReq = new Request(url, {
-    method: req.method,
-    headers: req.headers,
-    ...(chunks.length ? { body: Buffer.concat(chunks) } : {}),
-  });
-
-  const webRes = await sse.handle(webReq);
-  res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
-  if (!webRes.body) {
-    res.end();
-    return;
-  }
-  const reader = webRes.body.getReader();
-  req.on("close", () => void reader.cancel());
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    res.write(value);
-  }
-  res.end();
+const { url } = await startNodeServer({
+  handler,
+  port,
+  onClose: () => {
+    ivmServer.close();
+  },
 });
 
-httpServer.listen(port, () => {
-  console.log(`@doeixd/uivm SSE server listening on http://localhost:${port}`);
-  console.log(`  GET  http://localhost:${port}/events   (SSE DeltaFrame stream)`);
-  console.log(`  POST http://localhost:${port}/control  (subscribe / updateParams / mutate)`);
-});
-
-process.on("SIGINT", () => {
-  ivmServer.close();
-  sse.close();
-  httpServer.close();
-});
+console.log(`@doeixd/uivm SSE server listening on ${url}`);
+console.log(`  GET  ${url}/api/uivm/events     (SSE DeltaFrame stream)`);
+console.log(`  POST ${url}/api/uivm/control    (subscribe / updateParams / mutate)`);
+console.log(`  POST ${url}/api/uivm/form/todo  (progressive-enhancement form / JSON POST)`);

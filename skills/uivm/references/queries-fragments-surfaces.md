@@ -87,25 +87,85 @@ export const toasts = localTable<{ id: string; text: string; tone?: "info" | "er
 client.db.toasts.insert({ text: "Saved!" });
 ```
 
-### External TanStack DB Collections (`fromCollection` & `localTable({ collection })`)
-Wrap **any** existing TanStack DB `Collection` (`@tanstack/electric-db-collection`, `@tanstack/powersync-db-collection`, `@tanstack/query-db-collection`, PGlite, IndexedDB, etc.) as a client-side UIVM table with zero vendor-specific glue:
+### Declarative `defineDb`, Anonymous Declarations & Composable Policies
+Alongside `table`/`localTable`/`localSingleton`/`createDb`, you can declare an entire app schema in one place with `defineDb` (alias of `createDb`), where object keys automatically supply default logical names (overridable via `name`) and expose every materialized source directly on `db.<alias>` as well as `db.tables.<alias>`:
 
 ```ts
-import { fromCollection, defineView, eq } from "@doeixd/uivm/client";
+import {
+  defineDb,
+  server,
+  local,
+  singleton,
+  persistent,
+  retainLast,
+  expireAfter,
+  collectionOptions,
+  localOnlyCollectionOptions,
+} from "@doeixd/uivm/client";
 
-// Infers Row type & primary key directly from the TanStack DB Collection:
-export const electricCatalog = fromCollection("catalog", electricCatalogCollection);
-// Equivalent to: localTable("catalog", { collection: electricCatalogCollection })
-
-// Join freely with UIVM server cuts, localSingletons, defineDerivedView, and SolidJS 2.0 `h.list`:
-export const activeCatalogView = defineView({
-  name: "activeCatalog",
-  tables: { catalog: electricCatalog, filters },
-  query: (q, t) =>
-    q.from({ c: t.catalog }).innerJoin({ f: t.filters }, ({ c, f }) => eq(c.category, f.category)),
+export const db = defineDb({
+  issues: server<Issue>({ defaultId: createId, rules: { title: (t) => t.trim().length >= 3 || "Too short" } }),
+  toasts: local<Toast>({ key: "id", policies: [retainLast(3), expireAfter((r) => (r.kind === "error" ? 5000 : 3200))] }),
+  filters: singleton({ status: "all", search: "" }, { broadcast: true }),
+  theme: persistent({ mode: "dark" as "dark" | "light" }, { key: "app:theme", scope: "device" }),
+  pins: collectionOptions("app:pins", () => localOnlyCollectionOptions<Pin>({ id: "app:pins", getKey: (p) => p.issueId })),
 });
 ```
-- UIVM subscribes to live `subscribeChanges`, starts idle sync automatically, and **never wipes or destroys user-owned external collections** during `client.resetSession({ clearLocal: true })` or `client.dispose()`.
+- `persistent(initial, { key, scope })` requires an explicit non-empty `key` and `scope: "device" | "session"` (`"device"` survives `client.resetSession({ clearLocal: true })`; `"session"` clears on logout/session reset).
+- `retainLast(n)` and `expireAfter(msOrFn)` compose cleanly and reject duplicate or invalid policies at definition time.
+
+### First-Class TanStack DB Collections (`Collection` & SSR-Safe `collectionOptions`)
+Pass native TanStack DB **`Collection`** instances or module-scoped, SSR-safe **`collectionOptions()`** descriptors directly into `defineDb`/`createDb`, `defineView`/`view()`, `defineSurface({ state })` (or legacy `collections`), `defineDerivedView`, `defineDerivedValue`, and Solid 2.0 `h.for` / `h.list` / `row()` — with exact native identity, numeric/string keys, `.utils`, and native write/transaction APIs preserved:
+
+```ts
+import {
+  collectionOptions,
+  localOnlyCollectionOptions,
+  localStorageCollectionOptions,
+  DbClient,
+  createDb,
+  defineView,
+  eq,
+} from "@doeixd/uivm/client";
+
+// Module-scoped & SSR-safe (fresh Collection materialized per client via DbClient):
+export const pins = collectionOptions("pulse:pins", () =>
+  localOnlyCollectionOptions<{ issueId: string; position: number }>({
+    id: "pulse:pins",
+    getKey: (p) => p.issueId,
+  }),
+);
+
+export const db = createDb({ issues, pins, filters });
+
+export const pinnedIssues = defineView({
+  name: "pinnedIssues",
+  tables: { issues, pins },
+  query: (q, t) =>
+    q.from({ issue: t.issues })
+     .innerJoin({ pin: t.pins }, ({ issue, pin }) => eq(issue.id, pin.issueId))
+     .select(({ issue, pin }) => ({ id: issue.id, title: issue.title, position: pin.position })),
+});
+
+// Optional DbClient injection or per-client collection overrides (borrowed; never mutates dbClient):
+const client = db.createClient({ transport, views: [pinnedIssues], dbClient });
+client.db.pins === dbClient.collection(pins); // true — exact native Collection identity!
+client.db.pins.insert({ issueId: "i-42", position: 1 });
+```
+
+#### Side-by-Side Migration Table (All Legacy APIs Remain Supported)
+| Use case | Previous UIVM helper | Native TanStack DB first-class path |
+|---|---|---|
+| Wrap external collection | `fromCollection("pins", myPins)` | Pass `myPins` directly to `createDb` / `defineView` |
+| SSR-safe local collection | `localTable("pins", { key: "issueId" })` | `collectionOptions("pulse:pins", () => localOnlyCollectionOptions({ id: "pulse:pins", getKey }))` |
+| Render collection in DOM | `h.list(client.localStream(pins), ...)` | `h.list(client.db.pins, ...)` (zero stream wrapper!) |
+| Reactive single row by key | `client.singleton(...)` / custom lookup | `row(client.db.pins, () => activeId())` from `@doeixd/uivm/dom` |
+| Surface native dependency | `requires.state` / `collections` | `defineSurface({ state: { pins, filters, toasts } }, (req) => ...)` (exact `req.state.pins === client.db.pins` identity!) |
+| Per-client test/browser swap | Custom `localTables` wiring | `db.createClient({ collections: { pins: overrideColl } })` |
+| Async `DbClient` teardown | `client.dispose()` | `await client.disposeAsync()` (awaits owned `DbClient.cleanup()` once; leaves injected `DbClient` intact) |
+
+- UIVM subscribes via one ref-counted observer per collection, **never wipes or destroys borrowed/external collections** on `resetSession()` or `dispose()`, rejects unsupported `maxRows`/`ttlMs` on borrowed collections, and rejects mixed native + UIVM writes inside `client.tx.batch` before any write executes.
+- Legacy `fromCollection(name, collection)` and `localTable(name, { collection })` remain 100% supported.
 
 ### `localSingleton` / `localAtom`
 Zero-key-boilerplate browser state that is still a genuine `localTable` (so it joins directly into `defineView` and drives parameterized server cuts). Its handle is **callable and auto-tracked** inside `@doeixd/uivm/dom` (`h.*` and `effect()`):
@@ -171,7 +231,117 @@ const server = createServer({ transport: transport.server, views: [projectTodos]
 
 ---
 
-## 3. Authoring Views (`defineView`) & Aggregates
+## 3. Authoring Views (`view()` & `defineView`), Composable Views & Reactive Mount Params
+
+### Unified `view(...)` Builder
+`view(...)` unifies relational parameterized queries, shared local refinements, and owner-scoped bound refinements under one concise API (all lowering cleanly onto `defineView` / `defineDerivedView`):
+
+```ts
+import { view, param, eq } from "@doeixd/uivm/client";
+
+// 1. Relational view with typed parameter expression refs `p.<name>`
+//    (lowers `eq(i.projectId, p.projectId)` to `$params` innerJoin before `.where()`/`.limit()`):
+export const projectIssuesView = view("projectIssues", {
+  from: { issues, comments },
+  params: { projectId: param.string("p-core") },
+  query: (q, t, p) =>
+    q.from({ issues: t.issues })
+     .where(({ issues: i }) => eq(i.projectId, p.projectId))
+     .select(({ issues: i }) => IssueRowFragment.select(q, i, t))
+     .orderBy(({ issues: i }) => i.id)
+     .limit(100),
+});
+
+// 2. Shared local refinement (lowers directly to `defineDerivedView`, 0 extra server cuts):
+export const filteredIssuesView = view("filteredIssues", {
+  from: projectIssuesView,
+  state: { filters },
+  filter: (row, { filters: f }) => f.status === "all" || row.status === f.status,
+});
+
+// 3. Owner-scoped bound refinement over an already-mounted view (accepts plain Solid signal accessors + UIVM singletons!):
+const visibleOnlyDone = view({
+  from: req.views.issues,
+  state: { onlyDone: onlyDoneSignal, filters: req.state.filters },
+  filter: (r, { onlyDone, filters: f }) => (!onlyDone || r.done) && r.title.includes(f.search),
+});
+```
+
+### Composable Read-Only View Inputs & Reactive Per-Mount Params
+- **Composable view inputs:** Pass any `ViewDef` or `DerivedViewDef` directly inside `defineView({ tables: { visible: filteredIssuesView, pins } })` (or `view(..., { from: { visible: filteredIssuesView, pins } })`). UIVM reuses the active mounted parent cut (0 extra server subscriptions) and mirrors its rows incrementally into a read-only local collection.
+- **Per-mount reactive params:** Pass static values or reactive accessors (e.g. a Solid signal) directly to `client.mount(projectIssuesView, { params: { projectId: activeProjectId } })`. Each mount gets its own isolated private `$params` collection so concurrent mounts on different projects never clobber one another or the global router singleton.
+
+### Schema-Derived Queries (`db.relations` / `db.q` / `client.a`), `relCount` Projections, `mask()`, Composed Actions & Field-Level Tracking
+Attach typed entity relationships, lazy zero-I/O query specs, `relCount` grouped child aggregates, bidirectional cursor windows, composed `.with(...)` actions, and fine-grained field-level pending/error/conflict tracking directly onto `defineDb(...)`:
+
+```ts
+import { defineDb, relCount, mask, createCursorWindow } from "@doeixd/uivm/client";
+
+const appDb = defineDb({ projects, issues, comments, filters }).relations(({ one, many }) => ({
+  projects: { issues: many("issues", { local: "id", foreign: "projectId" }) },
+  issues: {
+    project: one("projects", { local: "projectId", foreign: "id" }),
+    comments: many("comments", { local: "id", foreign: "issueId" }),
+  },
+}));
+
+// Projections with pure-server grouped child count (0 comment bodies/authors on list wire/SSR!):
+const IssueSummary = appDb.projection("issues", { id: true, projectId: true, key: true, title: true, status: true, done: true });
+const IssueCard = IssueSummary.extend({ commentCount: relCount("comments") });
+const issueListSpec = (projectId: string) =>
+  appDb.q.issues.byProject(projectId).as(IssueCard).orderBy("id", "asc").limit(100);
+
+// Mask wider rows down to a component projection (zero-copy by default; `{ strict: true }` copies declared fields):
+const cardRow = mask(IssueSummary, widerIssueRow);
+
+// Bidirectional bounded cursor window (keyset pagination with cursor token binding validation):
+const window = createCursorWindow(allIssues, {
+  pageSize: 25,
+  orderBy: [{ field: "createdAt", direction: "desc" }, { field: "id", direction: "asc" }],
+});
+// window.items(), window.hasNext(), window.hasPrev(), window.nextPage(), window.prevPage(), window.reset()
+
+// Composed commands with .with(bound) + fine-grained field tracking:
+const commands = appDb.actions(({ a, command }) => ({
+  issues: {
+    complete: a.issues.patch.with({ changes: { done: true, status: "done" as const } }),
+    rename: command({ run: ({ id, title }: { id: string; title: string }) => a.issues.patch({ id, changes: { title } }) }),
+  },
+}));
+const client = appDb.withActions(commands).createClient({ transport, views });
+client.a.issues.complete({ id: "i-1" });
+client.pending.field(appDb.tables.issues, "i-1", "title"); // reactive LiveValue<boolean>
+client.submissions.latest("issues.rename", { id: "i-1" }); // reactive phase/error/conflict receipt
+```
+
+### Drizzle Structural Derivation (`@doeixd/uivm/drizzle`)
+Normalize Drizzle schemas once (zero I/O, zero `drizzle-orm` runtime dep) with private-by-default `publish` policies to derive UIVM `tables`, lazy `collections` (`collectionFromDrizzle`), Effect/Standard `schemas`, typed `persistence.bindings`, headless `form` + `createForm` + `formDef.handler(...)` (native POST 303 + enhanced submit), `filters` + `createFilters` + URL codecs, `grid` + `toTanStackColumns`, `defineResource`, and deterministic `compileDrizzleArtifacts(configuredModel)`:
+
+```ts
+import { fromDrizzle, createForm, createFilters, defineResource, toTanStackColumns } from "@doeixd/uivm/drizzle";
+const pulse = fromDrizzle({ projects: projectsTable, issues: issuesTable, comments: commentsTable }).configure({
+  entities: {
+    issues: {
+      defaultId: createIssueId,
+      fields: { title: { trim: true, minLength: 3, maxLength: 140 }, priority: { control: "select" } },
+      publish: { read: ["id", "projectId", "key", "title", "priority", "status", "done"], create: ["title", "priority"], patch: ["title", "priority"], filter: ["status", "priority", "title"] },
+    },
+  },
+});
+const quickCreate = pulse.form("issues", { name: "issue", mode: "create", fields: { title: true, priority: true }, context: ["projectId"], reset: { title: "" } });
+const issueFilters = pulse.filters("issues", { search: { fields: ["title"], urlKey: "q" }, status: { all: true }, priority: { all: true } });
+const issueGrid = pulse.grid("issues", { columns: ["key", "title", "status", "priority"] });
+const tanstackCols = toTanStackColumns(issueGrid);
+
+// Headless resource composer (deletes stay disabled unless `policies: { allowDelete: true }`):
+const issuesResource = defineResource(pulse.tables.issues, {
+  list: { grid: issueGrid, filters: issueFilters },
+  create: quickCreate,
+  policies: { allowDelete: false, requireContext: ["projectId"] },
+});
+```
+
+### `defineView` & Operators
 
 `defineView` accepts either a config object or positional args (`defineView(name, tables, query, { overscan? })`). It re-exports TanStack DB's full native operator suite:
 - Logical/comparison: `and`, `or`, `not`, `eq`, `gt`, `gte`, `lt`, `lte`, `inArray`, `like`, `ilike`, `isUndefined`, `isNull`
@@ -355,7 +525,8 @@ const TodoListSurface = defineSurface(
     views: { todos: filteredTodosView }, // accepts ViewDef or DerivedViewDef (auto-reuses shared base cuts!)
     values: { total: totalTodosValue },  // accepts DerivedValueDef -> auto-tracked LiveValue<Out>
     writes: { todos },                   // resolved to BoundTableHandle<Todo> (with `.table` metadata)
-    state: { filters },                  // resolved to callable SingletonHandle<FilterState>
+    state: { filters, pins },            // accepts localSingleton, localTable, and native Collection / collectionOptions
+    actions: { inviteMember },           // optional typed RPC actions (`ActionDef`)
     services: { analytics: Analytics, theme: Theme },
   },
   (req, props: { heading: string }) =>
@@ -435,4 +606,4 @@ await client.tx.batch((tx) => {
 ### Escape Hatches
 - `mounted.result` — the raw TanStack DB live query `Collection<any, string>` for direct inspection or custom subscribers.
 - `client.localTable(tableOrName)` — the raw local TanStack DB `Collection`.
-- `createClient({ nativeCollections: { items: electricCollection } })` — bind externally managed TanStack DB collections (Electric, PowerSync, Query) directly into `defineView` queries alongside uivm mirrors.
+- `db.createClient({ collections: { pins: overrideCollection } })` (or `createClient({ collections: ..., nativeCollections: ... })`) — bind or override externally managed TanStack DB collections (Electric, PowerSync, Query) directly into `defineView`/`view()` queries alongside uivm mirrors.

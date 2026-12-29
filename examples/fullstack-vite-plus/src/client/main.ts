@@ -1,6 +1,5 @@
 import { createBrowserClient } from "@doeixd/uivm/client";
 import { hydrate } from "@doeixd/uivm/dom";
-import { mountDevtools } from "@doeixd/uivm/devtools";
 import { switchRoleAction } from "../shared/actions.js";
 import { pulseDb } from "../shared/tables.js";
 import { createPulseApp } from "./App.js";
@@ -29,4 +28,9 @@ const controls: AppControls = {
 };
 
 hydrate("#app", () => createPulseApp(client, router, controls));
-mountDevtools(client, { position: "bottom-right" });
+
+if (import.meta.env.DEV) {
+  void import("@doeixd/uivm/devtools").then(({ mountDevtools }) => {
+    mountDevtools(client, { position: "bottom-right" });
+  });
+}

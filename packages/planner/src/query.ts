@@ -5,6 +5,8 @@
  * analyzed once at definition time into a serializable CutPlan.
  */
 import {
+  BasicIndex,
+  DbClient,
   Query,
   and,
   or,
@@ -37,7 +39,14 @@ import {
   include,
   toArray,
   materialize,
+  collectionOptions,
+  isCollection,
+  isCollectionOptions,
+  localOnlyCollectionOptions,
+  localStorageCollectionOptions,
+  indexedDBCollectionOptions,
   type Collection,
+  type CollectionOptions,
   type InitialQueryBuilder,
   type QueryBuilder,
   type QueryResult,
@@ -46,8 +55,16 @@ import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { Schema, type LiveStream, type ValidationIssue } from "@doeixd/uivm-core";
 import { createLocalCollection, safeCleanupCollection } from "./collections.js";
 import { analyzeCutPlan, type CutPlan, type WireProjection } from "./plan.js";
+import {
+  assertNoDuplicateSourceIds,
+  getSourceMeta,
+  type AnyTableSource,
+  type CollectionOfSource,
+} from "./sources.js";
 
 export {
+  BasicIndex,
+  DbClient,
   Query,
   and,
   or,
@@ -80,9 +97,16 @@ export {
   include,
   toArray,
   materialize,
+  collectionOptions,
+  isCollection,
+  isCollectionOptions,
+  localOnlyCollectionOptions,
+  localStorageCollectionOptions,
+  indexedDBCollectionOptions,
 };
 export type {
   Collection,
+  CollectionOptions,
   InitialQueryBuilder,
   QueryBuilder,
   QueryResult,
@@ -243,6 +267,11 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
           }
         : (row) => String(externalGetKey(row));
   const normalizedSchema = normalizeTableSchema(options?.schema);
+  if (options?.collection && (options.maxRows !== undefined || options.ttlMs !== undefined)) {
+    throw new Error(
+      `localTable "${name}": maxRows and ttlMs policies are only supported on UIVM-owned local tables, not borrowed external collections. Use a bounded view instead.`,
+    );
+  }
   let normalizedMaxRows: number | undefined;
   if (options?.maxRows !== undefined) {
     if (!Number.isFinite(options.maxRows) || options.maxRows < 1) {
@@ -314,7 +343,7 @@ export type ParamValuesOf<TParams extends Record<string, ParamFieldDef<any>>> = 
 };
 
 export type ViewTablesWithParams<
-  TTables extends Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource>,
   TParams extends Record<string, ParamFieldDef<any>> | undefined,
 > = TParams extends Record<string, ParamFieldDef<any>>
   ? TTables & { readonly $params: LocalSingleton<ParamValuesOf<TParams>> }
@@ -423,18 +452,13 @@ export function getSingletonMeta<State extends object>(
 }
 
 export function getTableMeta(
-  tableDef: Table<any, any, any> | TableMeta<any, any>,
+  tableDef: AnyTableSource | TableMeta<any, any>,
 ): TableMeta<any, any> {
-  if (tableDef && typeof tableDef === "object" && "__ivmTable" in tableDef) {
-    return (tableDef as Table<any, any, any>).__ivmTable;
-  }
-  return tableDef as TableMeta<any, any>;
+  return getSourceMeta(tableDef as AnyTableSource);
 }
 
-export type BoundCollections<TTables extends Record<string, Table<any, any, any>>> = {
-  readonly [K in keyof TTables]: TTables[K] extends Table<infer R, any, any>
-    ? Collection<R, string>
-    : Collection<Record<string, any>, string>;
+export type BoundCollections<TTables extends Record<string, AnyTableSource>> = {
+  readonly [K in keyof TTables]: CollectionOfSource<TTables[K]>;
 };
 
 /**
@@ -460,7 +484,7 @@ export type InferViewRow<TBuilder extends QueryBuilder<any>> =
     : NormalizeViewRow<QueryResult<TBuilder>>;
 
 export interface ViewDef<
-  TTables extends Record<string, Table<any, any, any>> = Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource> = Record<string, AnyTableSource>,
   Row = any,
 > {
   readonly name: string;
@@ -472,7 +496,7 @@ export interface ViewDef<
 }
 
 export interface DefineViewConfig<
-  TTables extends Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource>,
   TQuery extends QueryBuilder<any>,
   TParams extends Record<string, ParamFieldDef<any>> | undefined = undefined,
 > {
@@ -498,7 +522,7 @@ export interface DefineViewConfig<
 }
 
 function buildView<
-  TTables extends Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource>,
   TQuery extends QueryBuilder<any>,
 >(
   name: string,
@@ -507,16 +531,22 @@ function buildView<
   overscan: number,
   wireProjection: WireProjection = "full",
 ): ViewDef<TTables, InferViewRow<TQuery>> {
+  assertNoDuplicateSourceIds(Object.entries(tables), `defineView("${name}")`);
   const stubs = {} as Record<string, Collection<any, string>>;
   const idToMeta = new Map<string, TableMeta<any, any>>();
   const collections: Array<Collection<any, string>> = [];
+  const stubBySourceId = new Map<string, Collection<any, string>>();
   for (const [key, tableDef] of Object.entries(tables)) {
-    const meta = getTableMeta(tableDef);
+    const meta = getSourceMeta(tableDef, key);
     const id = `__ivm_stub__:${meta.name}`;
-    const stub = createLocalCollection(meta, [], id);
+    let stub = stubBySourceId.get(id);
+    if (!stub) {
+      stub = createLocalCollection(meta, [], id);
+      stubBySourceId.set(id, stub);
+      collections.push(stub);
+      idToMeta.set(id, meta);
+    }
     stubs[key] = stub;
-    collections.push(stub);
-    idToMeta.set(id, meta);
   }
 
   try {
@@ -538,7 +568,7 @@ function buildView<
 }
 
 export function defineView<
-  TTables extends Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource>,
   TParams extends Record<string, ParamFieldDef<any>>,
   TQuery extends QueryBuilder<any>,
 >(
@@ -548,13 +578,13 @@ export function defineView<
   InferViewRow<TQuery>
 >;
 export function defineView<
-  TTables extends Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource>,
   TQuery extends QueryBuilder<any>,
 >(
   config: DefineViewConfig<TTables, TQuery, undefined>,
 ): ViewDef<TTables, InferViewRow<TQuery>>;
 export function defineView<
-  TTables extends Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource>,
   TQuery extends QueryBuilder<any>,
 >(
   name: string,
@@ -564,7 +594,7 @@ export function defineView<
 ): ViewDef<TTables, InferViewRow<TQuery>>;
 export function defineView(
   configOrName: DefineViewConfig<any, any, any> | string,
-  maybeTables?: Record<string, Table<any, any, any>>,
+  maybeTables?: Record<string, AnyTableSource>,
   maybeQuery?: (q: InitialQueryBuilder, t: any) => QueryBuilder<any>,
   options?: { readonly overscan?: number; readonly wireProjection?: WireProjection },
 ): ViewDef<any, any> {

@@ -1,5 +1,13 @@
 import { defineSurface } from "@doeixd/uivm/client";
-import { bindHotkeys, createDraft, h, useHead } from "@doeixd/uivm/dom";
+import {
+  bindHotkeys,
+  createDraft,
+  defineComponent,
+  h,
+  useHead,
+  type DomChild,
+  type Html,
+} from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { projectModal, projects } from "../../shared/tables.js";
 import { overviewProjectsView, totalIssuesValue } from "../../shared/views.js";
@@ -16,6 +24,32 @@ import { EmptyState } from "../EmptyState.js";
 import { FeedbackService, RouterService } from "../services.js";
 
 const COLORS = ["#38bdf8", "#a78bfa", "#22c55e", "#eab308", "#f43f5e"] as const;
+
+interface StatCardProps {
+  readonly label: string;
+  readonly value: DomChild;
+  readonly mono?: boolean;
+  readonly testAttr?: "data-total-issues";
+}
+
+const StatCard = defineComponent<StatCardProps, Html, HTMLDivElement>(
+  "StatCard",
+  (b, props) =>
+    b.div(
+      { class: "kpi-cell" },
+      b.span({ class: "kpi-label" }, props.label),
+      b.strong(
+        {
+          class: {
+            "kpi-value": true,
+            "kpi-value-mono": Boolean(props.mono),
+          },
+          ...(props.testAttr ? { [props.testAttr]: "true" } : {}),
+        },
+        props.value,
+      ),
+    ),
+);
 
 export const OverviewPage = defineSurface(
   {
@@ -86,83 +120,104 @@ export const OverviewPage = defineSurface(
       req.services.router.navigate("issues", { projectId: createdId });
     };
 
-    return h.div([h.Class("overview-shell")], [
-      h.header([h.Class("project-header")], [
-        h.div([h.Class("project-header-inner")], [
-          h.div([h.Class("project-header-title")], [
-            h.a([h.Class("header-crumb-link"), ...routerLink(req.services.router, "overview")], ["Workspace"]),
-            h.span([h.Class("crumb-sep")], ["/"]),
-            h.span([h.Class("header-project-name")], ["Overview"]),
-          ]),
-          h.div([h.Class("header-actions")], [
-            h.button(
-              [
-                h.Type("button"),
-                h.Class("header-cmd-btn"),
-                h.Attr("data-open-palette", "true"),
-                h.Title("Command Palette (Ctrl/Cmd + K)"),
-                h.OnClick(() => req.services.feedback.openPalette()),
-              ],
-              [SearchIcon(12), h.span([h.Class("header-cmd-key")], ["⌘K"])],
+    return h.div(
+      { class: "overview-shell" },
+      h.header(
+        { class: "project-header" },
+        h.div(
+          { class: "project-header-inner" },
+          h.div(
+            { class: "project-header-title" },
+            h.a(
+              {
+                class: "header-crumb-link",
+                attrs: routerLink(req.services.router, "overview"),
+              },
+              "Workspace",
             ),
-            h.button(
-              [
-                h.Type("button"),
-                h.Class("header-help-btn"),
-                h.Attr("data-open-shortcuts", "true"),
-                h.Attr("aria-label", "Keyboard & Vim Shortcuts"),
-                h.Title("Keyboard & Vim Shortcuts (?)"),
-                h.OnClick(() => req.services.feedback.toggleShortcuts()),
-              ],
-              ["?"],
-            ),
-          ]),
-        ]),
-      ]),
-      h.div([h.Class("page")], [
-        h.div([h.Class("page-header")], [
-          h.div([h.Class("page-header-copy")], [
-            h.h1([], ["Workspace Overview"]),
-            h.p([h.Class("page-subtitle")], [
-              "Live Drizzle + SQLite projections synced through a multiplexed @doeixd/uivm cut graph.",
-            ]),
-          ]),
-          h.button(
-            [
-              h.Type("button"),
-              h.Class("btn btn-primary"),
-              h.Attr("data-open-project-modal", "true"),
-              h.OnClick(() => openModal()),
-            ],
-            [PlusIcon(13), h.span([], ["New Project"]), h.span([h.Class("kbd")], ["c"])],
+            h.span({ class: "crumb-sep" }, "/"),
+            h.span({ class: "header-project-name" }, "Overview"),
           ),
-        ]),
+          h.div(
+            { class: "header-actions" },
+            h.button(
+              {
+                type: "button",
+                class: "header-cmd-btn",
+                "data-open-palette": "true",
+                title: "Command Palette (Ctrl/Cmd + K)",
+                onClick: () => req.services.feedback.openPalette(),
+              },
+              SearchIcon(12),
+              h.span({ class: "header-cmd-key" }, "⌘K"),
+            ),
+            h.button(
+              {
+                type: "button",
+                class: "header-help-btn",
+                "data-open-shortcuts": "true",
+                "aria-label": "Keyboard & Vim Shortcuts",
+                title: "Keyboard & Vim Shortcuts (?)",
+                onClick: () => req.services.feedback.toggleShortcuts(),
+              },
+              "?",
+            ),
+          ),
+        ),
+      ),
+      h.div(
+        { class: "page" },
+        h.div(
+          { class: "page-header" },
+          h.div(
+            { class: "page-header-copy" },
+            h.h1("Workspace Overview"),
+            h.p(
+              { class: "page-subtitle" },
+              "Live Drizzle + SQLite projections synced through a multiplexed @doeixd/uivm cut graph.",
+            ),
+          ),
+          h.button(
+            {
+              type: "button",
+              class: "btn btn-primary",
+              "data-open-project-modal": "true",
+              onClick: () => openModal(),
+            },
+            PlusIcon(13),
+            h.span("New Project"),
+            h.span({ class: "kbd" }, "c"),
+          ),
+        ),
 
-        h.div([h.Class("kpi-bar")], [
-          h.div([h.Class("kpi-cell")], [
-            h.span([h.Class("kpi-label")], ["Projects"]),
-            h.strong([h.Class("kpi-value")], [h.text(() => req.views.projects.count())]),
-          ]),
-          h.div([h.Class("kpi-cell")], [
-            h.span([h.Class("kpi-label")], ["Total Issues"]),
-            h.strong([h.Class("kpi-value"), h.Attr("data-total-issues", "true")], [
-              h.text(req.values.totalIssues),
-            ]),
-          ]),
-          h.div([h.Class("kpi-cell")], [
-            h.span([h.Class("kpi-label")], ["Active Subscriptions"]),
-            h.strong([h.Class("kpi-value kpi-value-mono")], ["1 cut / view"]),
-          ]),
-        ]),
+        h.div(
+          { class: "kpi-bar" },
+          StatCard({
+            label: "Projects",
+            value: () => req.views.projects.count(),
+          }),
+          StatCard({
+            label: "Total Issues",
+            value: req.values.totalIssues,
+            testAttr: "data-total-issues",
+          }),
+          StatCard({
+            label: "Active Subscriptions",
+            value: "1 cut / view",
+            mono: true,
+          }),
+        ),
 
-        h.div([h.Class("section-header")], [
-          h.h2([h.Class("section-title")], ["Projects"]),
-        ]),
+        h.div(
+          { class: "section-header" },
+          h.h2({ class: "section-title" }, "Projects"),
+        ),
 
-        h.list(req.views.projects, {
+        h.for(req.views.projects, {
           tag: "div",
-          attrs: h.Class("project-grid"),
-          loading: () => h.div([h.Class("empty-box")], ["Loading projects…"]),
+          itemTag: "a",
+          attrs: { class: "project-grid" },
+          loading: () => h.div({ class: "empty-box" }, "Loading projects…"),
           empty: () =>
             EmptyState({
               icon: OverviewGridIcon(16),
@@ -170,37 +225,39 @@ export const OverviewPage = defineSurface(
               description: "Create a project workspace to track issues and live cuts.",
               testId: "projects-empty",
               action: h.button(
-                [h.Type("button"), h.Class("btn btn-primary btn-sm"), h.OnClick(() => openModal())],
-                [PlusIcon(12), h.span([], ["New Project"]), h.span([h.Class("kbd")], ["c"])],
+                {
+                  type: "button",
+                  class: "btn btn-primary btn-sm",
+                  onClick: () => openModal(),
+                },
+                PlusIcon(12),
+                h.span("New Project"),
+                h.span({ class: "kbd" }, "c"),
               ),
             }),
-          render: (entry, key) =>
-            h.a(
-              [
-                h.Class("project-card"),
-                h.Attr("data-project-card", key),
-                ...routerLink(req.services.router, "issues", { projectId: key }),
-              ],
-              [
-                h.matchEntry(entry, {
-                  onSuccess: (p, res) => [
-                    h.div([h.Class("project-card-top")], [
-                      h.span([h.Class("dot"), h.Style(() => ({ background: p().color }))]),
-                      h.h3([], [h.text(() => p().name)]),
-                      h.span([h.Class("project-card-arrow")], [ArrowUpRightIcon(13)]),
-                    ]),
-                    h.p([h.Class("project-card-desc")], [h.text(() => p().description)]),
-                    h.div([h.Class("project-card-foot")], [
-                      h.span([h.Class("slug")], [h.text(() => `/${p().slug}`)]),
-                      h.span([h.Class("count-pill")], [
-                        h.text(() => `${p().issueCount} issues`),
-                        h.text(() => (res().waiting ? " · syncing…" : "")),
-                      ]),
-                    ]),
-                  ],
-                }),
-              ],
+          itemAttrs: (key) => ({
+            class: "project-card",
+            "data-project-card": key,
+            attrs: routerLink(req.services.router, "issues", { projectId: key }),
+          }),
+          render: (p, _key, res) => [
+            h.div(
+              { class: "project-card-top" },
+              h.span({ class: "dot", style: () => ({ background: p().color }) }),
+              h.h3(() => p().name),
+              h.span({ class: "project-card-arrow" }, ArrowUpRightIcon(13)),
             ),
+            h.p({ class: "project-card-desc" }, () => p().description),
+            h.div(
+              { class: "project-card-foot" },
+              h.span({ class: "slug" }, () => `/${p().slug}`),
+              h.span(
+                { class: "count-pill" },
+                () => `${p().issueCount} issues`,
+                () => (res().waiting ? " · syncing…" : ""),
+              ),
+            ),
+          ],
         }),
 
         // Create Project Modal via accessible h.dialog primitive
@@ -212,104 +269,110 @@ export const OverviewPage = defineSurface(
           initialFocus: () => nameInputEl,
           content: () =>
             h.form(
-              [
-                h.Class("modal-card"),
-                h.Attr("data-project-modal", "true"),
-                h.Novalidate(true),
-                h.OnSubmit(createProject),
-              ],
-              [
-                h.div([h.Class("modal-header")], [
-                  h.h2([], ["New Project"]),
-                  h.button(
-                    [
-                      h.Type("button"),
-                      h.Class("btn-icon"),
-                      h.Attr("aria-label", "Close modal"),
-                      h.OnClick(() => modal.set({ open: false })),
-                    ],
-                    [CloseIcon(14)],
-                  ),
-                ]),
-                h.div([h.Class("modal-body")], [
-                  h.label([h.Class("field")], [
-                    h.span([], ["Project Name"]),
-                    h.input([
-                      h.Type("text"),
-                      h.Class(() => ({
-                        input: true,
-                        "input-invalid": Boolean(modal.error("name")),
-                      })),
-                      h.Placeholder("e.g. Mobile App"),
-                      h.ref((el) => {
-                        nameInputEl = el as HTMLInputElement;
-                      }),
-                      ...modal.field("name"),
-                    ]),
-                    h.show(
-                      () => modal.error("name"),
-                      (msg) =>
-                        h.span([h.Class("field-error-inline"), h.Role("alert")], [
-                          AlertCircleIcon(12),
-                          h.text(msg),
-                        ]),
-                    ),
-                  ]),
-                  h.label([h.Class("field")], [
-                    h.span([], ["Description"]),
-                    h.input([
-                      h.Type("text"),
-                      h.Class("input"),
-                      h.Placeholder("What is this project tracking?"),
-                      h.ref((el) => {
-                        descInputEl = el as HTMLInputElement;
-                      }),
-                      ...modal.field("description"),
-                    ]),
-                  ]),
-                  h.div([h.Class("field")], [
-                    h.span([], ["Accent"]),
-                    h.div(
-                      [h.Class("color-picker")],
-                      COLORS.map((color) =>
-                        h.button(
-                          [
-                            h.Type("button"),
-                            h.Class(() => ({
-                              "color-swatch": true,
-                              active: modal().color === color,
-                            })),
-                            h.Style({ background: color }),
-                            h.OnClick(() => modal.set({ color })),
-                          ],
-                          [],
-                        ),
+              {
+                class: "modal-card",
+                "data-project-modal": "true",
+                noValidate: true,
+                onSubmit: createProject,
+              },
+              h.div(
+                { class: "modal-header" },
+                h.h2("New Project"),
+                h.button(
+                  {
+                    type: "button",
+                    class: "btn-icon",
+                    "aria-label": "Close modal",
+                    onClick: () => modal.set({ open: false }),
+                  },
+                  CloseIcon(14),
+                ),
+              ),
+              h.div(
+                { class: "modal-body" },
+                h.label(
+                  { class: "field" },
+                  h.span("Project Name"),
+                  h.input({
+                    type: "text",
+                    class: () => ({
+                      input: true,
+                      "input-invalid": Boolean(modal.error("name")),
+                    }),
+                    placeholder: "e.g. Mobile App",
+                    ref: (el) => {
+                      nameInputEl = el;
+                    },
+                    attrs: modal.field("name"),
+                  }),
+                  h.show(
+                    () => modal.error("name"),
+                    (msg) =>
+                      h.span(
+                        { class: "field-error-inline", role: "alert" },
+                        AlertCircleIcon(12),
+                        msg,
                       ),
+                  ),
+                ),
+                h.label(
+                  { class: "field" },
+                  h.span("Description"),
+                  h.input({
+                    type: "text",
+                    class: "input",
+                    placeholder: "What is this project tracking?",
+                    ref: (el) => {
+                      descInputEl = el;
+                    },
+                    attrs: modal.field("description"),
+                  }),
+                ),
+                h.div(
+                  { class: "field" },
+                  h.span("Accent"),
+                  h.div(
+                    { class: "color-picker" },
+                    ...COLORS.map((color) =>
+                      h.button({
+                        type: "button",
+                        class: () => ({
+                          "color-swatch": true,
+                          active: modal().color === color,
+                        }),
+                        style: { background: color },
+                        onClick: () => modal.set({ color }),
+                      }),
                     ),
-                  ]),
-                ]),
-                h.div([h.Class("modal-actions")], [
-                  h.button(
-                    [
-                      h.Type("button"),
-                      h.Class("btn btn-ghost"),
-                      h.OnClick(() => modal.set({ open: false })),
-                    ],
-                    ["Cancel"],
                   ),
-                  h.button(
-                    [
-                      h.Type("submit"),
-                      h.Class("btn btn-primary"),
-                      h.Attr("aria-busy", () => (modal.pending() ? "true" : "false")),
-                    ],
-                    [() => (modal.pending() ? SpinnerIcon(12) : null), "Create Project"],
+                ),
+              ),
+              h.div(
+                { class: "modal-actions" },
+                h.button(
+                  {
+                    type: "button",
+                    class: "btn btn-ghost",
+                    onClick: () => modal.set({ open: false }),
+                  },
+                  "Cancel",
+                ),
+                h.button(
+                  {
+                    type: "submit",
+                    class: "btn btn-primary",
+                    "aria-busy": () => (modal.pending() ? "true" : "false"),
+                  },
+                  h.show(
+                    () => modal.pending(),
+                    () => SpinnerIcon(12),
                   ),
-                ]),
-              ],
+                  "Create Project",
+                ),
+              ),
             ),
         }),
-      ]),
-    ]);
+      ),
+    );
   },
 );

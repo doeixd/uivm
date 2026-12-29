@@ -15,6 +15,7 @@ import {
   type OfflineTransport,
   type OfflineTransportOptions,
 } from "./sync.js";
+import type { AnyTableSource } from "./sources.js";
 import type {
   RequirementsSpec,
   ResolvedRequirements,
@@ -23,10 +24,10 @@ import type {
 } from "./surface.js";
 
 export type TableListInput =
-  | readonly Table<any, any, any>[]
+  | readonly AnyTableSource[]
   | {
-      readonly tableList: readonly Table<any, any, any>[];
-      readonly localTables?: readonly Table<any, "local", any>[];
+      readonly tableList: readonly AnyTableSource[];
+      readonly localTables?: readonly AnyTableSource[];
     };
 
 export interface MemoryHarnessOptions {
@@ -35,7 +36,7 @@ export interface MemoryHarnessOptions {
   readonly tables: TableListInput;
   readonly initialData?: Record<string, readonly any[]>;
   readonly localData?: Record<string, readonly any[]>;
-  readonly localTables?: readonly Table<any, any, any>[];
+  readonly localTables?: readonly AnyTableSource[];
   readonly server?: Omit<ServerConfig, "transport" | "views" | "tables" | "initialData">;
   readonly client?: Omit<ClientConfig, "transport" | "views" | "localData" | "localTables">;
 }
@@ -50,14 +51,14 @@ export interface MemoryHarness {
 
 function resolveLocalBootstrap(
   tables: TableListInput,
-  explicitLocalTables?: readonly Table<any, any, any>[],
+  explicitLocalTables?: readonly AnyTableSource[],
   explicitLocalData?: Record<string, readonly any[]>,
 ): {
-  readonly localTables?: readonly Table<any, any, any>[];
+  readonly localTables?: readonly AnyTableSource[];
   readonly localData?: Record<string, readonly any[]>;
 } {
   const isDbLike = !Array.isArray(tables) && "tableList" in tables;
-  const tableList = isDbLike ? tables.tableList : (tables as readonly Table<any, any, any>[]);
+  const tableList = isDbLike ? tables.tableList : (tables as readonly AnyTableSource[]);
   const inferredLocalTables =
     explicitLocalTables ??
     (isDbLike && tables.localTables ? tables.localTables : undefined);
@@ -453,3 +454,11 @@ export function fixture<TView extends ViewDef<any, any>>(
 }
 
 export type { NormalizeViewRow };
+export {
+  createMultiClientTestApp,
+  type ClientNetworkController,
+  type MultiClientHandle,
+  type MultiClientInstanceOptions,
+  type MultiClientTestApp,
+  type MultiClientTestAppOptions,
+} from "./multi-client-testing.js";

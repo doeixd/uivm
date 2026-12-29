@@ -11,4 +11,5 @@ export default {
   handler: runtime.handler,
   ssr: runtime.ssr,
   getExtra: () => ({ role: runtime.getRole() }),
+  dispose: () => runtime.close(),
 };

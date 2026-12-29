@@ -32,17 +32,25 @@ import {
   type SolidRouterPreloadArgs,
 } from "@doeixd/uivm-planner/solid-router";
 import {
+  createContractRouteConfig,
+  decodeContractQuery,
   syncSolidRouterState,
   useIvmSurface,
   useIvmView,
+  type ContractQueryCodecLike,
+  type ContractRouteConfigOptions,
+  type ContractRouteConfigResult,
   type SolidIvmViewHandle,
+  type SolidRouterContractLike,
   type SolidRouterReactiveSource,
   type SyncSolidRouterOptions,
   type UseIvmViewOptions,
 } from "@doeixd/uivm-dom/solid-router";
 
 export {
+  createContractRouteConfig,
   createSolidRoutePreload,
+  decodeContractQuery,
   dehydrateSolidRouter,
   deriveSolidCutParams,
   extractSolidRouteViews,
@@ -51,12 +59,16 @@ export {
   useIvmSurface,
   useIvmView,
   withUivmRoute,
+  type ContractQueryCodecLike,
+  type ContractRouteConfigOptions,
+  type ContractRouteConfigResult,
   type SolidCutParamOptions,
   type SolidDehydrateOptions,
   type SolidIvmViewHandle,
   type SolidPreloadOptions,
   type SolidPreloadTarget,
   type SolidRouteMatchLike,
+  type SolidRouterContractLike,
   type SolidRouterInstanceLike,
   type SolidRouterIntent,
   type SolidRouterLocationLike,
@@ -84,6 +96,18 @@ export interface SolidRouterBridgeConfig<RouteTableState extends object = any> {
 }
 
 export interface SolidRouterBridge<RouteTableState extends object = any> {
+  /** Lower an RFC #1 `RouteContract` + Solid component into a `@solidjs/router` 2.x route object (preserving literal path types). */
+  route<TPath extends string, TComponent>(routeConfig: {
+    readonly contract: SolidRouterContractLike<TPath>;
+    readonly component: TComponent;
+    readonly preload?: (args: any) => any;
+    readonly views?: readonly ViewDef<any, any>[];
+    readonly surface?: Surface<any, any, any>;
+    readonly children?: readonly any[];
+    readonly cutParams?: SolidCutParamOptions<RouteTableState>["cutParams"];
+    readonly info?: Readonly<Record<string, unknown>>;
+    readonly [key: string]: any;
+  }): ContractRouteConfigResult<TPath, TComponent>;
   /** Enrich a `@solidjs/router` 2.x route config object with auto-preload + SSR metadata (preserves exact literal `path` types for `Router.paths`). */
   route<
     const RouteObj extends {
@@ -155,13 +179,47 @@ export function createSolidRouterBridge<RouteTableState extends object = any>(
   const prefetchTtlMs = config.prefetchTtlMs ?? 8_000;
 
   return {
-    route(routeConfig) {
+    route(routeConfig: any) {
+      if (routeConfig && typeof routeConfig === "object" && "contract" in routeConfig && routeConfig.contract) {
+        const { contract, component, cutParams, ...restConfig } = routeConfig;
+        const base = createContractRouteConfig(contract, component, restConfig);
+        const queryCodecs = base.info?.uivmQuery as
+          | Readonly<Record<string, ContractQueryCodecLike<any>>>
+          | undefined;
+        const effectiveToRouteState =
+          config.toRouteState ??
+          (queryCodecs
+            ? (ctx: {
+                readonly params: Readonly<Record<string, string | undefined>>;
+                readonly location: SolidRouterLocationLike;
+              }) => {
+                const decoded = decodeContractQuery(queryCodecs, ctx.location.search);
+                const definedParams: Record<string, string> = {};
+                for (const [k, v] of Object.entries(ctx.params)) {
+                  if (v !== undefined) definedParams[k] = v;
+                }
+                return { ...decoded, ...definedParams } as RouteTableState;
+              }
+            : undefined);
+        return withUivmRoute(
+          {
+            ...base,
+            ...(cutParams ? { cutParams } : {}),
+          } as any,
+          {
+            ...(clientOrGetter !== undefined ? { client: clientOrGetter } : {}),
+            ...(config.routeTable ? { routeTable: config.routeTable } : {}),
+            ...(effectiveToRouteState ? { toRouteState: effectiveToRouteState } : {}),
+            prefetchTtlMs,
+          },
+        ) as any;
+      }
       return withUivmRoute(routeConfig, {
         ...(clientOrGetter !== undefined ? { client: clientOrGetter } : {}),
         ...(config.routeTable ? { routeTable: config.routeTable } : {}),
         ...(config.toRouteState ? { toRouteState: config.toRouteState } : {}),
         prefetchTtlMs,
-      });
+      }) as any;
     },
 
     preload(target, options) {

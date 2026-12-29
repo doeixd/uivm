@@ -12,6 +12,7 @@ import {
   clock,
   createLiveValue,
   isIvmConflictError,
+  observeReactive,
   trackLiveStream,
   trackLiveValue,
   type Delta,
@@ -24,11 +25,28 @@ import {
 import {
   BaseQueryBuilder,
   BasicIndex,
+  DbClient,
   IR,
   createLiveQueryCollection,
   deepEquals,
+  isCollection,
   type Collection,
 } from "@tanstack/db";
+import {
+  assertNoDuplicateSourceIds,
+  encodeStreamKey,
+  getSourceId,
+  getSourceMeta,
+  isComposableViewSource,
+  isNativeCollection,
+  isNativeCollectionOptions,
+  isNativeSource,
+  type AnyCollection,
+  type AnyTableSource,
+  type CollectionOfSource,
+  type ComposableViewSource,
+  type SourceOwnership,
+} from "./sources.js";
 import {
   cleanRow,
   createLocalCollection,
@@ -62,6 +80,13 @@ import {
   type ViewDef,
 } from "./query.js";
 import type { ActionDef } from "./action.js";
+import {
+  createSubmissionTracker,
+  getClientSubmissionTracker,
+  type PendingSelectors,
+  type SubmissionSelectors,
+  type SubmissionTracker,
+} from "./commands-and-tracking.js";
 import type { LocalPersistenceHandle } from "./sync.js";
 import type { BatchMutationOp, ServerMessage, Transport } from "./transport.js";
 
@@ -162,6 +187,11 @@ export interface ClientTx {
 
 export type { LiveValue };
 
+export interface WritableField<T> {
+  readonly get: () => T;
+  readonly set: (next: T) => void;
+}
+
 export interface SingletonHandle<State extends object> {
   /** Read current state (auto-tracked reactively inside `@doeixd/uivm/dom`). */
   (): Readonly<State>;
@@ -170,6 +200,8 @@ export interface SingletonHandle<State extends object> {
   replace(next: State): TxResult;
   update(fn: (prev: Readonly<State>) => State): TxResult;
   subscribe(listener: (state: Readonly<State>) => void): () => void;
+  /** Typed read/write field lens usable directly in `h.bindInput` / `h.bindCheckbox` / `h.bindSelect`. */
+  field<K extends keyof State>(key: K): WritableField<State[K]>;
 }
 
 export interface ClientStatus {
@@ -333,6 +365,10 @@ export interface ClientInspectSnapshot {
   readonly localTables: Readonly<Record<string, number>>;
   readonly localTableDetails: ReadonlyArray<{
     readonly name: string;
+    readonly sourceId: string;
+    readonly ownership: SourceOwnership;
+    readonly readiness: string;
+    readonly execution: "client";
     readonly rows: number;
     readonly persist: boolean | string;
     readonly broadcast: boolean;
@@ -342,22 +378,38 @@ export interface ClientInspectSnapshot {
   readonly preloadCount: number;
 }
 
+export type ReactiveParamInput = Readonly<Record<string, unknown | (() => unknown)>>;
+
+export interface MountViewOptions {
+  readonly cutId?: string;
+  /** Explicit parameter values or reactive zero-arg accessors (e.g. `{ projectId: () => router.params().projectId }` or a Solid signal). */
+  readonly params?: ReactiveParamInput;
+}
+
 export interface IvmClient {
   readonly tx: ClientTx;
   readonly lastWatermark: bigint;
+  /** TanStack DB client backing per-client `collectionOptions()` materialization. */
+  readonly dbClient: DbClient;
   /** Built-in reactive system status (`online`, `queuedMutations`, `pendingMutations`, `activeCuts`, `watermark`). */
   readonly status: LiveValue<ClientStatus>;
+  /** Fine-grained reactive field/row/table/action/view pending tracker. */
+  readonly pending: PendingSelectors;
+  /** Fine-grained submission receipt & latest-outcome tracker. */
+  readonly submissions: SubmissionSelectors;
+  /** Resolve any UIVM local table, native `Collection`, or `CollectionOptions` to this client's bound `Collection`. */
+  resolveCollection<S extends AnyTableSource>(source: S, alias?: string): CollectionOfSource<S>;
   mount<Out>(view: DerivedValueDef<Out, any, any>): MountedDerivedValue<Out>;
   mount<BaseRow, OutRow>(
     view: DerivedViewDef<BaseRow, OutRow, any, any>,
-    options?: { cutId?: string },
+    options?: MountViewOptions,
   ): MountedDerivedView<OutRow, BaseRow>;
-  mount<TTables extends Record<string, Table<any, any>>, Row>(
+  mount<TTables extends Record<string, AnyTableSource>, Row>(
     view: ViewDef<TTables, Row>,
-    options?: { cutId?: string },
+    options?: MountViewOptions,
   ): MountedView<Row>;
-  mount<Row = unknown>(viewName: string, options?: { cutId?: string }): MountedView<Row>;
-  preload<TTables extends Record<string, Table<any, any>>, Row>(
+  mount<Row = unknown>(viewName: string, options?: MountViewOptions): MountedView<Row>;
+  preload<TTables extends Record<string, AnyTableSource>, Row>(
     view: ViewDef<TTables, Row> | string,
     params?: Params,
     options?: { ttlMs?: number },
@@ -406,13 +458,19 @@ export interface IvmClient {
   /** Snapshot active cuts, CutPlans, watermarks, pending mutations, and local tables for DevTools. */
   inspect(): ClientInspectSnapshot;
   dispose(): void;
+  /** Detach observers, cancel owned work, and await owned `DbClient.cleanup()` once. */
+  disposeAsync(): Promise<void>;
 }
 
 export interface ClientConfig {
   readonly transport: Transport;
   readonly views: readonly ViewDef<any, any>[] | Record<string, ViewDef<any, any>>;
   readonly localData?: Record<string, readonly AnyRow[]>;
-  readonly localTables?: readonly Table<any, any, any>[];
+  readonly localTables?: readonly AnyTableSource[];
+  /** Optional externally-owned TanStack `DbClient` (UIVM detaches observers on dispose without cleaning it up). */
+  readonly dbClient?: DbClient;
+  /** Per-client collection overrides keyed by schema alias or source ID (borrowed; never mutates `dbClient`). */
+  readonly collections?: Readonly<Record<string, AnyCollection>>;
   readonly cutIdPrefix?: string;
   readonly nativeCollections?: Record<string, Collection<any, string>>;
   /** Optional zero-overhead observability / DevTools hook. */
@@ -590,7 +648,7 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
   ) {
     if (parentKey !== undefined && field !== undefined) this.path = [parentKey, field];
     for (const [rawKey, row] of collection.entries()) {
-      const key = String(rawKey);
+      const key = encodeStreamKey(rawKey as string | number);
       this.entriesMap.set(
         key,
         AsyncResult.success(clean(row as AnyRow) as A, { waiting: (row as AnyRow).$hasPendingWrites === true }) as Entry<A, E>,
@@ -609,7 +667,7 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
   private keysFromCollection(): string[] {
     const out: string[] = [];
     for (const rawKey of this.collection.keys()) {
-      const key = String(rawKey);
+      const key = encodeStreamKey(rawKey as string | number);
       if (this.entriesMap.has(key)) out.push(key);
     }
     if (out.length < this.entriesMap.size) {
@@ -675,7 +733,7 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
     const deltas: Delta<A, E>[] = [];
     const clk = clock(this.runtime?.watermark ?? 0n, 0);
     for (const change of changes) {
-      const key = String(change.key);
+      const key = encodeStreamKey(change.key as string | number);
       const old = this.entriesMap.get(key);
       const p = this.deltaPath(key);
       if (change.type === "delete") {
@@ -783,6 +841,19 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private readonly aliasSideMirror = new Map<string, ManualCollection>();
   private readonly fieldInclude = new Map<string, { mirror: ManualCollection; meta: TableMeta }>();
   private readonly includeRefs = new Map<string, Map<string, Set<string>>>();
+  private readonly viewMirrors: Array<{
+    readonly manual: ManualCollection;
+    readonly unsub: () => void;
+    readonly ownedMount?: MountedView<any>;
+  }> = [];
+  private paramObserverStop: (() => void) | undefined;
+  private privateParamsMirror?: {
+    readonly manual: ManualCollection;
+    readonly tableName: string;
+    readonly key: string;
+    readonly keyColumn: string;
+    readonly initial: AnyRow;
+  };
   private readonly resultSub: any;
   private readonly rootSub: any;
   private readonly exposed = new Map<string, Entry<RowType, unknown>>();
@@ -822,6 +893,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     view: ViewDef<any, any>,
     cutId: string,
     initialParams?: Params,
+    isolateParams = false,
   ) {
     this.client = client;
     this.view = view;
@@ -890,12 +962,61 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       this.plan.placement !== "local" ||
       !!(this.sideMirrors.size + this.includeMirrors.size + this.extraMirrors.size);
 
-    const bound: Record<string, Collection<any, string>> = {};
-    for (const [key, tableDef] of Object.entries(view.tables) as Array<[string, unknown]>) {
-      const meta = getTableMeta(tableDef as Table<any, any, any>);
+    const buildPrivateParamRow = (
+      tableName: string,
+      key: string,
+      keyColumn: string,
+      initial: AnyRow,
+      params: Params,
+    ): AnyRow => {
+      const row: AnyRow = { ...initial, [keyColumn]: key };
+      for (const spec of this.plan.params) {
+        if (spec.table !== tableName) continue;
+        const vals = params[spec.key];
+        if (vals && vals.length > 0) row[spec.column] = vals[0];
+      }
+      return row;
+    };
+
+    const bound: Record<string, Collection<any, any>> = {};
+    for (const [key, tableDef] of Object.entries(view.tables) as Array<[string, AnyTableSource]>) {
+      if (isComposableViewSource(tableDef)) {
+        const vm = this.attachComposableViewSource(tableDef, key);
+        bound[key] = vm.manual.collection;
+        continue;
+      }
+      const meta = getSourceMeta(tableDef, key);
+      if (
+        isolateParams &&
+        initialParams &&
+        isLocalSingleton(tableDef) &&
+        (key === "$params" || this.plan.params.some((s) => s.table === meta.name))
+      ) {
+        const sMeta = getSingletonMeta(tableDef);
+        const seedRow = buildPrivateParamRow(
+          meta.name,
+          sMeta.key,
+          meta.keyColumn,
+          sMeta.initial,
+          initialParams,
+        );
+        const manual = createManualCollection(meta, {
+          id: `ivm:${cutId}:params:${meta.name}`,
+          initialRows: [seedRow],
+        });
+        this.privateParamsMirror = {
+          manual,
+          tableName: meta.name,
+          key: sMeta.key,
+          keyColumn: meta.keyColumn,
+          initial: sMeta.initial,
+        };
+        bound[key] = manual.collection;
+        continue;
+      }
       const coll =
         meta.kind === "local"
-          ? client.localCollection(meta.name)
+          ? client.resolveCollection(tableDef, key)
           : (client.nativeCollection(meta.name) ??
             (meta.name === rootMeta.name
               ? this.rootMirror
@@ -1475,7 +1596,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   applyLocalParams(): void {
-    if (this.disposed || !this.remote) return;
+    if (this.disposed || !this.remote || this.privateParamsMirror) return;
     const next = this.computeParams();
     if (canonicalParams(next) === canonicalParams(this.currentParams)) return;
     this.markWaiting();
@@ -1786,9 +1907,154 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     };
   }
 
+  private attachComposableViewSource(source: ComposableViewSource, alias: string): {
+    readonly manual: ManualCollection;
+    readonly unsub: () => void;
+    readonly ownedMount?: MountedView<any>;
+  } {
+    const reuse = this.client.activeMountsByViewName();
+    let parent: MountedView<any>;
+    let ownedMount: MountedView<any> | undefined;
+    if (isDerivedView(source)) {
+      const d = mountDerivedView(this.client, source, { reuse, owned: false });
+      parent = d;
+      ownedMount = d;
+    } else {
+      const existing = reuse.get(source.name);
+      if (existing) {
+        parent = existing;
+      } else {
+        parent = this.client.mount(source);
+        ownedMount = parent;
+      }
+    }
+    const meta = getSourceMeta(source, alias);
+    const mirrorMeta: TableMeta<any> = {
+      ...meta,
+      kind: "local",
+      getKey: (row: AnyRow) => {
+        const direct = meta.getKey(row);
+        if (direct !== undefined && direct !== null && String(direct) !== "") return String(direct);
+        return String(row.__uivmMirrorKey ?? "");
+      },
+    };
+    const manual = createManualCollection(mirrorMeta, { id: `ivm:${this.cutId}:view:${alias}:${source.name}` });
+    const withKey = (k: string, val: AnyRow): AnyRow => {
+      const cleaned = clean(val);
+      const direct = meta.getKey(cleaned);
+      if (direct !== undefined && direct !== null && String(direct) !== "") return cleaned;
+      return { ...cleaned, __uivmMirrorKey: k };
+    };
+    const seedOps: Array<{ readonly type: "insert"; readonly key: string; readonly value: AnyRow }> = [];
+    for (const k of parent.rows.keys()) {
+      const e = parent.rows.get(k);
+      if (e && AsyncResult.isSuccess(e) && e.value && typeof e.value === "object") {
+        seedOps.push({ type: "insert", key: k, value: withKey(k, e.value as AnyRow) });
+      }
+    }
+    if (seedOps.length > 0) manual.apply(seedOps);
+    const unsub = parent.rows.subscribe((deltas) => {
+      if (this.disposed) return;
+      const changes: Array<
+        | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
+        | { readonly type: "delete"; readonly key: string }
+      > = [];
+      for (const d of deltas) {
+        const k = d.path[d.path.length - 1];
+        if (!k) continue;
+        if (d.weight < 0) {
+          if (manual.collection.has(k)) changes.push({ type: "delete", key: k });
+        } else if (AsyncResult.isSuccess(d.value) && d.value.value && typeof d.value.value === "object") {
+          changes.push({
+            type: manual.collection.has(k) ? "update" : "insert",
+            key: k,
+            value: withKey(k, d.value.value as AnyRow),
+          });
+        }
+      }
+      if (changes.length > 0) manual.apply(changes);
+    });
+    const record = { manual, unsub, ...(ownedMount ? { ownedMount } : {}) };
+    this.viewMirrors.push(record);
+    return record;
+  }
+
+  attachReactiveParams(paramInput: ReactiveParamInput): void {
+    const specs = this.plan.params;
+    const resolveNow = (): Params => {
+      const base = this.computeParams();
+      const next: Record<string, readonly unknown[]> = { ...base };
+      for (const [k, raw] of Object.entries(paramInput)) {
+        const val = typeof raw === "function" ? (raw as () => unknown)() : raw;
+        const vals = val === undefined || val === null ? [] : Array.isArray(val) ? val : [val];
+        let matched = false;
+        for (const spec of specs) {
+          if (spec.key === k || spec.column === k) {
+            next[spec.key] = vals;
+            matched = true;
+          }
+        }
+        if (!matched) next[k] = vals;
+      }
+      return next;
+    };
+    let lastCanon = canonicalParams(this.currentParams);
+    let scheduled = false;
+    const apply = () => {
+      if (this.disposed) return;
+      const next = resolveNow();
+      const canon = canonicalParams(next);
+      if (canon === lastCanon) return;
+      lastCanon = canon;
+      if (this.privateParamsMirror) {
+        const pm = this.privateParamsMirror;
+        const nextRow: AnyRow = { ...pm.initial, [pm.keyColumn]: pm.key };
+        for (const spec of specs) {
+          if (spec.table !== pm.tableName) continue;
+          const vals = next[spec.key];
+          if (vals && vals.length > 0) nextRow[spec.column] = vals[0];
+        }
+        pm.manual.apply([{ type: "update", key: pm.key, value: nextRow }]);
+      }
+      this.updateParams(next);
+    };
+    this.paramObserverStop = observeReactive(() => {
+      const next = resolveNow();
+      const canon = canonicalParams(next);
+      if (canon === lastCanon) return;
+      if (scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        apply();
+      });
+    });
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.paramObserverStop) {
+      try {
+        this.paramObserverStop();
+      } catch {
+        /* ignore */
+      }
+      this.paramObserverStop = undefined;
+    }
+    if (this.privateParamsMirror) {
+      this.privateParamsMirror.manual.cleanup();
+      this.privateParamsMirror = undefined;
+    }
+    for (const vm of this.viewMirrors.splice(0)) {
+      try {
+        vm.unsub();
+      } catch {
+        /* ignore */
+      }
+      vm.manual.cleanup();
+      vm.ownedMount?.dispose();
+    }
     if (this.remote) sendSafe(this.client.transport, { type: "unsubscribe", cutId: this.cutId });
     this.client.unregisterMount(this);
     this.client.emitEvent({
@@ -1843,6 +2109,7 @@ interface PendingAck {
   table: string;
   key: string;
   op: string;
+  epoch: number;
 }
 
 interface PreloadEntry {
@@ -1863,8 +2130,14 @@ let clientCounter = 0;
 
 class ClientRuntime implements IvmClient {
   readonly transport: Transport;
+  readonly dbClient: DbClient;
+  private readonly ownsDbClient: boolean;
+  private readonly collectionOverrides = new Map<string, AnyCollection>();
+  private readonly sourceOwnership = new Map<string, SourceOwnership>();
+  private readonly sourceObjects = new Map<string, AnyTableSource>();
+  private readonly observedCollections = new WeakSet<object>();
   readonly views = new Map<string, ViewDef<any, any>>();
-  readonly localCollections = new Map<string, Collection<any, string>>();
+  readonly localCollections = new Map<string, Collection<any, any>>();
   readonly localMetas = new Map<string, TableMeta>();
   readonly tableMetas = new Map<string, TableMeta>();
   readonly mounts = new Map<string, MountRuntime>();
@@ -1884,11 +2157,14 @@ class ClientRuntime implements IvmClient {
     number,
     {
       readonly action: string;
+      readonly epoch: number;
       readonly resolve: (value: any) => void;
       readonly reject: (error: unknown) => void;
     }
   >();
   private readonly persistenceHandles = new Map<string, LocalPersistenceHandle>();
+  private readonly singletonHandles = new Map<string, SingletonHandle<any>>();
+  private ownSubmissionTracker?: SubmissionTracker;
   private readonly localSingletonInitials = new Map<string, { readonly key: string; readonly keyColumn: string; readonly initial: AnyRow }>();
   private readonly externalLocalNames = new Set<string>();
   private readonly localInsertionOrder = new Map<string, Set<string>>();
@@ -1904,6 +2180,7 @@ class ClientRuntime implements IvmClient {
   >();
   private clientSeq = 0;
   private cutCounter = 0;
+  private sessionEpoch = 0;
   private readonly clientInstanceId: string;
   private readonly cutIdPrefix: string;
   private readonly eventListeners = new Set<(event: ClientDevEvent) => void>();
@@ -1913,6 +2190,7 @@ class ClientRuntime implements IvmClient {
   private readonly transportUnsub: () => void;
   private localUnsubs: Array<() => void> = [];
   private disposed = false;
+  private cleanupPromise: Promise<void> | undefined;
   private transportOnline = true;
   private transportQueued = 0;
   activeBatchPromise: Promise<unknown> | undefined;
@@ -1921,14 +2199,29 @@ class ClientRuntime implements IvmClient {
 
   constructor(config: ClientConfig) {
     this.transport = config.transport;
+    this.ownsDbClient = !config.dbClient;
+    this.dbClient = config.dbClient ?? new DbClient();
     if (config.onEvent) this.eventListeners.add(config.onEvent);
     const clientId = ++clientCounter;
     this.clientInstanceId = `c${clientId}-${Math.random().toString(36).slice(2, 7)}`;
     this.cutIdPrefix = config.cutIdPrefix ?? `cut:${this.clientInstanceId}`;
 
-    const viewList = Array.isArray(config.views)
-      ? config.views
-      : Object.values(config.views);
+    if (config.collections) {
+      for (const [key, coll] of Object.entries(config.collections)) {
+        if (!isCollection(coll)) {
+          throw new TypeError(
+            `createClient: collections["${key}"] must be a live TanStack DB Collection instance.`,
+          );
+        }
+        this.collectionOverrides.set(key, coll);
+      }
+    }
+
+    const viewList = !config.views
+      ? []
+      : Array.isArray(config.views)
+        ? config.views
+        : Object.values(config.views);
     for (const v of viewList) {
       this.views.set(v.name, v);
       this.registerViewTables(v);
@@ -1938,12 +2231,23 @@ class ClientRuntime implements IvmClient {
       this.nativeCollections.set(name, collection);
     }
 
-    const localMetas = new Map<string, TableMeta>();
+    const declaredSources: Array<readonly [string, AnyTableSource]> = [];
+    const localSources = new Map<string, { readonly source: AnyTableSource; readonly alias?: string }>();
+    const aliasesBySourceId = new Map<string, Set<string>>();
     const singletonSeeds = new Map<string, AnyRow>();
-    const registerLocal = (tableDef: unknown) => {
-      const meta = getTableMeta(tableDef as Table<any, any, any>);
+    const registerLocalSource = (tableDef: AnyTableSource, alias?: string) => {
+      if (isComposableViewSource(tableDef)) return;
+      const meta = getSourceMeta(tableDef, alias);
       if (meta.kind !== "local") return;
-      localMetas.set(meta.name, meta);
+      declaredSources.push([alias ?? meta.name, tableDef]);
+      if (alias) {
+        let set = aliasesBySourceId.get(meta.name);
+        if (!set) aliasesBySourceId.set(meta.name, (set = new Set()));
+        set.add(alias);
+      }
+      if (!localSources.has(meta.name)) {
+        localSources.set(meta.name, { source: tableDef, alias });
+      }
       if (isLocalSingleton(tableDef)) {
         const s = getSingletonMeta(tableDef);
         this.localSingletonInitials.set(meta.name, {
@@ -1955,16 +2259,39 @@ class ClientRuntime implements IvmClient {
       }
     };
     for (const v of this.views.values()) {
-      for (const tableDef of Object.values(v.tables) as unknown[]) {
-        registerLocal(tableDef);
+      for (const [alias, tableDef] of Object.entries(v.tables) as Array<[string, AnyTableSource]>) {
+        registerLocalSource(tableDef, alias);
       }
     }
     for (const tableDef of config.localTables ?? []) {
-      registerLocal(tableDef);
+      registerLocalSource(tableDef);
     }
-    for (const [name, meta] of localMetas) {
+    assertNoDuplicateSourceIds(declaredSources, "createClient", { allowSharedUivmTables: true });
+    // Normalize alias-keyed collection overrides to canonical sourceId upfront so view order never matters.
+    if (this.collectionOverrides.size > 0) {
+      for (const [sourceId, aliases] of aliasesBySourceId) {
+        let resolved: AnyCollection | undefined = this.collectionOverrides.get(sourceId);
+        for (const alias of aliases) {
+          const byAlias = this.collectionOverrides.get(alias);
+          if (!byAlias) continue;
+          if (resolved && resolved !== byAlias) {
+            throw new Error(
+              `Conflicting collection overrides for "${sourceId}" (alias "${alias}").`,
+            );
+          }
+          resolved = byAlias;
+        }
+        if (resolved) this.collectionOverrides.set(sourceId, resolved);
+      }
+    }
+    for (const [name, entry] of localSources) {
       const singletonSeed = singletonSeeds.get(name);
-      this.registerLocal(meta, config.localData?.[name] ?? (singletonSeed ? [singletonSeed] : []), `ivm:local:${clientId}`);
+      this.resolveAndRegisterLocal(
+        entry.source,
+        entry.alias,
+        config.localData?.[name] ?? (singletonSeed ? [singletonSeed] : []),
+        `ivm:local:${clientId}`,
+      );
     }
 
     const obs = config.transport as Transport & {
@@ -2026,8 +2353,8 @@ class ClientRuntime implements IvmClient {
   }
 
   private registerViewTables(view: ViewDef<any, any>): void {
-    for (const tableDef of Object.values(view.tables) as unknown[]) {
-      const meta = getTableMeta(tableDef as Table<any, any, any>);
+    for (const [alias, tableDef] of Object.entries(view.tables) as Array<[string, AnyTableSource]>) {
+      const meta = getSourceMeta(tableDef, alias);
       this.tableMetas.set(meta.name, meta);
       if (meta.kind === "server") this.knownServerTables.add(meta.name);
     }
@@ -2246,6 +2573,112 @@ class ClientRuntime implements IvmClient {
     }
   }
 
+  private findOverride(sourceId: string, alias?: string): AnyCollection | undefined {
+    const byId = this.collectionOverrides.get(sourceId);
+    const byAlias = alias && alias !== sourceId ? this.collectionOverrides.get(alias) : undefined;
+    if (byId && byAlias && byId !== byAlias) {
+      throw new Error(
+        `Conflicting collection overrides for "${sourceId}" (alias "${alias}"): different Collection instances were supplied under both alias and source ID.`,
+      );
+    }
+    return byId ?? byAlias;
+  }
+
+  private attachLocalObserver(sourceId: string, collection: AnyCollection): void {
+    if (this.observedCollections.has(collection as object)) return;
+    this.observedCollections.add(collection as object);
+    const sub = collection.subscribeChanges((changes: any[]) => {
+      if (this.disposed) return;
+      for (const ch of changes) {
+        const key = encodeStreamKey(ch.key as string | number);
+        if (ch.type === "delete") {
+          this.localInsertionOrder.get(sourceId)?.delete(key);
+          this.cancelLocalTimer(sourceId, key);
+        }
+      }
+      this.onLocalChange(sourceId);
+    });
+    this.localUnsubs.push(() => unsubscribeOf(sub));
+  }
+
+  private ensureStarted(c: AnyCollection): void {
+    if ((c as any).status === "idle") (c as any).startSyncImmediate?.();
+  }
+
+  private resolveAndRegisterLocal(
+    source: AnyTableSource,
+    alias?: string,
+    seed: readonly AnyRow[] = [],
+    idPrefix = "ivm:local:dyn",
+  ): AnyCollection {
+    const meta = getSourceMeta(source, alias);
+    const sourceId = meta.name;
+    const prev = this.sourceObjects.get(sourceId);
+    if (prev && prev !== source && (isNativeSource(prev) || isNativeSource(source))) {
+      throw new Error(`Duplicate source ID "${sourceId}" registered with incompatible sources.`);
+    }
+    if (!prev) this.sourceObjects.set(sourceId, source);
+
+    const existing = this.localCollections.get(sourceId);
+    const override = this.findOverride(sourceId, alias);
+    if (existing) {
+      if (override && override !== existing) {
+        throw new Error(`Conflicting collection override for "${sourceId}" (alias "${alias}").`);
+      }
+      return existing;
+    }
+
+    this.localMetas.set(sourceId, meta);
+    let collection: AnyCollection;
+    let ownership: SourceOwnership;
+    if (override || isNativeCollection(source)) {
+      if (!this.ownsDbClient && override && isNativeCollectionOptions(source)) {
+        let existingInDb: unknown;
+        for (const val of Object.values(this.dbClient as unknown as Record<string, unknown>)) {
+          if (val instanceof Map && val.has(source.id)) {
+            const entry = val.get(source.id) as { collection?: unknown } | undefined;
+            if (entry && isCollection(entry.collection)) {
+              existingInDb = entry.collection;
+              break;
+            }
+            if (isCollection(entry)) {
+              existingInDb = entry;
+              break;
+            }
+          }
+        }
+        if (existingInDb && existingInDb !== override) {
+          throw new Error(
+            `Conflicting collection override for "${source.id}": descriptor is already materialized to a different Collection in the injected DbClient.`,
+          );
+        }
+      }
+      collection = override ?? (source as AnyCollection);
+      ownership = "borrowed";
+    } else if (isNativeCollectionOptions(source)) {
+      collection = this.dbClient.collection(source as any);
+      ownership = this.ownsDbClient ? "owned-dbclient" : "injected-dbclient";
+    } else {
+      return this.registerLocal(meta, seed, idPrefix);
+    }
+    this.externalLocalNames.add(sourceId);
+    this.ensureStarted(collection);
+    this.sourceOwnership.set(sourceId, ownership);
+    this.localCollections.set(sourceId, collection);
+    this.attachLocalObserver(sourceId, collection);
+    return collection;
+  }
+
+  resolveCollection<S extends AnyTableSource>(source: S, alias?: string): CollectionOfSource<S> {
+    const meta = getSourceMeta(source, alias);
+    if (meta.kind === "server") {
+      throw new Error(
+        `resolveCollection("${meta.name}"): cannot resolve a server table as a local Collection. Mount a view or use client.tx / client.db.${alias ?? meta.name}.`,
+      );
+    }
+    return this.resolveAndRegisterLocal(source, alias) as CollectionOfSource<S>;
+  }
+
   private registerLocal(meta: TableMeta, seed: readonly AnyRow[], idPrefix: string): Collection<any, string> {
     this.localMetas.set(meta.name, meta);
     const external = meta.collection as Collection<any, string> | undefined;
@@ -2253,6 +2686,7 @@ class ClientRuntime implements IvmClient {
     if (external) {
       collection = external;
       this.externalLocalNames.add(meta.name);
+      this.sourceOwnership.set(meta.name, "borrowed");
       if (
         (collection as { status?: string }).status === "idle" &&
         typeof (collection as { startSyncImmediate?: () => void }).startSyncImmediate === "function"
@@ -2266,6 +2700,7 @@ class ClientRuntime implements IvmClient {
           ? seed.slice(seed.length - meta.maxRows)
           : seed;
       collection = createLocalCollection(meta, boundedSeed, `${idPrefix}:${meta.name}`);
+      this.sourceOwnership.set(meta.name, "owned");
       this.localCollections.set(meta.name, collection);
       const order = this.getLocalOrder(meta.name);
       for (const rawRow of boundedSeed) {
@@ -2277,17 +2712,7 @@ class ClientRuntime implements IvmClient {
         }
       }
     }
-    const sub = collection.subscribeChanges((changes: any[]) => {
-      for (const ch of changes) {
-        const key = String(ch.key);
-        if (ch.type === "delete") {
-          this.localInsertionOrder.get(meta.name)?.delete(key);
-          this.cancelLocalTimer(meta.name, key);
-        }
-      }
-      this.onLocalChange(meta.name);
-    });
-    this.localUnsubs.push(() => unsubscribeOf(sub));
+    this.attachLocalObserver(meta.name, collection);
     return collection;
   }
 
@@ -2331,6 +2756,8 @@ class ClientRuntime implements IvmClient {
 
   singleton<State extends object>(tableDef: LocalSingleton<State>): SingletonHandle<State> {
     const meta = getTableMeta(tableDef);
+    const cached = this.singletonHandles.get(meta.name);
+    if (cached) return cached as SingletonHandle<State>;
     const { key, initial } = getSingletonMeta(tableDef);
     const ensure = () =>
       this.localCollections.get(meta.name) ??
@@ -2352,13 +2779,23 @@ class ClientRuntime implements IvmClient {
       ensure();
       return this.txUpsert(tableDef, { ...next, [meta.keyColumn]: key });
     };
-    return Object.assign(read, {
+    const handle = Object.assign(read, {
       get: read,
       set: (partial: Partial<State>) => write({ ...readRaw(), ...partial }),
       replace: (next: State) => write(next),
       update: (fn: (prev: Readonly<State>) => State) => write(fn(readRaw())),
       subscribe,
+      field<K extends keyof State>(fieldKey: K): WritableField<State[K]> {
+        return {
+          get: () => read()[fieldKey],
+          set: (next: State[K]) => {
+            write({ ...readRaw(), [fieldKey]: next });
+          },
+        };
+      },
     }) as SingletonHandle<State>;
+    this.singletonHandles.set(meta.name, handle);
+    return handle;
   }
 
   computeParamsFor(view: ViewDef<any, any>): Params {
@@ -2394,6 +2831,15 @@ class ClientRuntime implements IvmClient {
 
   // ---- mounting & preloading ---------------------------------------------
 
+  activeMountsByViewName(): Map<string, MountedView<any>> {
+    const out = new Map<string, MountedView<any>>();
+    for (const runtime of this.mounts.values()) {
+      if (this.isUnadoptedPreload(runtime)) continue;
+      if (!out.has(runtime.view.name)) out.set(runtime.view.name, runtime);
+    }
+    return out;
+  }
+
   private resolveView(viewOrName: ViewDef<any, any> | string): ViewDef<any, any> {
     const view = typeof viewOrName === "string" ? this.views.get(viewOrName) : viewOrName;
     if (!view) throw new Error(`Unknown view "${String(viewOrName)}"`);
@@ -2401,13 +2847,14 @@ class ClientRuntime implements IvmClient {
       this.views.set(view.name, view);
       this.registerViewTables(view);
     }
-    for (const tableDef of Object.values(view.tables) as unknown[]) {
-      const meta = getTableMeta(tableDef as Table<any, any, any>);
+    for (const [alias, tableDef] of Object.entries(view.tables) as Array<[string, AnyTableSource]>) {
+      if (isComposableViewSource(tableDef)) continue;
+      const meta = getSourceMeta(tableDef, alias);
       if (meta.kind === "local" && !this.localCollections.has(meta.name)) {
         const seed = isLocalSingleton(tableDef)
           ? [{ ...getSingletonMeta(tableDef).initial, [meta.keyColumn]: getSingletonMeta(tableDef).key }]
           : [];
-        this.registerLocal(meta, seed, "ivm:local:dyn");
+        this.resolveAndRegisterLocal(tableDef, alias, seed, "ivm:local:dyn");
       }
     }
     return view;
@@ -2432,28 +2879,55 @@ class ClientRuntime implements IvmClient {
   mount<Out>(view: DerivedValueDef<Out, any, any>): MountedDerivedValue<Out>;
   mount<BaseRow, OutRow>(
     view: DerivedViewDef<BaseRow, OutRow, any, any>,
-    options?: { cutId?: string },
+    options?: MountViewOptions,
   ): MountedDerivedView<OutRow, BaseRow>;
-  mount<TTables extends Record<string, Table<any, any>>, Row>(
+  mount<TTables extends Record<string, AnyTableSource>, Row>(
     view: ViewDef<TTables, Row>,
-    options?: { cutId?: string },
+    options?: MountViewOptions,
   ): MountedView<Row>;
-  mount<Row = unknown>(viewName: string, options?: { cutId?: string }): MountedView<Row>;
+  mount<Row = unknown>(viewName: string, options?: MountViewOptions): MountedView<Row>;
   mount(
     viewOrName: ViewDef<any, any> | DerivedViewDef<any, any, any, any> | DerivedValueDef<any, any, any> | string,
-    options?: { cutId?: string },
+    options?: MountViewOptions,
   ): any {
     if (this.disposed) throw new Error("Client is disposed");
+    if (
+      viewOrName &&
+      typeof viewOrName === "object" &&
+      typeof (viewOrName as unknown as { __ivmMount?: unknown }).__ivmMount === "function"
+    ) {
+      return (viewOrName as unknown as { __ivmMount(c: IvmClient): unknown }).__ivmMount(this);
+    }
     if (isDerivedValue(viewOrName)) {
       return mountDerivedValue(this, viewOrName);
     }
     if (isDerivedView(viewOrName)) {
-      return mountDerivedView(this, viewOrName);
+      return mountDerivedView(
+        this,
+        viewOrName,
+        options ? { mountOptions: options } : undefined,
+      );
     }
     const view = this.resolveView(viewOrName);
-    const computedParams = this.computeParamsFor(view);
-    if (!options?.cutId) {
-      const key = this.preloadKey(view.name, computedParams);
+    let initialParams = this.computeParamsFor(view);
+    if (options?.params) {
+      const merged: Record<string, readonly unknown[]> = { ...initialParams };
+      for (const [k, raw] of Object.entries(options.params)) {
+        const val = typeof raw === "function" ? (raw as () => unknown)() : raw;
+        const vals = val === undefined || val === null ? [] : Array.isArray(val) ? val : [val];
+        let matched = false;
+        for (const spec of view.plan.params) {
+          if (spec.key === k || spec.column === k) {
+            merged[spec.key] = vals;
+            matched = true;
+          }
+        }
+        if (!matched) merged[k] = vals;
+      }
+      initialParams = merged;
+    }
+    if (!options?.cutId && !options?.params) {
+      const key = this.preloadKey(view.name, initialParams);
       const preloaded = this.preloads.get(key);
       if (preloaded && !preloaded.adopted) {
         clearTimeout(preloaded.timer);
@@ -2471,7 +2945,16 @@ class ClientRuntime implements IvmClient {
       }
     }
     const cutId = options?.cutId ?? `${this.cutIdPrefix}:${view.name}:${++this.cutCounter}`;
-    const runtime = new MountRuntime(this, view, cutId);
+    const runtime = new MountRuntime(
+      this,
+      view,
+      cutId,
+      options?.params ? initialParams : undefined,
+      Boolean(options?.params),
+    );
+    if (options?.params && Object.values(options.params).some((v) => typeof v === "function")) {
+      runtime.attachReactiveParams(options.params);
+    }
     this.mounts.set(cutId, runtime);
     this.notifyStatus();
     this.emitEvent({
@@ -2589,11 +3072,36 @@ class ClientRuntime implements IvmClient {
     return runtime.allMirrors().find((m) => m.meta.name === tableName);
   }
 
-  private findServerTarget(tableName: string): {
+  private ensureSubmissionTracker(): SubmissionTracker {
+    const existing = getClientSubmissionTracker(this);
+    if (existing) return existing;
+    if (!this.ownSubmissionTracker) {
+      this.ownSubmissionTracker = createSubmissionTracker(this);
+    }
+    return this.ownSubmissionTracker;
+  }
+
+  get pending(): PendingSelectors {
+    return this.ensureSubmissionTracker().pending;
+  }
+
+  get submissions(): SubmissionSelectors {
+    return this.ensureSubmissionTracker().submissions;
+  }
+
+  private findServerTarget(tableName: string, key?: string): {
     runtime: MountRuntime;
     manual: ManualCollection;
     meta: TableMeta;
   } | undefined {
+    if (key !== undefined) {
+      for (const runtime of this.mounts.values()) {
+        if (this.isUnadoptedPreload(runtime)) continue;
+        const manual = this.runtimeMirrorFor(runtime, tableName);
+        if (manual && manual.collection.has(key)) return { runtime, manual, meta: manual.meta };
+      }
+      return undefined;
+    }
     for (const runtime of this.mounts.values()) {
       if (this.isUnadoptedPreload(runtime)) continue;
       const manual = this.runtimeMirrorFor(runtime, tableName);
@@ -2619,15 +3127,18 @@ class ClientRuntime implements IvmClient {
   private findTargetFor(
     table: Table<any, any> | string,
     preferredRuntime?: MountRuntime,
+    key?: string,
   ): { runtime: MountRuntime; manual: ManualCollection; meta: TableMeta } | undefined {
     const name = tableNameOf(table);
     const descriptorMeta = tableMetaOf(table);
     if (descriptorMeta?.kind === "local") return undefined;
     if (preferredRuntime && this.mounts.has(preferredRuntime.cutId)) {
       const manual = this.runtimeMirrorFor(preferredRuntime, name);
-      if (manual) return { runtime: preferredRuntime, manual, meta: manual.meta };
+      if (manual && (key === undefined || manual.collection.has(key))) {
+        return { runtime: preferredRuntime, manual, meta: manual.meta };
+      }
     }
-    return this.findServerTarget(name);
+    return this.findServerTarget(name, key);
   }
 
   private updateCollection(coll: Collection<any, string>, key: string, fn: (row: AnyRow) => AnyRow): TxResult {
@@ -2653,11 +3164,27 @@ class ClientRuntime implements IvmClient {
     return this.nativeCollections.get(name);
   }
 
+  private assertWritableTxTarget(table: unknown): void {
+    if (isNativeSource(table)) {
+      throw new Error(
+        `Native TanStack DB collections ("${getSourceId(table)}") use their own native write/transaction API (collection.insert/update/delete or createTransaction) and cannot be mutated through client.tx.`,
+      );
+    }
+    if (
+      table &&
+      typeof table === "object" &&
+      ("plan" in table || isDerivedView(table) || isDerivedValue(table))
+    ) {
+      throw new Error("Views and derived results are read-only and cannot be mutated directly.");
+    }
+  }
+
   private txInsert(
     table: Table<any, any> | string,
     row: AnyRow,
     preferredRuntime?: MountRuntime,
   ): TxResult {
+    this.assertWritableTxTarget(table);
     const name = tableNameOf(table);
     const meta = this.resolveServerMeta(table) ?? this.localMetas.get(name);
     const cleanValue = clean(prepareInsertRow(meta, row));
@@ -2691,6 +3218,7 @@ class ClientRuntime implements IvmClient {
     fn: (row: AnyRow) => AnyRow,
     preferredRuntime?: MountRuntime,
   ): TxResult {
+    this.assertWritableTxTarget(table);
     const direct = this.localOrNative(table);
     if (direct) {
       const isLocal = this.isLocalTable(table);
@@ -2708,7 +3236,7 @@ class ClientRuntime implements IvmClient {
       }
       return res;
     }
-    const target = this.findTargetFor(table, preferredRuntime);
+    const target = this.findTargetFor(table, preferredRuntime, key);
     if (target) {
       target.runtime.clearRejection(key);
       return this.updateCollection(target.manual.collection, key, fn);
@@ -2734,12 +3262,14 @@ class ClientRuntime implements IvmClient {
     row: AnyRow,
     preferredRuntime?: MountRuntime,
   ): TxResult {
+    this.assertWritableTxTarget(table);
     const name = tableNameOf(table);
     const meta = this.resolveServerMeta(table) ?? this.localMetas.get(name);
     const prepared = prepareInsertRow(meta, row);
     const cleaned = clean(prepared);
     const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
-    const coll = this.localOrNative(table) ?? this.findTargetFor(table, preferredRuntime)?.manual.collection;
+    const coll =
+      this.localOrNative(table) ?? this.findTargetFor(table, preferredRuntime, key)?.manual.collection;
     return coll?.has(key)
       ? this.txUpdate(table, key, () => cleaned, preferredRuntime)
       : this.txInsert(table, prepared, preferredRuntime);
@@ -2767,6 +3297,10 @@ class ClientRuntime implements IvmClient {
     };
     fn(builder);
     if (queued.length === 0) return txResultFromPromise(Promise.resolve());
+
+    for (const item of queued) {
+      this.assertWritableTxTarget(item.table);
+    }
 
     const wireOps: BatchMutationOp[] = [];
     const optimisticApplies: Array<() => TxResult> = [];
@@ -2801,7 +3335,8 @@ class ClientRuntime implements IvmClient {
         continue;
       }
 
-      const target = this.findTargetFor(item.table, preferredRuntime);
+      const lookupKey = item.kind === "update" || item.kind === "delete" ? item.key : undefined;
+      const target = this.findTargetFor(item.table, preferredRuntime, lookupKey);
       const meta = target?.meta ?? this.resolveServerMeta(item.table);
 
       if (item.kind === "insert" || item.kind === "upsert") {
@@ -2875,6 +3410,7 @@ class ClientRuntime implements IvmClient {
     }
 
     const clientSeq = ++this.clientSeq;
+    const epoch = this.sessionEpoch;
     const batchPromise = new Promise<unknown>((resolve, reject) => {
       this.pendingAcks.set(clientSeq, {
         resolve,
@@ -2888,6 +3424,7 @@ class ClientRuntime implements IvmClient {
         table: "@batch",
         key: wireOps.map((o) => `${o.table}:${o.key}`).join(","),
         op: "batch",
+        epoch,
       });
       this.notifyStatus();
       this.emitEvent({
@@ -2938,6 +3475,7 @@ class ClientRuntime implements IvmClient {
     key: string,
     preferredRuntime?: MountRuntime,
   ): TxResult {
+    this.assertWritableTxTarget(table);
     const direct = this.localOrNative(table);
     if (direct) {
       if (this.isLocalTable(table)) {
@@ -2947,7 +3485,7 @@ class ClientRuntime implements IvmClient {
       }
       return attemptTx(() => direct.delete(key));
     }
-    const target = this.findTargetFor(table, preferredRuntime);
+    const target = this.findTargetFor(table, preferredRuntime, key);
     if (target) {
       target.runtime.clearRejection(key);
       return attemptTx(() => target.manual.collection.delete(key));
@@ -3013,6 +3551,7 @@ class ClientRuntime implements IvmClient {
         this.pendingVersionChain.delete(chainKey);
       }
     };
+    const epoch = this.sessionEpoch;
     return new Promise((resolve, reject) => {
       this.pendingAcks.set(clientSeq, {
         resolve: (val) => {
@@ -3032,6 +3571,7 @@ class ClientRuntime implements IvmClient {
         table,
         key: message.key,
         op: message.op,
+        epoch,
       });
       this.notifyStatus();
       this.emitEvent({
@@ -3076,10 +3616,12 @@ class ClientRuntime implements IvmClient {
       };
     }
     const clientSeq = ++this.clientSeq;
+    const epoch = this.sessionEpoch;
     const settled = new Promise<Output>((resolve, reject) => {
       // Register BEFORE transport.send so synchronous offline rejections resolve cleanly.
       this.pendingActions.set(clientSeq, {
         action: actionDef.name,
+        epoch,
         resolve,
         reject,
       });
@@ -3114,6 +3656,16 @@ class ClientRuntime implements IvmClient {
 
   resetSession(options: ResetSessionOptions = {}): void {
     if (this.disposed) return;
+    this.sessionEpoch += 1;
+    // Reject late callbacks from prior account / session before rebinding
+    for (const [seq, pending] of [...this.pendingAcks]) {
+      this.pendingAcks.delete(seq);
+      pending.reject(new Error("Session reset before mutation settled"));
+    }
+    for (const [seq, pending] of [...this.pendingActions]) {
+      this.pendingActions.delete(seq);
+      pending.reject(new Error("Session reset before action settled"));
+    }
     // 1. Evict ALL parked BFCache / preloaded cuts immediately (zero cross-user leakage!)
     for (const key of [...this.preloads.keys()]) {
       this.cancelPreload(key);
@@ -3132,10 +3684,16 @@ class ClientRuntime implements IvmClient {
     }
     if (options.clearLocal) {
       for (const [name, coll] of this.localCollections) {
-        if (keepNames.has(name) || this.externalLocalNames.has(name)) continue;
+        const meta = this.localMetas.get(name);
+        if (
+          keepNames.has(name) ||
+          this.externalLocalNames.has(name) ||
+          (meta as { persistScope?: string } | undefined)?.persistScope === "device"
+        ) {
+          continue;
+        }
         this.clearLocalTimers(name);
         this.localInsertionOrder.get(name)?.clear();
-        const meta = this.localMetas.get(name);
         for (const row of [...(coll.toArray as AnyRow[])]) {
           try {
             const k = meta ? String(meta.getKey(row)) : String(row.id ?? "");
@@ -3159,7 +3717,9 @@ class ClientRuntime implements IvmClient {
       // Clear persisted storage AFTER resetting local collections so subscribeChanges
       // doesn't re-write default/empty rows back into the old storage key!
       for (const [name, handle] of this.persistenceHandles) {
-        if (!keepNames.has(name)) handle.clear();
+        const meta = this.localMetas.get(name);
+        if (keepNames.has(name) || (meta as { persistScope?: string } | undefined)?.persistScope === "device") continue;
+        handle.clear();
       }
     }
     if (options.storagePrefix !== undefined) {
@@ -3312,6 +3872,7 @@ class ClientRuntime implements IvmClient {
       const pending = this.pendingAcks.get(seq);
       if (!pending) continue;
       this.pendingAcks.delete(seq);
+      if (pending.epoch !== this.sessionEpoch) continue;
       this.notifyStatus();
       const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
       let conflict = false;
@@ -3358,6 +3919,7 @@ class ClientRuntime implements IvmClient {
       const pending = this.pendingActions.get(seq);
       if (!pending) continue;
       this.pendingActions.delete(seq);
+      if (pending.epoch !== this.sessionEpoch) continue;
       this.notifyStatus();
       const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
       let conflict = false;
@@ -3400,6 +3962,10 @@ class ClientRuntime implements IvmClient {
     const localTables: Record<string, number> = {};
     const localTableDetails: Array<{
       readonly name: string;
+      readonly sourceId: string;
+      readonly ownership: SourceOwnership;
+      readonly readiness: string;
+      readonly execution: "client";
       readonly rows: number;
       readonly persist: boolean | string;
       readonly broadcast: boolean;
@@ -3411,8 +3977,14 @@ class ClientRuntime implements IvmClient {
       localTables[name] = rows;
       const meta = this.localMetas.get(name);
       const isSingleton = Boolean(meta?.singleton);
+      const ownership = this.sourceOwnership.get(name) ?? (this.externalLocalNames.has(name) ? "borrowed" : "owned");
+      const readiness = String((c as { status?: string }).status ?? "ready");
       localTableDetails.push({
         name,
+        sourceId: (c as { id?: string }).id || name,
+        ownership,
+        readiness,
+        execution: "client",
         rows,
         persist: meta?.persist ?? false,
         broadcast: Boolean(meta?.broadcast),
@@ -3463,7 +4035,16 @@ class ClientRuntime implements IvmClient {
     };
   }
 
-  dispose(): void {
+  private startCleanupOnce(): Promise<void> {
+    if (!this.cleanupPromise) {
+      this.cleanupPromise = this.ownsDbClient
+        ? Promise.resolve().then(() => this.dbClient.cleanup())
+        : Promise.resolve();
+    }
+    return this.cleanupPromise;
+  }
+
+  private tearDownSync(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.clearLocalTimers();
@@ -3486,6 +4067,10 @@ class ClientRuntime implements IvmClient {
       }
     }
     for (const stream of this.localStreams.values()) stream.dispose();
+    if (this.ownSubmissionTracker) {
+      this.ownSubmissionTracker.dispose();
+      this.ownSubmissionTracker = undefined;
+    }
     this.localStreams.clear();
     this.statusListeners.clear();
     this.pendingAcks.clear();
@@ -3498,6 +4083,18 @@ class ClientRuntime implements IvmClient {
     }
     this.localCollections.clear();
     this.externalLocalNames.clear();
+    this.sourceOwnership.clear();
+    this.sourceObjects.clear();
+  }
+
+  dispose(): void {
+    this.tearDownSync();
+    this.startCleanupOnce().catch(() => {});
+  }
+
+  disposeAsync(): Promise<void> {
+    this.dispose();
+    return this.startCleanupOnce();
   }
 }
 

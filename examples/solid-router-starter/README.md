@@ -1,13 +1,14 @@
 # `@doeixd/uivm` + SolidJS 2.0 + `@solidjs/router` 2.x Starter
 
-Minimal full-stack starter showing how to pair **`@doeixd/uivm/solid-router`** with **SolidJS 2.0 JSX** and **`@solidjs/router` 2.x**:
+Minimal full-stack starter showing how to pair **`@doeixd/uivm/solid-router`** (and router-free **`@doeixd/uivm/solid`**) with **SolidJS 2.0 JSX** and **`@solidjs/router` 2.x**:
 
-- `createSolidRouterBridge(() => getClient(), { routeTable, queryTables, globalViews, parkMs: 30_000 })`
-- `bridge.route({ path, views, component, children })` preserving literal `Router.paths` types
-- Automatic `intentPreload()` cut preloading with live-cut deduplication
-- Reactive `bridge.sync({ location: useLocation(), params: useParams() })` in the root layout
-- `bridge.useView(view)` inside Solid 2.0 JSX (`<For each={issues.rows()}>`) with live BFCache parking on unmount
+- Declarative schema with `defineDb({ projects: server(), issues: server(), filters: singleton(...) })` — no manual `route` localSingleton join boilerplate
+- Unified relational views with reactive `param.string(...)` parameters (`view("srStarterIssues", { from: { issues }, params: { projectId: param.string("p-core") }, query: (q, t, p) => ... })`)
+- Browser-safe unified route contracts (`route("/projects/:projectId/issues").id(...).query(...).views(...)` + `defineContractRouter`) lowered via `bridge.route({ contract, component })` with zero duplicated paths or view lists while preserving literal `Router.paths` types
+- Automatic `intentPreload()` cut preloading with live-cut deduplication and reactive `bridge.sync({ location: useLocation(), params: useParams() })`
+- Incremental keyed Solid 2.0 list rendering with `list.successKeys()` + `list.row(id)` (editing one row updates only that row's cell without notifying siblings), plus `<Show when={list.ready()}>`, `list.refreshing()`, `list.error()`, and `list.retry()`
 - One-line SSR dehydration: `await bridge.dehydrate(server, Router, request.url)`
+- Router-free SolidJS 2.0 JSX alternative (`StandaloneIssuesWidget` using `UivmProvider` + `useView` from **`@doeixd/uivm/solid`**)
 
 ## Run the runnable Node verification demo
 
@@ -19,7 +20,6 @@ npm run example:solid-router
 
 ## Files
 
-- `src/shared.ts` — shared tables (`projects`, `issues`, `route`, `filters`), URL query codecs, and views
-- `src/app.tsx` — SolidJS 2.0 JSX + `@solidjs/router` 2.x app wired with `createSolidRouterBridge`
-- `src/server.ts` — Web Standard SSE + one-line SSR `bridge.dehydrate(server, Router, req.url)` handler
-- `run.mjs` — zero-install runnable demo verifying `intentPreload`, reactive sync, `useView` + live BFCache, `loadMore`, presence, undo/redo, and SSR dehydration
+- `src/shared.ts` — declarative `defineDb` schema, URL query codecs, parameterized `view()` definitions, and unified route contracts (`route`, `defineContractRouter`)
+- `src/app.tsx` — SolidJS 2.0 JSX + `@solidjs/router` 2.x app using `bridge.route({ contract, component })` and incremental `successKeys()` + `row(id)`, plus a standalone router-free `@doeixd/uivm/solid` widget
+- `run.mjs` — zero-install runnable verification exercising contract routes, SSR dehydration, `intentPreload`, incremental `successKeys()` + `row(id)` isolation, `loadMore(2)`, `createUndoHistory` undo/redo, and router-free `UivmProvider` + `useView`

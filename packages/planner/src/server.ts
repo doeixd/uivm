@@ -35,6 +35,7 @@ import {
 } from "./action.js";
 import type { PersistenceMutationOp, ServerPersistenceAdapter } from "./drizzle.js";
 import type { IvmPubSubBridge, PubSubMutationOp } from "./pubsub.js";
+import type { AnyTableSource } from "./sources.js";
 import {
   cleanRow,
   createManualCollection,
@@ -133,8 +134,8 @@ export interface ServerConfig {
   readonly transport?: Transport;
   readonly views: readonly ViewDef<any, any>[];
   readonly tables:
-    | readonly Table<any, any, any>[]
-    | { readonly tableList: readonly Table<any, any, any>[] };
+    | readonly AnyTableSource[]
+    | { readonly tableList: readonly AnyTableSource[] };
   readonly initialData?: Record<string, readonly any[]>;
   /**
    * Optional external live TanStack DB `Collection`s (e.g. `@tanstack/electric-db-collection`,

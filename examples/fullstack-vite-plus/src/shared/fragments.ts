@@ -10,7 +10,7 @@ export const CommentItemFragment = fragment(comments, {
   createdAt: true,
 });
 
-// Co-located fragment for rows in the Project Issues list
+// Co-located fragment for rows in the Project Issues list (lean projection; comment counts come from server aggregate)
 export const IssueRowFragment = fragment(issues, {
   id: true,
   projectId: true,
@@ -21,15 +21,15 @@ export const IssueRowFragment = fragment(issues, {
   assignee: true,
   done: true,
   createdAt: true,
+});
+
+// Extended fragment for the nested Issue Detail page (adds `description` + full `comments` thread)
+export const IssueDetailFragment = IssueRowFragment.extend({
+  description: true,
   comments: includeFragment(CommentItemFragment, {
     on: (issue, comment) => eq(comment.issueId, issue.id),
     orderBy: (comment) => comment.createdAt,
   }),
-});
-
-// Extended fragment for the nested Issue Detail page (adds `description`)
-export const IssueDetailFragment = IssueRowFragment.extend({
-  description: true,
 });
 
 // Co-located fragment for sidebar & overview Project cards

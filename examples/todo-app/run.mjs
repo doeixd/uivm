@@ -1,12 +1,17 @@
 /**
- * End-to-end runnable demo exercising the compiled `@doeixd/uivm` package:
- *   - @doeixd/uivm/core (AsyncResult, Cause, Option, IvmAuthError, wire codec)
- *   - @doeixd/uivm/server (createServer, dehydrateCut)
- *   - @doeixd/uivm/client (createClient, hydrateClient, tx, preload)
- *   - @doeixd/uivm/dom (SolidJS 2.0 fine-grained h proxy, h.keyedList, h.matchEntry)
+ * End-to-end runnable showcase of `@doeixd/uivm` v0.3.3+:
+ *   - Declarative `defineDb({ todos: server(...), comments: server(...) })`
+ *   - Unified parameterized `view("projectTodos", { from, params, query })` with nested `include(...)`
+ *   - Confirmed-only SSR `dehydrateCut` -> synchronous `hydrateClient`
+ *   - Solid 2.0 props-object `h` + `h.for` + `h.matchEntry` + `defineComponent`
+ *   - Passive `withDevtools(h, createDevtoolsRecorder())` + `inspectDomNode()` attribution
+ *   - Optimistic mutation (0 extra `render()` calls), server RBAC `IvmAuthError` rollback
+ *   - Parameter transition via `mounted.updateParams` (FR-6: old rows stay visible with `waiting: true`)
+ *   - Clean teardown verifying 0 leaked keyed lists, bindings, and server cuts
  *
  * Run with: npm run example:todo
  */
+import assert from "node:assert/strict";
 import { Window } from "happy-dom";
 
 // Set up a lightweight browser DOM environment before importing @doeixd/uivm/dom
@@ -26,37 +31,45 @@ Object.assign(globalThis, {
 
 const { AsyncResult, Cause, Option, isIvmAuthError } = await import("@doeixd/uivm/core");
 const {
-  createClient,
   createInMemoryTransport,
-  defineView,
+  defineDb,
   eq,
   hydrateClient,
   include,
-  localTable,
-  table,
+  param,
+  server: serverTable,
+  view,
 } = await import("@doeixd/uivm/client");
 const { createServer, dehydrateCut } = await import("@doeixd/uivm/server");
-const { activeKeyedListCount, h, mount } = await import("@doeixd/uivm/dom");
+const {
+  activeKeyedListCount,
+  createDevtoolsRecorder,
+  defineComponent,
+  h,
+  mount,
+  trackFieldReads,
+  withDevtools,
+} = await import("@doeixd/uivm/dom");
+const { inspectDomNode } = await import("@doeixd/uivm/devtools");
 
-// 1. Declare server-owned and browser-owned tables
-const todos = table("todos", {
-  key: "id",
-  validate: (row) => typeof row.title === "string" && row.title.trim().length > 0,
-  authorize: ({ op }) => op !== "delete",
+// 1. Declarative schema — no manual `route` localTable needed!
+const db = defineDb({
+  todos: serverTable({
+    key: "id",
+    validate: (row) => typeof row.title === "string" && row.title.trim().length > 0,
+    authorize: ({ op }) => op !== "delete",
+  }),
+  comments: serverTable({ key: "id" }),
 });
-const comments = table("comments", { key: "id" });
-const route = localTable("route", { key: "id" });
 
-// 2. Define one shared relational query across server + local tables
-const projectTodos = defineView({
-  name: "projectTodos",
-  tables: { todos, comments, route },
-  query: (q, t) =>
+// 2. Unified parameterized relational view with nested `include(...)`
+const projectTodos = view("projectTodos", {
+  from: { todos: db.todos, comments: db.comments },
+  params: { projectId: param.string("p1") },
+  query: (q, t, p) =>
     q
       .from({ todos: t.todos })
-      .innerJoin({ route: t.route }, ({ todos: todo, route: r }) =>
-        eq(todo.projectId, r.projectId),
-      )
+      .where(({ todos: todo }) => eq(todo.projectId, p.projectId))
       .select(({ todos: todo }) => ({
         id: todo.id,
         title: todo.title,
@@ -78,7 +91,7 @@ const transport = createInMemoryTransport();
 const server = createServer({
   transport: transport.server,
   views: [projectTodos],
-  tables: [todos, comments],
+  tables: db,
   initialData: {
     todos: [
       { id: "t1", projectId: "p1", title: "Wire cut-line planner", done: false },
@@ -93,8 +106,17 @@ const server = createServer({
   },
 });
 
-// 4. SSR confirmed-only dehydration -> synchronous client hydration (FR-4)
-const ssrSnapshot = dehydrateCut(server, projectTodos, { "route.projectId": ["p1"] });
+// 4. Confirmed-only SSR dehydration -> synchronous client hydration (FR-4)
+const projectParamKey = projectTodos.plan.params[0].key; // "__uivm_route.projectId"
+const ssrSnapshot = dehydrateCut(server, projectTodos, { [projectParamKey]: ["p1"] });
+assert.deepEqual(
+  ssrSnapshot.tables.todos.map((t) => t.id),
+  ["t1", "t2"],
+);
+assert.deepEqual(
+  ssrSnapshot.tables.comments.map((c) => c.id),
+  ["c1", "c2"],
+);
 console.log(
   "[1] SSR snapshot for p1:",
   ssrSnapshot.tables.todos.map((t) => t.id),
@@ -102,68 +124,86 @@ console.log(
   ssrSnapshot.tables.comments.map((c) => c.id),
 );
 
-const client = createClient({
+const client = db.createClient({
   transport: transport.client,
   views: [projectTodos],
-  localData: { route: [{ id: "active", projectId: "p1" }] },
+  persist: false,
 });
 hydrateClient(client, ssrSnapshot);
 
 const mounted = client.mount(projectTodos);
+assert.deepEqual(mounted.rows.keys(), ["t1", "t2"]);
 console.log("[2] Hydrated synchronously before first frame:", mounted.rows.keys());
 
-// 5. Mount fine-grained SolidJS 2.0 DOM tree
+// 5. Higher-order `defineComponent` + modern props-object `h` + `h.for` + `h.matchEntry`
+let renderCalls = 0;
+
+const TodoRow = defineComponent("TodoRow", (b, { entry, key }) => {
+  renderCalls++;
+  return b.li(
+    {
+      "data-key": key,
+      class: () => ({
+        row: true,
+        done: AsyncResult.isSuccess(entry()) && entry().value.done,
+      }),
+    },
+    b.matchEntry(entry, {
+      onSuccess: (todo, res) => {
+        const tracked = trackFieldReads(todo);
+        return [
+          b.span({ class: "title" }, () => tracked().title),
+          b.small({ class: "state" }, () => (res().waiting ? "saving…" : "saved")),
+          b.for(() => tracked().comments, {
+            tag: "ul",
+            itemTag: "li",
+            attrs: { class: "comments" },
+            itemAttrs: (commentId) => ({ "data-comment-key": commentId }),
+            render: (comment) => b.span({ class: "comment-body" }, () => comment().body),
+          }),
+        ];
+      },
+      onFailure: (cause) =>
+        b.span({ class: "error" }, () => {
+          const err = Cause.findErrorOption(cause());
+          return Option.isSome(err)
+            ? `${isIvmAuthError(err.value) ? "AUTH" : "ERR"}: ${err.value.message}`
+            : "Error";
+        }),
+    }),
+  );
+});
+
+const TodoBoard = defineComponent("TodoBoard", (b, { viewMount }) =>
+  b.div(
+    { class: "todo-board", "data-view": projectTodos.name },
+    b.keyedList(viewMount.rows, {
+      tag: "ul",
+      attrs: { class: "todo-list" },
+      render: (entry, key) => TodoRow.with(b, { entry, key }),
+    }),
+  ),
+);
+
+// Passive single-pass DevTools instrumentation — zero extra accessor calls
+const recorder = createDevtoolsRecorder();
+const tracedH = withDevtools(h, recorder, { definitionId: projectTodos.name });
+
 const root = document.createElement("div");
 document.body.appendChild(root);
 
-let renderCalls = 0;
-const handle = mount(root, () =>
-  h.keyedList(mounted.rows, {
-    tag: "ul",
-    attrs: h.Class("todo-list"),
-    render: (entry, key) => {
-      renderCalls++;
-      return h.li(
-        [
-          h.DataKey(key),
-          h.Class(() => ({
-            row: true,
-            done: AsyncResult.isSuccess(entry()) && entry().value.done,
-          })),
-        ],
-        [
-          h.matchEntry(entry, {
-            onSuccess: (todo, res) => [
-              h.span([h.Class("title")], [h.text(() => todo().title)]),
-              h.small([h.Class("state")], [h.text(() => (res().waiting ? "saving…" : "saved"))]),
-              h.list(() => todo().comments, {
-                tag: "ul",
-                attrs: h.Class("comments"),
-                render: (comment) =>
-                  h.li([], [
-                    h.matchEntry(comment, {
-                      onSuccess: (c) => h.text(() => c().body),
-                    }),
-                  ]),
-              }),
-            ],
-            onFailure: (cause) =>
-              h.span([h.Class("error")], [
-                h.text(() => {
-                  const err = Cause.findErrorOption(cause());
-                  return Option.isSome(err)
-                    ? `${isIvmAuthError(err.value) ? "AUTH" : "ERR"}: ${err.value.message}`
-                    : "Error";
-                }),
-              ]),
-          }),
-        ],
-      );
-    },
-  }),
-);
-
+const handle = mount(root, () => TodoBoard.with(tracedH, { viewMount: mounted }));
 await transport.idle();
+
+assert.equal(root.querySelectorAll(".todo-list > li").length, 2);
+assert.equal(root.querySelectorAll(".comments > li").length, 2);
+assert.equal(server.stats().subscribeCount, 1);
+
+const titleEl = root.querySelector('[data-key="t1"] .title');
+const attribution = inspectDomNode(titleEl);
+assert.equal(attribution?.resolved.component, "TodoRow");
+assert.equal(attribution?.resolved.view, "projectTodos");
+assert.equal(attribution?.resolved.key, "t1");
 console.log(
   "[3] Mounted DOM:",
   `${root.querySelectorAll(".todo-list > li").length} todos,`,
@@ -171,13 +211,23 @@ console.log(
   `server subscriptions: ${server.stats().subscribeCount},`,
   `renderCalls: ${renderCalls}`,
 );
-
-// 6. Optimistic write -> instant DOM update with 0 additional render() calls!
-const beforeRenders = renderCalls;
-const toggleTx = client.tx.update(todos, "t1", (r) => ({ ...r, done: true }));
-const t1El = root.querySelector('[data-key="t1"]');
 console.log(
-  "[4] Optimistic toggle (sync):",
+  "[4] inspectDomNode(.title):",
+  `component=${attribution.resolved.component},`,
+  `view=${attribution.resolved.view},`,
+  `key=${attribution.resolved.key},`,
+  `tracedBindings=${recorder.bindings.size}`,
+);
+
+// 6. Optimistic toggle -> instant DOM update with 0 additional render() calls
+const beforeRenders = renderCalls;
+const toggleTx = client.db.todos.patch("t1", { done: true });
+const t1El = root.querySelector('[data-key="t1"]');
+assert.equal(t1El.classList.contains("done"), true);
+assert.equal(t1El.querySelector(".state").textContent, "saving…");
+assert.equal(renderCalls - beforeRenders, 0);
+console.log(
+  "[5] Optimistic toggle (sync):",
   `done=${t1El.classList.contains("done")},`,
   `state="${t1El.querySelector(".state").textContent}",`,
   `extra renderCalls=${renderCalls - beforeRenders}`,
@@ -185,42 +235,56 @@ console.log(
 
 await toggleTx.when("settled");
 await transport.idle();
+assert.equal(t1El.querySelector(".state").textContent, "saved");
+assert.equal(renderCalls - beforeRenders, 0);
 console.log(
-  "[5] Confirmed toggle:",
+  "[6] Confirmed toggle:",
   `state="${t1El.querySelector(".state").textContent}",`,
   `extra renderCalls=${renderCalls - beforeRenders}`,
 );
 
-// 7. Authorization gate rejection -> rollback to Failure(previousSuccess)
-const deniedTx = client.tx.delete(todos, "t1");
+// 7. Server RBAC `IvmAuthError` rejection -> rollback rendered inline
+const deniedTx = client.db.todos.delete("t1");
 await deniedTx.when("settled").catch(() => {});
 await transport.idle();
-console.log(
-  "[6] Denied delete rendered inline:",
-  root.querySelector('[data-key="t1"] .error').textContent,
-);
+const errText = root.querySelector('[data-key="t1"] .error')?.textContent ?? "";
+assert.match(errText, /^AUTH:/);
+console.log("[7] Denied delete rendered inline:", errText);
 
-// 8. Switch route localTable -> parameterized cut transitions p1 -> p2
-client.tx.update(route, "active", (r) => ({ ...r, projectId: "p2" }));
+// 8. Parameter transition p1 -> p2 via `mounted.updateParams` (FR-6: old rows stay visible with `waiting: true`)
+const buildsBeforeSwitch = server.stats().arrangementBuilds;
+mounted.updateParams({ [projectParamKey]: ["p2"] });
+client.singleton(projectTodos.tables.$params).set({ projectId: "p2" });
+assert.deepEqual(mounted.rows.keys(), ["t1", "t2"]);
+assert.equal(mounted.rows.get("t2")?.waiting, true);
 console.log(
-  "[7] Route switching p1->p2 (old rows stay visible while waiting):",
+  "[8] Param transition p1->p2 (old rows stay visible while waiting):",
   mounted.rows.keys(),
   `t2.waiting=${mounted.rows.get("t2").waiting}`,
 );
+
 await transport.idle();
+assert.deepEqual(mounted.rows.keys(), ["t3"]);
+assert.equal(root.querySelectorAll(".comments > li").length, 1);
+assert.equal(server.stats().arrangementBuilds, buildsBeforeSwitch);
 console.log(
-  "[8] Route settled on p2:",
+  "[9] Param settled on p2:",
   mounted.rows.keys(),
-  `comments=${root.querySelectorAll(".comments > li").length}`,
+  `comments=${root.querySelectorAll(".comments > li").length},`,
+  `serverArrangementRebuilds=${server.stats().arrangementBuilds - buildsBeforeSwitch}`,
 );
 
-// 9. Clean teardown -> 0 active lists, 0 active cuts
+// 9. Clean teardown -> 0 active lists, 0 leaked devtools bindings, 0 active cuts
 handle.unmount();
 mounted.dispose();
 await transport.idle();
+assert.equal(activeKeyedListCount(), 0);
+assert.equal(recorder.bindings.size, 0);
+assert.equal(server.stats().activeCuts, 0);
 console.log(
-  "[9] Cleanup verified:",
+  "[10] Cleanup verified:",
   `activeKeyedLists=${activeKeyedListCount()},`,
+  `devtoolsBindings=${recorder.bindings.size},`,
   `serverActiveCuts=${server.stats().activeCuts}`,
 );
 

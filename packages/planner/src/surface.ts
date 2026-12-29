@@ -9,7 +9,7 @@
  */
 import type { ActionDef } from "./action.js";
 import type { ActionResult, IvmClient, MountedView, SingletonHandle, ClientTx } from "./client.js";
-import { bindTableHandle, type BoundTableHandle } from "./db.js";
+import { bindTableHandle, type BoundDbEntry, type BoundTableHandle } from "./db.js";
 import {
   isDerivedView,
   mountDerivedValue,
@@ -24,7 +24,8 @@ import {
 } from "./derived.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
 import type { Params } from "./plan.js";
-import { getTableMeta, type LocalSingleton, type Table, type TableMeta, type TableOutput, type ViewDef } from "./query.js";
+import { getTableMeta, isLocalSingleton, type LocalSingleton, type Table, type TableMeta, type TableOutput, type ViewDef } from "./query.js";
+import { isNativeSource, type CollectionOfSource, type NativeSource } from "./sources.js";
 import type { IvmServer } from "./server.js";
 
 export const SERVICE_TAG_BRAND: unique symbol = Symbol("uivm.service") as never;
@@ -62,20 +63,26 @@ export type DerivedValueOutputOf<V> = V extends DerivedValueDef<infer Out, any, 
 export type ActionInputOf<A> = A extends ActionDef<infer In, any> ? In : never;
 export type ActionOutputOf<A> = A extends ActionDef<any, infer Out> ? Out : never;
 
+export type LocalStateSource = LocalSingleton<any> | Table<any, "local", any> | NativeSource;
+
 export interface RequirementsSpec<
   TViews extends Record<string, AnyViewDef<any>> = Record<string, never>,
   TWrites extends Record<string, Table<any, any, any>> = Record<string, never>,
-  TState extends Record<string, LocalSingleton<any>> = Record<string, never>,
+  TState extends Record<string, LocalStateSource> = Record<string, never>,
   TServices extends Record<string, ServiceTag<any>> = Record<string, never>,
   TValues extends Record<string, DerivedValueDef<any, any, any>> = Record<string, never>,
   TActions extends Record<string, ActionDef<any, any>> = Record<string, never>,
+  TCollections extends Record<string, NativeSource> = Record<string, never>,
 > {
   readonly views?: TViews;
   readonly values?: TValues;
   readonly writes?: TWrites;
+  /** Local reactive state: `localSingleton`, `localTable`, native `Collection`, or `CollectionOptions` (same binding rules as `client.db`). */
   readonly state?: TState;
   readonly services?: TServices;
   readonly actions?: TActions;
+  /** Native TanStack DB `Collection` or `CollectionOptions` dependencies resolved via `client.resolveCollection`. */
+  readonly collections?: TCollections;
 }
 
 type NonEmptyRecord<T> = [T] extends [undefined] ? {} : T;
@@ -100,7 +107,7 @@ type ResolvedWrites<T> = {
 };
 
 type ResolvedState<T> = {
-  readonly [K in keyof NonEmptyRecord<T>]: SingletonHandle<SingletonState<NonEmptyRecord<T>[K]>>;
+  readonly [K in keyof NonEmptyRecord<T>]: BoundDbEntry<NonEmptyRecord<T>[K]>;
 };
 
 type ResolvedServices<T> = {
@@ -113,22 +120,27 @@ type ResolvedActions<T> = {
   ) => ActionResult<ActionOutputOf<NonEmptyRecord<T>[K]>>;
 };
 
-export interface ResolvedRequirements<Spec extends RequirementsSpec<any, any, any, any, any, any>> {
+type ResolvedCollections<T> = {
+  readonly [K in keyof NonEmptyRecord<T>]: CollectionOfSource<NonEmptyRecord<T>[K]>;
+};
+
+export interface ResolvedRequirements<Spec extends RequirementsSpec<any, any, any, any, any, any, any>> {
   readonly views: ResolvedViews<Spec["views"]>;
   readonly values: ResolvedValues<Spec["values"]>;
   readonly writes: ResolvedWrites<Spec["writes"]>;
   readonly state: ResolvedState<Spec["state"]>;
+  readonly collections: ResolvedCollections<Spec["collections"]>;
   readonly services: ResolvedServices<Spec["services"]>;
   readonly actions: ResolvedActions<Spec["actions"]>;
   readonly tx: ClientTx;
 }
 
-export type ServiceInputs<Spec extends RequirementsSpec<any, any, any, any, any, any>> =
+export type ServiceInputs<Spec extends RequirementsSpec<any, any, any, any, any, any, any>> =
   keyof NonEmptyRecord<Spec["services"]> extends never
     ? { readonly services?: Record<string, never> }
     : { readonly services: ResolvedServices<Spec["services"]> };
 
-type MergeField<A, B, K extends keyof RequirementsSpec<any, any, any, any, any, any>> =
+type MergeField<A, B, K extends keyof RequirementsSpec<any, any, any, any, any, any, any>> =
   NonEmptyRecord<A extends Record<K, infer V> ? V : {}> &
   NonEmptyRecord<B extends Record<K, infer V> ? V : {}>;
 
@@ -137,32 +149,34 @@ export type MergedSpec<A, B> = {
   readonly values: MergeField<A, B, "values">;
   readonly writes: MergeField<A, B, "writes">;
   readonly state: MergeField<A, B, "state">;
+  readonly collections: MergeField<A, B, "collections">;
   readonly services: MergeField<A, B, "services">;
   readonly actions: MergeField<A, B, "actions">;
 };
 
 export function mergeRequirements<
-  A extends RequirementsSpec<any, any, any, any, any, any>,
-  B extends RequirementsSpec<any, any, any, any, any, any>,
+  A extends RequirementsSpec<any, any, any, any, any, any, any>,
+  B extends RequirementsSpec<any, any, any, any, any, any, any>,
 >(a: A, b: B): MergedSpec<A, B>;
 export function mergeRequirements<
-  A extends RequirementsSpec<any, any, any, any, any, any>,
-  B extends RequirementsSpec<any, any, any, any, any, any>,
-  C extends RequirementsSpec<any, any, any, any, any, any>,
+  A extends RequirementsSpec<any, any, any, any, any, any, any>,
+  B extends RequirementsSpec<any, any, any, any, any, any, any>,
+  C extends RequirementsSpec<any, any, any, any, any, any, any>,
 >(a: A, b: B, c: C): MergedSpec<MergedSpec<A, B>, C>;
 export function mergeRequirements<
-  A extends RequirementsSpec<any, any, any, any, any, any>,
-  B extends RequirementsSpec<any, any, any, any, any, any>,
-  C extends RequirementsSpec<any, any, any, any, any, any>,
-  D extends RequirementsSpec<any, any, any, any, any, any>,
+  A extends RequirementsSpec<any, any, any, any, any, any, any>,
+  B extends RequirementsSpec<any, any, any, any, any, any, any>,
+  C extends RequirementsSpec<any, any, any, any, any, any, any>,
+  D extends RequirementsSpec<any, any, any, any, any, any, any>,
 >(a: A, b: B, c: C, d: D): MergedSpec<MergedSpec<MergedSpec<A, B>, C>, D>;
 export function mergeRequirements(
-  ...specs: readonly RequirementsSpec<any, any, any, any, any, any>[]
-): RequirementsSpec<any, any, any, any, any, any> {
+  ...specs: readonly RequirementsSpec<any, any, any, any, any, any, any>[]
+): RequirementsSpec<any, any, any, any, any, any, any> {
   const views: Record<string, AnyViewDef<any>> = {};
   const values: Record<string, DerivedValueDef<any, any, any>> = {};
   const writes: Record<string, Table<any, any, any>> = {};
-  const state: Record<string, LocalSingleton<any>> = {};
+  const state: Record<string, LocalStateSource> = {};
+  const collections: Record<string, NativeSource> = {};
   const services: Record<string, ServiceTag<any>> = {};
   const actions: Record<string, ActionDef<any, any>> = {};
   for (const spec of specs) {
@@ -171,10 +185,11 @@ export function mergeRequirements(
     if (spec.values) Object.assign(values, spec.values);
     if (spec.writes) Object.assign(writes, spec.writes);
     if (spec.state) Object.assign(state, spec.state);
+    if (spec.collections) Object.assign(collections, spec.collections);
     if (spec.services) Object.assign(services, spec.services);
     if (spec.actions) Object.assign(actions, spec.actions);
   }
-  return { views, values, writes, state, services, actions };
+  return { views, values, writes, state, collections, services, actions };
 }
 
 export interface SurfaceDisposeOptions {
@@ -184,13 +199,13 @@ export interface SurfaceDisposeOptions {
   readonly maxParked?: number;
 }
 
-export interface ResolvedSurfaceHandle<Spec extends RequirementsSpec<any, any, any, any, any, any>> {
+export interface ResolvedSurfaceHandle<Spec extends RequirementsSpec<any, any, any, any, any, any, any>> {
   readonly req: ResolvedRequirements<Spec>;
   dispose(options?: SurfaceDisposeOptions): void;
 }
 
 export interface Surface<
-  Spec extends RequirementsSpec<any, any, any, any, any, any>,
+  Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
   Props = void,
   Out = unknown,
 > {
@@ -223,7 +238,7 @@ export interface Surface<
  * requirements (`views`, `values`, `writes`, `state`, `services`, `actions`).
  */
 export function defineSurface<
-  const Spec extends RequirementsSpec<any, any, any, any, any, any>,
+  const Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
   Props = void,
   Out = unknown,
 >(
@@ -321,11 +336,24 @@ export function defineSurface<
         writes[alias] = bindTableHandle(client, tbl);
       }
 
-      const state: Record<string, SingletonHandle<any>> = {};
-      for (const [alias, singletonDef] of Object.entries(requires.state ?? {}) as Array<
-        [string, LocalSingleton<any>]
+      const state: Record<string, unknown> = {};
+      for (const [alias, localDef] of Object.entries(requires.state ?? {}) as Array<
+        [string, LocalStateSource]
       >) {
-        state[alias] = client.singleton(singletonDef);
+        if (isNativeSource(localDef)) {
+          state[alias] = client.resolveCollection(localDef, alias);
+        } else if (isLocalSingleton(localDef)) {
+          state[alias] = client.singleton(localDef);
+        } else {
+          state[alias] = bindTableHandle(client, localDef);
+        }
+      }
+
+      const collections: Record<string, unknown> = {};
+      for (const [alias, source] of Object.entries(requires.collections ?? {}) as Array<
+        [string, NativeSource]
+      >) {
+        collections[alias] = client.resolveCollection(source, alias);
       }
 
       const actions: Record<string, (input: any) => ActionResult<any>> = {};
@@ -340,6 +368,7 @@ export function defineSurface<
         values: mountedValues,
         writes,
         state,
+        collections,
         services,
         actions,
         tx: client.tx,

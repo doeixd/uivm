@@ -5,10 +5,22 @@
  * completely out of production bundles unless explicitly imported.
  */
 
+import {
+  createTraceRecorder,
+  inspectDomNode,
+  redactTraceValue,
+  type DomAttributionChain,
+  type RedactedTraceExport,
+  type TraceRecorder,
+} from "./trace-protocol.js";
+
+export * from "./trace-protocol.js";
+
 export interface DevtoolsClientEvent {
   readonly type: string;
   readonly cutId?: string;
   readonly view?: string;
+  readonly params?: Record<string, readonly unknown[]>;
   readonly watermark?: bigint;
   readonly deltaCount?: number;
   readonly clientSeq?: number;
@@ -69,6 +81,10 @@ export interface DevtoolsStatusSnapshot {
 
 export interface DevtoolsLocalTableDetail {
   readonly name: string;
+  readonly sourceId?: string;
+  readonly ownership?: string;
+  readonly readiness?: string;
+  readonly execution?: string;
   readonly rows: number;
   readonly persist: boolean | string;
   readonly broadcast: boolean;
@@ -111,9 +127,13 @@ export interface MountDevtoolsOptions {
   readonly position?: "bottom-right" | "bottom-left";
   /** Color theme. Defaults to saved preference, or `"dark"`. */
   readonly theme?: "dark" | "light" | "system";
+  /** Optional external TraceRecorder to share with Vite DevTools / CLI adapters. */
+  readonly recorder?: TraceRecorder;
 }
 
 export interface DevtoolsHandle {
+  /** Shared passive TraceEvent v1 recorder. */
+  readonly recorder: TraceRecorder;
   /** Force a snapshot refresh from `client.inspect()`. */
   refresh(): void;
   /** Toggle drawer open/closed state. */
@@ -124,6 +144,10 @@ export interface DevtoolsHandle {
   setTheme(theme: "dark" | "light"): void;
   /** Current active theme. */
   getTheme(): "dark" | "light";
+  /** Inspect a DOM node using the WeakMap attribution registry. */
+  inspectNode(node: Node | null): DomAttributionChain | undefined;
+  /** Export a sanitized, JSON-safe TraceEvent v1 trace bundle. */
+  exportTrace(): RedactedTraceExport;
   /** Remove the overlay and detach all listeners. */
   unmount(): void;
 }
@@ -170,6 +194,13 @@ const CSS = `
 .uvdt-row{display:flex;align-items:center;gap:7px;min-width:0}
 .uvdt-btn{background:transparent;color:var(--dt-muted);border:1px solid transparent;border-radius:5px;padding:3px 7px;cursor:pointer;font:inherit;font-size:11px;transition:background .12s,color .12s}
 .uvdt-btn:hover{background:var(--dt-hover);color:var(--dt-strong)}
+.uvdt-btn.on{background:var(--dt-hover);color:var(--dt-strong);border-color:var(--dt-border-hi)}
+.uvdt-btn.rec{color:var(--dt-err);border-color:var(--dt-err)}
+.uvdt-prof-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 12px;background:var(--dt-surface);border-bottom:1px solid var(--dt-border);font-size:11px}
+.uvdt-insp{margin:8px 12px 0;padding:8px 10px;border:1px solid var(--dt-border-hi);border-radius:8px;background:var(--dt-surface)}
+.uvdt-chain{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding-top:6px;border-top:1px solid var(--dt-border)}
+.uvdt-chain-step{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;font-size:11px}
+.uvdt-hl{position:fixed;pointer-events:none;z-index:999998;border:2px solid #10b981;background:rgba(16,185,129,.12);border-radius:3px;transition:all .05s}
 .uvdt-tabs{display:flex;gap:14px;padding:0 12px;background:var(--dt-bg);border-bottom:1px solid var(--dt-border)}
 .uvdt-tab{background:transparent;color:var(--dt-dim);border:none;border-bottom:2px solid transparent;padding:8px 2px;margin-bottom:-1px;cursor:pointer;font:inherit;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:5px;transition:color .12s,border-color .12s}
 .uvdt-tab:hover{color:var(--dt-text)}
@@ -352,7 +383,7 @@ function summarizeEvent(event: DevtoolsClientEvent): string {
     case "session:reset":
       return "Session reset & caches cleared";
     default:
-      return safeJson(event, 0);
+      return safeJson(redactTraceValue(event), 0);
   }
 }
 
@@ -430,7 +461,7 @@ function dotClass(snap: DevtoolsInspectSnapshot): string {
 }
 
 function renderDataBlock(title: string, data: unknown): HTMLElement {
-  const json = safeJson(data, 2);
+  const json = safeJson(redactTraceValue(data), 2);
   const copyBtn = el(
     "button",
     {
@@ -495,6 +526,8 @@ export function mountDevtools(
 
   const maxEvents = Math.max(10, options.maxEvents ?? 100);
   const pos = options.position ?? "bottom-right";
+  const ownsRecorder = !options.recorder;
+  const recorder = options.recorder ?? createTraceRecorder(client, { maxEvents: Math.max(maxEvents, 500) });
 
   let open = Boolean(options.initiallyOpen);
   let theme: Theme = resolveInitialTheme(options.theme);
@@ -511,6 +544,13 @@ export function mountDevtools(
   const expanded = new Set<string>();
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let unmounted = false;
+
+  // Element picker & attribution inspector state (never stores DOM Node references!)
+  let pickerActive = false;
+  let inspectedChain: DomAttributionChain | null = null;
+  let inspectedMissTarget: string | null = null;
+  let highlightEl: HTMLDivElement | null = null;
+  let pickerCleanup: (() => void) | undefined;
 
   // Custom draggable position (null = anchored to default bottom-left / bottom-right corner)
   let customPos: { x: number; y: number } | null = loadSavedPos();
@@ -768,6 +808,255 @@ export function mountDevtools(
 
   const bodyEl = el("div", { class: "uvdt-body" }, [cutsPane, statePane, eventsPane]);
 
+  const inspectorCardEl = el("div", { style: "display:none" });
+
+  function renderInspectorCard(): void {
+    if (!open) return;
+    if (!inspectedChain && !inspectedMissTarget) {
+      inspectorCardEl.style.display = "none";
+      inspectorCardEl.replaceChildren();
+      return;
+    }
+    inspectorCardEl.style.display = "";
+    const closeBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "uvdt-btn",
+        title: "Dismiss inspector",
+        onClick: () => {
+          inspectedChain = null;
+          inspectedMissTarget = null;
+          renderInspectorCard();
+        },
+      },
+      "✕",
+    );
+
+    if (!inspectedChain) {
+      inspectorCardEl.replaceChildren(
+        el("div", { class: "uvdt-insp", "data-uivm-dt-inspector": "empty" }, [
+          el("div", { class: "uvdt-top" }, [
+            el("span", { class: "uvdt-name uvdt-mono" }, `Picked: ${inspectedMissTarget ?? "unknown"}`),
+            closeBtn,
+          ]),
+          el("div", { class: "uvdt-dim", style: "margin-top:4px" }, "No UIVM attribution metadata registered on this node or its ancestors."),
+        ]),
+      );
+      return;
+    }
+
+    const r = inspectedChain.resolved;
+    const summaryRows: HTMLElement[] = [];
+    if (r.binding) summaryRows.push(statCell("Binding", r.binding));
+    if (r.component || r.surface) summaryRows.push(statCell("Component / Surface", [r.component, r.surface].filter(Boolean).join(" · ")));
+    if (r.view) {
+      const viewsLabel = r.parentViews?.length ? `${r.view} ← ${r.parentViews.join(" ← ")}` : r.view;
+      summaryRows.push(statCell("View", viewsLabel));
+    }
+    if (r.fragment || r.relation) {
+      summaryRows.push(statCell("Fragment / Relation", [r.fragment, r.relation].filter(Boolean).join(" · ")));
+    }
+    if (r.cutId || r.placement) {
+      summaryRows.push(statCell("Cut / Placement", [r.cutId, r.placement].filter(Boolean).join(" · ")));
+    }
+    if (r.table || r.key) {
+      summaryRows.push(statCell("Table / Key", [r.table, r.key].filter(Boolean).join(":")));
+    }
+    if (r.source) {
+      const loc = `${r.source.file}${r.source.line !== undefined ? `:${r.source.line}` : ""}${r.source.column !== undefined ? `:${r.source.column}` : ""}`;
+      summaryRows.push(statCell("Source", loc));
+    }
+
+    const chainSteps = inspectedChain.chain.map((entry, idx) => {
+      const m = entry.meta;
+      const parts = [
+        m.label,
+        m.binding ? `binding=${m.binding}` : "",
+        m.component ? `component=${m.component}` : "",
+        m.surface ? `surface=${m.surface}` : "",
+        m.view ? `view=${m.view}` : "",
+        m.fragment ? `fragment=${m.fragment}` : "",
+        m.relation ? `rel=${m.relation}` : "",
+        m.cutId ? `cut=${m.cutId}` : "",
+      ].filter(Boolean);
+      return el("div", { class: "uvdt-chain-step uvdt-mono" }, [
+        el("span", { class: "uvdt-dim" }, idx === 0 ? "Node" : "↑"),
+        el("span", { class: "uvdt-ok" }, entry.tagName),
+        parts.length > 0 && el("span", { class: "uvdt-muted" }, parts.join(" · ")),
+      ]);
+    });
+
+    inspectorCardEl.replaceChildren(
+      el("div", { class: "uvdt-insp", "data-uivm-dt-inspector": "true" }, [
+        el("div", { class: "uvdt-top" }, [
+          el("span", { class: "uvdt-name uvdt-mono" }, `Picked: ${inspectedChain.target}`),
+          closeBtn,
+        ]),
+        summaryRows.length > 0 && el("div", { class: "uvdt-grid", style: "margin-top:6px;margin-bottom:4px" }, summaryRows),
+        el("div", { class: "uvdt-chain" }, chainSteps),
+      ]),
+    );
+  }
+
+  function removeHighlight(): void {
+    if (highlightEl) {
+      highlightEl.remove();
+      highlightEl = null;
+    }
+  }
+
+  function updateHighlight(target: Element): void {
+    if (!highlightEl) {
+      highlightEl = el("div", { class: "uvdt-hl", "data-uivm-dt-highlight": "true" });
+      document.body.appendChild(highlightEl);
+    }
+    const rect = target.getBoundingClientRect();
+    highlightEl.style.left = `${Math.round(rect.left)}px`;
+    highlightEl.style.top = `${Math.round(rect.top)}px`;
+    highlightEl.style.width = `${Math.max(0, Math.round(rect.width))}px`;
+    highlightEl.style.height = `${Math.max(0, Math.round(rect.height))}px`;
+  }
+
+  const pickerBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "uvdt-btn",
+      title: "Pick DOM element to inspect UIVM binding attribution",
+      "data-uivm-dt-picker": "true",
+      "aria-pressed": "false",
+      onClick: () => setPickerActive(!pickerActive),
+    },
+    "Pick",
+  );
+
+  function setPickerActive(next: boolean): void {
+    if (pickerActive === next) return;
+    pickerActive = next;
+    pickerBtn.className = pickerActive ? "uvdt-btn on" : "uvdt-btn";
+    pickerBtn.setAttribute("aria-pressed", pickerActive ? "true" : "false");
+    pickerBtn.textContent = pickerActive ? "Picking…" : "Pick";
+
+    pickerCleanup?.();
+    pickerCleanup = undefined;
+    removeHighlight();
+
+    if (!pickerActive || typeof document === "undefined") return;
+
+    const resolveEventTarget = (e: Event): EventTarget | null => {
+      if (typeof e.composedPath === "function") {
+        const path = e.composedPath();
+        if (path.length > 0 && path[0] !== undefined) return path[0];
+      }
+      return e.target;
+    };
+
+    const isInsideDevtools = (n: EventTarget | null): boolean =>
+      n instanceof Node && (rootEl.contains(n) || n === highlightEl);
+
+    const onHover = (e: Event) => {
+      const rawTarget = resolveEventTarget(e);
+      if (isInsideDevtools(rawTarget)) {
+        removeHighlight();
+        return;
+      }
+      const hoverEl =
+        rawTarget instanceof Element
+          ? rawTarget
+          : rawTarget instanceof Node
+            ? rawTarget.parentElement
+            : null;
+      if (hoverEl) {
+        updateHighlight(hoverEl);
+      }
+    };
+
+    const onClick = (e: MouseEvent) => {
+      const rawTarget = resolveEventTarget(e);
+      if (isInsideDevtools(rawTarget)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const target = rawTarget instanceof Node ? rawTarget : null;
+      const chain = inspectDomNode(target);
+      if (chain) {
+        inspectedChain = chain;
+        inspectedMissTarget = null;
+      } else {
+        inspectedChain = null;
+        inspectedMissTarget =
+          target instanceof Element ? target.tagName.toLowerCase() : (target?.nodeName ?? "node");
+      }
+      setPickerActive(false);
+      renderInspectorCard();
+    };
+
+    document.addEventListener("mouseover", onHover, true);
+    document.addEventListener("pointermove", onHover, true);
+    document.addEventListener("click", onClick, true);
+    pickerCleanup = () => {
+      document.removeEventListener("mouseover", onHover, true);
+      document.removeEventListener("pointermove", onHover, true);
+      document.removeEventListener("click", onClick, true);
+      removeHighlight();
+    };
+  }
+
+  // Profiler bar (Record / Stop, Export Redacted Trace, live summary counters)
+  const profileSummaryEl = el("span", { class: "uvdt-dim uvdt-mono", "data-uivm-dt-summary": "true" });
+  const profileBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "uvdt-btn",
+      title: "Start or stop explicit trace profiling session",
+      "data-uivm-dt-profile": "true",
+      onClick: () => {
+        if (recorder.isProfiling()) recorder.stopProfiling();
+        else recorder.startProfiling();
+        renderProfilerBar();
+      },
+    },
+    "Record",
+  );
+  const exportBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "uvdt-btn",
+      title: "Export redacted TraceEvent v1 JSON",
+      "data-uivm-dt-export": "true",
+      onClick: () => {
+        const exported = recorder.exportRedactedTrace();
+        const json = safeJson(exported, 2);
+        try {
+          void navigator.clipboard?.writeText(json);
+        } catch {
+          /* ignore in headless environments */
+        }
+        exportBtn.textContent = "Exported";
+        const t = setTimeout(() => {
+          exportBtn.textContent = "Export";
+        }, 1200);
+        (t as { unref?: () => void }).unref?.();
+      },
+    },
+    "Export",
+  );
+  const profilerBarEl = el("div", { class: "uvdt-prof-bar" }, [
+    el("div", { class: "uvdt-row" }, [profileBtn, exportBtn]),
+    profileSummaryEl,
+  ]);
+
+  function renderProfilerBar(): void {
+    if (!open) return;
+    const sum = recorder.getProfileSummary();
+    profileBtn.textContent = sum.active ? "Stop" : "Record";
+    profileBtn.className = sum.active ? "uvdt-btn rec" : "uvdt-btn";
+    const bytesLabel = sum.bytes >= 1024 ? `${(sum.bytes / 1024).toFixed(1)}KB` : `${sum.bytes}B`;
+    profileSummaryEl.textContent = `${sum.totalEvents} ev · ${sum.deltas} Δ · ${bytesLabel} · ${sum.rejects} rej`;
+  }
+
   const themeBtn = el(
     "button",
     {
@@ -804,6 +1093,7 @@ export function mountDevtools(
   const hdrEl = el("div", { class: "uvdt-hdr", title: "Drag to move" }, [
     el("div", { class: "uvdt-row" }, [hdrDot, el("span", { class: "uvdt-brand" }, "UIVM"), hdrWm]),
     el("div", { class: "uvdt-row" }, [
+      pickerBtn,
       themeBtn,
       el(
         "button",
@@ -834,6 +1124,8 @@ export function mountDevtools(
   const panelEl = el("div", { class: "uvdt-panel", "data-uivm-devtools-panel": "true" }, [
     hdrEl,
     tabsRow,
+    profilerBarEl,
+    inspectorCardEl,
     bodyEl,
   ]);
 
@@ -1118,6 +1410,8 @@ export function mountDevtools(
             : undefined;
         const kvEntries = singletonObj ? Object.entries(singletonObj).slice(0, 6) : [];
         const traits = [
+          t.ownership && t.ownership !== "owned" ? t.ownership : "",
+          t.readiness && t.readiness !== "ready" ? t.readiness : "",
           t.singleton ? "singleton" : "",
           t.persist ? (typeof t.persist === "string" ? `persist:${t.persist}` : "persist") : "",
           t.broadcast ? "broadcast" : "",
@@ -1153,12 +1447,21 @@ export function mountDevtools(
               el(
                 "div",
                 { class: "uvdt-exp" },
-                samples && samples.length > 0
-                  ? renderDataBlock(
-                      t.singleton ? "Current state" : `Rows (${samples.length})`,
-                      t.singleton ? samples[0] : samples,
-                    )
-                  : el("div", { class: "uvdt-dim" }, "Empty table."),
+                [
+                  (t.sourceId || t.ownership || t.readiness) &&
+                    el("div", { class: "uvdt-grid" }, [
+                      statCell("Source ID", t.sourceId ?? t.name),
+                      statCell("Ownership", t.ownership ?? "owned"),
+                      statCell("Readiness", t.readiness ?? "ready"),
+                      statCell("Execution", t.execution ?? "client"),
+                    ]),
+                  samples && samples.length > 0
+                    ? renderDataBlock(
+                        t.singleton ? "Current state" : `Rows (${samples.length})`,
+                        t.singleton ? samples[0] : samples,
+                      )
+                    : el("div", { class: "uvdt-dim" }, "Empty table."),
+                ],
               ),
           ]),
         );
@@ -1254,9 +1557,12 @@ export function mountDevtools(
       if (panelEl.parentNode !== rootEl) rootEl.appendChild(panelEl);
       renderHeader();
       renderTabs();
+      renderProfilerBar();
+      renderInspectorCard();
       renderActivePane(true);
       applyPosition(true);
     } else {
+      if (pickerActive) setPickerActive(false);
       if (panelEl.parentNode === rootEl) rootEl.removeChild(panelEl);
       if (pillBtn.parentNode !== rootEl) rootEl.appendChild(pillBtn);
       renderPill();
@@ -1283,6 +1589,7 @@ export function mountDevtools(
     if (open) {
       renderHeader();
       renderTabs();
+      renderProfilerBar();
       renderActivePane(force);
     } else {
       renderPill();
@@ -1309,7 +1616,14 @@ export function mountDevtools(
   let onResize: (() => void) | undefined;
   if (typeof window !== "undefined") {
     onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || !open) return;
+      if (e.key !== "Escape") return;
+      if (pickerActive) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPickerActive(false);
+        return;
+      }
+      if (!open) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       setOpen(false);
@@ -1342,8 +1656,12 @@ export function mountDevtools(
         if (open) {
           renderHeader();
           renderTabs();
-          if (tab === "events") prependEvents(batch);
-          else renderActivePane(false);
+          renderProfilerBar();
+          if (tab === "events") {
+            prependEvents(batch);
+          } else {
+            renderActivePane(false);
+          }
         } else {
           renderPill();
         }
@@ -1376,15 +1694,19 @@ export function mountDevtools(
   }
 
   return {
+    recorder,
     refresh: () => syncSnapshot(true),
     setOpen,
     isOpen: () => open,
     setTheme,
     getTheme: () => theme,
+    inspectNode: (node: Node | null) => inspectDomNode(node),
+    exportTrace: () => recorder.exportRedactedTrace(),
     unmount() {
       if (unmounted) return;
       unmounted = true;
       setPolling(false);
+      setPickerActive(false);
       activeDragCleanup?.();
       if (typeof window !== "undefined") {
         if (onKeyDown) {
@@ -1405,6 +1727,13 @@ export function mountDevtools(
         unsubStatus?.();
       } catch {
         /* ignore */
+      }
+      if (ownsRecorder) {
+        try {
+          recorder.dispose();
+        } catch {
+          /* ignore */
+        }
       }
       unsubEvents = undefined;
       unsubStatus = undefined;

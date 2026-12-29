@@ -27,7 +27,7 @@ Built-in codecs: `urlParam.string`, `urlParam.number`, `urlParam.boolean`, `urlP
 
 ## 2. Built-in Nested Router (`@doeixd/uivm/router`)
 
-Zero-dependency (`5.90 KB gz`) strictly typed nested router with persistent layouts, parallel async `loader()`s, hover/intent prefetching, live BFCache (`client.park()`), scroll restoration, auto-tracked `router.current()` / `router.params()` / `router.query()` / `router.isActive()`, declarative `routerOutlet`, and one-line SSR `dehydrate()`:
+Zero-dependency strictly typed nested router with persistent layouts, parallel async `loader()`s, hover/intent prefetching, live BFCache (`client.park()`), scroll restoration, auto-tracked `router.current()` / `router.params()` / `router.query()` / `router.isActive()`, declarative `routerOutlet`, and one-line SSR `dehydrate()`:
 
 ```ts
 import { defineRoute, defineRouter, routerLink, routerOutlet } from "@doeixd/uivm/router";
@@ -178,13 +178,62 @@ export const clientRouterDef = sharedRouterDef.withSurfaces(
 
 ---
 
-## 3. `@solidjs/router` 2.x Adapter (`@doeixd/uivm/solid-router`)
+## 3. Unified Route Contracts (`route()`, `routeFragment()`, `defineContractRouter()`)
 
-Zero hard dependency on `@solidjs/router` (`1.25 KB gz`), designed for SolidJS 2.0 JSX + `@solidjs/router` 2.x:
+Declare shared route data requirements, staged DAG fragments, actions, local state, SSR gating modifiers, and optional browser surfaces in one composable contract (`@doeixd/uivm/router` & `@doeixd/uivm/client`):
+
+```ts
+import {
+  route,
+  routeFragment,
+  routeView, // alias: viewReq
+  defineContractRouter,
+} from "@doeixd/uivm/router";
+
+// Reusable staged fragment (supports DAG dependencies & abortable resolution):
+const ProjectHeaderFragment = routeFragment("projectHeader", ({ params }) => ({
+  project: routeView(activeProjectView).withParams({ projectId: params.projectId }).required(),
+}));
+
+// Browser-free shared contract (safe on server, compiler, and Solid JSX via `useSurface` / `bridge.route`):
+export const IssuesRoute = route("/projects/:projectId/issues")
+  .use(ProjectHeaderFragment)
+  .views(({ params }) => ({
+    issues: routeView(projectIssuesView).withParams({ projectId: params.projectId }).eager().retain(30_000),
+    activity: routeView(activityFeedView).defer(),       // streams after initial render
+    settingsWarmup: routeView(settingsView).preloadOnly(), // warms on hover only; excluded from surface data
+  }))
+  .state({ filters })
+  .actions({ complete: commands.issues.complete })
+  .head(({ params }) => ({ title: `Issues · ${params.projectId}` }));
+
+// Attach a DOM `h` surface immutably on the client (original contract stays browser-free):
+export const IssuesPageContract = IssuesRoute.withSurface(({ views, state, actions }) =>
+  renderIssues(views.issues, state.filters, actions.complete),
+);
+
+// Compile contracts directly into a standard UIVM RouterDefinition:
+export const contractRouterDef = defineContractRouter([IssuesPageContract], {
+  queryTables: [filtersUrl],
+});
+```
+
+- **View requirement modifiers (`routeView(v)`):**
+  - Availability: `.required()` (gates SSR headers: empty → 404, denied → 403, error → 500) vs default optional.
+  - Scheduling: `.eager()` (default), `.defer()`, `.preloadOnly()`, `.lazy()`.
+  - Freshness & BFCache: `.live()` (default), `.static({ staleWhileRevalidate? })`, `.retain(ms)`.
+  - Contradictory combinations (e.g. `.required().defer()`, `.required().preloadOnly()`, `.required().lazy()`, `.static().retain(ms)`) fail fast with `RouteContractError("CONTRADICTORY_MODIFIERS")`.
+- **Direct execution & lowering:** `await IssuesRoute.resolve(server, url, { session })` (authoritative SSR), `await IssuesRoute.mount(client, urlOrParams)` (client mount), `IssuesRoute.toSurface()`, `IssuesRoute.toRouteDef()`, or pass directly to `useSurface(IssuesRoute)` (`@doeixd/uivm/solid`) and `bridge.route({ contract: IssuesRoute, component: IssuesPage })` (`@doeixd/uivm/solid-router`).
+
+---
+
+## 4. `@solidjs/router` 2.x Adapter (`@doeixd/uivm/solid-router`)
+
+Zero hard dependency on `@solidjs/router`, designed for SolidJS 2.0 JSX + `@solidjs/router` 2.x (for router-free Solid 2 JSX apps, use `@doeixd/uivm/solid` — see [dom-and-devtools.md](dom-and-devtools.md)):
 
 ```tsx
 import { createRouter, defineRoutes, intentPreload, useLocation, useParams } from "@solidjs/router";
-import { createSolidRouterBridge } from "@doeixd/uivm/solid-router";
+import { createSolidRouterBridge, createContractRouteConfig } from "@doeixd/uivm/solid-router";
 
 export const bridge = createSolidRouterBridge(() => getClient(), {
   routeTable: route,
@@ -201,7 +250,9 @@ export const Router = createRouter({
       views: [activeProjectView],
       component: ProjectLayout,
       children: [
-        bridge.route({ path: "/issues", views: [projectIssuesView], component: Issues }),
+        // Lower a shared RouteContract + Solid JSX component directly (preserves literal path types & preload metadata!):
+        bridge.route({ contract: IssuesRoute, component: Issues }),
+        // Or attach views / surfaces directly:
         bridge.route({ path: "/issues/:issueId", surface: DetailSurface, component: IssueDetail }),
       ],
     }),
@@ -216,8 +267,13 @@ export const Router = createRouter({
   }}
 </Router>
 
-// Inside JSX route components (0ms preload/BFCache adoption + auto-park on onCleanup):
-const issues = bridge.useView(projectIssuesView); // { rows, entries, one, value, count, waiting, mounted }
+// Inside JSX route components (delegates to `@doeixd/uivm/solid` incremental keyed store;
+// 0ms preload/BFCache adoption + auto-park on onCleanup):
+const issues = bridge.useView(projectIssuesView, {
+  // parkMs?: 30_000, maxParked?: 12, params?: ..., keepPreviousData?: false
+});
+// Handle: { successKeys, allKeys, row(id), rows, entries, one, value, count,
+//           ready, refreshing, waiting, error, retry(), mounted, stats(), dispose() }
 
 // One-line SSR dehydration from `@solidjs/router`'s `Router.match(url)`:
 const snap = await bridge.dehydrate(server, Router, request.url);

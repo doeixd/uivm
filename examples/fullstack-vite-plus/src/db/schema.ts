@@ -1,5 +1,11 @@
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
+export const priorities = ["low", "medium", "high"] as const;
+export const statuses = ["backlog", "in_progress", "done"] as const;
+
+export type IssuePriority = (typeof priorities)[number];
+export type IssueStatus = (typeof statuses)[number];
+
 export const projectsTable = sqliteTable("projects", {
   id: text("id").primaryKey(),
   slug: text("slug").notNull(),
@@ -17,8 +23,8 @@ export const issuesTable = sqliteTable("issues", {
   key: text("key").notNull(),
   title: text("title").notNull(),
   description: text("description").notNull(),
-  status: text("status").$type<"backlog" | "in_progress" | "done">().notNull(),
-  priority: text("priority").$type<"low" | "medium" | "high">().notNull(),
+  status: text("status", { enum: statuses }).notNull(),
+  priority: text("priority", { enum: priorities }).notNull(),
   assignee: text("assignee").notNull(),
   done: integer("done", { mode: "boolean" }).notNull(),
   createdAt: text("created_at").notNull(),

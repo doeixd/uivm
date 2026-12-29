@@ -1,8 +1,14 @@
-import { AsyncResult } from "@doeixd/uivm/core";
+import { AsyncResult, type Cause } from "@doeixd/uivm/core";
 import { defineSurface } from "@doeixd/uivm/client";
-import { bindHotkeys, createDraft, createTxState, h, useHead } from "@doeixd/uivm/dom";
+import { bindHotkeys, createDraft, createTxState, h, row, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { comments, filters, issueDraft, issues, ui } from "../../shared/tables.js";
+import {
+  priorities,
+  statuses,
+  type IssuePriority,
+  type IssueStatus,
+} from "../../db/schema.js";
+import { comments, filters, issueDraft, issues, pins, ui } from "../../shared/tables.js";
 import { activeProjectView, filteredIssuesView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -19,17 +25,65 @@ import {
 import { EmptyState } from "../EmptyState.js";
 import { FeedbackService, RouterService } from "../services.js";
 
-const NEXT_STATUS = {
+const NEXT_STATUS: Record<IssueStatus, IssueStatus> = {
   backlog: "in_progress",
   in_progress: "done",
   done: "backlog",
-} as const;
+};
 
-const STATUS_LABEL = {
+const STATUS_LABEL: Record<IssueStatus, string> = {
   backlog: "Backlog",
   in_progress: "In Progress",
   done: "Done",
-} as const;
+};
+
+const PRIORITY_LABEL: Record<IssuePriority, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+};
+
+/** Shared row-level mutations used by both keyboard hotkeys and pointer controls. */
+function createIssueActions(
+  writes: {
+    patch(key: string, partial: { done?: boolean; status?: IssueStatus }): any;
+    delete(key: string): any;
+  },
+  rowTx: ReturnType<typeof createTxState>,
+) {
+  return {
+    setDone(id: string, done: boolean) {
+      rowTx.track(writes.patch(id, { done, status: done ? "done" : "in_progress" }));
+    },
+    cycleStatus(id: string, current: IssueStatus) {
+      const next = NEXT_STATUS[current];
+      rowTx.track(writes.patch(id, { status: next, done: next === "done" }));
+    },
+    remove(id: string) {
+      rowTx.track(writes.delete(id));
+    },
+  };
+}
+
+/** Shared row loading / rollback-error states passed cleanly into `h.for`. */
+const issueRowStates = {
+  onInitial: () => h.span({ class: "subtle" }, "Loading issue…"),
+  onFailure: (cause: () => Cause.Cause<unknown>, res: () => any) =>
+    h.div(
+      { class: "issue-error" },
+      ShieldAlertIcon(14),
+      h.matchError(cause, {
+        IvmAuthError: (e) =>
+          h.span({ class: "err-badge" }, `RBAC Denied: ${e.message} (rolled back)`),
+        IvmValidationError: (e) => h.span({ class: "err-badge" }, `Validation: ${e.message}`),
+        _: (e) => h.span({ class: "err-badge" }, String(e)),
+      }),
+      h.span({ class: "muted" }, () => {
+        const prev = AsyncResult.value(res());
+        return prev._tag === "Some" ? ` — kept "${(prev.value as { title: string }).title}"` : "";
+      }),
+    ),
+};
 
 export const IssuesPage = defineSurface(
   {
@@ -38,7 +92,7 @@ export const IssuesPage = defineSurface(
       issues: filteredIssuesView,
     },
     writes: { issues, comments },
-    state: { filters, ui, issueDraft },
+    state: { pins, filters, ui, issueDraft },
     services: {
       router: RouterService,
       feedback: FeedbackService,
@@ -64,6 +118,13 @@ export const IssuesPage = defineSurface(
     const rowTx = createTxState({
       onError: (_err, message) => req.services.feedback.notify("error", message),
     });
+
+    const actions = createIssueActions(req.writes.issues, rowTx);
+
+    // Reactive row lens for the explicitly focused visible issue:
+    // returns `undefined` if the focused row disappears under a filter so destructive
+    // shortcuts (`x`, `s`, `d`) never silently retarget the next row.
+    const focusedIssue = row(req.views.issues, () => req.state.ui().focusedIssueId || undefined);
 
     const focusRowById = (id: string | null) => {
       req.state.ui.set({ focusedIssueId: id ?? "" });
@@ -96,11 +157,23 @@ export const IssuesPage = defineSurface(
       focusRowById(ids[nextIdx] ?? null);
     };
 
-    const getFocusedRow = () => {
-      const id = (req.state.ui().focusedIssueId || null) ?? req.views.issues.rows.keys()[0] ?? null;
-      if (!id) return undefined;
-      const row = req.views.issues.value(id);
-      return row ? { id, row } : undefined;
+    const openFocused = () => {
+      const current = focusedIssue.value();
+      if (current) {
+        req.services.router.navigate("issueDetail", {
+          projectId: current.projectId,
+          issueId: current.id,
+        });
+        return;
+      }
+      const firstId = req.views.issues.rows.keys()[0];
+      const first = firstId ? req.views.issues.value(firstId) : undefined;
+      if (first) {
+        req.services.router.navigate("issueDetail", {
+          projectId: first.projectId,
+          issueId: first.id,
+        });
+      }
     };
 
     // Page-scoped Vim & keyboard navigation (auto-disposed on route exit!)
@@ -117,41 +190,19 @@ export const IssuesPage = defineSurface(
         const ids = req.views.issues.rows.keys();
         if (ids.length > 0) focusRowById(ids[ids.length - 1]!);
       },
-      o: () => {
-        const focused = getFocusedRow();
-        if (focused) {
-          req.services.router.navigate("issueDetail", {
-            projectId: focused.row.projectId,
-            issueId: focused.id,
-          });
-        }
-      },
-      Enter: () => {
-        const focused = getFocusedRow();
-        if (focused) {
-          req.services.router.navigate("issueDetail", {
-            projectId: focused.row.projectId,
-            issueId: focused.id,
-          });
-        }
-      },
+      o: openFocused,
+      Enter: openFocused,
       x: () => {
-        const focused = getFocusedRow();
-        if (!focused) return;
-        const done = !focused.row.done;
-        rowTx.track(
-          req.writes.issues.patch(focused.id, { done, status: done ? "done" : "in_progress" }),
-        );
+        const current = focusedIssue.value();
+        if (current) actions.setDone(current.id, !current.done);
       },
       s: () => {
-        const focused = getFocusedRow();
-        if (!focused) return;
-        const next = NEXT_STATUS[focused.row.status];
-        rowTx.track(req.writes.issues.patch(focused.id, { status: next, done: next === "done" }));
+        const current = focusedIssue.value();
+        if (current) actions.cycleStatus(current.id, current.status);
       },
       d: () => {
-        const focused = getFocusedRow();
-        if (focused) rowTx.track(req.writes.issues.delete(focused.id));
+        const current = focusedIssue.value();
+        if (current) actions.remove(current.id);
       },
       c: () => titleInputEl?.focus(),
       "/": () => searchInputEl?.focus(),
@@ -212,321 +263,276 @@ export const IssuesPage = defineSurface(
       if (titleInputEl) titleInputEl.value = "";
     };
 
-    return h.div([h.Class("page")], [
+    return h.div({ class: "page" },
       // Compact page heading with live project name & unfiltered count via `req.views.issues.parent.count()`!
-      h.div([h.Class("issues-page-head")], [
+      h.div({ class: "issues-page-head" },
         h.matchOne(req.views.project, {
-          onEmpty: () => h.h1([], ["Issues"]),
+          onEmpty: () => h.h1("Issues"),
           onSuccess: (p) =>
-            h.div([h.Class("issues-page-title-group")], [
-              h.h1([], [h.text(() => p().name)]),
-              h.span([h.Class("issues-count-badge")], [
-                h.text(() => {
-                  const total = req.views.issues.parent.count();
-                  return `${total} ${total === 1 ? "issue" : "issues"}`;
-                }),
-              ]),
-            ]),
+            h.div({ class: "issues-page-title-group" },
+              h.h1(() => p().name),
+              h.span({ class: "issues-count-badge" }, () => {
+                const total = req.views.issues.parent.count();
+                return `${total} ${total === 1 ? "issue" : "issues"}`;
+              }),
+            ),
         }),
-      ]),
+      ),
 
       // Grouped create + filter toolbar
-      h.div([h.Class("issues-toolbar")], [
-        h.form(
-          [
-            ...draft.formAttrs("/api/uivm/form/issue", () => handleCreate(false)),
-            h.Class(() => ({
-              "create-bar": true,
-              "has-error": Boolean(draft.errorMessage()),
-            })),
-            h.ref((el) => {
-              formEl = el as HTMLFormElement;
-            }),
-          ],
-          [
-            h.input([
-              h.Type("hidden"),
-              h.Name("projectId"),
-              h.Value(() => req.services.router.params().projectId || "p-core"),
-            ]),
-            h.span([h.Class("create-bar-icon")], [PlusIcon(14)]),
-            h.input([
-              h.Type("text"),
-              h.Class("create-bar-input"),
-              h.Attr("data-new-issue-input", "true"),
-              h.Placeholder("New issue title…"),
-              h.ref((el) => {
-                titleInputEl = el as HTMLInputElement;
-              }),
-              ...draft.field("title"),
-            ]),
-            h.span([h.Class("create-bar-divider")]),
-            h.select(
-              [
-                h.Class("select create-bar-select"),
-                h.Attr("aria-label", "Priority"),
-                ...draft.select("priority"),
-              ],
-              [
-                h.option([h.Value("low")], ["Low"]),
-                h.option([h.Value("medium")], ["Medium"]),
-                h.option([h.Value("high")], ["High"]),
-              ],
-            ),
-            h.button(
-              [
-                h.Type("button"),
-                h.Class("btn btn-sm"),
-                h.Attr("data-create-batch", "true"),
-                h.Attr("aria-busy", () => (draft.pending() ? "true" : "false")),
-                h.Title("Atomically insert issue + initial comment under 1 LSN"),
-                h.OnClick(() => handleCreate(true)),
-              ],
-              ["Batch w/ Note"],
-            ),
-            h.button(
-              [
-                h.Type("submit"),
-                h.Class("btn btn-primary btn-sm"),
-                h.Attr("data-create-issue", "true"),
-                h.Attr("aria-busy", () => (draft.pending() ? "true" : "false")),
-              ],
-              [
-                () => (draft.pending() ? SpinnerIcon(12) : null),
-                h.span([], [h.text(() => (draft.pending() ? "Adding…" : "Add Issue"))]),
-              ],
-            ),
-          ],
+      h.div({ class: "issues-toolbar" },
+        h.form({
+          class: () => ({ "create-bar": true, "has-error": Boolean(draft.errorMessage()) }),
+          attrs: draft.formAttrs("/api/uivm/form/issue", () => handleCreate(false)),
+          ref: (el) => { formEl = el; },
+        },
+          h.input({
+            type: "hidden",
+            name: "projectId",
+            value: () => req.services.router.params().projectId || "p-core",
+          }),
+          h.span({ class: "create-bar-icon" }, PlusIcon(14)),
+          h.input({
+            type: "text",
+            class: "create-bar-input",
+            "data-new-issue-input": "true",
+            placeholder: "New issue title…",
+            attrs: draft.field("title"),
+            ref: (el) => { titleInputEl = el; },
+          }),
+          h.span({ class: "create-bar-divider" }),
+          h.select({
+            class: "select create-bar-select",
+            "aria-label": "Priority",
+            attrs: draft.select("priority"),
+          }, ...priorities.map((p) => h.option({ value: p }, PRIORITY_LABEL[p]))),
+          h.button({
+            type: "button",
+            class: "btn btn-sm",
+            "data-create-batch": "true",
+            "aria-busy": () => (draft.pending() ? "true" : "false"),
+            title: "Atomically insert issue + initial comment under 1 LSN",
+            onClick: () => handleCreate(true),
+          }, "Batch w/ Note"),
+          h.button({
+            type: "submit",
+            class: "btn btn-primary btn-sm",
+            "data-create-issue": "true",
+            "aria-busy": () => (draft.pending() ? "true" : "false"),
+          },
+            h.show(() => draft.pending(), () => SpinnerIcon(12)),
+            h.span(() => (draft.pending() ? "Adding…" : "Add Issue")),
+          ),
         ),
 
         h.show(
           () => draft.error("title") ?? draft.errorMessage(),
           (msg) =>
-            h.div([h.Class("field-error"), h.Role("alert"), h.Attr("data-validation-error", "true")], [
+            h.div({ class: "field-error", role: "alert", "data-validation-error": "true" },
               AlertCircleIcon(14),
-              h.span([], [h.text(msg)]),
-            ]),
+              h.span(msg),
+            ),
         ),
 
         // Segmented status filter bar (progressive <a href> via reactive `routerLink`!)
-        h.div([h.Class("filter-bar")], [
-          h.div(
-            [h.Class("segmented"), h.Role("tablist")],
-            (["all", "backlog", "in_progress", "done"] as const).map((status) =>
-              h.a(
-                [
-                  ...routerLink(
-                    req.services.router,
-                    "issues",
-                    () => ({ projectId: req.services.router.params().projectId || "p-core" }),
-                    () => ({ ...req.state.filters(), status }),
-                    { history: "replace", scroll: false },
-                  ),
-                  h.Class(() => ({ "seg-btn": true, active: req.state.filters().status === status })),
-                ],
-                [status === "in_progress" ? "In Progress" : status[0]!.toUpperCase() + status.slice(1)],
-              ),
+        h.div({ class: "filter-bar" },
+          h.div({ class: "segmented", role: "tablist" },
+            ...(["all", ...statuses] as const).map((status) =>
+              h.a({
+                class: () => ({ "seg-btn": true, active: req.state.filters().status === status }),
+                attrs: routerLink(
+                  req.services.router,
+                  "issues",
+                  () => ({ projectId: req.services.router.params().projectId || "p-core" }),
+                  () => ({ ...req.state.filters(), status }),
+                  { history: "replace", scroll: false },
+                ),
+              }, status === "all" ? "All" : STATUS_LABEL[status]),
             ),
           ),
-          h.div([h.Class("search-wrap")], [
-            h.span([h.Class("search-icon")], [SearchIcon(13)]),
-            h.input([
-              h.Type("search"),
-              h.Class("input search-input"),
-              h.Placeholder("Filter issues…"),
-              h.ref((el) => {
-                searchInputEl = el as HTMLInputElement;
-              }),
-              h.bindInput(
-                () => req.state.filters().search,
-                (search) => req.state.filters.set({ search }),
-              ),
-            ]),
-          ]),
-        ]),
-      ]),
+          h.div({ class: "search-wrap" },
+            h.span({ class: "search-icon" }, SearchIcon(13)),
+            h.input({
+              type: "search",
+              class: "input search-input",
+              placeholder: "Filter issues…",
+              bind: req.state.filters.field("search"),
+              ref: (el) => { searchInputEl = el; },
+            }),
+          ),
+        ),
+      ),
+
+      // Direct TanStack DB `Collection` rendering via `h.for(req.state.pins, ...)` (0 wrapper views!)
+      h.for(req.state.pins, {
+        tag: "div",
+        itemTag: "span",
+        attrs: { class: "pinned-bar", "data-pinned-bar": "true" },
+        itemAttrs: (pinKey) => ({ class: "pinned-chip", "data-pin-key": pinKey }),
+        render: (pin) => [
+          h.a({
+            attrs: routerLink(req.services.router, "issueDetail", () => ({
+              projectId: pin().projectId,
+              issueId: pin().issueId,
+            })),
+          }, () => `${pin().key} · ${pin().title}`),
+          h.button({
+            type: "button",
+            class: "btn-icon",
+            title: "Unpin",
+            onClick: () => req.state.pins.delete(pin().issueId),
+          }, "×"),
+        ],
+      }),
 
       // Linear-style continuous hairline issues list driven directly by client-derived `filteredIssuesView`!
-      h.list(req.views.issues, {
+      h.for(req.views.issues, {
         tag: "ul",
-        attrs: [
-          h.Class(() => ({
+        itemTag: "li",
+        attrs: {
+          class: () => ({
             "issue-list": true,
             hidden: req.views.issues.parent.count() > 0 && req.views.issues.count() === 0,
-          })),
-          h.ref((el) => {
-            listEl = el as HTMLUListElement;
           }),
-        ],
-        loading: () => h.li([h.Class("empty-box")], ["Loading issues…"]),
+          ref: (el) => { listEl = el; },
+        },
+        loading: () => h.li({ class: "empty-box" }, "Loading issues…"),
         empty: () =>
           req.views.issues.parent.count() === 0
             ? h.li(
-                [],
-                [
-                  EmptyState({
-                    icon: IssuesIcon(16),
-                    title: "No issues in this project yet",
-                    description:
-                      "Capture bugs, tasks, or specs above — every write syncs live to SQLite.",
-                    inList: true,
-                    testId: "issues-empty",
-                    action: h.button(
-                      [
-                        h.Type("button"),
-                        h.Class("btn btn-primary btn-sm"),
-                        h.OnClick(() => titleInputEl?.focus()),
-                      ],
-                      [PlusIcon(12), h.span([], ["Create first issue"]), h.span([h.Class("kbd")], ["c"])],
-                    ),
-                  }),
-                ],
+                EmptyState({
+                  icon: IssuesIcon(16),
+                  title: "No issues in this project yet",
+                  description:
+                    "Capture bugs, tasks, or specs above — every write syncs live to SQLite.",
+                  inList: true,
+                  testId: "issues-empty",
+                  action: h.button({
+                    type: "button",
+                    class: "btn btn-primary btn-sm",
+                    onClick: () => titleInputEl?.focus(),
+                  }, PlusIcon(12), h.span("Create first issue"), h.span({ class: "kbd" }, "c")),
+                }),
               )
             : null,
-        render: (entry, id) =>
-          h.li(
-            [
-              h.Attr("data-issue-row", id),
-              h.Attr("data-kb-focused", () => (req.state.ui().focusedIssueId === id ? "true" : "false")),
-              h.OnMouseEnter(() => {
-                if (req.state.ui().focusedIssueId !== id) req.state.ui.set({ focusedIssueId: id });
-                req.services.router.prefetch("issueDetail", {
-                  projectId: req.services.router.params().projectId || "p-core",
-                  issueId: id,
-                });
-              }),
-              h.OnClick((e) => {
-                const me = e as MouseEvent;
-                if (me.defaultPrevented || me.button !== 0) return;
-                const target = me.target as Element | null;
-                if (target?.closest("a, button, input, select, textarea, label")) return;
-                if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
-                const cur = entry();
-                if (!AsyncResult.isSuccess(cur)) return;
-                const projectId = cur.value.projectId;
-                if (me.metaKey || me.ctrlKey) {
-                  window.open(
-                    req.services.router.href("issueDetail", { projectId, issueId: id }),
-                    "_blank",
-                    "noopener",
-                  );
-                  return;
-                }
-                req.state.ui.set({ focusedIssueId: id });
-                req.services.router.navigate("issueDetail", { projectId, issueId: id });
-              }),
-              h.Class(() => {
-                const e = entry();
-                return {
-                  "issue-row": true,
-                  "kb-focus": req.state.ui().focusedIssueId === id,
-                  done: AsyncResult.isSuccess(e) && e.value.done,
-                  waiting: e.waiting,
-                };
-              }),
-            ],
-            [
-              h.matchEntry(entry, {
-                onInitial: () => h.span([h.Class("subtle")], ["Loading issue…"]),
-                onFailure: (cause, res) =>
-                  h.div([h.Class("issue-error")], [
-                    ShieldAlertIcon(14),
-                    h.matchError(cause, {
-                      IvmAuthError: (e) =>
-                        h.span([h.Class("err-badge")], [`RBAC Denied: ${e.message} (rolled back)`]),
-                      IvmValidationError: (e) =>
-                        h.span([h.Class("err-badge")], [`Validation: ${e.message}`]),
-                      _: (e) => h.span([h.Class("err-badge")], [String(e)]),
-                    }),
-                    h.span([h.Class("muted")], [
-                      h.text(() => {
-                        const prev = AsyncResult.value(res());
-                        return prev._tag === "Some" ? ` — kept "${prev.value.title}"` : "";
-                      }),
-                    ]),
-                  ]),
-                onSuccess: (issue, res) => [
-                  h.input([
-                    h.Class("issue-checkbox"),
-                    h.Attr("aria-label", "Toggle done"),
-                    h.bindCheckbox(() => issue().done, (done) =>
-                      rowTx.track(
-                        req.writes.issues.patch(id, { done, status: done ? "done" : "in_progress" }),
-                      ),
-                    ),
-                  ]),
-                  h.span(
-                    [h.Class("prio-cell"), h.Title(() => `Priority: ${issue().priority}`)],
-                    [PriorityIcon(() => issue().priority, 13)],
-                  ),
-                  h.span([h.Class("issue-key")], [h.text(() => issue().key)]),
-                  h.button(
-                    [
-                      h.Type("button"),
-                      h.Class("status-btn"),
-                      h.Title(() => `Status: ${STATUS_LABEL[issue().status]} (click or press s)`),
-                      h.OnClick(() => {
-                        const next = NEXT_STATUS[issue().status];
-                        rowTx.track(
-                          req.writes.issues.patch(id, { status: next, done: next === "done" }),
-                        );
-                      }),
-                    ],
-                    [StatusIcon(() => issue().status, 14)],
-                  ),
-                  h.a(
-                    [
-                      h.Class("issue-title-link"),
-                      h.Attr("data-open-issue", id),
-                      ...routerLink(req.services.router, "issueDetail", () => ({
-                        projectId: issue().projectId,
-                        issueId: id,
-                      })),
-                    ],
-                    [h.text(() => issue().title)],
-                  ),
-                  h.div([h.Class("issue-meta-right")], [
-                    h.span(
-                      [h.Class("comment-pill"), h.Title("Comments")],
-                      [
-                        CommentIcon(12),
-                        h.span([h.Attr("data-comment-count", "true")], [
-                          h.text(() => issue().comments.keys().length),
-                        ]),
-                      ],
-                    ),
-                    h.span(
-                      [
-                        h.Class(() => ({
-                          "sync-tag": true,
-                          "sync-tag-waiting": res().waiting,
-                        })),
-                      ],
-                      [
-                        () => (res().waiting ? SpinnerIcon(11) : null),
-                        h.text(() => (res().waiting ? "saving…" : "synced")),
-                      ],
-                    ),
-                    h.button(
-                      [
-                        h.Type("button"),
-                        h.Class("btn-icon danger issue-delete-btn"),
-                        h.Attr("data-delete-issue", id),
-                        h.Attr("aria-label", "Delete issue"),
-                        h.Title("Delete issue (shortcut: d — denied when role=member)"),
-                        h.OnClick(() => rowTx.track(req.writes.issues.delete(id))),
-                      ],
-                      [TrashIcon(13)],
-                    ),
-                  ]),
-                ],
-              }),
-            ],
-          ),
+        itemAttrs: (id) => {
+          const itemLens = row(req.views.issues, id);
+          return {
+            "data-issue-row": id,
+            "data-kb-focused": () => (req.state.ui().focusedIssueId === id ? "true" : "false"),
+            class: () => {
+              const e = itemLens.entry();
+              return {
+                "issue-row": true,
+                "kb-focus": req.state.ui().focusedIssueId === id,
+                done: Boolean(e && AsyncResult.isSuccess(e) && e.value.done),
+                waiting: Boolean(e?.waiting),
+              };
+            },
+            onMouseEnter: () => {
+              if (req.state.ui().focusedIssueId !== id) req.state.ui.set({ focusedIssueId: id });
+              req.services.router.prefetch("issueDetail", {
+                projectId: req.services.router.params().projectId || "p-core",
+                issueId: id,
+              });
+            },
+            onClick: (me) => {
+              if (me.defaultPrevented || me.button !== 0) return;
+              const target = me.target as Element | null;
+              if (target?.closest("a, button, input, select, textarea, label")) return;
+              if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
+              const cur = itemLens.value();
+              if (!cur) return;
+              const projectId = cur.projectId;
+              if (me.metaKey || me.ctrlKey) {
+                window.open(
+                  req.services.router.href("issueDetail", { projectId, issueId: id }),
+                  "_blank",
+                  "noopener",
+                );
+                return;
+              }
+              req.state.ui.set({ focusedIssueId: id });
+              req.services.router.navigate("issueDetail", { projectId, issueId: id });
+            },
+          };
+        },
+        ...issueRowStates,
+        render: (issue, id, res) => {
+          const pinLens = row(req.state.pins, id);
+          return [
+            h.input({
+              type: "checkbox",
+              class: "issue-checkbox",
+              "aria-label": "Toggle done",
+              checked: () => issue().done,
+              onChange: (done) => actions.setDone(id, done),
+            }),
+            h.span(
+              { class: "prio-cell", title: () => `Priority: ${issue().priority}` },
+              PriorityIcon(() => issue().priority, 13),
+            ),
+            h.span({ class: "issue-key" }, () => issue().key),
+            h.button({
+              type: "button",
+              class: "status-btn",
+              title: () => `Status: ${STATUS_LABEL[issue().status]} (click or press s)`,
+              onClick: () => actions.cycleStatus(id, issue().status),
+            }, StatusIcon(() => issue().status, 14)),
+            h.a({
+              class: "issue-title-link",
+              "data-open-issue": id,
+              attrs: routerLink(req.services.router, "issueDetail", () => ({
+                projectId: issue().projectId,
+                issueId: id,
+              })),
+            }, () => issue().title),
+            h.div({ class: "issue-meta-right" },
+              h.button({
+                type: "button",
+                class: () => ({ "btn-icon": true, active: pinLens.exists() }),
+                "data-pin-issue": id,
+                title: () => (pinLens.exists() ? "Unpin issue" : "Pin issue"),
+                onClick: () => {
+                  if (pinLens.exists()) {
+                    req.state.pins.delete(id);
+                  } else {
+                    const cur = issue();
+                    req.state.pins.insert({
+                      issueId: id,
+                      projectId: cur.projectId,
+                      key: cur.key,
+                      title: cur.title,
+                      position: req.state.pins.size + 1,
+                    });
+                  }
+                },
+              }, () => (pinLens.exists() ? "★" : "☆")),
+              h.span({ class: "comment-pill", title: "Comments" },
+                CommentIcon(12),
+                h.span({ "data-comment-count": "true" }, () => issue().commentCount),
+              ),
+              h.span({
+                class: () => ({ "sync-tag": true, "sync-tag-waiting": res().waiting }),
+              },
+                h.show(() => res().waiting, () => SpinnerIcon(11)),
+                () => (res().waiting ? "saving…" : "synced"),
+              ),
+              h.button({
+                type: "button",
+                class: "btn-icon danger issue-delete-btn",
+                "data-delete-issue": id,
+                "aria-label": "Delete issue",
+                title: "Delete issue (shortcut: d — denied when role=member)",
+                onClick: () => actions.remove(id),
+              }, TrashIcon(13)),
+            ),
+          ];
+        },
       }),
 
       // Filtered-to-zero empty state
-      h.when(
+      h.show(
         () => req.views.issues.parent.count() > 0 && req.views.issues.count() === 0,
         () =>
           EmptyState({
@@ -535,29 +541,26 @@ export const IssuesPage = defineSurface(
             description: "No issues match your current status or search filter.",
             compact: true,
             testId: "issues-filtered-empty",
-            action: h.button(
-              [
-                h.Type("button"),
-                h.Class("btn btn-sm"),
-                h.Attr("data-clear-filters", "true"),
-                h.OnClick(() => req.state.filters.set({ status: "all", priority: "all", search: "" })),
-              ],
-              ["Clear filters"],
-            ),
+            action: h.button({
+              type: "button",
+              class: "btn btn-sm",
+              "data-clear-filters": "true",
+              onClick: () => req.state.filters.set({ status: "all", priority: "all", search: "" }),
+            }, "Clear filters"),
           }),
       ),
 
       // Subtle Vim / keyboard discoverability footer
-      h.div([h.Class("kb-hint-bar")], [
-        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["j/k"]), "move"]),
-        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["o"]), "open"]),
-        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["x"]), "done"]),
-        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["s"]), "status"]),
-        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["d"]), "delete"]),
-        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["c"]), "new"]),
-        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["/"]), "filter"]),
-        h.span([h.Class("kb-hint-item")], [h.span([h.Class("kbd")], ["?"]), "all shortcuts"]),
-      ]),
-    ]);
+      h.div({ class: "kb-hint-bar" },
+        h.span({ class: "kb-hint-item" }, h.span({ class: "kbd" }, "j/k"), "move"),
+        h.span({ class: "kb-hint-item" }, h.span({ class: "kbd" }, "o"), "open"),
+        h.span({ class: "kb-hint-item" }, h.span({ class: "kbd" }, "x"), "done"),
+        h.span({ class: "kb-hint-item" }, h.span({ class: "kbd" }, "s"), "status"),
+        h.span({ class: "kb-hint-item" }, h.span({ class: "kbd" }, "d"), "delete"),
+        h.span({ class: "kb-hint-item" }, h.span({ class: "kbd" }, "c"), "new"),
+        h.span({ class: "kb-hint-item" }, h.span({ class: "kbd" }, "/"), "filter"),
+        h.span({ class: "kb-hint-item" }, h.span({ class: "kbd" }, "?"), "all shortcuts"),
+      ),
+    );
   },
 );

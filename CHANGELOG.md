@@ -2,6 +2,34 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [0.4.0] - 2026-12-29
+
+Major feature release implementing **RFC Issue #1** (first-class TanStack DB collections, declarative `defineDb`, unified `view()`, ordinary HTML props-object `h`, schema queries & `relCount`, Drizzle structural derivation, route contracts, and Solid 2 control flow) and **RFC Issue #2** (router-free `@doeixd/uivm/solid` JSX adapter, portable `@doeixd/uivm/compiler` + CLI, generational Vite HMR lifecycle, `defineComponent` / passive `withDevtools(h)` / experimental `h.template`, and versioned `TraceEvent` v1 DevTools protocol). Expands `@doeixd/uivm` to **16 tree-shakeable ESM subpaths** and **446 passing workspace tests** (+14 Pulse full-stack E2E tests).
+
+### Added
+- **First-Class Router-Free Solid 2 JSX Adapter (`@doeixd/uivm/solid`) & Contract Router Bridge (`@doeixd/uivm/solid-router`):**
+  - Added `UivmProvider`, `UivmClientContext`, `useClient`, ref-counted incremental `useView` (`successKeys()`, lazy keyed `row(id)` cells including pre-arrival & re-insert wake-up, `rows()`, `entries()`, `one()`, `value()`, `count()`, `ready()`, `refreshing()`, `waiting()`, `error()`, `retry()`), `adaptMountedView`, data-only `useSurface`, and JSX `createSolidForm(...).props()` — with zero runtime dependencies on `@tanstack/db`, `@doeixd/uivm-planner`, `@solidjs/router`, or Vite.
+  - Added `bridge.route({ contract, component, ... })`, `createContractRouteConfig`, and `decodeContractQuery` on `@doeixd/uivm/solid-router`.
+- **Portable Static Compiler, Diagnostics & CLI (`@doeixd/uivm/compiler`):**
+  - Zero-DB static ES/TS analyzer (`analyzeApplication`), `explainView`, `explainRoute`, `diffGraphs`, `compileApplication("client" | "server")` (strictly stripping `publish.private` fields & `enumOptions`), `profileTrace`, structured diagnostics `UIVM101`–`UIVM301` (with strict per-line `// uivm-ignore` & severity overrides), and `runUivmCli` (`inspect`, `explain`, `check`, `profile`, `generate`).
+- **Generational Vite HMR & Solid 2 Composition (`@doeixd/uivm/vite`):**
+  - Added `createDevRuntimeManager` (monotonic generations, active request leases, SSE drain/close, async `dispose()` with `handler.close()` fallback, stale-load self-disposal, and multi-file HMR coalescing), `solid: "standalone" | "integrated"` handshake with `@solidjs/vite-plugin`, `virtual:uivm/*` modules (prod no-op `virtual:uivm/devtools`), and `UIVM103` client→server build guard.
+- **Higher-Order Components, Passive DOM Tracing & Experimental Templates (`@doeixd/uivm/dom`):**
+  - Added `defineComponent` + `.with(builder, props)`, passive `withDevtools(h, recorder)`, `createDevtoolsRecorder`, zero-dependency `attribution-store` WeakMap (`getNodeAttribution`, `getDirectNodeAttribution`), `trackFieldReads` (safe on `Object.freeze()`d objects/arrays), and experimental `createTemplate` / `h.template` (with `slot.style`, boolean/aria attrs, and SSR support).
+- **Versioned `TraceEvent` v1 Protocol, Element Picker & Profiler (`@doeixd/uivm/devtools`):**
+  - Added `createTraceRecorder` (count + byte ring buffer, cursor gap detection, `session:reset` auto-clear), crash-proof private-by-default `redactTraceValue` / `isSensitiveTraceKey`, `registerDomAttribution` / `inspectDomNode` (bridged directly to `withDevtools(h)` + Shadow DOM / Text-node traversal), `explainClientState`, `createViteDevtoolsAdapter`, and upgraded `mountDevtools` with an interactive Element Picker, Record/Stop Profiler, and Export Redacted Trace.
+- **Declarative `defineDb`, Unified `view()` & Native TanStack DB Collections (`@doeixd/uivm/client`):**
+  - Added `defineDb` (`server`, `local` with `retainLast`/`expireAfter`, `singleton`, `persistent` with `"device"`/`"session"` scopes, and native `Collection`/`collectionOptions()` descriptors via owned or injected `DbClient` + `await client.disposeAsync()`).
+  - Added unified `view()` supporting parameterized relational queries (`p.<name>`), composable read-only view inputs (reusing parent cuts with 0 extra subscribes), shared local refinements, owner-scoped bound refinements, and isolated per-mount reactive `params`.
+- **Schema Queries, Composed Commands, Field Tracking, Route Contracts & Drizzle Structural Derivation (`@doeixd/uivm/client`, `/drizzle`, `/router`, `/testing`):**
+  - Added `db.relations`, lazy `db.q`, pure-server `relCount()` aggregates, `db.projection`, `mask()`, `createCursorWindow`, composed commands (`defineCommands`, `client.a`, `.withActions`/`.with`), fine-grained `client.pending` / `client.submissions` `SubmissionTracker`, staged route contracts (`route`, `routeFragment`, `routeView`, `defineContractRouter`), and `createMultiClientTestApp`.
+  - Added `fromDrizzle(schema).configure(...)`, `collectionFromDrizzle`, `defineResource`, `createForm`, `createFilters`, `defineModelGrid`/`toTanStackColumns`, and `compileDrizzleArtifacts`.
+- **Ordinary HTML Props-Object `h`, Control Flow & AsyncView (`@doeixd/uivm/dom`):**
+  - Added typed per-element props objects & variadic children across `h.*` (100% backwards-compatible with descriptor arrays), `WritableField` `.field()`, `h.for`, `h.repeat`, keyed `h.show`, `h.switch`/`h.match`, `h.matchTag`, `row()` lens, `h.formFor`/`h.field`/`h.submit`/`h.filterBar`/`defineControls`, and `createAsyncView` (`<Loading>`/`<Errored>` bridge).
+
+### Changed
+- Modernized all workspace examples (`examples/fullstack-vite-plus`, `examples/solid-router-starter`, `examples/browser-demo`, `examples/todo-app`, `examples/sqlite-drizzle`, `examples/sse-server`), root & package READMEs, docs, and `skills/uivm/*` guides to showcase v0.4.0 idioms.
+
 ## [0.3.3] - 2026-12-29
 
 Redesigned `@doeixd/uivm/devtools` overlay with live data inspection, Tailwind `zinc` dark/light themes, movable launcher/drawer, and lower runtime overhead.

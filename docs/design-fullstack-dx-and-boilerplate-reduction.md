@@ -1,8 +1,14 @@
 # Design & Plan: Fullstack DX & End-User Boilerplate Reduction
 
-**Status**: Proposed  
+**Status**: Implemented (v0.3.x — shipped across all 5 phases; see implementation notes below)  
 **Target Release**: `@doeixd/uivm` v0.3.x  
 **Goal**: Eliminate ~550–650 lines of repetitive server, router, SSR, Vite, schema, and persistence glue from a typical fullstack UIVM application (measured directly against `examples/fullstack-vite-plus`) while keeping every browser bundle tiny, every API strictly typed, and every runtime boundary (Node, Bun, Deno, Edge/Workers, Vite) clean and explicit.
+
+> **Shipped API alignment notes:** This design document is preserved for historical context. Notable shipped refinements compared to early draft snippets below:
+> - `createServer({ tables: db, ... })` accepts `db` directly (`db` stays browser-safe and exposes `db.createClient`, not `db.createServer`).
+> - The shipped client SSR hydration helper is `hydrateFromWindow(client)` on `@doeixd/uivm/client` (not `readSsrPayload`).
+> - Standalone Node static-asset + SSR server utilities live on `@doeixd/uivm/node` (`startNodeServer`, `createStaticHandler`) so `@doeixd/uivm/server` stays 100% Edge-safe.
+> - Current agent reference files live under `skills/uivm/references/` (`architecture-and-protocol.md`, `queries-fragments-surfaces.md`, `dom-and-devtools.md`, `routing-bfcache-url.md`, `transports-security-persistence.md`).
 
 ---
 
