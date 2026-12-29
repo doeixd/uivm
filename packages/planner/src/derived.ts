@@ -69,6 +69,7 @@ export interface DerivedInspectSnapshot {
   readonly kind: "view" | "value";
   readonly sources: readonly string[];
   readonly visible?: number;
+  readonly sample?: unknown;
 }
 
 interface InternalDerivedEntry {
@@ -76,6 +77,7 @@ interface InternalDerivedEntry {
   readonly kind: "view" | "value";
   readonly sources: readonly string[];
   readonly getVisible?: () => number;
+  readonly getSample?: () => unknown;
 }
 
 const clientDerivedRegistry = new WeakMap<object, Set<InternalDerivedEntry>>();
@@ -96,12 +98,23 @@ function registerClientDerived(client: object, entry: InternalDerivedEntry): () 
 export function getClientDerivedSnapshots(client: object): readonly DerivedInspectSnapshot[] {
   const set = clientDerivedRegistry.get(client);
   if (!set || set.size === 0) return [];
-  return [...set].map((e) => ({
-    name: e.name,
-    kind: e.kind,
-    sources: e.sources,
-    ...(e.getVisible ? { visible: e.getVisible() } : {}),
-  }));
+  return [...set].map((e) => {
+    const snap: DerivedInspectSnapshot = {
+      name: e.name,
+      kind: e.kind,
+      sources: e.sources,
+      ...(e.getVisible ? { visible: e.getVisible() } : {}),
+    };
+    if (e.getSample) {
+      const getSample = e.getSample;
+      Object.defineProperty(snap, "sample", {
+        enumerable: true,
+        configurable: true,
+        get: () => getSample(),
+      });
+    }
+    return snap;
+  });
 }
 
 export type AnyViewDef<Row = any> = ViewDef<any, Row> | DerivedViewDef<any, Row, any, any>;
@@ -354,8 +367,23 @@ export function mountDerivedView<BaseRow, OutRow>(
     sources: [
       def.from.name,
       ...(def.with ? (Object.values(def.with) as ViewDef<any, any>[]).map((v) => v.name) : []),
+      ...(def.state
+        ? (Object.values(def.state) as LocalSingleton<any>[])
+            .map((s) => s.__ivmTable?.name)
+            .filter((n): n is string => Boolean(n))
+        : []),
     ],
     getVisible: () => (disposed ? 0 : exposed.size),
+    getSample: () => {
+      if (disposed) return [];
+      const out: unknown[] = [];
+      const max = Math.min(orderedKeys.length, 25);
+      for (let i = 0; i < max; i++) {
+        const entry = exposed.get(orderedKeys[i]!);
+        if (entry && AsyncResult.isSuccess(entry)) out.push(entry.value);
+      }
+      return out;
+    },
   });
 
   const disposeSelf = (parkOpts?: { readonly parkMs?: number; readonly maxParked?: number }) => {
@@ -545,6 +573,7 @@ export function mountDerivedValue<Out>(
   const stateEntries: Array<[string, ReturnType<IvmClient["singleton"]>]> = [];
   if (def.state) {
     for (const [alias, s] of Object.entries(def.state) as Array<[string, LocalSingleton<any>]>) {
+      if (s.__ivmTable?.name) sourceNames.push(s.__ivmTable.name);
       stateEntries.push([alias, client.singleton(s)]);
     }
   }
@@ -587,6 +616,7 @@ export function mountDerivedValue<Out>(
     name: def.name,
     kind: "value",
     sources: sourceNames,
+    getSample: () => currentValue,
   });
 
   const dispose = () => {

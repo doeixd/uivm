@@ -321,6 +321,7 @@ export interface ClientInspectSnapshot {
     readonly watermark: bigint;
     readonly plan: CutPlan;
     readonly stats: MountStats;
+    readonly sampleRows?: ReadonlyArray<unknown>;
   }>;
   readonly derivedViews: ReadonlyArray<DerivedInspectSnapshot>;
   readonly pendingMutations: ReadonlyArray<{
@@ -336,6 +337,7 @@ export interface ClientInspectSnapshot {
     readonly persist: boolean | string;
     readonly broadcast: boolean;
     readonly singleton: boolean;
+    readonly sampleRows?: ReadonlyArray<unknown>;
   }>;
   readonly preloadCount: number;
 }
@@ -1738,6 +1740,31 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         limit: this.currentLimit,
       });
     }
+  }
+
+  sampleRows(limit = 25): ReadonlyArray<unknown> {
+    if (this.disposed) return [];
+    const out: unknown[] = [];
+    const keys = this.orderedKeys();
+    const max = Math.min(keys.length, limit);
+    for (let i = 0; i < max; i++) {
+      const key = keys[i]!;
+      const entry = this.exposed.get(key);
+      if (!entry || !AsyncResult.isSuccess(entry)) continue;
+      const val = entry.value;
+      const byField = this.nested.get(key);
+      if (val && typeof val === "object" && !Array.isArray(val) && byField && byField.size > 0) {
+        const copy: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          const ns = byField.get(k);
+          copy[k] = ns ? `[${ns.arrangementSize} nested]` : v;
+        }
+        out.push(copy);
+      } else {
+        out.push(val);
+      }
+    }
+    return out;
   }
 
   stats(): MountStats {
@@ -3377,17 +3404,30 @@ class ClientRuntime implements IvmClient {
       readonly persist: boolean | string;
       readonly broadcast: boolean;
       readonly singleton: boolean;
+      readonly sampleRows?: ReadonlyArray<unknown>;
     }> = [];
     for (const [name, c] of this.localCollections) {
       const rows = (c as any).size ?? c.toArray.length;
       localTables[name] = rows;
       const meta = this.localMetas.get(name);
+      const isSingleton = Boolean(meta?.singleton);
       localTableDetails.push({
         name,
         rows,
         persist: meta?.persist ?? false,
         broadcast: Boolean(meta?.broadcast),
-        singleton: Boolean(meta?.singleton),
+        singleton: isSingleton,
+        get sampleRows() {
+          const allRows = c.toArray as AnyRow[];
+          return allRows.slice(0, 25).map((r) => {
+            const cleaned = cleanRow(r);
+            if (isSingleton && cleaned && typeof cleaned === "object" && (cleaned as any).id === "singleton") {
+              const { id: _ignored, ...rest } = cleaned as Record<string, unknown>;
+              return rest;
+            }
+            return cleaned;
+          });
+        },
       });
     }
     return {
@@ -3406,6 +3446,9 @@ class ClientRuntime implements IvmClient {
         watermark: r.watermark,
         plan: r.plan,
         stats: r.stats(),
+        get sampleRows() {
+          return r.sampleRows(25);
+        },
       })),
       derivedViews: getClientDerivedSnapshots(this),
       pendingMutations: [...this.pendingAcks.entries()].map(([clientSeq, p]) => ({

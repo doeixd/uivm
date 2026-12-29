@@ -237,22 +237,62 @@ describe("Mountable DevTools overlay (@doeixd/uivm/devtools, #8)", () => {
     expect(toggleBtn.textContent).toContain("wm:1");
     expect(toggleBtn.textContent).toContain("1 cuts");
 
-    // Open drawer -> Cuts tab displays CutPlan details
+    // Open drawer -> Cuts tab displays CutPlan details + expandable live row JSON
     toggleBtn.click();
     expect(dt.isOpen()).toBe(true);
     const panel = root.querySelector("[data-uivm-devtools-panel]")!;
     expect(panel.textContent).toContain("devtoolsTodos");
     expect(panel.textContent).toContain("root=todos");
+    expect(panel.textContent).toContain("1 row");
+    // Expanding view card reveals live sample rows JSON
+    (panel.querySelector('[data-uivm-cut] .uvdt-ch') as HTMLElement).click();
+    expect(panel.textContent).toContain("Inspect me");
 
-    // Switch to Events tab -> displays live waterfall events
+    // Switch to Events tab -> displays live waterfall events, filters, and Clear
     (root.querySelector('[data-uivm-devtools-tab="events"]') as HTMLButtonElement).click();
     expect(panel.textContent).toContain("cut:mount");
     expect(panel.textContent).toContain("mutation:send");
     expect(panel.textContent).toContain("mutation:ack");
 
-    // Switch to State tab -> displays local tables
+    // Filter to writes only -> hides cut:mount, keeps mutation:*
+    (root.querySelector('[data-uivm-devtools-filter="writes"]') as HTMLButtonElement).click();
+    expect(panel.querySelectorAll('[data-uivm-event="cut:mount"]').length).toBe(0);
+    expect(panel.querySelectorAll('[data-uivm-event="mutation:ack"]').length).toBeGreaterThan(0);
+
+    // Clear button empties recorded events
+    (root.querySelector('[data-uivm-devtools-clear]') as HTMLButtonElement).click();
+    expect(panel.querySelectorAll("[data-uivm-event]").length).toBe(0);
+
+    // Switch to State tab -> displays local tables + inline singleton value + expandable JSON
     (root.querySelector('[data-uivm-devtools-tab="state"]') as HTMLButtonElement).click();
     expect(panel.textContent).toContain("route: 1 row(s)");
+    expect(panel.textContent).toContain("projectId:");
+    expect(panel.textContent).toContain('"p1"');
+    (panel.querySelector('[data-uivm-local-table="route"] .uvdt-ch') as HTMLElement).click();
+    expect(panel.textContent).toContain("Current state");
+
+    // Toggle light/dark theme in header
+    const dtRoot = root.querySelector("[data-uivm-devtools]") as HTMLElement;
+    expect(dt.getTheme()).toBe("dark");
+    expect(dtRoot.getAttribute("data-theme")).toBe("dark");
+    (root.querySelector('[data-uivm-devtools-theme]') as HTMLButtonElement).click();
+    expect(dt.getTheme()).toBe("light");
+    expect(dtRoot.getAttribute("data-theme")).toBe("light");
+    dt.setTheme("dark");
+    expect(dt.getTheme()).toBe("dark");
+
+    // Escape closes the open drawer
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(dt.isOpen()).toBe(false);
+
+    // Dragging the launcher moves it without opening the drawer
+    const launcher = root.querySelector("[data-uivm-devtools-toggle]") as HTMLButtonElement;
+    launcher.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 100, clientY: 100, bubbles: true }));
+    window.dispatchEvent(new PointerEvent("pointermove", { clientX: 180, clientY: 140, bubbles: true }));
+    window.dispatchEvent(new PointerEvent("pointerup", { clientX: 180, clientY: 140, bubbles: true }));
+    launcher.click();
+    expect(dt.isOpen()).toBe(false);
+    expect(dtRoot.style.left).not.toBe("auto");
 
     dt.unmount();
     expect(root.querySelector("[data-uivm-devtools]")).toBeNull();

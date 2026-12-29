@@ -1,12 +1,9 @@
 /**
- * Zero-dependency mountable DevTools overlay (`@doeixd/uivm/devtools`), built
- * directly with `@doeixd/uivm-dom`'s `h` proxy and SolidJS 2.0 signals.
+ * Zero-dependency mountable DevTools overlay (`@doeixd/uivm/devtools`).
  *
  * Powered by `client.inspect()` and `client.subscribeEvents()` — tree-shaken
  * completely out of production bundles unless explicitly imported.
  */
-import { createSignal } from "solid-js";
-import { flush, h, mount, type MountHandle } from "./index.js";
 
 export interface DevtoolsClientEvent {
   readonly type: string;
@@ -51,6 +48,7 @@ export interface DevtoolsCutSnapshot {
     readonly nestedEntries: number;
     readonly mirrorRows: number;
   };
+  readonly sampleRows?: readonly unknown[];
 }
 
 export interface DevtoolsDerivedSnapshot {
@@ -58,6 +56,7 @@ export interface DevtoolsDerivedSnapshot {
   readonly kind: "view" | "value";
   readonly sources: readonly string[];
   readonly visible?: number;
+  readonly sample?: unknown;
 }
 
 export interface DevtoolsStatusSnapshot {
@@ -74,6 +73,7 @@ export interface DevtoolsLocalTableDetail {
   readonly persist: boolean | string;
   readonly broadcast: boolean;
   readonly singleton: boolean;
+  readonly sampleRows?: readonly unknown[];
 }
 
 export interface DevtoolsInspectSnapshot {
@@ -103,12 +103,14 @@ export interface DevtoolsClientLike {
 export interface MountDevtoolsOptions {
   /** DOM target to append the overlay into (defaults to `document.body`). */
   readonly target?: Element | string;
-  /** Open the drawer initially. Defaults to `false` (floating pill). */
+  /** Open the drawer initially. Defaults to `false` (floating launcher). */
   readonly initiallyOpen?: boolean;
   /** Maximum rolling event waterfall entries. Defaults to `100`. */
   readonly maxEvents?: number;
-  /** Corner position of the floating pill/drawer. Defaults to `"bottom-right"`. */
+  /** Initial corner position of the floating launcher. Defaults to `"bottom-right"`. */
   readonly position?: "bottom-right" | "bottom-left";
+  /** Color theme. Defaults to saved preference, or `"dark"`. */
+  readonly theme?: "dark" | "light" | "system";
 }
 
 export interface DevtoolsHandle {
@@ -118,6 +120,10 @@ export interface DevtoolsHandle {
   setOpen(open: boolean): void;
   /** Current open state. */
   isOpen(): boolean;
+  /** Switch color theme (`"dark"` or `"light"`). */
+  setTheme(theme: "dark" | "light"): void;
+  /** Current active theme. */
+  getTheme(): "dark" | "light";
   /** Remove the overlay and detach all listeners. */
   unmount(): void;
 }
@@ -128,462 +134,1219 @@ interface RecordedEvent {
   readonly event: DevtoolsClientEvent;
 }
 
+type Theme = "dark" | "light";
+type TabKey = "cuts" | "state" | "events";
+type EventFilter = "all" | "writes" | "views" | "errors";
+type Child = Node | string | number | false | null | undefined | readonly Child[];
+
+const THEME_STORAGE_KEY = "uivm:devtools:theme";
+const POS_STORAGE_KEY = "uivm:devtools:pos";
+
+/* Tailwind Zinc palette (dark + light) with restrained emerald/amber/red status tokens. */
+const CSS = `
+[data-uivm-devtools],[data-uivm-devtools] *{box-sizing:border-box}
+[data-uivm-devtools]{--dt-bg:#09090b;--dt-surface:#18181b;--dt-hover:#27272a;--dt-border:#27272a;--dt-border-hi:#3f3f46;--dt-text:#f4f4f5;--dt-strong:#fafafa;--dt-muted:#a1a1aa;--dt-dim:#71717a;--dt-code:#050507;--dt-code-fg:#d4d4d8;--dt-ok:#34d399;--dt-warn:#fbbf24;--dt-err:#f87171;--dt-dot-ok:#10b981;--dt-dot-warn:#f59e0b;--dt-dot-off:#ef4444;--dt-shadow:0 16px 40px rgba(0,0,0,.55)}
+[data-uivm-devtools][data-theme="light"]{--dt-bg:#ffffff;--dt-surface:#fafafa;--dt-hover:#f4f4f5;--dt-border:#e4e4e7;--dt-border-hi:#d4d4d8;--dt-text:#18181b;--dt-strong:#09090b;--dt-muted:#52525b;--dt-dim:#71717a;--dt-code:#f4f4f5;--dt-code-fg:#27272a;--dt-ok:#059669;--dt-warn:#d97706;--dt-err:#dc2626;--dt-dot-ok:#10b981;--dt-dot-warn:#f59e0b;--dt-dot-off:#ef4444;--dt-shadow:0 12px 32px rgba(9,9,11,.12),0 1px 3px rgba(9,9,11,.06)}
+.uvdt-root{position:fixed;z-index:999999;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:12px;color:var(--dt-text);-webkit-font-smoothing:antialiased;contain:layout style}
+.uvdt-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+.uvdt-pill{display:inline-flex;align-items:center;gap:8px;background:var(--dt-bg);color:var(--dt-text);border:1px solid var(--dt-border);border-radius:8px;padding:6px 11px;cursor:grab;font:inherit;box-shadow:var(--dt-shadow);user-select:none;touch-action:none;transition:border-color .12s,background .12s}
+.uvdt-pill:hover{background:var(--dt-surface);border-color:var(--dt-border-hi)}
+.uvdt-pill.drag{cursor:grabbing}
+.uvdt-grip{color:var(--dt-dim);display:inline-flex;align-items:center;justify-content:center;flex:none}
+.uvdt-grip svg{display:block}
+.uvdt-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dt-dot-ok)}
+.uvdt-dot.warn{background:var(--dt-dot-warn)}
+.uvdt-dot.off{background:var(--dt-dot-off)}
+.uvdt-brand{font-weight:600;color:var(--dt-strong);letter-spacing:-.01em}
+.uvdt-muted{color:var(--dt-muted)}
+.uvdt-dim{color:var(--dt-dim)}
+.uvdt-ok{color:var(--dt-ok)}
+.uvdt-warn{color:var(--dt-warn)}
+.uvdt-err{color:var(--dt-err)}
+.uvdt-panel{width:460px;max-width:94vw;max-height:74vh;display:flex;flex-direction:column;background:var(--dt-bg);border:1px solid var(--dt-border);border-radius:10px;box-shadow:var(--dt-shadow);overflow:hidden;transition:width .15s}
+.uvdt-panel.wide{width:660px}
+.uvdt-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;background:var(--dt-surface);border-bottom:1px solid var(--dt-border);cursor:grab;user-select:none;touch-action:none}
+.uvdt-hdr.drag{cursor:grabbing}
+.uvdt-row{display:flex;align-items:center;gap:7px;min-width:0}
+.uvdt-btn{background:transparent;color:var(--dt-muted);border:1px solid transparent;border-radius:5px;padding:3px 7px;cursor:pointer;font:inherit;font-size:11px;transition:background .12s,color .12s}
+.uvdt-btn:hover{background:var(--dt-hover);color:var(--dt-strong)}
+.uvdt-tabs{display:flex;gap:14px;padding:0 12px;background:var(--dt-bg);border-bottom:1px solid var(--dt-border)}
+.uvdt-tab{background:transparent;color:var(--dt-dim);border:none;border-bottom:2px solid transparent;padding:8px 2px;margin-bottom:-1px;cursor:pointer;font:inherit;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:5px;transition:color .12s,border-color .12s}
+.uvdt-tab:hover{color:var(--dt-text)}
+.uvdt-tab.on{color:var(--dt-strong);border-bottom-color:var(--dt-strong)}
+.uvdt-cnt{font-size:11px;color:var(--dt-dim);font-weight:400}
+.uvdt-tab.on .uvdt-cnt{color:var(--dt-muted)}
+.uvdt-body{padding:10px 12px;overflow-y:auto;flex:1;line-height:1.45;scrollbar-width:thin;scrollbar-color:var(--dt-border-hi) transparent}
+.uvdt-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.uvdt-in{flex:1;background:var(--dt-surface);color:var(--dt-text);border:1px solid var(--dt-border);border-radius:6px;padding:5px 9px;font:inherit;font-size:12px;outline:none}
+.uvdt-in::placeholder{color:var(--dt-dim)}
+.uvdt-in:focus{border-color:var(--dt-border-hi)}
+.uvdt-sec{font-size:11px;font-weight:500;color:var(--dt-dim);margin:12px 0 6px;display:flex;align-items:center;justify-content:space-between}
+.uvdt-sec:first-child{margin-top:0}
+.uvdt-list{border:1px solid var(--dt-border);border-radius:8px;overflow:hidden;background:var(--dt-surface)}
+.uvdt-card{border-bottom:1px solid var(--dt-border)}
+.uvdt-card:last-child{border-bottom:none}
+.uvdt-ch{display:flex;flex-direction:column;gap:3px;padding:8px 10px;cursor:pointer;user-select:none;transition:background .1s}
+.uvdt-ch:hover{background:var(--dt-hover)}
+.uvdt-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.uvdt-name{font-weight:500;color:var(--dt-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.uvdt-chev{color:var(--dt-dim);font-size:10px;width:10px;flex:none}
+.uvdt-sub{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding-left:17px;font-size:11px;color:var(--dt-muted)}
+.uvdt-sub-r{font-size:11px;color:var(--dt-muted);white-space:nowrap;flex:none}
+.uvdt-exp{padding:8px 10px 10px;border-top:1px solid var(--dt-border);background:var(--dt-bg)}
+.uvdt-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--dt-border)}
+.uvdt-kv-row{display:flex;flex-direction:column;gap:1px}
+.uvdt-stat-l{font-size:10px;color:var(--dt-dim)}
+.uvdt-stat-v{font-size:11px;color:var(--dt-text)}
+.uvdt-pre{margin:0;padding:8px;border-radius:6px;background:var(--dt-code);border:1px solid var(--dt-border);color:var(--dt-code-fg);font-size:11px;line-height:1.45;max-height:210px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.uvdt-status{border:1px solid var(--dt-border);border-radius:8px;padding:9px 10px;margin-bottom:10px;background:var(--dt-surface)}
+.uvdt-sgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--dt-border)}
+.uvdt-seg{display:inline-flex;gap:2px;background:var(--dt-surface);border:1px solid var(--dt-border);border-radius:6px;padding:2px}
+.uvdt-seg-btn{background:transparent;color:var(--dt-muted);border:none;border-radius:4px;padding:2px 8px;cursor:pointer;font:inherit;font-size:11px}
+.uvdt-seg-btn:hover{color:var(--dt-strong)}
+.uvdt-seg-btn.on{background:var(--dt-hover);color:var(--dt-strong);font-weight:500}
+.uvdt-ev{border-bottom:1px solid var(--dt-border);padding:6px 8px;cursor:pointer}
+.uvdt-ev:last-child{border-bottom:none}
+.uvdt-ev:hover{background:var(--dt-hover)}
+.uvdt-ev-row{display:flex;align-items:baseline;gap:8px;font-size:11px}
+.uvdt-ev-type{font-weight:500;flex:none}
+.uvdt-empty{text-align:center;color:var(--dt-dim);padding:20px 8px}
+`;
+
+function append(parent: Node, child: Child): void {
+  if (child === false || child === null || child === undefined) return;
+  if (Array.isArray(child)) {
+    for (const c of child) append(parent, c);
+    return;
+  }
+  parent.appendChild(
+    typeof child === "string" || typeof child === "number" ? document.createTextNode(String(child)) : (child as Node),
+  );
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props?: Record<string, unknown>,
+  children?: Child,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "class") node.className = String(v);
+      else if (k === "style") node.setAttribute("style", String(v));
+      else if (k === "onClick" && typeof v === "function") node.addEventListener("click", v as EventListener);
+      else if (k === "onInput" && typeof v === "function") node.addEventListener("input", v as EventListener);
+      else node.setAttribute(k, v === true ? "" : String(v));
+    }
+  }
+  if (children !== undefined) append(node, children);
+  return node;
+}
+
+function readStorage(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    /* ignore */
+  }
+}
+
+function resolveInitialTheme(opt?: "dark" | "light" | "system"): Theme {
+  if (opt === "dark" || opt === "light") return opt;
+  const saved = readStorage(THEME_STORAGE_KEY);
+  if (saved === "dark" || saved === "light") return saved;
+  if (opt === "system" && typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  return "dark";
+}
+
+function safeJson(value: unknown, space = 2): string {
+  const seen = new WeakSet<object>();
+  try {
+    return (
+      JSON.stringify(
+        value,
+        (_k, v) => {
+          if (typeof v === "bigint") return `${v.toString()}n`;
+          if (v instanceof Map) return Object.fromEntries(v);
+          if (v instanceof Set) return [...v];
+          if (v && typeof v === "object") {
+            if (seen.has(v)) return "[Circular]";
+            seen.add(v);
+          }
+          return v;
+        },
+        space,
+      ) ?? String(value)
+    );
+  } catch {
+    return String(value);
+  }
+}
+
+function compactValue(value: unknown, maxLen = 40): string {
+  if (value === undefined) return "undefined";
+  if (value === null) return "null";
+  if (typeof value === "string") {
+    const s = value.length > maxLen ? `${value.slice(0, maxLen - 1)}…` : value;
+    return JSON.stringify(s);
+  }
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (typeof value === "bigint") return `${value.toString()}n`;
+  const raw = safeJson(value, 0);
+  return raw.length > maxLen ? `${raw.slice(0, maxLen - 1)}…` : raw;
+}
+
+function formatParams(params: Record<string, readonly unknown[]>): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const [k, vals] of Object.entries(params)) {
+    const label = k.includes(".") ? k.slice(k.lastIndexOf(".") + 1) : k;
+    const display = vals.length === 1 ? compactValue(vals[0], 24) : compactValue(vals, 24);
+    out.push([label, display]);
+  }
+  return out;
+}
+
+function placementLabel(placement: string): string {
+  if (placement === "local") return "Local";
+  if (placement === "split") return "Split";
+  return "Server";
+}
+
 function summarizeEvent(event: DevtoolsClientEvent): string {
   switch (event.type) {
     case "cut:mount":
-      return `${event.view ?? ""} (${event.cutId ?? ""})${event.fromPreload ? " [preloaded]" : ""}`;
+      return `${event.view ?? event.cutId ?? ""}${event.fromPreload ? " (preloaded)" : ""}`;
     case "cut:frame":
-      return `${event.view ?? event.cutId ?? ""} Δ${event.deltaCount ?? 0} @wm ${String(event.watermark ?? 0n)}`;
+      return `${event.view ?? event.cutId ?? ""} · ${event.deltaCount ?? 0} delta(s) · wm:${String(event.watermark ?? 0n)}`;
     case "cut:params":
-      return `${event.view ?? event.cutId ?? ""}`;
+      return `${event.view ?? event.cutId ?? ""} params updated`;
     case "cut:dispose":
-      return `${event.view ?? event.cutId ?? ""}`;
+      return `${event.view ?? event.cutId ?? ""} unmounted`;
     case "mutation:send":
       return `#${event.clientSeq ?? "?"} ${event.op ?? ""} ${event.table ?? ""}:${event.key ?? ""}`;
     case "mutation:ack": {
       const outcome = event.ok
-        ? "OK"
+        ? "Saved"
         : event.conflict || event.errorTag === "IvmConflictError"
-          ? "CONFLICT"
-          : "REJECT";
-      return `#${event.clientSeq ?? "?"} ${outcome} ${event.table ?? ""}:${event.key ?? ""} @wm ${String(event.watermark ?? 0n)}`;
+          ? "Conflict"
+          : "Rejected";
+      return `${outcome} #${event.clientSeq ?? "?"} ${event.table ?? ""}:${event.key ?? ""} · wm:${String(event.watermark ?? 0n)}`;
     }
     case "action:send":
       return `#${event.clientSeq ?? "?"} ${event.action ?? ""}`;
     case "action:ack": {
-      const outcome = event.ok
-        ? "OK"
-        : event.errorTag
-          ? `ERR:${event.errorTag}`
-          : "REJECT";
-      return `#${event.clientSeq ?? "?"} ${outcome} ${event.action ?? ""} @wm ${String(event.watermark ?? 0n)}`;
+      const outcome = event.ok ? "OK" : event.errorTag ? `Err:${event.errorTag}` : "Rejected";
+      return `${outcome} #${event.clientSeq ?? "?"} ${event.action ?? ""} · wm:${String(event.watermark ?? 0n)}`;
     }
     case "session:reset":
       return "Session reset & caches cleared";
     default:
-      return JSON.stringify(event);
+      return safeJson(event, 0);
   }
 }
 
-function eventTypeColor(event: DevtoolsClientEvent): string {
-  if (event.type === "session:reset") return "#fbbf24";
-  if (event.type === "action:send") return "#c084fc";
-  if (event.type === "action:ack") return event.ok ? "#a78bfa" : "#f87171";
-  if (event.type === "mutation:ack" && event.ok === false) return "#f87171";
-  return "#38bdf8";
+function eventToneClass(event: DevtoolsClientEvent): string {
+  if (event.type === "session:reset") return "uvdt-warn";
+  if ((event.type === "mutation:ack" || event.type === "action:ack") && event.ok === false) return "uvdt-err";
+  if (event.type === "mutation:ack" || event.type === "action:ack") return "uvdt-ok";
+  if (event.type === "mutation:send" || event.type === "action:send") return "uvdt-warn";
+  return "uvdt-muted";
+}
+
+function matchesEventFilter(event: DevtoolsClientEvent, filter: EventFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "writes") return event.type.startsWith("mutation:") || event.type.startsWith("action:");
+  if (filter === "views") return event.type.startsWith("cut:");
+  return (
+    event.type === "session:reset" ||
+    ((event.type === "mutation:ack" || event.type === "action:ack") && event.ok === false)
+  );
+}
+
+function describeHalf(half: {
+  readonly joins: readonly unknown[];
+  readonly includes: readonly unknown[];
+  readonly limit?: { readonly count: number; readonly overscan: number };
+}): string {
+  const parts: string[] = [];
+  if (half.joins.length > 0) parts.push(`${half.joins.length} join${half.joins.length === 1 ? "" : "s"}`);
+  if (half.includes.length > 0) parts.push(`${half.includes.length} include${half.includes.length === 1 ? "" : "s"}`);
+  if (half.limit) parts.push(`limit ${half.limit.count} (+${half.limit.overscan})`);
+  return parts.length > 0 ? parts.join(" · ") : "direct scan";
+}
+
+/**
+ * Fast, low-allocation fingerprint for the currently visible tab only.
+ * Avoids eagerly evaluating lazy `sampleRows` getters on collapsed cards.
+ */
+function tabFingerprint(
+  snap: DevtoolsInspectSnapshot,
+  activeTab: TabKey,
+  expanded: ReadonlySet<string>,
+): string {
+  const st = snap.status;
+  let out = `${snap.lastWatermark}|${st?.online ?? 1}|${st?.queuedMutations ?? 0}|${st?.pendingMutations ?? 0}|${snap.preloadCount}|${snap.pendingMutations.length}`;
+  if (activeTab === "cuts") {
+    for (const c of snap.activeCuts) {
+      out += `|c:${c.cutId}:${c.watermark}:${c.stats.visible}:${c.stats.nestedEntries}:${safeJson(c.params, 0)}`;
+      if (expanded.has(`cut:${c.cutId}`)) out += `:${safeJson(c.sampleRows, 0)}`;
+    }
+    if (snap.derivedViews) {
+      for (const d of snap.derivedViews) {
+        out += `|d:${d.name}:${d.visible ?? ""}`;
+        if (d.kind === "value" || expanded.has(`derived:${d.name}`)) out += `:${safeJson(d.sample, 0)}`;
+      }
+    }
+  } else if (activeTab === "state") {
+    for (const m of snap.pendingMutations) out += `|m:${m.clientSeq}:${m.op}:${m.table}:${m.key}`;
+    const locals = snap.localTableDetails;
+    if (locals) {
+      for (const t of locals) {
+        out += `|l:${t.name}:${t.rows}`;
+        if (t.singleton || expanded.has(`local:${t.name}`)) out += `:${safeJson(t.sampleRows, 0)}`;
+      }
+    } else {
+      for (const [k, v] of Object.entries(snap.localTables)) out += `|l:${k}:${v}`;
+    }
+  }
+  return out;
+}
+
+function dotClass(snap: DevtoolsInspectSnapshot): string {
+  if (snap.status && !snap.status.online) return "uvdt-dot off";
+  if (snap.pendingMutations.length > 0) return "uvdt-dot warn";
+  return "uvdt-dot";
+}
+
+function renderDataBlock(title: string, data: unknown): HTMLElement {
+  const json = safeJson(data, 2);
+  const copyBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "uvdt-btn",
+      onClick: (e: Event) => {
+        e.stopPropagation();
+        try {
+          void navigator.clipboard?.writeText(json);
+        } catch {
+          /* ignore in headless environments */
+        }
+        copyBtn.textContent = "Copied";
+        const t = setTimeout(() => {
+          copyBtn.textContent = "Copy";
+        }, 1200);
+        (t as { unref?: () => void }).unref?.();
+      },
+    },
+    "Copy",
+  );
+  return el("div", undefined, [
+    el("div", { class: "uvdt-sec", style: "margin:0 0 5px" }, [el("span", undefined, title), copyBtn]),
+    el("pre", { class: "uvdt-pre uvdt-mono" }, json),
+  ]);
+}
+
+function statCell(label: string, value: string): HTMLElement {
+  return el("div", { class: "uvdt-kv-row" }, [
+    el("div", { class: "uvdt-stat-l" }, label),
+    el("div", { class: "uvdt-stat-v uvdt-mono" }, value),
+  ]);
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function loadSavedPos(): { x: number; y: number } | null {
+  const raw = readStorage(POS_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+    if (typeof parsed.x === "number" && typeof parsed.y === "number" && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
+      return { x: parsed.x, y: parsed.y };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
 }
 
 export function mountDevtools(
   client: DevtoolsClientLike,
   options: MountDevtoolsOptions = {},
 ): DevtoolsHandle {
-  const target = options.target ?? document.body;
+  const targetNode =
+    typeof options.target === "string"
+      ? document.querySelector(options.target)
+      : (options.target ?? document.body);
+  if (!targetNode) throw new Error("mountDevtools: target element not found");
+
   const maxEvents = Math.max(10, options.maxEvents ?? 100);
   const pos = options.position ?? "bottom-right";
 
+  let open = Boolean(options.initiallyOpen);
+  let theme: Theme = resolveInitialTheme(options.theme);
+  let wide = false;
+  let tab: TabKey = "cuts";
+  let snapshot: DevtoolsInspectSnapshot = client.inspect();
+  let lastPaneFp = "";
+  let lastPillText = "";
+  let lastPillDot = "";
+  let events: RecordedEvent[] = [];
   let eventSeq = 0;
-  let setSnapshot!: (next: DevtoolsInspectSnapshot) => void;
-  let setEvents!: (updater: (prev: readonly RecordedEvent[]) => readonly RecordedEvent[]) => void;
-  let setOpenState!: (open: boolean) => void;
-  let getOpenState!: () => boolean;
-  let setTab!: (tab: "cuts" | "events" | "state") => void;
+  let viewSearch = "";
+  let eventFilter: EventFilter = "all";
+  const expanded = new Set<string>();
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let unmounted = false;
 
-  const refresh = () => {
-    setSnapshot(client.inspect());
-    flush();
+  // Custom draggable position (null = anchored to default bottom-left / bottom-right corner)
+  let customPos: { x: number; y: number } | null = loadSavedPos();
+  let suppressNextPillClick = false;
+  let activeDragCleanup: (() => void) | undefined;
+
+  const rootEl = el(
+    "div",
+    {
+      "data-uivm-devtools": "true",
+      "data-theme": theme,
+      class: "uvdt-root",
+    },
+    el("style", undefined, CSS),
+  );
+
+  function applyPosition(clampToViewport = true): void {
+    if (!customPos) {
+      rootEl.style.top = "auto";
+      rootEl.style.bottom = "14px";
+      if (pos === "bottom-left") {
+        rootEl.style.left = "14px";
+        rootEl.style.right = "auto";
+      } else {
+        rootEl.style.right = "14px";
+        rootEl.style.left = "auto";
+      }
+      return;
+    }
+    let x = customPos.x;
+    let y = customPos.y;
+    if (clampToViewport && typeof window !== "undefined") {
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      if (vw > 0 && vh > 0) {
+        const rect = rootEl.getBoundingClientRect();
+        const w = rect.width || (open ? (wide ? 660 : 460) : 200);
+        const h = rect.height || (open ? 360 : 34);
+        x = clamp(x, 8, Math.max(8, vw - w - 8));
+        y = clamp(y, 8, Math.max(8, vh - h - 8));
+      }
+    }
+    rootEl.style.left = `${Math.round(x)}px`;
+    rootEl.style.top = `${Math.round(y)}px`;
+    rootEl.style.right = "auto";
+    rootEl.style.bottom = "auto";
+  }
+
+  function attachDrag(handleEl: HTMLElement, isLauncher: boolean): void {
+    handleEl.addEventListener("pointerdown", (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      // Don't start drag when clicking header action buttons
+      if (!isLauncher && (e.target as HTMLElement | null)?.closest("button")) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = rootEl.getBoundingClientRect();
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      const dragW = rect.width;
+      const dragH = rect.height;
+      let moved = false;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) < 4) return;
+        if (!moved) {
+          moved = true;
+          handleEl.classList.add("drag");
+        }
+        const vw = window.innerWidth || 0;
+        const vh = window.innerHeight || 0;
+        const maxX = vw > 0 ? Math.max(8, vw - dragW - 8) : origLeft + dx;
+        const maxY = vh > 0 ? Math.max(8, vh - dragH - 8) : origTop + dy;
+        const nx = clamp(origLeft + dx, 8, maxX);
+        const ny = clamp(origTop + dy, 8, maxY);
+        customPos = { x: nx, y: ny };
+        rootEl.style.left = `${Math.round(nx)}px`;
+        rootEl.style.top = `${Math.round(ny)}px`;
+        rootEl.style.right = "auto";
+        rootEl.style.bottom = "auto";
+      };
+
+      const stop = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", stop);
+        window.removeEventListener("pointercancel", stop);
+        activeDragCleanup = undefined;
+        handleEl.classList.remove("drag");
+        if (moved) {
+          if (isLauncher) suppressNextPillClick = true;
+          if (customPos) writeStorage(POS_STORAGE_KEY, JSON.stringify(customPos));
+        }
+      };
+
+      activeDragCleanup?.();
+      activeDragCleanup = stop;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", stop);
+      window.addEventListener("pointercancel", stop);
+    });
+  }
+
+  // Collapsed launcher
+  const pillDot = el("span", { class: "uvdt-dot" });
+  const pillSummary = el("span", { class: "uvdt-muted uvdt-mono" });
+  const grip = el("span", { class: "uvdt-grip", "aria-hidden": "true" });
+  grip.innerHTML =
+    '<svg width="8" height="12" viewBox="0 0 8 12" fill="currentColor"><circle cx="2" cy="2" r="1"/><circle cx="6" cy="2" r="1"/><circle cx="2" cy="6" r="1"/><circle cx="6" cy="6" r="1"/><circle cx="2" cy="10" r="1"/><circle cx="6" cy="10" r="1"/></svg>';
+  const pillBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "uvdt-pill",
+      title: "Click to open UIVM DevTools · Drag to move",
+      "data-uivm-devtools-toggle": "true",
+      onClick: () => {
+        if (suppressNextPillClick) {
+          suppressNextPillClick = false;
+          return;
+        }
+        setOpen(true);
+      },
+    },
+    [grip, pillDot, el("span", { class: "uvdt-brand" }, "UIVM"), pillSummary],
+  );
+  attachDrag(pillBtn, true);
+
+  // Open drawer shell
+  const hdrDot = el("span", { class: "uvdt-dot" });
+  const hdrWm = el("span", { class: "uvdt-dim uvdt-mono", title: "Server commit watermark" });
+
+  const tabBtns: Record<TabKey, HTMLButtonElement> = {} as Record<TabKey, HTMLButtonElement>;
+  const tabCnts: Record<TabKey, HTMLSpanElement> = {} as Record<TabKey, HTMLSpanElement>;
+
+  const tabsRow = el(
+    "div",
+    { class: "uvdt-tabs" },
+    (
+      [
+        ["cuts", "Views"],
+        ["state", "State"],
+        ["events", "Activity"],
+      ] as const
+    ).map(([key, label]) => {
+      const cnt = el("span", { class: "uvdt-cnt uvdt-mono" }, "0");
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          "data-uivm-devtools-tab": key,
+          class: "uvdt-tab",
+          onClick: () => {
+            if (tab === key) return;
+            tab = key;
+            lastPaneFp = "";
+            renderTabs();
+            renderActivePane(true);
+          },
+        },
+        [label, cnt],
+      );
+      tabBtns[key] = btn;
+      tabCnts[key] = cnt;
+      return btn;
+    }),
+  );
+
+  // Views pane
+  const searchInput = el("input", {
+    class: "uvdt-in",
+    "data-uivm-devtools-search": "true",
+    placeholder: "Filter views…",
+    onInput: () => {
+      viewSearch = searchInput.value;
+      clearSearchBtn.style.display = viewSearch ? "" : "none";
+      renderViewsList();
+    },
+  });
+  const clearSearchBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "uvdt-btn",
+      style: "display:none",
+      onClick: () => {
+        viewSearch = "";
+        searchInput.value = "";
+        clearSearchBtn.style.display = "none";
+        renderViewsList();
+      },
+    },
+    "Clear",
+  );
+  const viewsSearchBar = el("div", { class: "uvdt-bar" }, [searchInput, clearSearchBtn]);
+  const viewsListEl = el("div");
+  const cutsPane = el("div", undefined, [viewsSearchBar, viewsListEl]);
+
+  // State pane
+  const statePane = el("div");
+
+  // Activity pane
+  const filterBtns: Record<EventFilter, HTMLButtonElement> = {} as Record<EventFilter, HTMLButtonElement>;
+  const eventsBar = el("div", { class: "uvdt-bar" }, [
+    el(
+      "div",
+      { class: "uvdt-seg" },
+      (
+        [
+          ["all", "All"],
+          ["writes", "Writes"],
+          ["views", "Views"],
+          ["errors", "Errors"],
+        ] as const
+      ).map(([key, label]) => {
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            "data-uivm-devtools-filter": key,
+            class: key === "all" ? "uvdt-seg-btn on" : "uvdt-seg-btn",
+            onClick: () => {
+              eventFilter = key;
+              for (const k of Object.keys(filterBtns) as EventFilter[]) {
+                filterBtns[k].className = k === eventFilter ? "uvdt-seg-btn on" : "uvdt-seg-btn";
+              }
+              renderEventsList();
+            },
+          },
+          label,
+        );
+        filterBtns[key] = btn;
+        return btn;
+      }),
+    ),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "uvdt-btn",
+        "data-uivm-devtools-clear": "true",
+        onClick: () => {
+          events = [];
+          renderTabs();
+          renderEventsList();
+        },
+      },
+      "Clear",
+    ),
+  ]);
+  const eventsListEl = el("div");
+  let eventsContainerEl: HTMLElement | null = null;
+  const eventsPane = el("div", undefined, [eventsBar, eventsListEl]);
+
+  const bodyEl = el("div", { class: "uvdt-body" }, [cutsPane, statePane, eventsPane]);
+
+  const themeBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "uvdt-btn",
+      "data-uivm-devtools-theme": "true",
+      onClick: () => setTheme(theme === "dark" ? "light" : "dark"),
+    },
+    "",
+  );
+  const syncThemeBtn = () => {
+    themeBtn.textContent = theme === "dark" ? "Light" : "Dark";
+    themeBtn.title = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
+  };
+  syncThemeBtn();
+
+  const wideBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "uvdt-btn",
+      title: "Toggle wide drawer",
+      "data-uivm-devtools-wide": "true",
+      onClick: () => {
+        wide = !wide;
+        panelEl.className = wide ? "uvdt-panel wide" : "uvdt-panel";
+        wideBtn.textContent = wide ? "⤡" : "⤢";
+        applyPosition(true);
+      },
+    },
+    "⤢",
+  );
+
+  const hdrEl = el("div", { class: "uvdt-hdr", title: "Drag to move" }, [
+    el("div", { class: "uvdt-row" }, [hdrDot, el("span", { class: "uvdt-brand" }, "UIVM"), hdrWm]),
+    el("div", { class: "uvdt-row" }, [
+      themeBtn,
+      el(
+        "button",
+        {
+          type: "button",
+          class: "uvdt-btn",
+          "data-uivm-devtools-refresh": "true",
+          onClick: () => syncSnapshot(true),
+        },
+        "Refresh",
+      ),
+      wideBtn,
+      el(
+        "button",
+        {
+          type: "button",
+          class: "uvdt-btn",
+          "data-uivm-devtools-close": "true",
+          title: "Close (Esc)",
+          onClick: () => setOpen(false),
+        },
+        "✕",
+      ),
+    ]),
+  ]);
+  attachDrag(hdrEl, false);
+
+  const panelEl = el("div", { class: "uvdt-panel", "data-uivm-devtools-panel": "true" }, [
+    hdrEl,
+    tabsRow,
+    bodyEl,
+  ]);
+
+  const toggleExpanded = (key: string) => {
+    if (expanded.has(key)) expanded.delete(key);
+    else expanded.add(key);
+    lastPaneFp = "";
+    renderActivePane(true);
   };
 
-  let unsubEvents: (() => void) | undefined;
-  let unsubStatus: (() => void) | undefined;
-  const mountHandle: MountHandle = mount(target, () => {
-    const [open, _setOpen] = createSignal(Boolean(options.initiallyOpen));
-    const [tab, _setTab] = createSignal<"cuts" | "events" | "state">("cuts");
-    const [snapshot, _setSnapshot] = createSignal<DevtoolsInspectSnapshot>(client.inspect(), {
-      equals: false,
-    });
-    const [events, _setEvents] = createSignal<readonly RecordedEvent[]>([], { equals: false });
+  function setTheme(next: Theme): void {
+    if (theme === next) return;
+    theme = next;
+    rootEl.setAttribute("data-theme", theme);
+    syncThemeBtn();
+    writeStorage(THEME_STORAGE_KEY, theme);
+  }
 
-    setOpenState = _setOpen;
-    getOpenState = open;
-    setTab = _setTab;
-    setSnapshot = _setSnapshot;
-    setEvents = _setEvents;
+  function renderPill(): void {
+    const s = snapshot;
+    const nextDot = dotClass(s);
+    if (nextDot !== lastPillDot) {
+      pillDot.className = nextDot;
+      lastPillDot = nextDot;
+    }
+    const parts: string[] = [];
+    if (s.status && !s.status.online) parts.push(`Offline (${s.status.queuedMutations}q)`);
+    const derived = s.derivedViews?.length ?? 0;
+    parts.push(derived > 0 ? `${s.activeCuts.length} cuts +${derived}` : `${s.activeCuts.length} cuts`);
+    parts.push(`wm:${s.lastWatermark.toString()}`);
+    if (s.pendingMutations.length > 0) parts.push(`${s.pendingMutations.length} pending`);
+    const nextText = parts.join(" · ");
+    if (nextText !== lastPillText) {
+      pillSummary.textContent = nextText;
+      lastPillText = nextText;
+    }
+  }
 
-    const sideStyle = pos === "bottom-left" ? { left: "14px" } : { right: "14px" };
+  function renderHeader(): void {
+    hdrDot.className = dotClass(snapshot);
+    hdrWm.textContent = `wm:${snapshot.lastWatermark.toString()}`;
+  }
 
-    return h.div(
-      [
-        h.Attr("data-uivm-devtools", "true"),
-        h.Style({
-          position: "fixed",
-          bottom: "14px",
-          ...sideStyle,
-          zIndex: "999999",
-          fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-          fontSize: "12px",
-          color: "#e2e8f0",
-        }),
-      ],
-      [
-        h.when(
-          () => !open(),
-          () =>
-            h.button(
-              [
-                h.Type("button"),
-                h.Attr("data-uivm-devtools-toggle", "true"),
-                h.OnClick(() => {
-                  _setSnapshot(client.inspect());
-                  _setOpen(true);
-                  flush();
-                }),
-                h.Style({
-                  background: "#0f172a",
-                  color: "#38bdf8",
-                  border: "1px solid #334155",
-                  borderRadius: "999px",
-                  padding: "6px 12px",
-                  cursor: "pointer",
-                  fontFamily: "inherit",
-                  fontSize: "12px",
-                  boxShadow: "0 6px 20px rgba(0,0,0,0.35)",
-                }),
-              ],
-              [
-                h.text(() => {
-                  const s = snapshot();
-                  const st = s.status;
-                  const conn = st && !st.online ? `OFFLINE (${st.queuedMutations}q) • ` : "";
-                  const derived = (s.derivedViews?.length ?? 0) > 0 ? ` +${s.derivedViews!.length} derived` : "";
-                  return `uivm • ${conn}wm:${s.lastWatermark.toString()} • ${s.activeCuts.length} cuts${derived} • ${s.pendingMutations.length} pending`;
-                }),
-              ],
-            ),
-          () =>
-            h.div(
-              [
-                h.Attr("data-uivm-devtools-panel", "true"),
-                h.Style({
-                  width: "420px",
-                  maxWidth: "92vw",
-                  maxHeight: "65vh",
-                  display: "flex",
-                  flexDirection: "column",
-                  background: "#0f172a",
-                  border: "1px solid #334155",
-                  borderRadius: "10px",
-                  boxShadow: "0 12px 32px rgba(0,0,0,0.45)",
-                  overflow: "hidden",
-                }),
-              ],
-              [
-                // Header
-                h.div(
-                  [
-                    h.Style({
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      padding: "8px 10px",
-                      background: "#1e293b",
-                      borderBottom: "1px solid #334155",
-                    }),
-                  ],
-                  [
-                    h.span([h.Style({ fontWeight: "700", color: "#38bdf8" })], [
-                      h.text(() => `uivm devtools • wm:${snapshot().lastWatermark.toString()}`),
-                    ]),
-                    h.div([h.Style({ display: "flex", gap: "6px" })], [
-                      h.button(
-                        [
-                          h.Type("button"),
-                          h.Attr("data-uivm-devtools-refresh", "true"),
-                          h.OnClick(() => refresh()),
-                          h.Style({
-                            background: "#334155",
-                            color: "#e2e8f0",
-                            border: "none",
-                            borderRadius: "4px",
-                            padding: "2px 8px",
-                            cursor: "pointer",
-                            fontFamily: "inherit",
-                            fontSize: "11px",
-                          }),
-                        ],
-                        ["Refresh"],
-                      ),
-                      h.button(
-                        [
-                          h.Type("button"),
-                          h.Attr("data-uivm-devtools-close", "true"),
-                          h.OnClick(() => {
-                            _setOpen(false);
-                            flush();
-                          }),
-                          h.Style({
-                            background: "transparent",
-                            color: "#94a3b8",
-                            border: "none",
-                            cursor: "pointer",
-                            fontFamily: "inherit",
-                            fontSize: "13px",
-                          }),
-                        ],
-                        ["✕"],
-                      ),
-                    ]),
-                  ],
-                ),
-                // Tabs
-                h.div(
-                  [
-                    h.Style({
-                      display: "flex",
-                      gap: "4px",
-                      padding: "6px 10px",
-                      borderBottom: "1px solid #1e293b",
-                    }),
-                  ],
-                  (["cuts", "events", "state"] as const).map((tabKey) =>
-                    h.button(
-                      [
-                        h.Type("button"),
-                        h.Attr("data-uivm-devtools-tab", tabKey),
-                        h.OnClick(() => {
-                          setTab(tabKey);
-                          flush();
-                        }),
-                        h.Style(() => ({
-                          background: tab() === tabKey ? "#0284c7" : "#1e293b",
-                          color: tab() === tabKey ? "#ffffff" : "#94a3b8",
-                          border: "none",
-                          borderRadius: "4px",
-                          padding: "3px 8px",
-                          cursor: "pointer",
-                          fontFamily: "inherit",
-                          fontSize: "11px",
-                        })),
-                      ],
-                      [
-                        h.text(() => {
-                          if (tabKey === "cuts") {
-                            const d = snapshot().derivedViews?.length ?? 0;
-                            return d > 0
-                              ? `Cuts (${snapshot().activeCuts.length}+${d})`
-                              : `Cuts (${snapshot().activeCuts.length})`;
-                          }
-                          if (tabKey === "events") return `Events (${events().length})`;
-                          return `State (${snapshot().pendingMutations.length} pending)`;
-                        }),
-                      ],
-                    ),
-                  ),
-                ),
-                // Body
-                h.div(
-                  [
-                    h.Style({
-                      padding: "8px 10px",
-                      overflowY: "auto",
-                      maxHeight: "340px",
-                      lineHeight: "1.45",
-                    }),
-                  ],
-                  [
-                    () => {
-                      const activeTab = tab();
-                      const snap = snapshot();
-                      if (activeTab === "cuts") {
-                        const derived = snap.derivedViews ?? [];
-                        if (snap.activeCuts.length === 0 && derived.length === 0) {
-                          return h.div([h.Style({ color: "#94a3b8" })], ["No active cuts."]);
-                        }
-                        return [
-                          ...snap.activeCuts.map((cut) =>
-                            h.div(
-                              [
-                                h.Attr("data-uivm-cut", cut.cutId),
-                                h.Style({
-                                  padding: "6px 8px",
-                                  marginBottom: "6px",
-                                  background: "#1e293b",
-                                  borderRadius: "6px",
-                                  border: "1px solid #334155",
-                                }),
-                              ],
-                              [
-                                h.div([h.Style({ fontWeight: "700", color: "#f8fafc" })], [
-                                  `${cut.view} (${cut.cutId})`,
-                                ]),
-                                h.div([h.Style({ color: "#94a3b8", fontSize: "11px" })], [
-                                  `root=${cut.plan.root} • placement=${cut.plan.placement} • wm=${cut.watermark.toString()} • rows=${cut.stats.visible} • nested=${cut.stats.nestedStreams}`,
-                                ]),
-                                h.div([h.Style({ color: "#7dd3fc", fontSize: "11px" })], [
-                                  `server[joins:${cut.plan.server.joins.length}, inc:${cut.plan.server.includes.length}${cut.plan.server.limit ? `, limit:${cut.plan.server.limit.count}+${cut.plan.server.limit.overscan}` : ""}] | client[joins:${cut.plan.client.joins.length}, inc:${cut.plan.client.includes.length}]`,
-                                ]),
-                              ],
-                            ),
-                          ),
-                          ...(derived.length > 0
-                            ? [
-                                h.div(
-                                  [
-                                    h.Style({
-                                      fontWeight: "700",
-                                      color: "#c084fc",
-                                      marginTop: "6px",
-                                      marginBottom: "4px",
-                                      fontSize: "11px",
-                                    }),
-                                  ],
-                                  [`Derived (${derived.length} • 0 server cuts)`],
-                                ),
-                                ...derived.map((d) =>
-                                  h.div(
-                                    [
-                                      h.Attr("data-uivm-derived", d.name),
-                                      h.Style({
-                                        padding: "5px 8px",
-                                        marginBottom: "5px",
-                                        background: "#1e1b4b",
-                                        borderRadius: "6px",
-                                        border: "1px solid #4c1d95",
-                                      }),
-                                    ],
-                                    [
-                                      h.div([h.Style({ fontWeight: "700", color: "#e9d5ff" })], [
-                                        `${d.name} [${d.kind === "value" ? "derived value" : "derived view"}]`,
-                                      ]),
-                                      h.div([h.Style({ color: "#c4b5fd", fontSize: "11px" })], [
-                                        `from: ${d.sources.join(", ") || "local"}${d.visible !== undefined ? ` • rows=${d.visible}` : ""}`,
-                                      ]),
-                                    ],
-                                  ),
-                                ),
-                              ]
-                            : []),
-                        ];
-                      }
-                      if (activeTab === "events") {
-                        const list = events();
-                        if (list.length === 0) {
-                          return h.div([h.Style({ color: "#94a3b8" })], ["No events yet."]);
-                        }
-                        return list.map((item) =>
-                          h.div(
-                            [
-                              h.Attr("data-uivm-event", item.event.type),
-                              h.Style({
-                                display: "flex",
-                                gap: "6px",
-                                padding: "2px 0",
-                                borderBottom: "1px solid #1e293b",
-                                fontSize: "11px",
-                              }),
-                            ],
-                            [
-                              h.span([h.Style({ color: "#64748b" })], [item.time]),
-                              h.span([h.Style({ color: eventTypeColor(item.event), fontWeight: "600" })], [item.event.type]),
-                              h.span([h.Style({ color: "#cbd5e1" })], [summarizeEvent(item.event)]),
-                            ],
-                          ),
-                        );
-                      }
-                      const st = snap.status;
-                      const localDetails = snap.localTableDetails;
-                      return h.div([], [
-                        ...(st
-                          ? [
-                              h.div(
-                                [
-                                  h.Attr("data-uivm-devtools-status", st.online ? "online" : "offline"),
-                                  h.Style({
-                                    padding: "5px 8px",
-                                    marginBottom: "8px",
-                                    borderRadius: "6px",
-                                    background: st.online ? "#052e16" : "#451a03",
-                                    border: `1px solid ${st.online ? "#166534" : "#92400e"}`,
-                                    color: st.online ? "#86efac" : "#fcd34d",
-                                    fontSize: "11px",
-                                  }),
-                                ],
-                                [
-                                  `${st.online ? "ONLINE" : "OFFLINE"} • queued=${st.queuedMutations} • pending=${st.pendingMutations} • cuts=${st.activeCuts} • preloads=${snap.preloadCount}`,
-                                ],
-                              ),
-                            ]
-                          : []),
-                        h.div([h.Style({ fontWeight: "700", marginBottom: "4px" })], [
-                          `Pending mutations (${snap.pendingMutations.length})`,
-                        ]),
-                        snap.pendingMutations.length === 0
-                          ? h.div([h.Style({ color: "#94a3b8", marginBottom: "8px" })], ["None"])
-                          : snap.pendingMutations.map((m) =>
-                              h.div([h.Style({ fontSize: "11px", color: "#fbbf24" })], [
-                                `#${m.clientSeq} ${m.op} ${m.table}:${m.key}`,
-                              ]),
-                            ),
-                        h.div([h.Style({ fontWeight: "700", marginTop: "8px", marginBottom: "4px" })], [
-                          "Local tables",
-                        ]),
-                        ...(localDetails
-                          ? localDetails.map((t) => {
-                              const tags = [
-                                t.singleton ? "singleton" : "",
-                                t.persist ? (typeof t.persist === "string" ? `persist:${t.persist}` : "persist") : "",
-                                t.broadcast ? "broadcast" : "",
-                              ].filter(Boolean);
-                              return h.div(
-                                [
-                                  h.Attr("data-uivm-local-table", t.name),
-                                  h.Style({ fontSize: "11px", color: "#a7f3d0" }),
-                                ],
-                                [
-                                  `${t.name}: ${t.rows} row(s)${tags.length > 0 ? ` [${tags.join(", ")}]` : ""}`,
-                                ],
-                              );
-                            })
-                          : Object.entries(snap.localTables).map(([name, count]) =>
-                              h.div([h.Style({ fontSize: "11px", color: "#a7f3d0" })], [
-                                `${name}: ${count} row(s)`,
-                              ]),
-                            )),
-                      ]);
-                    },
-                  ],
-                ),
-              ],
-            ),
+  function renderTabs(): void {
+    const s = snapshot;
+    const derived = s.derivedViews?.length ?? 0;
+    tabCnts.cuts.textContent = derived > 0 ? `${s.activeCuts.length}+${derived}` : String(s.activeCuts.length);
+    tabCnts.events.textContent = String(events.length);
+    tabCnts.state.textContent =
+      s.pendingMutations.length > 0
+        ? `${s.pendingMutations.length} pending`
+        : String(s.localTableDetails?.length ?? Object.keys(s.localTables).length);
+    for (const k of ["cuts", "state", "events"] as const) {
+      tabBtns[k].className = k === tab ? "uvdt-tab on" : "uvdt-tab";
+    }
+    cutsPane.style.display = tab === "cuts" ? "" : "none";
+    statePane.style.display = tab === "state" ? "" : "none";
+    eventsPane.style.display = tab === "events" ? "" : "none";
+  }
+
+  function renderViewsList(): void {
+    const scrollTop = bodyEl.scrollTop;
+    const s = snapshot;
+    const derived = s.derivedViews ?? [];
+    viewsSearchBar.style.display = s.activeCuts.length + derived.length >= 2 || viewSearch ? "" : "none";
+    const q = viewSearch.trim().toLowerCase();
+    const matchText = (parts: readonly string[]) => !q || parts.some((p) => p.toLowerCase().includes(q));
+    const cuts = s.activeCuts.filter((c) => matchText([c.view, c.plan.root, c.cutId, ...Object.keys(c.params)]));
+    const filteredDerived = derived.filter((d) => matchText([d.name, ...d.sources]));
+
+    const frag = document.createDocumentFragment();
+    if (s.activeCuts.length === 0 && derived.length === 0) {
+      append(frag, el("div", { class: "uvdt-empty" }, "No active views mounted."));
+      viewsListEl.replaceChildren(frag);
+      return;
+    }
+    if (cuts.length === 0 && filteredDerived.length === 0) {
+      append(frag, el("div", { class: "uvdt-empty" }, `No views match "${viewSearch}".`));
+      viewsListEl.replaceChildren(frag);
+      return;
+    }
+
+    if (cuts.length > 0) {
+      append(frag, el("div", { class: "uvdt-sec" }, [el("span", undefined, `Views (${cuts.length})`), el("span", undefined, "Click to inspect")]));
+      const list = el("div", { class: "uvdt-list" });
+      for (const cut of cuts) {
+        const cardKey = `cut:${cut.cutId}`;
+        const isExp = expanded.has(cardKey);
+        const paramPairs = formatParams(cut.params);
+        const rowsLabel = `${cut.stats.visible} row${cut.stats.visible === 1 ? "" : "s"}`;
+        const rightMeta = [
+          placementLabel(cut.plan.placement),
+          rowsLabel,
+          cut.stats.nestedStreams > 0 ? `${cut.stats.nestedStreams} nested` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        const samples = isExp ? cut.sampleRows : undefined;
+        append(
+          list,
+          el("div", { class: "uvdt-card", "data-uivm-cut": cut.cutId }, [
+            el("div", { class: "uvdt-ch", onClick: () => toggleExpanded(cardKey) }, [
+              el("div", { class: "uvdt-top" }, [
+                el("div", { class: "uvdt-row" }, [
+                  el("span", { class: "uvdt-chev" }, isExp ? "▾" : "▸"),
+                  el("span", { class: "uvdt-name" }, cut.view),
+                ]),
+                el("span", { class: "uvdt-sub-r uvdt-mono" }, rightMeta),
+              ]),
+              el("div", { class: "uvdt-sub uvdt-mono" }, [
+                el("span", { class: "uvdt-dim" }, `root=${cut.plan.root}`),
+                ...paramPairs.map(([k, v]) => el("span", undefined, [el("span", { class: "uvdt-dim" }, `${k}:`), v])),
+              ]),
+            ]),
+            isExp &&
+              el("div", { class: "uvdt-exp" }, [
+                el("div", { class: "uvdt-grid" }, [
+                  statCell("Server work", describeHalf(cut.plan.server)),
+                  statCell("Client work", describeHalf(cut.plan.client)),
+                  statCell("Cut / Watermark", `${cut.cutId} · wm:${cut.watermark.toString()}`),
+                  statCell("Mirror / Nested", `${cut.stats.mirrorRows} mirror · ${cut.stats.nestedEntries} nested`),
+                ]),
+                samples && samples.length > 0
+                  ? renderDataBlock(
+                      `Rows (${samples.length}${cut.stats.visible > samples.length ? ` of ${cut.stats.visible}` : ""})`,
+                      samples,
+                    )
+                  : el("div", { class: "uvdt-dim" }, "No rows currently match this view."),
+              ]),
+          ]),
+        );
+      }
+      append(frag, list);
+    }
+
+    if (filteredDerived.length > 0) {
+      append(
+        frag,
+        el("div", { class: "uvdt-sec" }, [
+          el("span", undefined, `Derived (${filteredDerived.length})`),
+          el("span", undefined, "Local · 0 server cuts"),
+        ]),
+      );
+      const list = el("div", { class: "uvdt-list" });
+      for (const d of filteredDerived) {
+        const cardKey = `derived:${d.name}`;
+        const isExp = expanded.has(cardKey);
+        const kindLabel = d.kind === "value" ? "derived value" : "derived view";
+        const rightMeta = [
+          kindLabel,
+          d.visible !== undefined ? `${d.visible} row${d.visible === 1 ? "" : "s"}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        const sample = d.kind === "value" || isExp ? d.sample : undefined;
+
+        append(
+          list,
+          el("div", { class: "uvdt-card", "data-uivm-derived": d.name }, [
+            el("div", { class: "uvdt-ch", onClick: () => toggleExpanded(cardKey) }, [
+              el("div", { class: "uvdt-top" }, [
+                el("div", { class: "uvdt-row" }, [
+                  el("span", { class: "uvdt-chev" }, isExp ? "▾" : "▸"),
+                  el("span", { class: "uvdt-name" }, d.name),
+                ]),
+                el("span", { class: "uvdt-sub-r uvdt-mono" }, rightMeta),
+              ]),
+              el("div", { class: "uvdt-sub" }, [
+                el("span", { class: "uvdt-dim" }, `from ${d.sources.join(", ") || "local"}`),
+                d.kind === "value" &&
+                  sample !== undefined &&
+                  el("span", { class: "uvdt-mono" }, compactValue(sample, 48)),
+              ]),
+            ]),
+            isExp &&
+              el(
+                "div",
+                { class: "uvdt-exp" },
+                sample !== undefined
+                  ? renderDataBlock(d.kind === "value" ? "Current value" : "Derived rows", sample)
+                  : el("div", { class: "uvdt-dim" }, "No sample available."),
+              ),
+          ]),
+        );
+      }
+      append(frag, list);
+    }
+    viewsListEl.replaceChildren(frag);
+    bodyEl.scrollTop = scrollTop;
+  }
+
+  function renderStatePane(): void {
+    const scrollTop = bodyEl.scrollTop;
+    const s = snapshot;
+    const st = s.status;
+    const localList: readonly DevtoolsLocalTableDetail[] =
+      s.localTableDetails ??
+      Object.entries(s.localTables).map(([name, rows]) => ({
+        name,
+        rows,
+        persist: false,
+        broadcast: false,
+        singleton: false,
+      }));
+
+    const frag = document.createDocumentFragment();
+    if (st) {
+      append(
+        frag,
+        el(
+          "div",
+          {
+            class: "uvdt-status",
+            "data-uivm-devtools-status": st.online ? "online" : "offline",
+          },
+          [
+            el("div", { class: "uvdt-top" }, [
+              el("div", { class: "uvdt-row" }, [
+                el("span", { class: st.online ? "uvdt-dot" : "uvdt-dot off" }),
+                el("span", { class: st.online ? "uvdt-name uvdt-ok" : "uvdt-name uvdt-warn" }, st.online ? "ONLINE" : "OFFLINE"),
+              ]),
+              el("span", { class: "uvdt-dim" }, st.online ? "Sync connected" : "Queueing writes locally"),
+            ]),
+            el("div", { class: "uvdt-sgrid" }, [
+              statCell("Watermark", s.lastWatermark.toString()),
+              statCell("Pending", String(st.pendingMutations)),
+              statCell("Queued", String(st.queuedMutations)),
+              statCell("Preloaded", String(s.preloadCount)),
+            ]),
+          ],
         ),
+      );
+    }
+
+    append(frag, el("div", { class: "uvdt-sec" }, el("span", undefined, `Pending writes (${s.pendingMutations.length})`)));
+    if (s.pendingMutations.length === 0) {
+      append(frag, el("div", { class: "uvdt-dim", style: "margin-bottom:10px" }, "All writes synced."));
+    } else {
+      const list = el("div", { class: "uvdt-list" });
+      for (const m of s.pendingMutations) {
+        append(
+          list,
+          el(
+            "div",
+            { class: "uvdt-card" },
+            el(
+              "div",
+              { class: "uvdt-ch" },
+              el("div", { class: "uvdt-row uvdt-mono" }, [
+                el("span", { class: "uvdt-warn" }, m.op),
+                el("span", undefined, `#${m.clientSeq} ${m.table}:${m.key}`),
+              ]),
+            ),
+          ),
+        );
+      }
+      append(frag, list);
+    }
+
+    append(
+      frag,
+      el("div", { class: "uvdt-sec" }, [
+        el("span", undefined, `Local state (${localList.length})`),
+        el("span", undefined, "Click to inspect"),
+      ]),
+    );
+    if (localList.length === 0) {
+      append(frag, el("div", { class: "uvdt-empty" }, "No local tables configured."));
+    } else {
+      const list = el("div", { class: "uvdt-list" });
+      for (const t of localList) {
+        const cardKey = `local:${t.name}`;
+        const isExp = expanded.has(cardKey);
+        const samples = t.singleton || isExp ? t.sampleRows : undefined;
+        const singletonObj =
+          t.singleton &&
+          samples?.[0] &&
+          typeof samples[0] === "object" &&
+          !Array.isArray(samples[0])
+            ? (samples[0] as Record<string, unknown>)
+            : undefined;
+        const kvEntries = singletonObj ? Object.entries(singletonObj).slice(0, 6) : [];
+        const traits = [
+          t.singleton ? "singleton" : "",
+          t.persist ? (typeof t.persist === "string" ? `persist:${t.persist}` : "persist") : "",
+          t.broadcast ? "broadcast" : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        append(
+          list,
+          el("div", { class: "uvdt-card", "data-uivm-local-table": t.name }, [
+            el("div", { class: "uvdt-ch", onClick: () => toggleExpanded(cardKey) }, [
+              el("div", { class: "uvdt-top" }, [
+                el("div", { class: "uvdt-row" }, [
+                  el("span", { class: "uvdt-chev" }, isExp ? "▾" : "▸"),
+                  el(
+                    "span",
+                    { class: "uvdt-name" },
+                    t.name === "__uivm_route"
+                      ? "Router params (__uivm_route)"
+                      : [t.name, el("span", { class: "uvdt-dim uvdt-mono", style: "font-weight:400" }, `: ${t.rows} row(s)`)],
+                  ),
+                ]),
+                traits && el("span", { class: "uvdt-sub-r uvdt-mono" }, traits),
+              ]),
+              kvEntries.length > 0 &&
+                el(
+                  "div",
+                  { class: "uvdt-sub uvdt-mono" },
+                  kvEntries.map(([k, v]) => el("span", undefined, [el("span", { class: "uvdt-dim" }, `${k}:`), " ", compactValue(v, 24)])),
+                ),
+            ]),
+            isExp &&
+              el(
+                "div",
+                { class: "uvdt-exp" },
+                samples && samples.length > 0
+                  ? renderDataBlock(
+                      t.singleton ? "Current state" : `Rows (${samples.length})`,
+                      t.singleton ? samples[0] : samples,
+                    )
+                  : el("div", { class: "uvdt-dim" }, "Empty table."),
+              ),
+          ]),
+        );
+      }
+      append(frag, list);
+    }
+    statePane.replaceChildren(frag);
+    bodyEl.scrollTop = scrollTop;
+  }
+
+  function buildEventRow(item: RecordedEvent): HTMLElement {
+    const evKey = `ev:${item.id}`;
+    const isExp = expanded.has(evKey);
+    return el(
+      "div",
+      { class: "uvdt-ev", "data-uivm-event": item.event.type, onClick: () => toggleExpanded(evKey) },
+      [
+        el("div", { class: "uvdt-ev-row" }, [
+          el("span", { class: "uvdt-dim uvdt-mono" }, item.time),
+          el("span", { class: `uvdt-ev-type uvdt-mono ${eventToneClass(item.event)}` }, item.event.type),
+          el("span", { class: "uvdt-muted" }, summarizeEvent(item.event)),
+        ]),
+        isExp && el("div", { style: "margin-top:6px" }, renderDataBlock("Event payload", item.event)),
       ],
     );
-  });
+  }
 
+  function updateErrorFilterLabel(): void {
+    let errCount = 0;
+    for (const item of events) {
+      if (matchesEventFilter(item.event, "errors")) errCount++;
+    }
+    filterBtns.errors.textContent = errCount > 0 ? `Errors (${errCount})` : "Errors";
+  }
+
+  function renderEventsList(): void {
+    const scrollTop = bodyEl.scrollTop;
+    updateErrorFilterLabel();
+    const visible = events.filter((item) => matchesEventFilter(item.event, eventFilter));
+    eventsContainerEl = null;
+    if (visible.length === 0) {
+      eventsListEl.replaceChildren(
+        el(
+          "div",
+          { class: "uvdt-empty" },
+          events.length === 0 ? "No activity recorded yet." : "No events match this filter.",
+        ),
+      );
+      return;
+    }
+    const list = el("div", { class: "uvdt-list" });
+    const frag = document.createDocumentFragment();
+    for (const item of visible) frag.appendChild(buildEventRow(item));
+    list.appendChild(frag);
+    eventsContainerEl = list;
+    eventsListEl.replaceChildren(list);
+    bodyEl.scrollTop = scrollTop;
+  }
+
+  /** O(batch) incremental prepend for live Activity updates without rebuilding the list. */
+  function prependEvents(batchNewestFirst: readonly RecordedEvent[]): void {
+    updateErrorFilterLabel();
+    const matching = batchNewestFirst.filter((item) => matchesEventFilter(item.event, eventFilter));
+    if (matching.length === 0) return;
+    if (!eventsContainerEl) {
+      renderEventsList();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const item of matching) frag.appendChild(buildEventRow(item));
+    eventsContainerEl.insertBefore(frag, eventsContainerEl.firstChild);
+    while (eventsContainerEl.childNodes.length > maxEvents) {
+      eventsContainerEl.removeChild(eventsContainerEl.lastChild!);
+    }
+  }
+
+  function renderActivePane(force = false): void {
+    if (!open) return;
+    if (tab === "events") {
+      if (force) renderEventsList();
+      return;
+    }
+    const fp = tabFingerprint(snapshot, tab, expanded);
+    if (!force && fp === lastPaneFp) return;
+    lastPaneFp = fp;
+    if (tab === "cuts") renderViewsList();
+    else renderStatePane();
+  }
+
+  function renderShell(): void {
+    if (open) {
+      if (pillBtn.parentNode === rootEl) rootEl.removeChild(pillBtn);
+      if (panelEl.parentNode !== rootEl) rootEl.appendChild(panelEl);
+      renderHeader();
+      renderTabs();
+      renderActivePane(true);
+      applyPosition(true);
+    } else {
+      if (panelEl.parentNode === rootEl) rootEl.removeChild(panelEl);
+      if (pillBtn.parentNode !== rootEl) rootEl.appendChild(pillBtn);
+      renderPill();
+      applyPosition(true);
+    }
+  }
+
+  function setPolling(active: boolean): void {
+    if (active && !pollTimer) {
+      pollTimer = setInterval(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
+        syncSnapshot(false);
+      }, 600);
+      (pollTimer as { unref?: () => void }).unref?.();
+    } else if (!active && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+    }
+  }
+
+  function syncSnapshot(force = false): void {
+    if (unmounted) return;
+    snapshot = client.inspect();
+    if (open) {
+      renderHeader();
+      renderTabs();
+      renderActivePane(force);
+    } else {
+      renderPill();
+    }
+  }
+
+  function setOpen(next: boolean): void {
+    if (unmounted) return;
+    open = next;
+    if (open) {
+      snapshot = client.inspect();
+      lastPaneFp = "";
+    }
+    setPolling(open);
+    renderShell();
+  }
+
+  renderShell();
+  if (open) setPolling(true);
+  targetNode.appendChild(rootEl);
+  if (customPos) applyPosition(true);
+
+  let onKeyDown: ((e: KeyboardEvent) => void) | undefined;
+  let onResize: (() => void) | undefined;
+  if (typeof window !== "undefined") {
+    onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !open) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      setOpen(false);
+    };
+    onResize = () => {
+      if (customPos) applyPosition(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+  }
+
+  let unsubEvents: (() => void) | undefined;
   if (client.subscribeEvents) {
     let pendingRecords: RecordedEvent[] = [];
     let scheduled = false;
     let disposed = false;
     const rawUnsub = client.subscribeEvents((event) => {
-      const now = new Date();
-      const time = now.toISOString().slice(11, 23);
+      const time = new Date().toISOString().slice(11, 23);
       pendingRecords.push({ id: ++eventSeq, time, event });
       if (scheduled) return;
       scheduled = true;
-      // Defer reactive writes & flush to a microtask so synchronous client events
-      // emitted during Solid 2.0 effect callbacks / mount cleanups never trigger
-      // [FLUSH_IN_EFFECT_CALLBACK] or [REACTIVE_WRITE_IN_OWNED_SCOPE].
       queueMicrotask(() => {
         scheduled = false;
-        if (disposed) return;
-        const batch = pendingRecords.splice(0);
+        if (disposed || unmounted) return;
+        const batch = pendingRecords.splice(0).reverse();
         if (batch.length > 0) {
-          setEvents((prev) => {
-            const next = [...batch.reverse(), ...prev];
-            return next.length > maxEvents ? next.slice(0, maxEvents) : next;
-          });
+          events = [...batch, ...events].slice(0, maxEvents);
         }
-        setSnapshot(client.inspect());
-        flush();
+        snapshot = client.inspect();
+        if (open) {
+          renderHeader();
+          renderTabs();
+          if (tab === "events") prependEvents(batch);
+          else renderActivePane(false);
+        } else {
+          renderPill();
+        }
       });
     });
     unsubEvents = () => {
@@ -593,6 +1356,7 @@ export function mountDevtools(
     };
   }
 
+  let unsubStatus: (() => void) | undefined;
   if (client.status && typeof client.status.subscribe === "function") {
     let statusScheduled = false;
     let statusDisposed = false;
@@ -601,9 +1365,8 @@ export function mountDevtools(
       statusScheduled = true;
       queueMicrotask(() => {
         statusScheduled = false;
-        if (statusDisposed) return;
-        setSnapshot(client.inspect());
-        flush();
+        if (statusDisposed || unmounted) return;
+        syncSnapshot(false);
       });
     });
     unsubStatus = () => {
@@ -613,14 +1376,26 @@ export function mountDevtools(
   }
 
   return {
-    refresh,
-    setOpen(next: boolean) {
-      if (next) setSnapshot(client.inspect());
-      setOpenState(next);
-      flush();
-    },
-    isOpen: () => getOpenState(),
+    refresh: () => syncSnapshot(true),
+    setOpen,
+    isOpen: () => open,
+    setTheme,
+    getTheme: () => theme,
     unmount() {
+      if (unmounted) return;
+      unmounted = true;
+      setPolling(false);
+      activeDragCleanup?.();
+      if (typeof window !== "undefined") {
+        if (onKeyDown) {
+          window.removeEventListener("keydown", onKeyDown);
+          onKeyDown = undefined;
+        }
+        if (onResize) {
+          window.removeEventListener("resize", onResize);
+          onResize = undefined;
+        }
+      }
       try {
         unsubEvents?.();
       } catch {
@@ -633,7 +1408,7 @@ export function mountDevtools(
       }
       unsubEvents = undefined;
       unsubStatus = undefined;
-      mountHandle.unmount();
+      rootEl.remove();
     },
   };
 }

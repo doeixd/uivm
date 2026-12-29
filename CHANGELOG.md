@@ -2,6 +2,23 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [0.3.3] - 2026-12-29
+
+Redesigned `@doeixd/uivm/devtools` overlay with live data inspection, Tailwind `zinc` dark/light themes, movable launcher/drawer, and lower runtime overhead.
+
+### Added
+- **Live Data Inspection in `client.inspect()` (`packages/planner/src/client.ts`, `derived.ts`):**
+  - Exposed lazy enumerable `sampleRows` getters on `activeCuts` and `localTableDetails` (capped at 25 rows, summarizing nested streams as `[N nested]` and stripping internal `"singleton"` keys) plus lazy `sample` getters and state-singleton dependency tracking on `derivedViews`.
+- **Redesigned DevTools Overlay (`@doeixd/uivm/devtools`):**
+  - Clean zero-dependency Tailwind `zinc` UI with **Dark & Light theme toggle** (`theme?: "dark" | "light" | "system"`, header toggle, `dt.setTheme()` / `dt.getTheme()`, persisted in `localStorage`) and restrained `emerald` / `amber` / `red` status indicators.
+  - **Movable launcher & drawer:** Pointer-draggable launcher (with centered SVG grab handle) and drawer header with viewport clamping, drag-vs-click disambiguation, and `localStorage` position persistence.
+  - **Expandable live inspectors & ergonomics:** Searchable **Views** tab with active params and expandable query-split stats + live JSON (`Copy`), **State** tab with inline singleton key-value previews and expandable JSON, filterable/clearable **Activity** tab (`All` / `Writes` / `Views` / `Errors`) with expandable event payloads, width toggle (`⤢`), and `Escape` to close.
+
+### Changed
+- **DevTools Runtime Performance & Bundle Size (`packages/dom/src/devtools.ts`):**
+  - Removed dependency on `@doeixd/uivm-dom`'s main bundle, cutting `@doeixd/uivm/devtools` from `11.22 KB gz` to **`8.89 KB gz`**.
+  - Added tab-scoped fingerprinting (skipping lazy `sampleRows` getters on collapsed cards and hidden tabs), `O(batch)` incremental Activity row prepending, `DocumentFragment` batching, visibility-aware background sync, and zero layout reads during pointer drags.
+
 ## [0.3.2] - 2026-12-28
 
 Bug-fix & formal-verification hardening release (adds 5 new `tla-ts` formal models under `specs/` and expands the test suite to 232 passing tests).

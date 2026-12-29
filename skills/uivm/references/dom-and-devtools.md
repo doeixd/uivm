@@ -200,24 +200,25 @@ activeKeyedListCount();
 
 ## 5. DevTools Overlay (`@doeixd/uivm/devtools`)
 
-Zero-dependency floating overlay built with `h` itself, tree-shaken out of production unless imported:
+Zero-dependency floating overlay (framework-agnostic, ~7.4 KB gz), tree-shaken out of production unless imported:
 
 ```ts
 if (import.meta.env.DEV) {
   const { mountDevtools } = await import("@doeixd/uivm/devtools");
   const dt = mountDevtools(client, {
     target: document.body,       // Element | CSS selector (default: document.body)
-    initiallyOpen: false,        // default: false (collapsed floating pill)
+    initiallyOpen: false,        // default: false (collapsed draggable launcher)
     maxEvents: 100,              // rolling event waterfall cap (default: 100)
     position: "bottom-right",    // "bottom-right" | "bottom-left"
+    theme: "dark",               // "dark" | "light" | "system" (persisted in localStorage)
   });
-  // Controls: dt.refresh(), dt.setOpen(true), dt.isOpen(), dt.unmount()
+  // Controls: dt.refresh(), dt.setOpen(true), dt.isOpen(), dt.setTheme("light"), dt.getTheme(), dt.unmount()
 }
 ```
-Displays three live tabs powered by `client.inspect()` and `client.subscribeEvents()`:
-1. **Cuts** — active `cutId`, view name, `CutPlan` split (`root`, `placement`, server joins/includes/limit+overscan vs client joins/includes), watermark, visible rows, nested streams.
-2. **Events** — timestamped live waterfall of `cut:mount` (with `[preloaded]` badge), `cut:frame`, `cut:params`, `cut:dispose`, `mutation:send`, `mutation:ack`.
-3. **State** — pending optimistic mutations (`clientSeq`, `op`, `table:key`) and local table row counts.
+Displays three live tabs powered by `client.inspect()` and `client.subscribeEvents()` (Tailwind Zinc light/dark theme toggle, draggable launcher & header with viewport clamping + position persistence, Escape to close, width toggle `⤢`, Copy JSON, lazy row sampling, and O(1) incremental event prepending):
+1. **Views** (`cuts`) — searchable list of active server/split/local views (placement badge, `root`, active params, row & nested counts) and client-derived views/values (`0 server cuts`, inline value preview); click any card to inspect query split stats and live sample rows JSON.
+2. **State** (`state`) — live online/offline sync banner (watermark, pending, queued, preloaded), pending optimistic writes, and all local tables/singletons with trait badges (`singleton`, `persist`, `broadcast`), inline singleton key-value chips, and click-to-expand JSON preview.
+3. **Activity** (`events`) — filterable (`All` / `Writes` / `Views` / `Errors`) and clearable waterfall of `cut:*`, `mutation:*`, `action:*`, and `session:reset` events; click any row to inspect the full event payload JSON.
 
 ---
 
