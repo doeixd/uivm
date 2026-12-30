@@ -3246,15 +3246,21 @@ h1:focus,
 .detail-skeleton {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: inherit;
   pointer-events: none;
   user-select: none;
 }
 
-.detail-skeleton-main {
+.skel-description {
+  height: calc(5lh + 26px);
+  resize: none;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.skel-composer {
+  height: 48px;
 }
 
 .skel-crumb {
@@ -3272,20 +3278,28 @@ h1:focus,
   height: 13px;
 }
 
-.skel-prop-heading {
-  width: 84px;
-  height: 12px;
-  margin-bottom: 10px;
+.detail-skeleton .breadcrumb {
+  min-height: 26px;
 }
 
-.skel-prop-label {
-  width: 56px;
-  height: 12px;
+.skel-prop-icon {
+  flex: none;
+  aspect-ratio: 1;
+}
+
+.prop-control .skel-box.prop-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.skel-box:is(.avatar-circle, .sync-dot, .skel-prop-icon) {
+  border-radius: 50%;
 }
 
 .skel-prop-value {
-  width: 88px;
-  height: 14px;
+  width: min(9ch, 100%);
+  height: 1lh;
+  clip-path: inset(18% 0 round 4px);
 }
 
 @media (prefers-reduced-motion: reduce) {

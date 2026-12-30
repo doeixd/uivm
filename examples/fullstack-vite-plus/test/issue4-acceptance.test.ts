@@ -978,6 +978,16 @@ describe("Pulse Issue #4 + Comment 1 E2E Acceptance Suite", () => {
     );
     expect(container.querySelector("[data-issue-detail-skeleton]")).toBeNull();
 
+    const propertyLabels = () => Array.from(
+      container.querySelectorAll(".properties-rail .prop-label"), el => el.textContent,
+    );
+    const labels = ["Status", "Priority", "Assignee", "Sync", "Issue ID"];
+    expect(propertyLabels()).toEqual(labels);
+    const disabledControls = () => Array.from(
+      container.querySelectorAll<HTMLSelectElement>(".properties-rail select"), el => el.disabled,
+    );
+    expect(disabledControls()).toEqual([true, true]);
+
     // Release server frames -> full description & comments settle cleanly on solid-5790!
     transport.holdServerFrames = false;
     transport.flushServerFrames();
@@ -988,6 +998,8 @@ describe("Pulse Issue #4 + Comment 1 E2E Acceptance Suite", () => {
       "keyed projection",
     );
     expect(container.querySelector("[data-issue-comments-loading]")).toBeNull();
+    expect(propertyLabels()).toEqual(labels);
+    expect(disabledControls()).toEqual([false, false]);
 
     appHandle.unmount();
     container.remove();

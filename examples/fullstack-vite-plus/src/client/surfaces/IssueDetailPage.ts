@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal } from "solid-js";
 import { defineSurface } from "@doeixd/uivm/client";
 import { bindHotkeys, createDraft, createTxState, effect, h, onCleanup, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { commentDraft, comments, filters, issues, pins, ui } from "../../shared/tables.js";
+import { type IssuePreview, commentDraft, comments, filters, issues, pins, ui } from "../../shared/tables.js";
 import { filteredIssueIndexView, issueDetailView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -101,6 +101,101 @@ function attachTitleAutoSize(el: HTMLTextAreaElement, getTitle: () => string): (
   return cleanup;
 }
 
+// Keep row geometry identical for an empty skeleton, cached preview and live issue.
+function PropertiesRail(
+  issue?: () => IssuePreview,
+  actions?: {
+    waiting: () => boolean;
+    setStatus: (status: IssuePreview["status"]) => void;
+    setPriority: (priority: IssuePreview["priority"]) => void;
+  },
+) {
+  const row = (label: string, value: HTMLElement) =>
+    h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, label), value);
+  const control = (...children: Element[]) => h.div({ class: "prop-control" }, children);
+  const placeholder = (classes: string) =>
+    h.span({ class: `skel-box ${classes}`, "aria-hidden": "true" });
+  const pendingSelect = (size: number) => control(
+    h.span({ class: "skel-box skel-prop-icon", style: { width: `${size}px` } }),
+    placeholder("prop-select"),
+  );
+
+  return h.aside(
+    { class: "properties-rail", "aria-busy": !actions },
+    h.h2({ class: "section-title" }, "Properties"),
+    h.div(
+      { class: "prop-list" },
+      row("Status", issue ? control(
+        StatusIcon(() => issue().status, 14),
+        h.select(
+          {
+            class: "select prop-select",
+            "aria-label": "Status",
+            disabled: !actions,
+            value: () => issue().status,
+            onChange: (status) => actions?.setStatus(status as IssuePreview["status"]),
+          },
+          h.option({ value: "backlog" }, "Backlog"),
+          h.option({ value: "in_progress" }, "In Progress"),
+          h.option({ value: "done" }, "Done"),
+        ),
+      ) : pendingSelect(14)),
+      row("Priority", issue ? control(
+        PriorityIcon(() => issue().priority, 13),
+        h.select(
+          {
+            class: "select prop-select",
+            "aria-label": "Priority",
+            disabled: !actions,
+            value: () => issue().priority,
+            onChange: (priority) => actions?.setPriority(priority as IssuePreview["priority"]),
+          },
+          h.option({ value: "low" }, "Low"),
+          h.option({ value: "medium" }, "Medium"),
+          h.option({ value: "high" }, "High"),
+        ),
+      ) : pendingSelect(13)),
+      row("Assignee", issue ? control(
+        h.span({ class: "avatar-circle avatar-sm" }, () => initialsOf(issue().assignee)),
+        h.span({ class: "prop-value" }, () => issue().assignee),
+      ) : control(placeholder("avatar-circle avatar-sm"), placeholder("skel-prop-value"))),
+      row("Sync", actions ? control(
+        h.span({ class: () => ({ "sync-dot": true, waiting: actions.waiting() }) }),
+        h.span({ class: "prop-value muted" }, () => actions.waiting() ? "Syncing" : "Confirmed"),
+      ) : control(placeholder("sync-dot"), placeholder("skel-prop-value"))),
+      row("Issue ID", issue
+        ? h.span({ class: "prop-value mono muted" }, () => issue().key)
+        : placeholder("mono skel-prop-value")),
+    ),
+  );
+}
+
+// On narrow screens the properties panel follows the thread. Reserve the
+// five-line description, a representative comment and the composer above it.
+function ThreadSkeleton() {
+  const lines = () => ["92%", "78%", "61%"].map(width =>
+    h.span({ class: "skel-box skel-detail-line", style: { width } }),
+  );
+  return [
+    h.div({ class: "detail-textarea detail-description skel-description" }, lines()),
+    h.div({ class: "detail-divider" }),
+    h.div(
+      { class: "comments-section" },
+      h.h2({ class: "section-title" }, "Discussion"),
+      h.div(
+        { class: "comment-card" },
+        h.div(
+          { class: "comment-header" },
+          h.span({ class: "avatar-circle skel-box" }),
+          h.span({ class: "skel-box skel-prop-value" }),
+        ),
+        lines(),
+      ),
+      h.div({ class: "skel-box skel-composer" }),
+    ),
+  ];
+}
+
 /** Decorative, non-focusable skeleton shown while `issueDetailView` is loading after hold expiry. */
 function IssueDetailSkeleton(): HTMLElement {
   return h.div(
@@ -117,26 +212,11 @@ function IssueDetailSkeleton(): HTMLElement {
     h.div(
       { class: "detail-split" },
       h.div(
-        { class: "detail-main detail-skeleton-main" },
+        { class: "detail-main" },
         h.span({ class: "skel-box skel-detail-title" }),
-        h.span({ class: "skel-box skel-detail-line", style: { width: "92%" } }),
-        h.span({ class: "skel-box skel-detail-line", style: { width: "78%" } }),
-        h.span({ class: "skel-box skel-detail-line", style: { width: "61%" } }),
+        ThreadSkeleton(),
       ),
-      h.aside(
-        { class: "properties-rail" },
-        h.span({ class: "skel-box skel-prop-heading" }),
-        h.div(
-          { class: "prop-list" },
-          h.repeat(4, () =>
-            h.div(
-              { class: "prop-row" },
-              h.span({ class: "skel-box skel-prop-label" }),
-              h.span({ class: "skel-box skel-prop-value" }),
-            ),
-          ),
-        ),
-      ),
+      PropertiesRail(),
     ),
   );
 }
@@ -554,7 +634,7 @@ export const IssueDetailPage = defineSurface(
             warmedDetail,
             (warmed) =>
               h.div(
-                { "data-warmed-detail": "true" },
+                { class: "detail-main", "data-warmed-detail": "true" },
                 h.textarea({
                   class: "detail-textarea detail-description",
                   rows: 5,
@@ -596,30 +676,21 @@ export const IssueDetailPage = defineSurface(
                         ),
                     }),
                   ),
+                  h.div({ class: "skel-box skel-composer", "aria-hidden": "true" }),
                 ),
               ),
             () =>
               h.div(
                 {
-                  class: "detail-skeleton-main detail-skeleton-delayed",
+                  class: "detail-main detail-skeleton-delayed",
                   "aria-hidden": "true",
                   "data-issue-comments-loading": "true",
                 },
-                h.span({ class: "skel-box skel-detail-line", style: { width: "86%" } }),
-                h.span({ class: "skel-box skel-detail-line", style: { width: "64%" } }),
+                ThreadSkeleton(),
               ),
           ),
         ),
-        h.aside(
-          { class: "properties-rail" },
-          h.h3({ class: "rail-heading" }, "Properties"),
-          h.div(
-            { class: "prop-list" },
-            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Status"), h.span({ class: "prop-value" }, () => summary().status)),
-            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Priority"), h.span({ class: "prop-value" }, () => summary().priority)),
-            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Assignee"), h.span({ class: "prop-value" }, () => summary().assignee)),
-          ),
-        ),
+        PropertiesRail(summary),
       ),
     ];
 
@@ -906,97 +977,15 @@ export const IssueDetailPage = defineSurface(
               ),
             ),
 
-            // Right Properties Rail
-            h.aside(
-              { class: "properties-rail" },
-              h.h2({ class: "section-title" }, "Properties"),
-              h.div(
-                { class: "prop-list" },
-                h.div(
-                  { class: "prop-row" },
-                  h.span({ class: "prop-label" }, "Status"),
-                  h.div(
-                    { class: "prop-control" },
-                    StatusIcon(() => issue().status, 14),
-                    h.select(
-                      {
-                        class: "select prop-select",
-                        "aria-label": "Status",
-                        value: () => issue().status,
-                        onChange: (status) => {
-                          const next = status as "backlog" | "in_progress" | "done";
-                          editTx.track(
-                            req.writes.issues.patch(issue().id, {
-                              status: next,
-                              done: next === "done",
-                            }),
-                          );
-                        },
-                      },
-                      h.option({ value: "backlog" }, "Backlog"),
-                      h.option({ value: "in_progress" }, "In Progress"),
-                      h.option({ value: "done" }, "Done"),
-                    ),
-                  ),
-                ),
-                h.div(
-                  { class: "prop-row" },
-                  h.span({ class: "prop-label" }, "Priority"),
-                  h.div(
-                    { class: "prop-control" },
-                    PriorityIcon(() => issue().priority, 13),
-                    h.select(
-                      {
-                        class: "select prop-select",
-                        "aria-label": "Priority",
-                        value: () => issue().priority,
-                        onChange: (priority) =>
-                          editTx.track(
-                            req.writes.issues.patch(issue().id, {
-                              priority: priority as "low" | "medium" | "high",
-                            }),
-                          ),
-                      },
-                      h.option({ value: "low" }, "Low"),
-                      h.option({ value: "medium" }, "Medium"),
-                      h.option({ value: "high" }, "High"),
-                    ),
-                  ),
-                ),
-                h.div(
-                  { class: "prop-row" },
-                  h.span({ class: "prop-label" }, "Assignee"),
-                  h.div(
-                    { class: "prop-control" },
-                    h.span({ class: "avatar-circle avatar-sm" }, () =>
-                      initialsOf(issue().assignee),
-                    ),
-                    h.span({ class: "prop-value" }, () => issue().assignee),
-                  ),
-                ),
-                h.div(
-                  { class: "prop-row" },
-                  h.span({ class: "prop-label" }, "Sync"),
-                  h.div(
-                    { class: "prop-control" },
-                    h.span({
-                      class: () => ({
-                        "sync-dot": true,
-                        waiting: res().waiting,
-                      }),
-                    }),
-                    h.span({ class: "prop-value muted" }, () =>
-                      res().waiting ? "Syncing" : "Confirmed",
-                    ),
-                  ),
-                ),
-                h.div(
-                  { class: "prop-row" },
-                  h.span({ class: "prop-label" }, "Issue ID"),
-                  h.span({ class: "prop-value mono muted" }, () => issue().key),
-                ),
+            PropertiesRail(issue, {
+              waiting: () => res().waiting,
+              setStatus: (status) => editTx.track(
+                req.writes.issues.patch(issue().id, { status, done: status === "done" }),
               ),
-            ),
+              setPriority: (priority) => editTx.track(
+                req.writes.issues.patch(issue().id, { priority }),
+              ),
+            }),
           ),
         ],
       }),
