@@ -370,7 +370,7 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
         table: "projects",
         op: "update",
         key: "p-solid",
-        row: { id: "p-solid", slug: "solid", name: "SolidJS Renamed", createdAt: "2026-01-01T00:00:00Z" },
+        row: { id: "p-solid", name: "SolidJS Renamed" },
       },
     ]);
     mock.resetStats();
@@ -380,7 +380,7 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
     expect(mock.batchSizes).toEqual([4]); // Only the seed meta + existence check batch!
 
     const afterReseed = await persistence.loadInitial();
-    expect(afterReseed.projects?.find((p) => p.id === "p-solid")?.name).toBe("SolidJS Renamed");
+    expect(afterReseed.projects?.find((p) => p.id === "p-solid")).toMatchObject({ name: "SolidJS Renamed", slug: "solid" });
   });
 
   it("seedIfEmpty() supports custom seedBatchSize, INSERT OR IGNORE duplicates, and all-tables-empty check", async () => {

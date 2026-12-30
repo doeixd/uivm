@@ -208,6 +208,8 @@ export const parseDeltaFrame = (json: string): DeltaFrame =>
 
 export interface LiveStream<A = unknown, E = unknown> {
   readonly path?: KeyPath;
+  /** Compare on notification to skip key snapshots when only row values changed. */
+  readonly orderVersion?: () => number;
   keys(): readonly string[];
   get(key: string): Entry<A, E> | undefined;
   entries(): ReadonlyMap<string, Entry<A, E>>;

@@ -431,14 +431,18 @@ export const filteredIssuesView = defineDerivedView({
     row.title.toLowerCase().includes(f.search.trim().toLowerCase()),
 });
 
-// Enriched collection joining a secondary aggregate view:
+// Use matchByKey only when both streams use the same key (here project.id).
+// The alias contains the matching Success row or an empty array. A single
+// count change reruns the mapper for that project. Omit matchByKey for
+// global snapshots or when matching by an arbitrary field instead.
 export const overviewProjectsView = defineDerivedView({
   name: "overviewProjects",
   from: allProjectsView,
   with: { stats: projectStatsView },
+  matchByKey: ["stats"],
   map: (project, { stats }) => ({
     ...project,
-    issueCount: Number(stats.find((s) => s.projectId === project.id)?.total ?? 0),
+    issueCount: Number(stats[0]?.total ?? 0),
   }),
 });
 

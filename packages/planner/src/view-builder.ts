@@ -32,6 +32,7 @@ import {
   isDerivedView,
   type DerivedContext,
   type DerivedViewDef,
+  type DerivedViewConfig,
 } from "./derived.js";
 import type { WireProjection } from "./plan.js";
 import {
@@ -75,6 +76,7 @@ export interface LocalRefinementViewConfig<
 > {
   readonly from: ViewDef<any, BaseRow>;
   readonly with?: TWith;
+  readonly matchByKey?: DerivedViewConfig<BaseRow, OutRow, TWith, TState>["matchByKey"];
   readonly state?: TState;
   readonly filter?: (row: Readonly<BaseRow>, ctx: DerivedContext<TWith, TState>) => boolean;
   readonly map?: (row: Readonly<BaseRow>, ctx: DerivedContext<TWith, TState>) => OutRow;
@@ -507,6 +509,7 @@ export function view(nameOrConfig: any, maybeConfig?: any): any {
       name,
       from: config.from,
       ...(config.with ? { with: config.with } : {}),
+      ...(config.matchByKey ? { matchByKey: config.matchByKey } : {}),
       ...(config.state ? { state: config.state } : {}),
       ...(config.filter ? { filter: config.filter } : {}),
       ...(config.map ? { map: config.map } : {}),

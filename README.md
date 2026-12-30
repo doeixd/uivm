@@ -638,6 +638,27 @@ const heading = mask(wider, label);
 </details>
 
 <details>
+<summary>Update one badge when a shared count changes</summary>
+
+[Pulse](examples/fullstack-vite-plus/src/shared/views.ts) already has a live count per project. Each count uses the project ID as its stream key, just like the project list.
+
+```ts
+const overview = view("overview", {
+  from: allProjectsView,
+  with: { stats: projectStatsView },
+  matchByKey: ["stats"],
+  map: (project, { stats }) => ({
+    ...project,
+    issueCount: Number(stats[0]?.total ?? 0),
+  }),
+});
+```
+
+When the count for `p-core` changes, only that project runs `map`. If the last issue disappears, `stats` is empty and the badge reads zero. Use `matchByKey` only when the two streams share keys. Leave it off for a calculation that needs every row.
+
+</details>
+
+<details>
 <summary>Move forward and backward while keeping only two pages</summary>
 
 Use [`loadMore`](#load-another-page-on-demand) for an expanding list. For bounded history, pass a page reader to `createCursorWindow`. This example uses a local array so you can see the cursor behavior without a database.

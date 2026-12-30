@@ -55,6 +55,11 @@ export interface DerivedViewConfig<
   readonly name: string;
   readonly from: ViewDef<any, BaseRow>;
   readonly with?: TWith;
+  /** For these view aliases, expose only the successful row with the parent's
+   * stream key as a zero-or-one array. Other aliases retain full snapshots. */
+  readonly matchByKey?: readonly {
+    [K in keyof TWith]: TWith[K] extends ViewDef<any, any> ? K : never
+  }[keyof TWith][];
   readonly state?: TState;
   /** Pure client-side predicate (FR-8: `Initial` and `Failure` with matching `previousSuccess` stay visible). */
   readonly filter?: (row: Readonly<BaseRow>, ctx: DerivedContext<TWith, TState>) => boolean;
@@ -408,6 +413,7 @@ export function mountDerivedView<BaseRow, OutRow>(
 
   const parent = acquire(def.from, options?.mountOptions);
   const withEntries: Array<[string, MountedView<any>]> = [];
+  const keyedEntries: Array<[string, MountedView<any>]> = [];
   const withNativeEntries: Array<[string, AnyCollection]> = [];
   const withSourceNames: string[] = [];
   if (def.with) {
@@ -421,7 +427,8 @@ export function mountDerivedView<BaseRow, OutRow>(
           options?.mountOptions?.params && v.plan.params.length > 0
             ? { params: options.mountOptions.params }
             : undefined;
-        withEntries.push([alias, acquire(v, withMountOpts)]);
+        const group = def.matchByKey?.includes(alias) ? keyedEntries : withEntries;
+        group.push([alias, acquire(v, withMountOpts)]);
         withSourceNames.push(v.name);
       }
     }
@@ -468,12 +475,20 @@ export function mountDerivedView<BaseRow, OutRow>(
     if (changed) orderVer++;
   };
 
-  const projectEntry = (entry: Entry<BaseRow, unknown>, ctx: Record<string, unknown>): Entry<OutRow, unknown> | undefined =>
-    def.filter && !matchesFilter(entry, (row) => def.filter!(row, ctx as any))
+  const projectEntry = (key: string, entry: Entry<BaseRow, unknown>, ctx: Record<string, unknown>): Entry<OutRow, unknown> | undefined => {
+    if (keyedEntries.length) {
+      ctx = { ...ctx };
+      for (const [alias, view] of keyedEntries) {
+        const match = view.rows.get(key);
+        ctx[alias] = match && AsyncResult.isSuccess(match) ? [match.value] : [];
+      }
+    }
+    return def.filter && !matchesFilter(entry, (row) => def.filter!(row, ctx as any))
       ? undefined
       : def.map
         ? mapEntry(entry, (row) => def.map!(row, ctx as any))
         : (entry as unknown as Entry<OutRow, unknown>);
+  };
 
   const recompute = (emit: boolean) => {
     if (disposed) return;
@@ -482,7 +497,7 @@ export function mountDerivedView<BaseRow, OutRow>(
     const nextEntries = new Map<string, Entry<OutRow, unknown>>();
     for (const key of parent.rows.keys()) {
       const entry = parent.rows.get(key);
-      const mapped = entry ? projectEntry(entry, ctx) : undefined;
+      const mapped = entry ? projectEntry(key, entry, ctx) : undefined;
       if (!mapped) continue;
       nextKeys.push(key);
       nextEntries.set(key, mapped);
@@ -512,11 +527,11 @@ export function mountDerivedView<BaseRow, OutRow>(
     emitNotifications(deltas);
   };
 
-  const applyParentDeltas = (parentDeltas: readonly Delta<BaseRow, unknown>[]) => {
-    if (disposed || parentDeltas.length === 0) return;
+  const applyKeyDeltas = (changes: readonly Delta<unknown, unknown>[]) => {
+    if (disposed || changes.length === 0) return;
     if (!cachedCtx || (def as { sort?: unknown }).sort) return recompute(true);
     const changedKeys = new Set<string>();
-    for (const d of parentDeltas) {
+    for (const d of changes) {
       if (d.path.length !== 1) return recompute(true);
       changedKeys.add(d.path[0]!);
     }
@@ -526,7 +541,7 @@ export function mountDerivedView<BaseRow, OutRow>(
     for (const key of changedKeys) {
       const entry = parent.rows.get(key);
       const prev = exposed.get(key);
-      const mapped = entry ? projectEntry(entry, cachedCtx) : undefined;
+      const mapped = entry ? projectEntry(key, entry, cachedCtx) : undefined;
       if (!mapped) {
         if (prev !== undefined) {
           exposed.delete(key);
@@ -551,7 +566,8 @@ export function mountDerivedView<BaseRow, OutRow>(
 
   recompute(false);
 
-  const unsubs: Array<() => void> = [parent.rows.subscribe((deltas) => applyParentDeltas(deltas))];
+  const unsubs: Array<() => void> = [parent.rows.subscribe(applyKeyDeltas)];
+  for (const [, m] of keyedEntries) unsubs.push(m.rows.subscribe(applyKeyDeltas));
   for (const [, m] of withEntries) unsubs.push(m.rows.subscribe(() => recompute(true)));
   for (const [, coll] of withNativeEntries) unsubs.push(subNative(coll, () => recompute(true)));
   for (const [, s] of stateEntries) unsubs.push(s.subscribe(() => recompute(true)));
@@ -630,10 +646,11 @@ export function mountDerivedView<BaseRow, OutRow>(
     },
   );
 
+  const dependencies = [...withEntries, ...keyedEntries];
   const readLoading = (): boolean => {
     if (disposed) return false;
     if (parent.loading.get()) return true;
-    for (const [, m] of withEntries) {
+    for (const [, m] of dependencies) {
       if (m.loading.get()) return true;
     }
     return false;
@@ -641,7 +658,7 @@ export function mountDerivedView<BaseRow, OutRow>(
   const loading: LiveValue<boolean> = createLiveValue(readLoading, (l) => {
     const subs = [
       parent.loading.subscribe(() => l(readLoading())),
-      ...withEntries.map(([, m]) => m.loading.subscribe(() => l(readLoading()))),
+      ...dependencies.map(([, m]) => m.loading.subscribe(() => l(readLoading()))),
     ];
     return () => {
       for (const s of subs) s();

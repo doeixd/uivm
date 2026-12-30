@@ -75,6 +75,7 @@ The server sends an initial result and subsequent changes over Server-Sent Event
 
 - **Load the next screen early.** The [browser router](src/client/router-browser.ts) loads route code on demand and starts loading the detail module when the issue list opens, unless the browser requests reduced data usage.
 - **Prepare data separately from code.** The [navigation policy](src/shared/issue-navigation.ts) uses hover, focus, and navigation direction to prioritize likely destinations. Only lean list rows warm in bulk, keeping unrelated comment threads off the wire. The [issue list](src/client/surfaces/IssuesPage.ts) can prefetch more rows before expanding the visible window.
+- **Skip unused data.** The [list and sibling index](src/shared/views.ts) use `wireProjection: "minimal"` to omit issue descriptions. A comment count update matches its issue by stream key, so only that badge's row runs the mapper.
 - **Reuse known values.** [Issue detail](src/client/surfaces/IssueDetailPage.ts) borrows confirmed title and property fields from a compatible list or sibling index while the full detail request runs. The skeleton, preview, and editable panel share five rows. The controls become editable when live data arrives.
 - **Avoid work outside the viewport.** Loaded issue titles remain searchable while heavier row controls mount near the viewport. [Control batching](src/client/control-fetch.ts) combines compatible subscriptions and priority updates into fewer requests.
 

@@ -14,30 +14,6 @@ import {
 } from "./fragments.js";
 import { comments, filters, issues, pins, projects } from "./tables.js";
 
-const EMPTY_COUNT_MAP = new Map<string, number>();
-const countIndexCache = new WeakMap<readonly unknown[], Map<string, number>>();
-
-/**
- * Memoizes a `key -> total` Map per aggregate snapshot array so mapping N rows
- * against M grouped counts runs in O(N + M) instead of O(N · M).
- */
-function indexCounts<
-  K extends string,
-  T extends Record<K, string> & { readonly total: unknown },
->(rows: readonly T[], keyField: K): Map<string, number> {
-  if (rows.length === 0) return EMPTY_COUNT_MAP;
-  let map = countIndexCache.get(rows);
-  if (!map) {
-    map = new Map<string, number>();
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i]!;
-      map.set(row[keyField], Number(row.total));
-    }
-    countIndexCache.set(rows, map);
-  }
-  return map;
-}
-
 /** All projects in the workspace (drives the sidebar + overview grid). */
 export const allProjectsView = view("allProjects", {
   from: { projects },
@@ -66,9 +42,10 @@ export const projectStatsView = view("projectStats", {
 export const overviewProjectsView = view("overviewProjects", {
   from: allProjectsView,
   with: { stats: projectStatsView },
+  matchByKey: ["stats"],
   map: (project, { stats }) => ({
     ...project,
-    issueCount: indexCounts(stats, "projectId").get(project.id) ?? 0,
+    issueCount: Number(stats[0]?.total ?? 0),
   }),
 });
 
@@ -94,6 +71,7 @@ export const activeProjectView = view("activeProject", {
 export const projectIssuesView = view("projectIssues", {
   from: { issues },
   params: { projectId: param.string("p-core") },
+  wireProjection: "minimal",
   query: (q, t, p) =>
     q
       .from({ issues: t.issues })
@@ -107,6 +85,7 @@ export const projectIssuesView = view("projectIssues", {
 export const projectIssueIndexView = view("projectIssueIndex", {
   from: { issues },
   params: { projectId: param.string("p-core") },
+  wireProjection: "minimal",
   query: (q, t, p) =>
     q
       .from({ issues: t.issues })
@@ -150,6 +129,7 @@ export const issueCommentCountsView = view("issueCommentCounts", {
 export const filteredIssuesView = view("filteredIssues", {
   from: projectIssuesView,
   with: { commentCounts: issueCommentCountsView },
+  matchByKey: ["commentCounts"],
   state: { filters },
   filter: (row, { filters: f }) => {
     if (f.status !== "all" && row.status !== f.status) return false;
@@ -164,7 +144,7 @@ export const filteredIssuesView = view("filteredIssues", {
   },
   map: (row, { commentCounts }) => ({
     ...row,
-    commentCount: indexCounts(commentCounts, "issueId").get(row.id) ?? 0,
+    commentCount: Number(commentCounts[0]?.total ?? 0),
   }),
 });
 
@@ -172,6 +152,7 @@ export const filteredIssuesView = view("filteredIssues", {
 export const pinnedIssuesView = defineView({
   name: "pinnedIssues",
   tables: { issues, pins },
+  wireProjection: "minimal",
   query: (q, t) =>
     q
       .from({ issue: t.issues })

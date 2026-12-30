@@ -882,9 +882,24 @@ function serializeRowParams(
   row: Record<string, unknown>,
   fallbackKey?: string,
 ): unknown[] {
+  return serializeWrite(entry, row, fallbackKey, false).params;
+}
+
+// A minimal wire projection may omit even NOT NULL columns. Preserve them in
+// storage without fetching the full row or treating an explicit null as absent.
+function serializeWrite(
+  entry: ResolvedSqliteTable,
+  row: Record<string, unknown>,
+  fallbackKey: string | undefined,
+  update: boolean,
+): { sql?: string; params: unknown[] } {
   const clean = sanitizeRowObject(row);
   const prepared = entry.toDbRow ? sanitizeRowObject(entry.toDbRow(clean)) : clean;
-  return entry.columns.map((col) => {
+  const supplied = (col: ResolvedSqliteColumn) =>
+    hasOwn.call(prepared, col.prop) || hasOwn.call(prepared, col.name);
+  const partial = update && entry.columns.some(col => col !== entry.pkColumn && !supplied(col));
+  const columns = partial ? entry.columns.filter(col => col !== entry.pkColumn && supplied(col)) : entry.columns;
+  const params = columns.map((col) => {
     let rawVal: unknown;
     const toDbSetAlias =
       entry.toDbRow !== undefined &&
@@ -904,6 +919,14 @@ function serializeRowParams(
     }
     return toSqliteBindValue(rawVal, col);
   });
+  if (!partial) return { params };
+  const pk = quoteSqlIdent(entry.pkColumn.name);
+  const assignments = columns.map(col => quoteSqlIdent(col.name) + " = ?").join(", ");
+  params.push(toSqliteBindValue(fallbackKey, entry.pkColumn));
+  return {
+    sql: `UPDATE ${quoteSqlIdent(entry.sqlTableName)} SET ${assignments || pk + " = " + pk} WHERE ${pk} = ?`,
+    params,
+  };
 }
 
 function deserializeDbRow(
@@ -1239,8 +1262,9 @@ export function createSqlitePersistence(
     if (item.op === "delete") {
       getDeleteStmt(entry).run(toSqliteBindValue(item.key, entry.pkColumn));
     } else if ((item.op === "insert" || item.op === "update") && item.row) {
-      const params = serializeRowParams(entry, item.row, item.key);
-      getUpsertStmt(entry).run(...params);
+      const { sql, params } = serializeWrite(entry, item.row, item.key, item.op === "update");
+      const stmt = sql ? db.prepare(sql) : getUpsertStmt(entry);
+      stmt.run(...params);
     }
   };
 
@@ -1560,8 +1584,8 @@ export function createD1Persistence(
             db.prepare(entry.deleteSql).bind(toSqliteBindValue(item.key, entry.pkColumn)),
           );
         } else if ((item.op === "insert" || item.op === "update") && item.row) {
-          const params = serializeRowParams(entry, item.row, item.key);
-          stmts.push(db.prepare(entry.upsertSql).bind(...params));
+          const { sql, params } = serializeWrite(entry, item.row, item.key, item.op === "update");
+          stmts.push(db.prepare(sql ?? entry.upsertSql).bind(...params));
         }
       }
       if (stmts.length === 0) return;

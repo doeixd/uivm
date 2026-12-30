@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, untrack } from "solid-js";
 import { defineSurface } from "@doeixd/uivm/client";
 import { bindHotkeys, createDraft, createTxState, effect, h, onCleanup, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
@@ -289,12 +289,20 @@ export const IssueDetailPage = defineSurface(
 
     let commentInputEl: HTMLInputElement | undefined;
 
+    const siblings = req.views.siblings;
+    const orderVersion = siblings.rows.orderVersion;
+    const [revision, setRevision] = createSignal(orderVersion?.() ?? 0);
+    onCleanup(siblings.rows.subscribe(() => {
+      if (orderVersion) setRevision(orderVersion());
+      else setRevision(n => n + 1);
+    }));
+
     const getPositionFor = (issueId: string, projectId: string) => {
-      const filteredIds = req.views.siblings.rows.keys();
-      const saved = req.views.siblings.loading() ? req.state.ui().siblingList : null;
-      const ids = saved?.projectId === projectId && saved.ids.includes(issueId)
-        ? saved.ids : filteredIds;
-      const index = ids.indexOf(issueId);
+      const saved = siblings.loading() ? req.state.ui().siblingList : null;
+      const savedIndex = saved?.projectId === projectId ? saved.ids.indexOf(issueId) : -1;
+      // The order subscription above already covers membership and reordering.
+      const ids = saved && savedIndex >= 0 ? saved.ids : untrack(() => siblings.rows.keys());
+      const index = savedIndex >= 0 ? savedIndex : ids.indexOf(issueId);
       return {
         ids,
         index,
@@ -305,9 +313,6 @@ export const IssueDetailPage = defineSurface(
       };
     };
 
-    const [revision, setRevision] = createSignal(0);
-    const invalidate = () => setRevision(n => n + 1);
-    onCleanup(req.views.siblings.rows.subscribe(invalidate));
     const getSiblingPosition = createMemo(() => {
       revision();
       return getPositionFor(pinnedIssueId(), pinnedProjectId());

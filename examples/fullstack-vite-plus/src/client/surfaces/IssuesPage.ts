@@ -450,7 +450,7 @@ export const IssuesPage = defineSurface(
     };
 
     const knownTotalIssues = (): number | undefined => {
-      const stat = req.views.projectStats.values().find((s) => s.projectId === pinnedProjectId);
+      const stat = req.views.projectStats.value(pinnedProjectId);
       if (!stat) return undefined;
       return Math.max(Number(stat.total), req.views.projectIssues.count());
     };

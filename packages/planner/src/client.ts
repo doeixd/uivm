@@ -43,6 +43,7 @@ import {
   isNativeSource,
   type AnyCollection,
   type AnyTableSource,
+  type NativeSource,
   type CollectionOfSource,
   type ComposableViewSource,
   type SourceOwnership,
@@ -501,8 +502,12 @@ export interface IvmClient {
   /** Resolve any UIVM local table, native `Collection`, or `CollectionOptions` to this client's bound `Collection`. */
   resolveCollection<S extends AnyTableSource>(source: S, alias?: string): CollectionOfSource<S>;
   mount<Out>(view: DerivedValueDef<Out, any, any>): MountedDerivedValue<Out>;
-  mount<BaseRow, OutRow>(
-    view: DerivedViewDef<BaseRow, OutRow, any, any>,
+  mount<
+    BaseRow, OutRow,
+    TWith extends Record<string, ViewDef<any, any> | NativeSource> = any,
+    TState extends Record<string, LocalSingleton<any>> = any,
+  >(
+    view: DerivedViewDef<BaseRow, OutRow, TWith, TState>,
     options?: MountViewOptions,
   ): MountedDerivedView<OutRow, BaseRow>;
   mount<TTables extends Record<string, AnyTableSource>, Row>(
@@ -4143,8 +4148,12 @@ class ClientRuntime implements IvmClient {
   }
 
   mount<Out>(view: DerivedValueDef<Out, any, any>): MountedDerivedValue<Out>;
-  mount<BaseRow, OutRow>(
-    view: DerivedViewDef<BaseRow, OutRow, any, any>,
+  mount<
+    BaseRow, OutRow,
+    TWith extends Record<string, ViewDef<any, any> | NativeSource> = any,
+    TState extends Record<string, LocalSingleton<any>> = any,
+  >(
+    view: DerivedViewDef<BaseRow, OutRow, TWith, TState>,
     options?: MountViewOptions,
   ): MountedDerivedView<OutRow, BaseRow>;
   mount<TTables extends Record<string, AnyTableSource>, Row>(

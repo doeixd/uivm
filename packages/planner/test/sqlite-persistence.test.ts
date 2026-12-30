@@ -243,14 +243,14 @@ describe("createSqlitePersistence (node:sqlite)", () => {
         table: "projects",
         op: "update",
         key: "p1",
-        row: { id: "p1", slug: "core", name: "Core Renamed", createdAt: "2026-01-01T00:00:00Z" },
+        row: { id: "p1", name: "Core Renamed" },
       },
     ]);
 
     expect(persistence.seedIfEmpty(seed)).toBe(false);
     const loaded = persistence.loadInitial();
     expect(loaded.projects).toHaveLength(1);
-    expect(loaded.projects?.[0]).toMatchObject({ id: "p1", name: "Core Renamed" });
+    expect(loaded.projects?.[0]).toMatchObject({ id: "p1", name: "Core Renamed", slug: "core" });
     expect(loaded.issues).toHaveLength(1);
   });
 
