@@ -1,12 +1,19 @@
 # UIVM · UI View Maintenance
 
-**Build live applications in TypeScript, from database to DOM.**
+**Write one live relational query. Stream changes from your database to the DOM.**
 
-In `@doeixd/uivm`, you describe the data a screen needs. UIVM uses that description to decide what to query on the server, what to compute in the browser, and what to send over the network.
+[**Live demo · Pulse Issue Tracker**](https://uivm-pulse-demo.pages.dev/projects/p-core/issues) starts with 361 issues from the SolidJS 2.0 project. Set **API Delay** to **500ms** or **2s**, open an issue, and use **j** and **k** to step through the list. Watch the subscriptions in UIVM DevTools. [Try offline replay and permission-based rollback locally](examples/fullstack-vite-plus/README.md#try-writes-and-recovery).
 
-The goal is to **reuse work across the whole application**. Two components can share a subscription. A route can start loading data before its components mount. A background preload can become the active view when you click. And when one title changes, the server can send one row and Solid can update one text node.
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Performance](#performance) · [API reference](#api-reference) · [Changelog](CHANGELOG.md)
 
-[Try the issue tracker](https://uivm-pulse-demo.pages.dev/projects/p-core/issues) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Performance](#performance) · [API reference](#api-reference) · [Changelog](CHANGELOG.md)
+A live screen often means writing the same rules in three places. The server decides which rows belong on the page. Client code keeps those rows in sync as filters change and writes succeed or fail. Components manage subscriptions and decide what to display while an edit is pending.
+
+`@doeixd/uivm` treats the screen as an **incrementally maintained relational view**. You declare the result in TypeScript. The planner splits the query between server and browser, TanStack DB maintains the result, and Solid 2 updates the DOM.
+
+- **Share the work.** A list and a counter can reuse one subscription. A query can include related rows or compute grouped counts on the server without opening a subscription per item.
+- **Send changes as they happen.** One event stream can carry updates for many views. After the initial result, a title edit can travel as a single changed row and update one text node while sibling DOM nodes stay in place.
+- **Keep optimistic edits in the same view.** Show a pending change immediately. If the server rejects it, restore the previous value and display the error beside the row.
+- **Adopt one screen at a time.** Use `useView` in an existing Solid 2 JSX app, or add [shared routes](examples/fullstack-vite-plus/src/shared/routes.ts), Drizzle persistence, SSR, Vite integration, and DevTools.
 
 ## What does UIVM add to Solid and TanStack DB?
 
@@ -57,7 +64,7 @@ The [planner](packages/planner/src/plan.ts) sees that `issue.id` belongs to a se
 | You drag a pin to the top | The requested IDs stay the same. | Reorder the list using the local positions. |
 | A teammate edits a title | Send the changed row to subscribed clients. | Update the title. The ordered keys can stay unchanged. |
 
-This is **incremental view maintenance**. Keep a result around and update the parts affected by each change. UIVM carries that idea across the network and into rendering. A change to a sort key or a join can still affect many rows.
+A title edit leaves the pin order intact. A change to a sort key or a join can affect many rows.
 
 **Try UIVM** when each new screen means writing more code to coordinate server queries, local state, and live updates. If your existing collections already sync everything you need, or a request and an occasional refetch are enough, you may already have a simpler solution.
 
@@ -278,19 +285,37 @@ mount("#app", () =>
 
 ## How it works
 
-A **view** describes a result that can change over time. A **cut** is the part UIVM maintains on the server. Mounting a view tells the client that someone needs the result. The client can reuse an existing subscription or open a new one.
+Two questions shape the types you work with.
+
+1. **Where does the data live?** Declare server-owned tables with `server()`. Use `local()`, `singleton()`, `persistent()`, or native TanStack DB collections for browser-owned data such as filters, drafts, and pins. The planner uses that ownership to place joins, filters, aggregates, and limits.
+2. **What do we know about a row right now?** Each row entry is an Effect `AsyncResult<Row, Error>`. It can be `Initial`, a `Success` that may still be waiting for confirmation, or a `Failure` that can retain a previous success. The Solid adapter exposes these through `row(id).value()`, `.waiting()`, and `.error()`.
+
+A **cut** is the server portion of a live query. For a project task list, the project ID can change the server subscription while a search box filters the loaded rows locally.
 
 ```text
-Server collections ──► live server query
-                              │             ▲
-                  initial rows and changes  │ parameters
-                              ▼             │
-Browser collections ──► local joins and filters
-                              │
-                       keyed row values
+ Server tables                              Browser state
+ todos, comments                            project ID, search, drafts
+       │                                          │
+       ▼                                          │
+ ┌──────────────────────────┐                     │
+ │ Shared server cut        │ ◄── project ID ─────┤
+ │ joins, counts, top 25    │                     │
+ └────────────┬─────────────┘                     │
+              │ initial rows, then changes        │ search, drafts
+              ▼                                   ▼
+ ┌─────────────────────────────────────────────────────────┐
+ │ Browser live query · TanStack DB                        │
+ │ server rows + local state + optimistic writes           │
+ └────────────────────────────┬────────────────────────────┘
+                              │ keyed row updates
                               ▼
-                          Solid UI
+ ┌─────────────────────────────────────────────────────────┐
+ │ Solid 2 JSX or the built-in h renderer                  │
+ │ update the affected text, attributes, or list positions │
+ └─────────────────────────────────────────────────────────┘
 ```
+
+The typed [`DeltaFrame` protocol](packages/core/src/index.ts) identifies which cut each batch of changes belongs to. Multiple cuts can share a connection. When two components mount the same view with the same client and parameters, the Solid adapter can share the mount. When the last subscriber leaves, it releases the view or keeps it live briefly for a return visit.
 
 ### From one view to a screen
 
@@ -309,7 +334,7 @@ A **fragment** lets components reuse a selection of fields or a nested relation.
 
 A route change gives the runtime information about which work matters next. The [preload scheduler](packages/planner/src/scheduler.ts) can pause background work for foreground requests, promote a preload already in flight, and cancel obsolete work. A client can also **park** a view, keeping its subscription live for a bounded time so a return visit can reuse it.
 
-Try this in [Pulse](https://uivm-pulse-demo.pages.dev/projects/p-core/issues). Set **API Delay → 2s**, open an issue, press **j** or **k** to step through the list, then **u** to return. Inspect live queries and scheduled work in DevTools. [Pulse decides which issues to preload](examples/fullstack-vite-plus/src/client/issue-warming.ts). Parked views still use memory and server resources, so the [router](examples/fullstack-vite-plus/src/client/router-browser.ts) limits their lifetime and count.
+[Pulse decides which issues to preload](examples/fullstack-vite-plus/src/client/issue-warming.ts). Parked views still use memory and server resources, so the [router](examples/fullstack-vite-plus/src/client/router-browser.ts) limits their lifetime and count.
 
 ### When the user edits a row
 
