@@ -72,6 +72,7 @@ import {
   type SideJoinSpec,
 } from "./plan.js";
 import type { CompiledPlanBundle, CompiledViewPlan, PushdownPredicateIr } from "./optimizer.js";
+import type { ProjectionReuse } from "./projection-wire.js";
 import { applyTableDefaults, getTableMeta, type Table, type TableMeta, type ViewDef } from "./query.js";
 import type { ClientMessage, ServerMessage, Transport } from "./transport.js";
 import { getTransportRouting } from "./transport-internal.js";
@@ -210,6 +211,8 @@ export interface ServerConfig {
   readonly scheduler?: ServerSchedulerConfig;
   /** Optional build-time compiled optimization plans (`virtual:uivm/plans`). 100% opt-in. */
   readonly compiledPlans?: CompiledPlanBundle;
+  /** Opt in to validated first-frame projection reuse on unscoped, dynamic cuts. */
+  readonly projectionReuse?: ProjectionReuse;
   /** Optional zero-overhead observability / DevTools hook. */
   readonly onEvent?: (event: ServerDevEvent) => void;
 }
@@ -1214,6 +1217,8 @@ interface ArrangementRegistry {
 
 class CutSession {
   private current?: SharedArrangement;
+  private projectionRevision?: string;
+  private projectionLsn?: bigint;
   private pending: RowDelta[] = [];
   private disposed = false;
   private paramEpoch = 0;
@@ -1233,6 +1238,7 @@ class CutSession {
       readonly cutKey: string;
       readonly ownerTransport?: Transport;
       readonly ownerConnId?: string;
+      readonly projectionSourceClient?: string;
       readonly scopeId: string;
       readonly registry: ArrangementRegistry;
       readonly send: (
@@ -1255,12 +1261,21 @@ class CutSession {
     return this.paramEpoch;
   }
 
+  projectionBase(clientId: string, revision: string, key: string, lsn: bigint) {
+    if (this.disposed || !this.current || this.pending.length ||
+        this.ctx.projectionSourceClient !== clientId ||
+        this.projectionRevision !== revision || this.projectionLsn !== lsn) return;
+    const row = this.current.rootRows.get(key);
+    if (row) return { view: this.ctx.view, row };
+  }
+
   start(
     params: Params = {},
     paramEpoch = 0,
     options?: {
       readonly priority?: Priority;
       readonly window?: { readonly requestId: number; readonly limit: number };
+      readonly transformInitial?: (frame: DeltaFrame) => DeltaFrame;
       readonly onSent?: () => void;
     },
   ): void {
@@ -1286,6 +1301,7 @@ class CutSession {
     this.pending = shared.snapshotDeltas();
     this.flush(true, {
       ...(options?.window !== undefined ? { windowRequestId: options.window.requestId } : {}),
+      transformInitial: options?.transformInitial,
       includeCapabilities: true,
       ...(options?.onSent ? { onSent: options.onSent } : {}),
     });
@@ -1435,6 +1451,7 @@ class CutSession {
     options?: {
       readonly windowRequestId?: number;
       readonly includeCapabilities?: boolean;
+      readonly transformInitial?: (frame: DeltaFrame) => DeltaFrame;
       readonly priorityOverride?: Priority;
       readonly onSent?: () => void;
     },
@@ -1472,9 +1489,16 @@ class CutSession {
         exhausted: !more,
       };
     }
+    // Invalidate earlier tokens before enqueueing. A queued newer frame must
+    // never let an older client baseline refer to the arrangement's newer rows.
+    if (this.ctx.projectionSourceClient) {
+      this.projectionRevision = crypto.randomUUID();
+      this.projectionLsn = lsn;
+    }
     const frame: DeltaFrame = {
       cutId: this.ctx.cutId,
       watermark: lsn,
+      ...(this.projectionRevision ? { projectionRevision: this.projectionRevision } : {}),
       deltas,
       ...(this.paramEpoch > 0 ? { paramEpoch: this.paramEpoch } : {}),
       ...(hasMore !== undefined ? { hasMore } : {}),
@@ -1491,7 +1515,7 @@ class CutSession {
           }
         : undefined;
     this.ctx.send(
-      { type: "frame", frame },
+      { type: "frame", frame: options?.transformInitial?.(frame) ?? frame },
       options?.priorityOverride ?? this.effectivePriority(),
       options?.onSent,
       target,
@@ -4009,6 +4033,28 @@ export function createServer(config: ServerConfig): IvmServer {
         const cleanParams = sanitizeParams(pending.params);
         const hasRootScope = Boolean(rootTable.meta.scope || config.scope);
         const hasScope = viewHasAnyScope(view);
+        const hint = msg.projectionReuse;
+        const clientId = msg.clientId;
+        const reuse = !hasScope && !useCompiled && !clientFp &&
+          typeof clientId === "string" && clientId && hint && typeof hint === "object" && !Array.isArray(hint)
+          ? config.projectionReuse : undefined;
+        const isSource = reuse?.isSource(view);
+        let transformInitial: ((frame: DeltaFrame) => DeltaFrame) | undefined;
+        if (reuse && !isSource && hint && clientId) {
+          const { source, revision, key } = hint;
+          if (typeof source === "string" && typeof revision === "string" && typeof key === "string") {
+            // Resolve the hint at snapshot time. Never keep the source alive on
+            // behalf of the target, even if the outgoing frame is backpressured.
+            transformInitial = frame => {
+              const sourceKey = makeCutKey(sourceTransport, ownerConnId, source);
+              const cut = cuts.get(sourceKey);
+              if (!cut || cut.ownerTransport !== sourceTransport || cut.ownerConnId !== ownerConnId ||
+                  pendingSubscribes.has(sourceKey)) return frame;
+              const base = cut.projectionBase(clientId, revision, key, frame.watermark);
+              return base ? reuse.compress(base.view, view, key, revision, base.row, frame) : frame;
+            };
+          }
+        }
         const scopeId = !hasScope
           ? "public"
           : config.scopeKey
@@ -4017,6 +4063,7 @@ export function createServer(config: ServerConfig): IvmServer {
         const sessionCut = new CutSession({
           cutId: msg.cutId,
           cutKey,
+          ...(isSource && hint && Object.keys(hint).length === 0 ? { projectionSourceClient: clientId } : {}),
           ...(sourceTransport !== undefined ? { ownerTransport: sourceTransport } : {}),
           ...(ownerConnId !== undefined ? { ownerConnId } : {}),
           scopeId,
@@ -4071,6 +4118,7 @@ export function createServer(config: ServerConfig): IvmServer {
         ensureSubsetLoaded(plan, cleanParams);
         sessionCut.start(cleanParams, incomingEpoch, {
           priority: effectivePriority,
+          transformInitial,
           ...(windowSpec ? { window: windowSpec } : {}),
           onSent: releasePermit,
         });

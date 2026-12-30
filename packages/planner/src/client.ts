@@ -128,6 +128,7 @@ import {
   type ViewDef,
 } from "./query.js";
 import { DetailIndex, type AutoDetail, type ResolvedDetail, type ResolveDetailOptions } from "./detail-runtime.js";
+import type { ProjectionReuse } from "./projection-wire.js";
 import type { ListDetailDef } from "./list-detail.js";
 import type { ViewRowOf } from "./surface.js";
 import type { BindListDetailOptions, ListDetailBinding, ListDetailRouter } from "./list-detail-warming.js";
@@ -598,6 +599,8 @@ export interface ClientConfig {
   readonly nativeCollections?: Record<string, Collection<any, string>>;
   /** Optional build-time compiled optimization plans (`virtual:uivm/plans`). 100% opt-in. */
   readonly compiledPlans?: CompiledPlanBundle;
+  /** Opt in to validated projection reuse on compatible, uncompiled subscriptions. */
+  readonly projectionReuse?: ProjectionReuse;
   /** Optional priority-aware background preload scheduler & warm cache configuration. */
   readonly scheduler?: ClientSchedulerConfig;
   /** Optional zero-overhead observability / DevTools hook. */
@@ -1086,6 +1089,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   #_sMore = false;
   #_conf = false;
   #detailFailed = false;
+  #projectionOffered = false;
+  #projectionPending = false;
 
   detailPhysical(): MountRuntime { return this.sharedPhysical?.runtime ?? this; }
 
@@ -1423,6 +1428,11 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         this.#_flWin = true;
       }
       try {
+        const projectionReuse = planFingerprint || this.#_bypP ? undefined : client.projections?.request(this);
+        this.#projectionOffered = projectionReuse !== undefined;
+        // Empty hints only negotiate source revisions. Only targets can receive
+        // a complement, so avoid scanning the initial list frame for markers.
+        this.#projectionPending = projectionReuse !== undefined && "source" in projectionReuse;
         client.sendControl(
           compactObj({
             type: "subscribe" as const,
@@ -1431,6 +1441,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
             params: this.#currentParams,
             paramEpoch: this.#paramEpoch,
             planFingerprint,
+            projectionReuse,
             priority: subscribeOpts?.priority,
             window: subscribeOpts?.window,
           }),
@@ -1857,6 +1868,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   #sendParams(next: Params): void {
+    // A late first frame may still be needed to apply the next epoch's deltas.
+    // Forget its old base but let restore request a full snapshot if necessary.
+    if (this.#projectionOffered) this.#client.projections?.forget(this);
     this.#currentParams = next;
     this.#paramEpoch += 1;
     this.#detailFailed = false;
@@ -1936,11 +1950,23 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   // ---- frames --------------------------------------------------------------
 
-  handleFrame(frame: DeltaFrame): void {
-    if (this.#disposed) return;
+  handleFrame(frame: DeltaFrame): boolean {
+    if (this.#disposed) return false;
     const frameEpoch = frame.paramEpoch ?? 0;
     const isEarlierEpoch = frameEpoch < this.#paramEpoch;
-    if (isEarlierEpoch && (this.#_awS || !this.#_awP)) return;
+    if (isEarlierEpoch && (this.#_awS || !this.#_awP)) return false;
+    if (this.#projectionPending) {
+      this.#projectionPending = false;
+      this.#projectionOffered = false;
+      const restored = this.#client.projections?.restore(this, frame);
+      if (restored === null) {
+        // A complement without its validated base must never reach the mirrors
+        // or satisfy scheduler readiness. Retry without a new reuse offer.
+        this.resubscribe();
+        return false;
+      }
+      if (restored) frame = restored;
+    }
     this._wm = frame.watermark;
     this.#client.noteWatermark(frame.watermark);
     this.#client.emitEvent({
@@ -2110,8 +2136,12 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       if (!isPartialEmptyPrefix) {
         this.#setLoading(false);
       }
+      if (this.#projectionOffered && !this.#disposed && !isPartialEmptyPrefix && frameEpoch === this.#paramEpoch) {
+        this.#client.projections?.confirmed(this, frame);
+      }
       if (notifyDetail) this.#client.details.transition(this);
     }
+    return true;
   }
 
   #setLoading(next: boolean): void {
@@ -2620,6 +2650,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   resubscribe(): void {
     if (this.#disposed || !this.remote) return;
+    if (this.#projectionOffered) this.#client.projections?.forget(this);
+    this.#projectionOffered = this.#projectionPending = false;
     this.#client.cancelBorrowedWarm(this.cutId, "resync");
     this.#clearHolds();
     this.#_pLim = undefined;
@@ -2798,6 +2830,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (this.#disposed) return;
     if (this.#client.details.deferDispose(this)) return;
     this.#disposed = true;
+    if (this.#projectionOffered) this.#client.projections?.forget(this);
     this.#_pWin = undefined;
     this.#client.cancelBorrowedWarm(this.cutId, "disposed");
     this.#clearHolds();
@@ -2991,7 +3024,9 @@ class ClientRuntime implements IvmClient {
   readonly status: LiveValue<ClientStatus>;
 
   readonly details: DetailIndex;
+  readonly projections?: ReturnType<ProjectionReuse["createClient"]>;
   constructor(config: ClientConfig) {
+    this.projections = config.projectionReuse?.createClient();
     this.details = new DetailIndex(this.mounts, () => this.isOnline, config.scheduler?.clock);
     this.transport = config.transport;
     this.#_oDb = !config.dbClient;
@@ -4102,7 +4137,10 @@ class ClientRuntime implements IvmClient {
     return binding;
   }
 
-  clearPreviews(): void { this.details.clear(); }
+  clearPreviews(): void {
+    this.projections?.clear();
+    this.details.clear();
+  }
 
   mount<Out>(view: DerivedValueDef<Out, any, any>): MountedDerivedValue<Out>;
   mount<BaseRow, OutRow>(
@@ -5101,6 +5139,7 @@ class ClientRuntime implements IvmClient {
     if (this.#disposed) return;
     // Invalidate session generation & cancel all scheduled jobs/timers/permits FIRST!
     this.#_sEp += 1;
+    this.projections?.clear();
     this.details.reset();
     this.#scheduler.resetSession("session-reset");
     this.#_relNetH();
@@ -5292,7 +5331,7 @@ class ClientRuntime implements IvmClient {
       return;
     }
     if (frame.cutId === "@resync") {
-      this.details.clear();
+      this.clearPreviews();
       this.#scheduler.resetSession("resync");
       for (const key of [...this.#preloads.keys()]) {
         this.#cancelPreload(key);
@@ -5308,7 +5347,7 @@ class ClientRuntime implements IvmClient {
     }
     const runtime = this.mounts.get(frame.cutId);
     if (!runtime) return;
-    runtime.handleFrame(frame);
+    if (!runtime.handleFrame(frame)) return;
     this.#scheduler.onFrameApplied(frame.cutId, frame);
   }
 
@@ -5473,6 +5512,7 @@ class ClientRuntime implements IvmClient {
   #tearDownSync(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.projections?.clear();
     this.details.reset(true);
     this.#scheduler.dispose();
     this.#_relNetH();

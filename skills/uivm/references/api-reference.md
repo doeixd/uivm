@@ -23,7 +23,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/devtools](#doeixduivmdevtools) | 45 | Element picker, live query inspection, and trace recording |
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
 | [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 31 | Transport observers, latency simulation, and offline behavior |
-| [@doeixd/uivm/protocol](#doeixduivmprotocol) | 57 | Packet types, message schemas, validation, and decoding |
+| [@doeixd/uivm/protocol](#doeixduivmprotocol) | 59 | Packet types, message schemas, validation, and decoding |
 | [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
 | [@doeixd/uivm/transports](#doeixduivmtransports) | 41 | SSE, WebSocket, and MessagePort clients |
 | [@doeixd/uivm/transports/server](#doeixduivmtransportsserver) | 43 | Connection hub and server transport handlers |
@@ -2099,6 +2099,8 @@ Packet types, message schemas, validation, and decoding.
 | `WireData` | **TypeAlias** | Wire payload representation supported by standard network packet codecs. |
 | `WirePacket` | **TypeAlias** | Bidirectional protocol wire packet union. |
 | `WirePacketSchema` | **Variable** | `WirePacketSchema: Schema.Union<readonly [Schema.Struct<{ readonly kind: Schema.Literal<"hello">; readonly version: Schema.Literal<1>; readonly resumeTo…` |
+| `createProjectionReuse` | **Function** | Register matching list/detail declarations for optional first-frame field reuse on client and server. |
+| `ProjectionReuse` | **Type** | Shared configuration for negotiated projection reuse. Each client maintains independent state. |
 | `createJsonPacketCodec` | **Function** | JSON string packet codec reusing `stringifyDeltaFrame` / `parseDeltaFrame` / `decodeDeltaFrame` |
 | `createNdjsonPacketDecoder` | **Function** | Incremental UTF-8 newline-delimited JSON decoder for chunked byte streams (TCP/Unix/WebTransport). |
 | `createStructuredPacketCodec` | **Function** | Plain-object wire codec for structured-clone transports (`MessagePort` / `SharedWorker`). |

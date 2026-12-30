@@ -27,6 +27,8 @@ export type ClientMessage =
       readonly params: Record<string, readonly unknown[]>;
       readonly paramEpoch?: number;
       readonly planFingerprint?: string;
+      /** Empty on a source offer, otherwise an exact confirmed baseline hint. */
+      readonly projectionReuse?: { readonly source?: string; readonly revision?: string; readonly key?: string };
       readonly priority?: Priority;
       readonly clientId?: string;
       readonly window?: {
@@ -1225,6 +1227,11 @@ export function createSseTransportHandler(
           isValidParams(value.params) &&
           isOptNum(value.paramEpoch) &&
           isOptStr(value.planFingerprint) &&
+          (value.projectionReuse === undefined ||
+            (isPlainObj(value.projectionReuse) &&
+              isOptStr(value.projectionReuse.source) &&
+              isOptStr(value.projectionReuse.revision) &&
+              isOptStr(value.projectionReuse.key))) &&
           isOptPriority(value.priority) &&
           isOptStr(value.clientId) &&
           (value.window === undefined ||

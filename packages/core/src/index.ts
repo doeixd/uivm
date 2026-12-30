@@ -101,7 +101,8 @@ export type IvmError =
 // Wire protocol schema (PLAN §2)
 // ---------------------------------------------------------------------------
 
-export const ClockSchema = Schema.Struct({
+// Allow renderer-only bundles to omit unused wire schema construction.
+export const ClockSchema = /* @__PURE__ */ Schema.Struct({
   serverLsn: Schema.BigIntFromString,
   clientSeq: Schema.Number,
 });
@@ -112,17 +113,17 @@ export type KeyPath = readonly [string, ...ReadonlyArray<string>];
 
 export type Entry<A, E = unknown> = AsyncResult.AsyncResult<A, E>;
 
-export const EntrySchema = AsyncResult.Schema({
+export const EntrySchema = /* @__PURE__ */ AsyncResult.Schema({
   success: Schema.Unknown,
   error: IvmErrorSchema,
 });
 
-export const DeltaSchema = Schema.Struct({
+export const DeltaSchema = /* @__PURE__ */ Schema.Struct({
   path: KeyPathSchema,
   value: EntrySchema,
-  weight: Schema.Literals([1, -1]),
+  weight: /* @__PURE__ */ Schema.Literals([1, -1]),
   clock: ClockSchema,
-  ackClientSeq: Schema.optionalKey(Schema.Number),
+  ackClientSeq: /* @__PURE__ */ Schema.optionalKey(Schema.Number),
 });
 
 export type Delta<A = unknown, E = unknown> = {
@@ -135,7 +136,7 @@ export type Delta<A = unknown, E = unknown> = {
 
 export const PROTOCOL_VERSION = 1 as const;
 
-export const PrioritySchema = Schema.Literals([
+export const PrioritySchema = /* @__PURE__ */ Schema.Literals([
   "critical",
   "user-visible",
   "background",
@@ -143,12 +144,12 @@ export const PrioritySchema = Schema.Literals([
 ]);
 export type Priority = "critical" | "user-visible" | "background" | "idle";
 
-export const WindowReadyMetaSchema = Schema.Struct({
+export const WindowReadyMetaSchema = /* @__PURE__ */ Schema.Struct({
   requestId: Schema.Number,
   appliedLimit: Schema.Number,
   hasMore: Schema.Boolean,
-  exhausted: Schema.optionalKey(Schema.Boolean),
-  rejected: Schema.optionalKey(Schema.Boolean),
+  exhausted: /* @__PURE__ */ Schema.optionalKey(Schema.Boolean),
+  rejected: /* @__PURE__ */ Schema.optionalKey(Schema.Boolean),
 });
 
 export type WindowReadyMeta = {
@@ -159,16 +160,17 @@ export type WindowReadyMeta = {
   readonly rejected?: boolean;
 };
 
-export const DeltaFrameSchema = Schema.Struct({
+export const DeltaFrameSchema = /* @__PURE__ */ Schema.Struct({
   cutId: Schema.String,
   watermark: Schema.BigIntFromString,
-  deltas: Schema.Array(DeltaSchema),
-  paramEpoch: Schema.optionalKey(Schema.Number),
-  clientId: Schema.optionalKey(Schema.String),
-  protocolVersion: Schema.optionalKey(Schema.Number),
-  hasMore: Schema.optionalKey(Schema.Boolean),
-  windowReady: Schema.optionalKey(WindowReadyMetaSchema),
-  capabilities: Schema.optionalKey(Schema.Array(Schema.String)),
+  deltas: /* @__PURE__ */ Schema.Array(DeltaSchema),
+  paramEpoch: /* @__PURE__ */ Schema.optionalKey(Schema.Number),
+  clientId: /* @__PURE__ */ Schema.optionalKey(Schema.String),
+  protocolVersion: /* @__PURE__ */ Schema.optionalKey(Schema.Number),
+  hasMore: /* @__PURE__ */ Schema.optionalKey(Schema.Boolean),
+  windowReady: /* @__PURE__ */ Schema.optionalKey(WindowReadyMetaSchema),
+  capabilities: /* @__PURE__ */ Schema.optionalKey(/* @__PURE__ */ Schema.Array(Schema.String)),
+  projectionRevision: /* @__PURE__ */ Schema.optionalKey(Schema.String),
 });
 
 export type DeltaFrame = {
@@ -181,10 +183,12 @@ export type DeltaFrame = {
   readonly hasMore?: boolean;
   readonly windowReady?: WindowReadyMeta;
   readonly capabilities?: readonly string[];
+  /** Server-issued revision for the confirmed contents of one source cut. */
+  readonly projectionRevision?: string;
 };
 
-export const DeltaFrameWireCodec = Schema.toCodecJson(DeltaFrameSchema);
-export const DeltaFrameJsonCodec = Schema.fromJsonString(DeltaFrameWireCodec);
+export const DeltaFrameWireCodec = /* @__PURE__ */ Schema.toCodecJson(DeltaFrameSchema);
+export const DeltaFrameJsonCodec = /* @__PURE__ */ Schema.fromJsonString(DeltaFrameWireCodec);
 
 export const encodeDeltaFrame = (frame: DeltaFrame): unknown =>
   Schema.encodeSync(DeltaFrameWireCodec)(frame as any);

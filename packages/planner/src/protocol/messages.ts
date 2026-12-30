@@ -59,6 +59,11 @@ export const SubscribeMessageSchema = Schema.Struct({
   priority: Schema.optionalKey(PrioritySchema),
   clientId: Schema.optionalKey(Schema.String),
   window: Schema.optionalKey(SubscribeWindowSchema),
+  projectionReuse: Schema.optionalKey(Schema.Struct({
+    source: Schema.optionalKey(NonEmptyIdSchema),
+    revision: Schema.optionalKey(NonEmptyIdSchema),
+    key: Schema.optionalKey(Schema.String),
+  })),
 });
 
 export const UpdateParamsMessageSchema = Schema.Struct({

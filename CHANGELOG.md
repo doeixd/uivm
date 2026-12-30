@@ -4,6 +4,7 @@ All notable changes to `@doeixd/uivm` are documented in this file.
 
 ## Unreleased
 
+- Added opt-in first-frame wire reuse for large shared strings with `createProjectionReuse` from `@doeixd/uivm/protocol`. The client recovers missing baselines with a full subscription.
 - Added confirmed, keyed projection previews for Solid and mounted views. A full authoritative detail request still runs. Route contracts can declare preview sources and DevTools reports coverage and intent.
 - Added bounded list/detail warming through the existing preload scheduler. Pulse uses it for navigation and keeps ordered sibling IDs without copying rows or preloading project-wide comment threads.
 

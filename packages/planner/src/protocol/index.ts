@@ -63,3 +63,5 @@ export {
   type StructuredPacketCodec,
   type WireData,
 } from "./codec.js";
+
+export { createProjectionReuse, type ProjectionReuse } from "../projection-wire.js";

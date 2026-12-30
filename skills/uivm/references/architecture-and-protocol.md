@@ -90,6 +90,7 @@ type DeltaFrame = {
   readonly deltas: ReadonlyArray<Delta>;
   readonly paramEpoch?: number;  // monotonic parameter epoch echoed by server
   readonly clientId?: string;
+  readonly projectionRevision?: string; // opt-in source revision
   readonly protocolVersion?: number; // PROTOCOL_VERSION = 1
   readonly windowReady?: WindowReadyMeta;
   readonly capabilities?: readonly string[];
@@ -102,6 +103,15 @@ type DeltaFrame = {
 - **`["__tables", alias, rowKey]`** — server side-joined table row (ref-counted across parent joins on server).
 - **`[parentKey, field, childKey]`** — correlated `include()` child row (ref-counted by parent key on client).
 - **`cutId: "@ack"`, `path: [tableName, key]` (or `["@batch", ""]`)** — mutation acknowledgement carrying `ackClientSeq`, `weight: 1` + `AsyncResult.Success` on commit or `weight: -1` + `AsyncResult.Failure` on rejection.
+
+### Optional projection reuse
+
+On main after 0.7.0, import `createProjectionReuse` from `@doeixd/uivm/protocol`. Pass `projectionReuse: createProjectionReuse([navigation])` to both `createServer` and `db.createClient`. Register the same `defineListDetail` relationships on each side. Leave it off for short labels or frequently changing sources. Full responses remain the default.
+
+1. The client offers `projectionReuse: {}` on a source subscription. A participating server issues a fresh `projectionRevision` on each source frame. No token means no reuse. A revision belongs to a single source cut, and a later server write can invalidate it even if that row did not change.
+2. A matching confirmed source allows a target subscribe to carry `projectionReuse: { source, revision, key }`. Only direct, shared strings at least 256 UTF-16 code units long are candidates. The client sends no field values. It skips pending rows. The server validates the connection, client, cut, revision, server watermark and target snapshot. Scoped and compiled cuts use normal delivery. Peers or adapters that drop the optional offer fall back to full frames.
+3. For an eligible first response the root delta uses `[key, "@reuse", revision, ...omittedFields]`. Only fields present and equal in both authorized wire rows can be omitted. Identity and route fields stay in the response. The client verifies the retained base, reconstructs the full row, then applies the frame including child deltas. A missing or changed base discards the frame and triggers a full subscription with a higher parameter epoch.
+4. Subsequent target updates and ordered child streams follow normal delivery. The list can be disposed after the initial response. Count negotiation metadata and retries when comparing traffic. See the [JSON and binary tests](../../../packages/planner/test/projection-wire.test.ts).
 
 ### Client and server messages
 

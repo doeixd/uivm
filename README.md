@@ -715,7 +715,20 @@ export const tasksNav = defineListDetail({
 
 A Solid route contract can declare `routeView(todoDetail).withParams(params).required().previewFrom(tasksNav)`. The preview never satisfies the required-record check. [Pulse](examples/fullstack-vite-plus/src/shared/issue-navigation.ts) shows how to bind hover, stepping and list warming using `client.bindListDetail` and borrow the destination mount with `client.resolveDetail`.
 
-The first implementation sends the full detail query. It skips speculative bulk thread loads because a row limit cannot bound comment bytes. Inspect `coverage()` or the DevTools Loading panel to see the source and why a preview was unavailable.
+The server still runs the full detail query. Inspect `coverage()` or the DevTools Loading panel to see the preview source. Speculative bulk thread loads stay off because a row limit cannot bound comment bytes.
+
+If your list and detail repeat a **large string** such as an article summary, opt into first-response wire reuse in both entry points. In the in-memory example:
+
+```ts
+import { createProjectionReuse } from "@doeixd/uivm/protocol";
+
+const projectionReuse = createProjectionReuse([tasksNav]);
+const views = [projectTodos, todoDetail];
+createServer({ tables: db, views, transport: transport.server, projectionReuse });
+const client = db.createClient({ views, transport: transport.client, projectionReuse });
+```
+
+Only confirmed, unchanged direct strings of at least 256 UTF-16 code units are candidates. The [wire test](packages/planner/test/projection-wire.test.ts) measures the list and detail requests together with their responses. Short titles still cost revision metadata, so Pulse uses local previews alone. [Protocol limits and recovery](skills/uivm/references/architecture-and-protocol.md#optional-projection-reuse)
 
 </details>
 
