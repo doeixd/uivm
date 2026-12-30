@@ -35,6 +35,7 @@ interface PaletteCommand {
   readonly label: string;
   readonly group: string;
   readonly shortcut?: string;
+  readonly prefetch?: () => void;
   readonly run: () => void;
 }
 
@@ -212,6 +213,7 @@ export function createPulseApp(
         label: "Go to Workspace Overview",
         group: "Navigation",
         shortcut: "g o",
+        prefetch: () => router.prefetch("overview"),
         run: () => router.navigate("overview"),
       },
       {
@@ -219,6 +221,7 @@ export function createPulseApp(
         label: "Go to Active Project Issues",
         group: "Navigation",
         shortcut: "g i",
+        prefetch: () => router.prefetch("issues", { projectId }),
         run: () => router.navigate("issues", { projectId }),
       },
       {
@@ -226,6 +229,7 @@ export function createPulseApp(
         label: "Go to Active Project Settings",
         group: "Navigation",
         shortcut: "g s",
+        prefetch: () => router.prefetch("settings", { projectId }),
         run: () => router.navigate("settings", { projectId }),
       },
       {
@@ -301,6 +305,7 @@ export function createPulseApp(
         id: `proj-${proj.id}`,
         label: `Open project: ${proj.name}`,
         group: "Projects",
+        prefetch: () => router.prefetch("issues", { projectId: proj.id }),
         run: () => router.navigate("issues", { projectId: proj.id }),
       });
     }
@@ -792,18 +797,16 @@ export function createPulseApp(
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
                   if (items.length > 0) {
-                    uiState.update((prev) => ({
-                      ...prev,
-                      paletteIndex: (prev.paletteIndex + 1) % items.length,
-                    }));
+                    const nextIdx = (uiState().paletteIndex + 1) % items.length;
+                    uiState.set({ paletteIndex: nextIdx });
+                    items[nextIdx]?.prefetch?.();
                   }
                 } else if (e.key === "ArrowUp") {
                   e.preventDefault();
                   if (items.length > 0) {
-                    uiState.update((prev) => ({
-                      ...prev,
-                      paletteIndex: (prev.paletteIndex - 1 + items.length) % items.length,
-                    }));
+                    const nextIdx = (uiState().paletteIndex - 1 + items.length) % items.length;
+                    uiState.set({ paletteIndex: nextIdx });
+                    items[nextIdx]?.prefetch?.();
                   }
                 } else if (e.key === "Enter") {
                   e.preventDefault();
@@ -834,6 +837,7 @@ export function createPulseApp(
                       onPointerEnter: (pe) => {
                         if (pe.pointerType !== "mouse") return;
                         uiState.set({ paletteIndex: idx() });
+                        cmd().prefetch?.();
                       },
                       onClick: () => {
                         uiState.set({ paletteOpen: false });

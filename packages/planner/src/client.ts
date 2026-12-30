@@ -317,6 +317,12 @@ export interface MountedView<RowType = unknown> {
   updateParams(params: Params): void;
   /** Incrementally expand a `.limit(K)` live cut window without resetting mounted rows. */
   loadMore(delta: number): void;
+  /**
+   * Speculatively prefetch `delta` additional rows for a `.limit(K)` cut into the
+   * client buffer at `"user-visible"` priority without expanding the visible window until
+   * `loadMore(delta)` is called (ideal for button hover / focus preloading).
+   */
+  prefetchMore(delta: number): void;
   /** Current live window limit (when the view uses `.limit(K)` or `loadMore`). */
   windowLimit(): number | undefined;
   /** Current window coverage & freshness snapshot (confirmed rows, target window, completeness). */
@@ -949,10 +955,13 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private currentParams: Params;
   private paramEpoch = 0;
   private currentLimit?: number;
+  private prefetchedLimit?: number;
   private confirmedLimit?: number;
   private requestedLimit?: number;
+  private serverHasMore = false;
   private hasConfirmedFrame = false;
   private inFlightWindowRequest = false;
+  private inFlightPrefetchRequest = false;
   private windowRequestSeq = 0;
   private followLocalTables = true;
   private releaseSubscribeHold?: () => void;
@@ -1306,8 +1315,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       this.confirmedLimit = this.currentLimit;
     }
     this.loadingValue = this.remote && !hydratedRoot;
-    this.hasMoreValue =
+    this.serverHasMore =
       this.currentLimit !== undefined && this.rootMirror.collection.size > this.currentLimit;
+    this.hasMoreValue = this.serverHasMore;
 
     this.loading = sharedPhysical
       ? sharedPhysical.runtime.loading
@@ -1579,12 +1589,88 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     return undefined;
   }
 
+  private hasBufferedCap(): boolean {
+    return (
+      this.prefetchedLimit !== undefined &&
+      this.currentLimit !== undefined &&
+      this.prefetchedLimit > this.currentLimit
+    );
+  }
+
+  private computeEffectiveHasMore(): boolean {
+    if (this.serverHasMore) return true;
+    return this.currentLimit !== undefined && this.result.size > this.currentLimit;
+  }
+
+  /**
+   * Reconcile `this.exposed` to the top `this.currentLimit` ordered keys from `this.result`
+   * when `prefetchMore()` has buffered extra rows ahead of the visible window.
+   */
+  private syncVisibleCap(): void {
+    if (this.disposed || this.awaitingParamFrame) return;
+    const cap = this.currentLimit;
+    if (cap === undefined) return;
+    const visibleOrder: Array<{ readonly key: string; readonly rKey: string; readonly raw: AnyRow }> = [];
+    const visibleSet = new Set<string>();
+    for (const rawKey of this.result.keys()) {
+      if (visibleOrder.length >= cap) break;
+      const rKey = String(rawKey);
+      const raw = this.result.get(rawKey) as AnyRow | undefined;
+      if (!raw) continue;
+      const { key, rootKey } = this.exposedKey(rKey, raw);
+      this.rKey2Key.set(rKey, key);
+      this.key2RKey.set(key, rKey);
+      if (key !== rootKey) this.key2Root.set(key, rootKey);
+      if (!visibleSet.has(key)) {
+        visibleSet.add(key);
+        visibleOrder.push({ key, rKey, raw });
+      }
+    }
+    const deltas: Delta<RowType, unknown>[] = [];
+    let orderDirty = false;
+    for (const [key, old] of [...this.exposed]) {
+      if (!visibleSet.has(key)) {
+        this.exposed.delete(key);
+        this.dropNested(key);
+        orderDirty = true;
+        deltas.push({ path: [key], value: old, weight: -1, clock: clock(this.lastWatermarkValue, 0) });
+      }
+    }
+    for (const { key, raw } of visibleOrder) {
+      const rootKey = this.key2Root.get(key) ?? key;
+      const entry = this.buildEntry(key, raw, rootKey);
+      const prev = this.exposed.get(key);
+      if (prev === undefined) orderDirty = true;
+      if (prev && entryEqual(prev, entry)) continue;
+      this.exposed.set(key, entry);
+      deltas.push({ path: [key], value: entry, weight: 1, clock: clock(this.lastWatermarkValue, 0) });
+    }
+    if (orderDirty) this.orderVer++;
+    this.setHasMore(this.computeEffectiveHasMore());
+    this.emitDeltas(deltas, true);
+  }
+
   /**
    * Strict O(Δ) incremental reconciliation directly from TanStack DB's `subscribeChanges`
    * deltas — zero `toArray` scans, zero sibling comparisons, zero order-array splices.
    */
   private applyChanges(changes: readonly any[]): void {
     if (this.disposed || this.awaitingParamFrame || changes.length === 0) return;
+    if (this.hasBufferedCap()) {
+      for (const change of changes) {
+        const rKey = String(change.key);
+        if (change.type === "delete") {
+          const key =
+            this.rKey2Key.get(rKey) ??
+            (change.previousValue ? this.resultRowKey(change.previousValue as AnyRow) : rKey);
+          this.rKey2Key.delete(rKey);
+          if (this.key2RKey.get(key) === rKey) this.key2RKey.delete(key);
+          this.key2Root.delete(key);
+        }
+      }
+      this.syncVisibleCap();
+      return;
+    }
     const deltas: Delta<RowType, unknown>[] = [];
     let orderDirty = false;
 
@@ -1725,6 +1811,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private sendParams(next: Params): void {
     this.currentParams = next;
     this.paramEpoch += 1;
+    this.prefetchedLimit = undefined;
+    this.inFlightPrefetchRequest = false;
+    this.serverHasMore = false;
     if (this.client.hasForegroundLease(this.cutId)) {
       this.releaseParamHold?.();
       this.releaseParamHold = this.client.acquireForegroundHold("foreground-subscribe", "user-visible");
@@ -1885,25 +1974,35 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
       if (frame.windowReady) {
         this.confirmedLimit = frame.windowReady.appliedLimit;
-        this.setHasMore(frame.windowReady.hasMore);
+        this.serverHasMore = frame.windowReady.hasMore;
+        this.setHasMore(this.computeEffectiveHasMore());
         const reachedReq =
           this.requestedLimit === undefined ||
           frame.windowReady.appliedLimit >= this.requestedLimit ||
           frame.windowReady.exhausted === true ||
           frame.windowReady.hasMore === false;
-        if (reachedReq) {
+        const reachedVisible =
+          this.currentLimit === undefined ||
+          frame.windowReady.appliedLimit >= this.currentLimit ||
+          frame.windowReady.exhausted === true ||
+          frame.windowReady.hasMore === false;
+        if (reachedVisible) {
           this.inFlightWindowRequest = false;
           this.releaseSubscribeHold?.();
           this.releaseSubscribeHold = undefined;
           this.releasePaginationHold?.();
           this.releasePaginationHold = undefined;
         }
+        if (reachedReq) {
+          this.inFlightPrefetchRequest = false;
+        }
       } else {
         if (frame.hasMore !== undefined) {
-          this.setHasMore(frame.hasMore);
+          this.serverHasMore = frame.hasMore;
         } else if (this.currentLimit !== undefined) {
-          this.setHasMore(this.rootMirror.collection.size > this.currentLimit);
+          this.serverHasMore = this.rootMirror.collection.size > (this.prefetchedLimit ?? this.currentLimit);
         }
+        this.setHasMore(this.computeEffectiveHasMore());
         if (this.confirmedLimit === undefined && this.currentLimit !== undefined) {
           this.confirmedLimit = this.currentLimit;
         }
@@ -2014,11 +2113,64 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
   }
 
+  prefetchMore(delta: number): void {
+    if (this.disposed || !this.remote || !Number.isFinite(delta) || delta <= 0) return;
+    const base = this.currentLimit ?? this.exposed.size;
+    const target = base + Math.floor(delta);
+    const alreadyRequested = this.prefetchedLimit ?? this.currentLimit ?? 0;
+    if (target <= alreadyRequested) return;
+    if (!this.serverHasMore && this.hasConfirmedFrame && this.confirmedLimit !== undefined && this.confirmedLimit >= alreadyRequested) {
+      return;
+    }
+    this.prefetchedLimit = target;
+    this.requestedLimit = Math.max(this.requestedLimit ?? 0, target);
+    this.inFlightPrefetchRequest = true;
+    const reqId = ++this.windowRequestSeq;
+    sendSafe(this.client.transport, {
+      type: "setLimit",
+      cutId: this.cutId,
+      limit: target,
+      paramEpoch: this.paramEpoch,
+      requestId: reqId,
+      priority: "user-visible",
+    });
+  }
+
   loadMore(delta: number): void {
     if (this.disposed || !this.remote || !Number.isFinite(delta) || delta <= 0) return;
     const base = this.currentLimit ?? this.exposed.size;
-    this.currentLimit = base + Math.floor(delta);
-    this.requestedLimit = this.currentLimit;
+    const nextLimit = base + Math.floor(delta);
+    this.currentLimit = nextLimit;
+
+    // Reveal any rows already buffered by `prefetchMore()` synchronously (0ms!).
+    if (this.prefetchedLimit !== undefined) {
+      this.syncVisibleCap();
+      if (this.currentLimit >= this.prefetchedLimit) {
+        this.prefetchedLimit = undefined;
+      }
+    }
+
+    // If `prefetchMore()` already confirmed `nextLimit` (or exhausted the server), zero wire round-trip needed!
+    const alreadyConfirmed =
+      (this.confirmedLimit !== undefined && this.confirmedLimit >= nextLimit) ||
+      (!this.serverHasMore && !this.inFlightPrefetchRequest && this.hasConfirmedFrame);
+    if (alreadyConfirmed) {
+      this.setHasMore(this.computeEffectiveHasMore());
+      return;
+    }
+
+    // If an in-flight `prefetchMore()` already requested >= `nextLimit`, promote it to foreground
+    // without restarting a duplicate server request (preserves all hover lead time!).
+    if (this.inFlightPrefetchRequest && (this.requestedLimit ?? 0) >= nextLimit) {
+      this.inFlightWindowRequest = true;
+      if (this.client.hasForegroundLease(this.cutId)) {
+        this.releasePaginationHold?.();
+        this.releasePaginationHold = this.client.acquireForegroundHold("pagination", "user-visible");
+      }
+      return;
+    }
+
+    this.requestedLimit = Math.max(this.requestedLimit ?? 0, nextLimit);
     this.inFlightWindowRequest = true;
     const reqId = ++this.windowRequestSeq;
     if (this.client.hasForegroundLease(this.cutId)) {
@@ -2028,7 +2180,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     sendSafe(this.client.transport, {
       type: "setLimit",
       cutId: this.cutId,
-      limit: this.currentLimit,
+      limit: nextLimit,
       paramEpoch: this.paramEpoch,
       requestId: reqId,
       priority: "user-visible",
@@ -2228,6 +2380,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     this.rejections.clear();
     this.pendingKeys.clear();
+    this.prefetchedLimit = undefined;
+    this.inFlightPrefetchRequest = false;
+    this.serverHasMore = false;
     if (this.bufChanges.length > 0) {
       this.applyChanges(this.bufChanges.splice(0));
     }
@@ -3852,6 +4007,9 @@ class ClientRuntime implements IvmClient {
       },
       loadMore: (delta: number) => {
         if (!released) delegate.loadMore(delta);
+      },
+      prefetchMore: (delta: number) => {
+        if (!released) delegate.prefetchMore(delta);
       },
       windowLimit: () => delegate.windowLimit(),
       coverage: () =>

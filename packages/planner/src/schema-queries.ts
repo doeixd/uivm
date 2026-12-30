@@ -1972,6 +1972,9 @@ function wrapStaticMountedView<Row>(inner: MountedView<Row>): MountedView<Row> {
     loadMore: (d) => {
       if (!snapshotted) inner.loadMore(d);
     },
+    prefetchMore: (d) => {
+      if (!snapshotted) inner.prefetchMore(d);
+    },
     windowLimit: () => inner.windowLimit(),
     coverage: () => {
       if (!snapshotted) return inner.coverage();

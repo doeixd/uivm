@@ -479,6 +479,7 @@ function createBoundRefinement<BaseRow, OutRow>(
     params: () => parent.params(),
     updateParams: (p) => parent.updateParams(p),
     loadMore: (d) => parent.loadMore(d),
+    prefetchMore: (d) => parent.prefetchMore(d),
     windowLimit: () => parent.windowLimit(),
     coverage: () => parent.coverage(),
     dispose,

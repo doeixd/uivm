@@ -2217,7 +2217,12 @@ export function defineRouter<
           preloadedViewNames.add(view.name);
           const params = deriveCutParamsForView(view, node, match);
           if (isAlreadyLive(view.name, params)) return;
-          cancels.push(client.preload(view, params, { ttlMs: cache.prefetchTtlMs }));
+          cancels.push(
+            client.preload(view, params, {
+              priority: "user-visible",
+              ttlMs: cache.prefetchTtlMs,
+            }),
+          );
         };
         for (const view of views) preloadView(view);
         startChainLoadersInParallel(match, sharedPrefix, cache.prefetchTtlMs);

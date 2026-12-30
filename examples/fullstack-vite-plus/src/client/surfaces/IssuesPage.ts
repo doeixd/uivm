@@ -1,6 +1,6 @@
 import { AsyncResult, type Cause } from "@doeixd/uivm/core";
 import { defineSurface } from "@doeixd/uivm/client";
-import { bindHotkeys, createDraft, createTxState, h, row, useHead } from "@doeixd/uivm/dom";
+import { bindHotkeys, createDraft, createTxState, effect, h, onCleanup, row, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import {
   priorities,
@@ -13,6 +13,7 @@ import {
   activeProjectView,
   filteredIssuesView,
   issueCommentCountsView,
+  issueDetailView,
   projectIssuesView,
   projectStatsView,
 } from "../../shared/views.js";
@@ -345,6 +346,33 @@ export const IssuesPage = defineSurface(
       if (delta <= 0) return;
       req.views.projectIssues.loadMore(delta);
     };
+
+    const prefetchMoreIssues = (delta: number) => {
+      if (delta <= 0) return;
+      if (req.views.projectIssues.hasMore() || req.views.projectIssues.count() < totalProjectIssues()) {
+        req.views.projectIssues.prefetchMore(delta);
+      }
+    };
+
+    // On touch/mobile devices (no mouse hover), cooperatively background-warm the top 6
+    // visible issues after a brief settle so tapping any visible issue opens immediately!
+    effect(() => {
+      if (typeof window === "undefined" || !window.matchMedia?.("(hover: none)").matches) return;
+      if (req.views.projectIssues.loading()) return;
+      const topIds = req.views.issues.rows.keys().slice(0, 6);
+      if (topIds.length === 0) return;
+      const timer = setTimeout(() => {
+        for (const id of topIds) {
+          req.services.router.client.preload(
+            issueDetailView,
+            { issueId: [id] },
+            { priority: "background", ttlMs: 60_000 },
+          );
+        }
+      }, 350);
+      (timer as { unref?: () => void }).unref?.();
+      onCleanup(() => clearTimeout(timer));
+    });
 
     return h.div({ class: "page" },
       // Compact page heading with live project name & exact server total vs loaded window!
@@ -700,6 +728,10 @@ export const IssuesPage = defineSurface(
                     class: "btn btn-sm",
                     "data-load-more": "true",
                     disabled: () => isExpandingPage(),
+                    onPointerEnter: (pe) => {
+                      if (pe.pointerType === "mouse") prefetchMoreIssues(25);
+                    },
+                    onFocus: () => prefetchMoreIssues(25),
                     onClick: () => loadMoreIssues(25),
                   },
                     h.show(() => isExpandingPage(), () => SpinnerIcon(12)),
@@ -710,6 +742,10 @@ export const IssuesPage = defineSurface(
                     class: "btn btn-sm",
                     "data-load-more-100": "true",
                     disabled: () => isExpandingPage(),
+                    onPointerEnter: (pe) => {
+                      if (pe.pointerType === "mouse") prefetchMoreIssues(100);
+                    },
+                    onFocus: () => prefetchMoreIssues(100),
                     onClick: () => loadMoreIssues(100),
                   }, "+100"),
                   h.button({
@@ -717,6 +753,13 @@ export const IssuesPage = defineSurface(
                     class: "btn btn-ghost btn-sm",
                     "data-load-all": "true",
                     disabled: () => isExpandingPage(),
+                    onPointerEnter: (pe) => {
+                      if (pe.pointerType === "mouse") {
+                        prefetchMoreIssues(Math.max(25, totalProjectIssues() - req.views.projectIssues.count()));
+                      }
+                    },
+                    onFocus: () =>
+                      prefetchMoreIssues(Math.max(25, totalProjectIssues() - req.views.projectIssues.count())),
                     onClick: () => {
                       const remaining = Math.max(25, totalProjectIssues() - req.views.projectIssues.count());
                       loadMoreIssues(remaining);

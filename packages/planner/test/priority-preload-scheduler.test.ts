@@ -1338,4 +1338,78 @@ describe("RFC #4: Priority-aware background preloading, negotiated windows & fai
     client.dispose();
     server.close();
   });
+
+  it("10. prefetchMore(delta) buffers extra rows silently without expanding visible window until loadMore(delta) reveals them synchronously", async () => {
+    const pagedIssuesView = defineView(
+      "pagedIssues25",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .orderBy(({ i }) => i.seq, "asc")
+          .limit(25),
+    );
+    const clock = new FakeClock();
+    const transport = createControlledTransport();
+    const server = createServer({
+      tables: [projects, issues],
+      views: [pagedIssuesView],
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }],
+        issues: makeIssues("p1", 60),
+      },
+    });
+    server.attachTransport(transport.server);
+    const client = createClient({
+      transport: transport.client,
+      views: [pagedIssuesView],
+      localTables: [routeState],
+      scheduler: { clock },
+    });
+
+    const mounted = client.mount(pagedIssuesView, { params: { projectId: ["p1"] } });
+    await transport.idle();
+
+    // Initial window is 25 rows with more available on server
+    expect(mounted.count()).toBe(25);
+    expect(mounted.hasMore()).toBe(true);
+    expect(mounted.windowLimit()).toBe(25);
+
+    // Hovering "Load 25 more" calls prefetchMore(25): fetches 50 rows into buffer WITHOUT changing visible count!
+    const setLimitsBefore = transport.sentByClient.filter((m) => m.type === "setLimit").length;
+    mounted.prefetchMore(25);
+    await transport.idle();
+    const setLimitsAfterPrefetch = transport.sentByClient.filter((m) => m.type === "setLimit").length;
+    expect(setLimitsAfterPrefetch).toBe(setLimitsBefore + 1);
+    expect(mounted.count()).toBe(25);
+    expect(mounted.values().length).toBe(25);
+    expect(mounted.hasMore()).toBe(true);
+    expect(mounted.coverage().complete).toBe(true);
+
+    // Duplicate hover is a no-op (0 extra setLimit messages)
+    mounted.prefetchMore(25);
+    expect(transport.sentByClient.filter((m) => m.type === "setLimit").length).toBe(setLimitsAfterPrefetch);
+
+    // Clicking "Load 25 more" reveals the 25 buffered rows SYNCHRONOUSLY (0ms, 0 extra setLimit wire calls!)
+    mounted.loadMore(25);
+    expect(mounted.count()).toBe(50);
+    expect(mounted.values().length).toBe(50);
+    expect(mounted.hasMore()).toBe(true);
+    expect(transport.sentByClient.filter((m) => m.type === "setLimit").length).toBe(setLimitsAfterPrefetch);
+
+    // Hovering "Load all" fetches remaining 10 rows (total 60); serverHasMore becomes false,
+    // yet mounted.hasMore() stays true until loadMore reveals those last 10 buffered rows!
+    mounted.prefetchMore(50);
+    await transport.idle();
+    expect(mounted.count()).toBe(50);
+    expect(mounted.hasMore()).toBe(true);
+    mounted.loadMore(50);
+    expect(mounted.count()).toBe(60);
+    expect(mounted.hasMore()).toBe(false);
+
+    mounted.dispose();
+    client.dispose();
+    server.close();
+  });
 });
