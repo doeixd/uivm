@@ -1,5 +1,7 @@
 # Design & Plan: Fullstack DX & End-User Boilerplate Reduction
 
+> **Historical design document.** The examples, version numbers and constraints below describe the original design. For current behavior, use the [project README](../README.md), [agent skill](../skills/uivm/SKILL.md) and [public exports](../skills/uivm/references/api-reference.md).
+
 **Status**: Implemented (v0.3.x — shipped across all 5 phases; see implementation notes below)  
 **Target Release**: `@doeixd/uivm` v0.3.x  
 **Goal**: Eliminate ~550–650 lines of repetitive server, router, SSR, Vite, schema, and persistence glue from a typical fullstack UIVM application (measured directly against `examples/fullstack-vite-plus`) while keeping every browser bundle tiny, every API strictly typed, and every runtime boundary (Node, Bun, Deno, Edge/Workers, Vite) clean and explicit.

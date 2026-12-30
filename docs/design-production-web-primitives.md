@@ -1,5 +1,7 @@
 # Design Document: Production Web App Primitives for `@doeixd/uivm`
 
+> **Historical design document.** The examples, version numbers and constraints below describe the original design. For current behavior, use the [project README](../README.md), [agent skill](../skills/uivm/SKILL.md) and [public exports](../skills/uivm/references/api-reference.md).
+
 > **Status:** Implemented (Phases 1–4 + Solid-Inspired Progressive Forms & Transitions Addendum)  
 > **Scope:** `@doeixd/uivm-core`, `@doeixd/uivm-planner`, `@doeixd/uivm-dom`, `@doeixd/uivm/router`, `@doeixd/uivm/ssr`, `@doeixd/uivm/devtools`  
 > **Baseline:** Commit `388196f` (auto-tracked reactive bridge, `client.status`, `defineDerivedView`, `defineDerivedValue`, `createDraft`, `effect()`, router-owned `params`, DevTools derived/status visibility)

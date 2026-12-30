@@ -1,36 +1,41 @@
-# `@doeixd/uivm` Complete API Reference (17 Subpaths — 100% Coverage)
+# UIVM export reference
 
-> **100% programmatic coverage** of all **1415 unique exported symbols** (**2566 total subpath exports** including shared re-exports) across all **17 ESM subpaths** of `@doeixd/uivm` (`"sideEffects": false`). Every exported function, class, constant, namespace (`Component`, `Template`, `Surface`, `View`, `Action`, `Fragment`, `h`), interface, and type alias is documented under its canonical subpath below, with re-export cross-references noted per subpath.
+This index follows the built workspace on main. The root import and its subpaths expose different sets of names. Search for a symbol, then check the heading and shared exports before importing it. Signatures are abbreviated. Use the installed declarations for full overloads and version availability. In particular, npm v0.6.0 predates `createSolidHooks` and client accessors.
 
-## Subpath Index
+## Entry points
 
-| Subpath | Total Exports | Canonical Symbols Documented | Purpose |
-|---|---:|---:|---|
-| [@doeixd/uivm/core](#doeixduivmcore) | 61 | 61 | Zero-dependency wire protocol codecs (`DeltaFrame`, `PROTOCOL_VERSION`), Effect `AsyncResult` / `Cause` / `Option` / `Schema` / `Equal`, `LiveStream` / `LiveValue` reactive bridge seam, epistemic lifts, and typed `Ivm*Error` classes. |
-| [@doeixd/uivm/client](#doeixduivmclient) | 523 | 481 | Browser & shared runtime: one-call `createBrowserClient`, declarative `defineDb`/`createDb`, native TanStack DB `Collection`/`collectionOptions`/`DbClient`, unified `view()`/`View`, `defineDerivedView`/`defineDerivedValue`, `fragment`/`Fragment`, `defineSurface`/`Surface`, `db.relations`/`db.q`/`relCount`/`mask`, `createCursorWindow`, `defineCommands`/`client.pending`/`client.submissions`, priority-aware `client.preload` scheduler, `hydrateClient`/`hydrateFromWindow`, transports, offline queue, multi-tab BroadcastChannel sync, URL state, and undo/redo. |
-| [@doeixd/uivm/server](#doeixduivmserver) | 255 | 42 | Edge-safe server runtime (zero `node:http`/`node:fs` deps): `createServer` (with `scheduler`, `compiledPlans`, external `collections`, `persistence`, `pubsub`), `createUivmHandler`, `toNodeHandler`, `createFormHandler`, `implementAction`, `dehydrateCut`, SSE/WS server transports, and Postgres/Redis/Memory pubsub. |
-| [@doeixd/uivm/node](#doeixduivmnode) | 11 | 6 | Node-only production HTTP server utilities (`startNodeServer`, `createStaticHandler`, plus re-exported `toNodeHandler` & Node middleware types). Keeps `@doeixd/uivm/server` 100% Edge-safe. |
-| [@doeixd/uivm/dom](#doeixduivmdom) | 262 | 258 | SolidJS 2.0 zero-JSX DOM sink: strictly typed `h` proxy (props-object + variadic children & descriptor arrays), `h.for`/`h.repeat`/`h.show`/`h.switch`/`h.matchTag`, `row()` lens, `Component.make`/`Component.Class`, Template Engine v2 (`Template.make`, `<template>.innerHTML` hoisting, walker, delegated events, SSR string fast-path, hydration adoption `_$*`), `withDevtools` passive tracing, headless form/filter renderers, `createAsyncView`, `createDraft`, `createTxState`, `bindHotkeys`, `useHead`, `mount`/`hydrate`/`mountSurface`. |
-| [@doeixd/uivm/solid](#doeixduivmsolid) | 35 | 35 | First-class, router-free SolidJS 2.0 JSX adapter (`UivmProvider`, `useClient`, incremental keyed `useView`/`adaptMountedView`, data-only `useSurface`, JSX `createSolidForm`) with zero `@tanstack/db`, planner, router, or Vite runtime deps. |
-| [@doeixd/uivm/solid-router](#doeixduivmsolid-router) | 31 | 31 | Zero-dep `@solidjs/router` 2.x adapter (`createSolidRouterBridge`, `bridge.route({ contract, component })`, `createContractRouteConfig`, `withUivmRoute`, `syncSolidRouterState`, `useIvmView`, `useIvmSurface`, `dehydrateSolidRouter`). |
-| [@doeixd/uivm/router](#doeixduivmrouter) | 128 | 125 | Type-safe nested router (`defineRoute`, `defineRouter`, `withSurfaces`, `LazySurface`, `redirect`, `notFound`, `blockNavigation`, `routerOutlet`, `mountRouterOutlet`, `routerLink`, live BFCache), unified route contracts (`route`, `routeFragment`, `routeView`, `defineContractRouter`), and progressive transition timing (`createTransitionCoordinator`, `resolveTransitionPolicy`, `createManagedSkeleton`, `createManagedSkeletonTimer`). |
-| [@doeixd/uivm/ssr](#doeixduivmssr) | 21 | 18 | Zero-dependency server HTML & streaming SSR (`createSsrRenderer`, `renderToHtml`, `renderToHtmlWithHead`, `renderHeadToHtml`, `mergeHeadDescriptors`, `renderToHtmlStream`, `createSsrDocument`, `escapeHtml`). |
-| [@doeixd/uivm/vite](#doeixduivmvite) | 30 | 30 | Zero-dep Vite plugin (`uivmVitePlugin`, `createDevRuntimeManager`) supporting `solid: "standalone" \| "integrated" \| "uivm"`, `aotTemplates`, `optimizer`, generational HMR dev-server leases/draining, `virtual:uivm/*` modules, and `UIVM103` client→server build guards. |
-| [@doeixd/uivm/compiler](#doeixduivmcompiler) | 68 | 67 | Portable build-only static analyzer, whole-app query optimizer (`optimizeApplication`, `CompiledPlanBundle`, UI→SQL `FieldDemand` pruning, `include()`→`relCount`, cut merging, safe pushdown, PGO), diagnostics (`UIVM101`–`UIVM301`), and headless CLI (`runUivmCli`). |
-| [@doeixd/uivm/solid-compiler](#doeixduivmsolid-compiler) | 67 | 63 | Build-only custom Solid 2 JSX compiler frontend (`compileSolidModule`, `compileSolidApp`), static `FieldDemand` extractor (`extractFieldDemands`, `extractProjectFieldDemands`), UIVM lowering passes (auto `<For each={list.rows()}>` → keyed `row(id)`, AOT `h.*` hoisting, `UIVM401`–`UIVM403`), and compiler IR/metadata tables. |
-| [@doeixd/uivm/drizzle](#doeixduivmdrizzle) | 122 | 122 | Structural Drizzle ORM & SQLite derivation seam (zero `drizzle-orm` runtime dep): `fromDrizzle`, `defineResource`, `createForm`, `createFilters`, `defineModelGrid`/`toTanStackColumns`, `collectionFromDrizzle`, `compileDrizzleArtifacts`, `tableFromDrizzle`, `createDrizzlePersistence`, `createSqlitePersistence`, and `drizzleLoadSubset`. |
-| [@doeixd/uivm/rpc](#doeixduivmrpc) | 12 | 12 | Optional Effect RPC (`effect/rpc`) transport adapter (`IvmRpcGroup`, `createRpcServerBridge`, `createTransportFromRpcClient`). |
-| [@doeixd/uivm/devtools](#doeixduivmdevtools) | 43 | 43 | Zero-dep floating DevTools overlay (`mountDevtools`, including Scheduler & Navigation lanes) and passive `TraceEvent` v1 protocol (`createTraceRecorder`, `redactTraceValue`, `registerDomAttribution`, `inspectDomNode`, `explainClientState`, `createViteDevtoolsAdapter`). |
-| [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | 20 | Deterministic in-memory test harnesses (`createMemoryHarness`, `createTestApp`, `createMultiClientTestApp`, `resolveTestSurface`/`mountTestSurface`, `fixture`, `ViewRow`). |
-| [@doeixd/uivm](#doeixduivm-umbrella-entrypoint) | 876 | 1 | Full umbrella entrypoint re-exporting `@doeixd/uivm/core`, `@doeixd/uivm/client`, `@doeixd/uivm/server` (planner exports), and `@doeixd/uivm/dom` (renaming DOM `MountStats` to `DomMountStats`). Prefer narrow subpaths in application code for optimal tree-shaking. |
-
----
+| Import | Exports | Purpose |
+| --- | ---: | --- |
+| [@doeixd/uivm/core](#doeixduivmcore) | 62 | Delta frames, streams, async results, and domain errors |
+| [@doeixd/uivm/client](#doeixduivmclient) | 529 | Schema and view definitions, client state, writes, and preloading |
+| [@doeixd/uivm/server](#doeixduivmserver) | 268 | Query execution, actions, HTTP handlers, and subscriptions |
+| [@doeixd/uivm/node](#doeixduivmnode) | 11 | Node server and static file helpers |
+| [@doeixd/uivm/dom](#doeixduivmdom) | 268 | Typed `h` elements, keyed lists, forms, templates, and hydration |
+| [@doeixd/uivm/solid](#doeixduivmsolid) | 39 | Solid 2 providers, `useView`, `useSurface`, and forms |
+| [@doeixd/uivm/solid-router](#doeixduivmsolid-router) | 31 | Solid Router integration and route contracts |
+| [@doeixd/uivm/router](#doeixduivmrouter) | 128 | Nested routes, transitions, prefetching, and history |
+| [@doeixd/uivm/ssr](#doeixduivmssr) | 21 | HTML and head rendering, streaming, and template injection |
+| [@doeixd/uivm/vite](#doeixduivmvite) | 31 | Vite plugin, hot reload, and development server integration |
+| [@doeixd/uivm/compiler](#doeixduivmcompiler) | 69 | Static analysis, query optimization, diagnostics, and CLI |
+| [@doeixd/uivm/solid-compiler](#doeixduivmsolid-compiler) | 74 | Solid JSX compilation and field demand analysis |
+| [@doeixd/uivm/drizzle](#doeixduivmdrizzle) | 133 | Drizzle tables, SQLite persistence, and `createD1Persistence` |
+| [@doeixd/uivm/rpc](#doeixduivmrpc) | 12 | `IvmRpcGroup` and `createTransportFromRpcClient` |
+| [@doeixd/uivm/devtools](#doeixduivmdevtools) | 45 | Element picker, live query inspection, and trace recording |
+| [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
+| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 31 | Transport observers, latency simulation, and offline behavior |
+| [@doeixd/uivm/protocol](#doeixduivmprotocol) | 57 | Packet types, message schemas, validation, and decoding |
+| [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
+| [@doeixd/uivm/transports](#doeixduivmtransports) | 41 | SSE, WebSocket, and MessagePort clients |
+| [@doeixd/uivm/transports/server](#doeixduivmtransportsserver) | 43 | Connection hub and server transport handlers |
+| [@doeixd/uivm/effect/socket](#doeixduivmeffectsocket) | 7 | Effect socket client and server adapters |
+| [@doeixd/uivm/effect/worker](#doeixduivmeffectworker) | 5 | Effect worker and runner adapters |
+| [@doeixd/uivm/effect/rpc](#doeixduivmeffectrpc) | 15 | `UivmRpcGroupV2`, `fromEffectRpcClient`, and server bridge |
+| [@doeixd/uivm/cloudflare](#doeixduivmcloudflare) | 7 | `createDurableObjectTransportHandler` |
+| [@doeixd/uivm](#doeixduivm) | 907 | Combined core, planner, and DOM exports |
 
 ## `@doeixd/uivm/core`
 
-Zero-dependency wire protocol codecs (`DeltaFrame`, `PROTOCOL_VERSION`), Effect `AsyncResult` / `Cause` / `Option` / `Schema` / `Equal`, `LiveStream` / `LiveValue` reactive bridge seam, epistemic lifts, and typed `Ivm*Error` classes.
-
-- **Total exports:** 61
+Delta frames, streams, async results, and domain errors.
 
 ### Wire Protocol, Live Streams & Reactive Primitives
 
@@ -103,14 +108,20 @@ Zero-dependency wire protocol codecs (`DeltaFrame`, `PROTOCOL_VERSION`), Effect 
 | `Option` | **namespace** · `namespace module` | Effect `Option` namespace (`some`, `none`, guards & combinators). |
 | `Schema` | **namespace** · `namespace` | Effect `Schema` namespace for runtime validation and wire serialization codecs. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `hasReactiveBridge` | **Function** | Check whether a bridge is registered without subscribing. |
 
 ## `@doeixd/uivm/client`
 
-Browser & shared runtime: one-call `createBrowserClient`, declarative `defineDb`/`createDb`, native TanStack DB `Collection`/`collectionOptions`/`DbClient`, unified `view()`/`View`, `defineDerivedView`/`defineDerivedValue`, `fragment`/`Fragment`, `defineSurface`/`Surface`, `db.relations`/`db.q`/`relCount`/`mask`, `createCursorWindow`, `defineCommands`/`client.pending`/`client.submissions`, priority-aware `client.preload` scheduler, `hydrateClient`/`hydrateFromWindow`, transports, offline queue, multi-tab BroadcastChannel sync, URL state, and undo/redo.
+Schema and view definitions, client state, writes, and preloading.
 
-- **Total exports:** 523
-- **Also re-exports from:** [@doeixd/uivm/server](#doeixduivmserver): `ActionAuthorizeContext`, `ActionHandlerContext`, `ActionImpl`, `ImplementActionOptions` (4 symbols) · [@doeixd/uivm/router](#doeixduivmrouter): `AnyRouteContract`, `AnyRouteFragment`, `ContractRouter`, `ContractRouterConfig`, `FragmentStageResolutionResult`, `MountedRouteContract`, … (42 symbols) · [@doeixd/uivm/compiler](#doeixduivmcompiler): `CompiledPlanBundle`, `CompiledViewPlan`, `MergedCutClientRefinement`, `MergedCutPlan`, `PushdownPredicateIr`, `RouteSsrPlan` (6 symbols) · [@doeixd/uivm/core](#doeixduivmcore): `LiveValue`, `Priority`, `WindowReadyMeta`, `decodeDeltaFrame` (4 symbols)
+- Shared with [@doeixd/uivm/server](#doeixduivmserver) — `ActionAuthorizeContext`, `ActionHandlerContext`, `ActionImpl`, `ImplementActionOptions`
+- Shared with [@doeixd/uivm/compiler](#doeixduivmcompiler) — `CompiledPlanBundle`, `CompiledViewPlan`, `MergedCutClientRefinement`, `MergedCutPlan`, `PushdownPredicateIr`, `RouteSsrPlan`
+- Shared with [@doeixd/uivm/router](#doeixduivmrouter) — `AnyRouteContract`, `AnyRouteFragment`, `ContractRouter`, `ContractRouterConfig`, `FragmentStageResolutionResult`, `MountedRouteContract`, `ROUTE_CONTRACT_BRAND`, `ROUTE_FRAGMENT_BRAND`, `ROUTE_VIEW_REQ_BRAND`, `RequiredViewStatus`, `ResolvedPageViews`, `ResolvedRouteActions`, `RouteActionInput`, `RouteAvailability`, `RouteContract`, `RouteContractError`, `RouteContractResolveResult`, `RouteFragment`, `RouteFragmentConfig`, `RouteFragmentContext`, `RouteFreshness`, `RouteScheduling`, `RouteStageRunner`, `RouteSurfaceContext`, `RouteSurfaceRenderFn`, `RouteViewInput`, `RouteViewModifiers`, `RouteViewRequirement`, `ViewOfSpec`, `ViewSpecLike`, `classifyRequiredView`, `createRouteStageRunner`, `defineContractRouter`, `isRouteContract`, `isRouteFragment`, `isRouteViewRequirement`, `planFragmentDag`, `resolveRouteFragments`, `route`, `routeFragment`, `routeView`, `viewReq`
+- Shared with [@doeixd/uivm/core](#doeixduivmcore) — `LiveValue`, `Priority`, `WindowReadyMeta`, `decodeDeltaFrame`
 
 ### Tables, Singletons & View Definitions
 
@@ -385,7 +396,6 @@ Browser & shared runtime: one-call `createBrowserClient`, declarative `defineDb`
 | `isActionDef` | **function** · `(value: unknown) => value is ActionDef<any, any>` | Runtime type guard checking whether a value is a valid `ActionDef`. *(also in `/server`)* |
 | `isBoundCommand` | **function** · `(value: unknown) => value is AnyBoundCommand` | Runtime type guard checking whether a value is a valid `BoundCommand`. |
 | `isCommandDef` | **function** · `(value: unknown) => value is AnyCommandDef` | Runtime type guard checking whether a value is a valid `CommandDef`. |
-| `validateActionSchema` | **function** · `<T>(schema: ActionSchemaInput<T, any> \| StandardSchem…, value: unknown, label: string) => Promise<T>` | Validates `value` against a Standard Schema v1 (or Effect Schema) and throws a structured `IvmValidationError` (with `issues`) on failure. *(also in `/server`)* |
 | `withCommands` | **function** · `<TDb, TCustom>(db: TDb, builder?: (ctx: DefineCommandsBuilderContext<Tables…) => TDb & { readonly commands: MergeCommandTrees<Db…` | Returns a new extended schema with typed `.commands` / `.actions` attached, preserving the original `db` completely untouched (no global mutation). |
 | `Action` | **const** · `{ make, implement, is }` | Effect-style server action namespace (`Action.make`, `Action.implement`, `Action.is`). *(also in `/server`)* |
 | `affectsTarget` | **const** · `AffectsTargetHelper` | Helper constructing typed `AffectedTarget` descriptors for `defineCommands` optimistic/pending attribution. |
@@ -448,27 +458,14 @@ Browser & shared runtime: one-call `createBrowserClient`, declarative `defineDb`
 | Symbol | Kind / Signature | Description |
 |---|---|---|
 | `analyzeCutPlan` | **function** · `(ir: any, stubIdToMeta: Map<string, TableMeta<any, any>>, overscan: number, wireProjection?: WireProjection) => CutPlan` | Analyzes a TanStack DB query IR into a `CutPlan` separating server-side and client-side stages. *(also in `/server`)* |
-| `applyCompiledPlanToCutPlan` | **function** · `(plan: CutPlan, compiledView: CompiledViewPlan) => CutPlan` | Applies safe compiler optimizations (`prunedIncludes`, `wireProjection`, `projectedColumns`) onto a runtime `CutPlan` without mutating the original plan. *(also in `/server`)* |
-| `buildServerAggregateQuery` | **function** · `(view: ViewDef<any, any>, resolveServerCollection: (tableName: string) => Collection<any, st…, localParamCollections: ReadonlyMap…` | Server-side aggregate pushdown builder: runs pure-server `groupBy`/aggregates directly on the server's TanStack DB tables (with optional reactive local-param coll… *(also in `/server`)* |
-| `buildServerIncludeQuery` | **function** · `(plan: CutPlan, includeSpec: IncludeSpec, rootLive: Collection<any, string>, serverChildCollection: Collection<any, string> \| ((t…` | Builds a server-side correlated `include()` child live query from a `CutPlan`. *(also in `/server`)* |
-| `buildServerRootQuery` | **function** · `(plan: CutPlan, serverRootCollection: Collection<any, string>, params?: Params, options?: { readonly rootFilter?: (row: Record<st…` | Builds the server-side root live query (with RLS `scope`, `where`, `orderBy`, `limit`, `groupBy`) from a `CutPlan`. *(also in `/server`)* |
-| `buildServerSideJoinQuery` | **function** · `(plan: CutPlan, joinSpec: SideJoinSpec, rootLive: Collection<any, string>, serverRightCollection: Collection<any, string> \| ((tab…` | Builds a server-side side-join live query for a `CutPlan`. *(also in `/server`)* |
-| `computeWireProjectedColumns` | **function** · `(view: ViewDef<any, any>, privateColumns?: Readonly<Record<string, ReadonlySet<strin…) => Readonly<Record<string, readonly string…` | Server-only column-pruning analyzer for views with `wireProjection: "minimal"`. *(also in `/server`)* |
-| `createReactiveParamRelation` | **function** · `(id: string, initialValues?: readonly unknown[]) => ReactiveParamRelation` | Creates the internal reactive TanStack DB relation feeding cut parameters into server/client queries. *(also in `/server`)* |
-| `evaluatePushdownPredicate` | **function** · `(row: Readonly<Record<string, unknown>>, predicate: PushdownPredicateIr, params?: Params) => boolean` | Pure runtime evaluator for compiler-verified IR pushdown predicates. *(also in `/server`)* |
-| `evaluatePushdownPredicates` | **function** · `(row: Readonly<Record<string, unknown>>, predicates: readonly PushdownPredicateIr[], params?: Params) => boolean` | Evaluates compiled `PushdownPredicateIr` filters against a row in pure JS. *(also in `/server`)* |
-| `mergeCompiledProjectedColumns` | **function** · `(view: ViewDef<any, any>, compiledColumns: Readonly<Record<string, readonly string[]…, privateColumns?: Readonly<Record<string, R…` | Safely merges compiler-proven `projectedColumns` with mandatory runtime columns (`keyColumn`, `versionColumn`, `where`, `join`, `orderBy`, `groupBy`, `having`, `p… *(also in `/server`)* |
-| `paramValueKey` | **function** · `(value: unknown) => string` | Serializes a parameter value into a deterministic lookup key. *(also in `/server`)* |
 | `planView` | **function** · `(view: ViewDef<any, any>, _params?: Params) => CutPlan` | Compiles a `ViewDef` into its `CutPlan` (cached per view definition). *(also in `/server`)* |
 | `serializeView` | **function** · `(view: ViewDef<any, any>) => unknown` | JSON-safe descriptor of a view (no functions or Collection instances). *(also in `/server`)* |
-| `syncReactiveParamRelation` | **function** · `(rel: ReactiveParamRelation, nextValues: readonly unknown[]) => boolean` | Incrementally updates a reactive parameter relation in place without rebuilding the live query. *(also in `/server`)* |
 | `CutPlan` | **interface** · `{ root, rootAlias, rootKeyColumn, placement, overscan, wireProjection?, … (+5) }` | TypeScript interface for `CutPlan` in Cut-Line Planner & Plan IR. *(also in `/server`)* |
 | `IncludeSpec` | **interface** · `{ field, table, kind, parentAlias, parentColumn, childAlias, … (+4) }` | Declarative specification shape for `Include`. *(also in `/server`)* |
 | `JoinType` | **type** · `"inner" \| "left"` | TypeScript type alias for `JoinType` in Cut-Line Planner & Plan IR. *(also in `/server`)* |
 | `OrderBySpec` | **interface** · `{ expression, compareOptions }` | Declarative specification shape for `OrderBy`. *(also in `/server`)* |
 | `Params` | **type** · `Readonly<Record<string, readonly unknown[]>>` | TypeScript type alias for `Params` in Cut-Line Planner & Plan IR. *(also in `/server`)* |
 | `ParamSpec` | **interface** · `{ key, table, column, serverAlias, serverColumn }` | Declarative specification shape for `Param`. *(also in `/server`)* |
-| `ReactiveParamRelation` | **interface** · `{ manual, keys }` | TypeScript interface for `ReactiveParamRelation` in Cut-Line Planner & Plan IR. *(also in `/server`)* |
 | `SideJoinSpec` | **interface** · `{ alias, table, kind, joinType, on }` | Declarative specification shape for `SideJoin`. *(also in `/server`)* |
 | `WireProjection` | **type** · `"full" \| "minimal"` | TypeScript type alias for `WireProjection` in Cut-Line Planner & Plan IR. *(also in `/server`)* |
 
@@ -708,14 +705,24 @@ Browser & shared runtime: one-call `createBrowserClient`, declarative `defineDb`
 | `BrowserClientRouter` | **type** · `<TRouterDef> = TRouterDef extends RouterDefinition<infer Routes> ? IvmRouter<Routes> : undefined` | TypeScript type alias for `BrowserClientRouter` in One-Call Browser Bootstrap. |
 | `CreateBrowserClientOptions` | **interface** · `<TRouterDef, TSsrExtra> { basePath?, sse?, offline?, router?, views?, broadcast?, … (+5) }` | Configuration options interface for `CreateBrowserClient`. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `WarmWindowOptions` | **Interface** | `interface WarmWindowOptions { readonly maxRows: number; readonly chunkSize?: number; readonly priority?: Priority; readonly signal?: AbortSignal; }` |
+| `WindowPrefetchOptions` | **Interface** | `interface WindowPrefetchOptions { readonly priority?: Priority; }` |
+| `compactObj` | **Function** | `function compactObj<T extends Record<string, unknown>>(o: T): T;` |
+| `createExposedStream` | **Function** | `function createExposedStream<Row>(getKeys: () => readonly string[], getEntry: (k: string) => Entry<Row, unknown> \| undefined, isDisposed: () => boolean…` |
+| `entriesEqual` | **Function** | `function entriesEqual<A, E>(a: Entry<A, E>, b: Entry<A, E>, valueEq?: (x: unknown, y: unknown) => boolean): boolean;` |
+| `warmCompletion` | **Function** | `function warmCompletion(wait: () => Promise<WarmResult>): Promise<WarmResult>;` |
 
 ## `@doeixd/uivm/server`
 
-Edge-safe server runtime (zero `node:http`/`node:fs` deps): `createServer` (with `scheduler`, `compiledPlans`, external `collections`, `persistence`, `pubsub`), `createUivmHandler`, `toNodeHandler`, `createFormHandler`, `implementAction`, `dehydrateCut`, SSE/WS server transports, and Postgres/Redis/Memory pubsub.
+Query execution, actions, HTTP handlers, and subscriptions.
 
-- **Total exports:** 255
-- **Also re-exports from:** [@doeixd/uivm/client](#doeixduivmclient): `Action`, `ActionDef`, `ActionInputOf`, `ActionOutputOf`, `ActionSchemaInput`, `ApplyTableDefaultsOptions`, … (204 symbols) · [@doeixd/uivm/compiler](#doeixduivmcompiler): `CompiledPlanBundle`, `CompiledViewPlan`, `MergedCutClientRefinement`, `MergedCutPlan`, `PushdownPredicateIr`, `RelCountRewrite`, … (7 symbols) · [@doeixd/uivm/core](#doeixduivmcore): `Priority`, `WindowReadyMeta` (2 symbols)
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `Action`, `ActionDef`, `ActionInputOf`, `ActionOutputOf`, `ActionSchemaInput`, `ApplyTableDefaultsOptions`, `BasicIndex`, `BatchMutationOp`, `BoundCollections`, `BoundRefinementConfig`, `BoundRefinementCtx`, `BoundStateSource`, `BoundStateValue`, `ClientMessage`, `Collection`, `CollectionChange`, `CollectionOptions`, `ConfirmedSnapshot`, `CutPlan`, `DbClient`, `DefineActionConfig`, `DefineViewConfig`, `DerivedValueOutputOf`, `EventSourceCtorLike`, `EventSourceLike`, `FRAGMENT_BRAND`, `FieldRule`, `Fragment`, `FragmentBaseRow`, `FragmentDef`, `FragmentRawRow`, `FragmentRow`, `FragmentSelectOutput`, `FragmentSpecOf`, `HydrateFromWindowOptions`, `INCLUDE_FRAGMENT_BRAND`, `InMemoryTransport`, `IncludeFragmentDef`, `IncludeFragmentOptions`, `IncludeSpec`, `InferViewRow`, `InitialQueryBuilder`, `InsertRowOf`, `JoinType`, `LocalRefinementViewConfig`, `LocalSingleton`, `LocalSingletonOptions`, `LocalStateSource`, `LocalTableOptions`, `ManualCollection`, `ManualCollectionOptions`, `ManualMutationHandler`, `MergedSpec`, `NormalizeViewRow`, `OrderBySpec`, `ParamFieldDef`, `ParamRefs`, `ParamSpec`, `ParamValuesOf`, `Params`, `Query`, `QueryBuilder`, `QueryResult`, `RelationalViewConfig`, `RequirementsSpec`, `ResolveSurfaceOptions`, `ResolvedRequirements`, `ResolvedSurface`, `ResolvedSurfaceHandle`, `SCHEDULED_WINDOWS_CAPABILITY`, `SERVICE_TAG_BRAND`, `ServerMessage`, `ServiceInputs`, `ServiceTag`, `ServiceType`, `SideJoinSpec`, `SingletonMeta`, `SingletonRow`, `SingletonState`, `SocketCodec`, `SocketLike`, `SseClientTransport`, `SseClientTransportOptions`, `SsrPayload`, `Surface`, `SurfaceClassBase`, `SurfaceClassInstance`, `SurfaceDef`, `SurfaceDisposeOptions`, `SurfaceRequest`, `Table`, `TableFieldRules`, `TableInput`, `TableKind`, `TableMeta`, `TableOptions`, `TableOutput`, `TableSchemaInput`, `TableValidateResult`, `TableValidationOutcome`, `Transport`, `TransportStatus`, `UrlParamCodec`, `UrlRoutePattern`, `UrlStateConfig`, `UrlStateDef`, `ValidFragmentSpec`, `View`, `ViewDef`, `ViewRowOf`, `ViewTablesWithParams`, `WireProjection`, `add`, `analyzeCutPlan`, `and`, `applyTableDefaults`, `avg`, `caseWhen`, `cleanRow`, `coalesce`, `collectionOptions`, `concat`, `count`, `createId`, `createInMemoryTransport`, `createLocalCollection`, `createManualCollection`, `createSseTransport`, `createTransportFromSocket`, `defaultSocketCodec`, `defineAction`, `defineSurface`, `defineUrlState`, `defineView`, `dehydrateClient`, `divide`, `eq`, `fragment`, `fromCollection`, `getSingletonMeta`, `getTableMeta`, `gt`, `gte`, `hydrateClient`, `hydrateFromWindow`, `ilike`, `inArray`, `include`, `includeFragment`, `indexedDBCollectionOptions`, `isActionDef`, `isCollection`, `isCollectionOptions`, `isFragment`, `isIncludeFragment`, `isLocalSingleton`, `isNull`, `isSurfaceDef`, `isUndefined`, `length`, `like`, `localAtom`, `localOnlyCollectionOptions`, `localSingleton`, `localStorageCollectionOptions`, `localTable`, `lower`, `lt`, `lte`, `materialize`, `max`, `mergeRequirements`, `min`, `multiply`, `not`, `or`, `param`, `planView`, `safeCleanupCollection`, `serializeView`, `service`, `subtract`, `sum`, `table`, `toArray`, `upper`, `urlParam`, `validateTableRow`, `view`, `withRequirements`
+- Shared with [@doeixd/uivm/core](#doeixduivmcore) — `Priority`, `WindowReadyMeta`
+- Shared with [@doeixd/uivm/compiler](#doeixduivmcompiler) — `CompiledPlanBundle`, `CompiledViewPlan`, `MergedCutClientRefinement`, `MergedCutPlan`, `PushdownPredicateIr`, `RelCountRewrite`, `RouteSsrPlan`
 
 ### Server Actions & Forms
 
@@ -789,14 +796,43 @@ Edge-safe server runtime (zero `node:http`/`node:fs` deps): `createServer` (with
 |---|---|---|
 | `dehydrateCut` | **function** · `(server: IvmServer, view?: ViewDef<any, any>, params?: Params, options?: { readonly session?: unknown }) => ConfirmedSnapshot` | Produces a confirmed-only, RLS-scoped SSR `ConfirmedSnapshot` for a server view and parameter set. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `ClientToServerMessage` | **TypeAlias** | Alias for ClientMessage. |
+| `ControlContext` | **Interface** | `interface ControlContext { readonly request: Request; readonly messages: readonly ClientMessage[]; readonly connId: string \| undefined; readonly sessio…` |
+| `ControlMiddleware` | **TypeAlias** | `type ControlMiddleware = (ctx: ControlContext, next: ControlNext) => Response \| Promise<Response>;` |
+| `ControlNext` | **TypeAlias** | `type ControlNext = () => Response \| Promise<Response>;` |
+| `CorsConfig` | **TypeAlias** | `type CorsConfig = boolean \| string \| CorsOptions;` |
+| `CorsOptions` | **Interface** | `interface CorsOptions { readonly origin: string \| readonly string[] \| ((origin: string \| null, req: Request) => string \| boolean \| null \| undefined); r…` |
+| `ReactiveParamRelation` | **interface** · `{ manual, keys }` | TypeScript interface for `ReactiveParamRelation` in Cut-Line Planner & Plan IR. *(also in `/server`)* |
+| `RouteKind` | **TypeAlias** | `type RouteKind = "form" \| "ssr" \| "ssr-html";` |
+| `RouteMiddleware` | **TypeAlias** | `type RouteMiddleware = (ctx: RouteMiddlewareContext, next: RouteMiddlewareNext) => Response \| Promise<Response>;` |
+| `RouteMiddlewareContext` | **Interface** | `interface RouteMiddlewareContext { readonly request: Request; readonly kind: RouteKind; readonly pathname: string; readonly session: unknown; }` |
+| `RouteMiddlewareNext` | **TypeAlias** | `type RouteMiddlewareNext = () => Response \| Promise<Response>;` |
+| `ServerTransportRouting` | **Interface** | Optional internal server-side connection routing hooks implemented by multi-client transports (e.g. SSE). |
+| `applyCompiledPlanToCutPlan` | **function** · `(plan: CutPlan, compiledView: CompiledViewPlan) => CutPlan` | Applies safe compiler optimizations (`prunedIncludes`, `wireProjection`, `projectedColumns`) onto a runtime `CutPlan` without mutating the original plan. *(also in `/server`)* |
+| `buildServerAggregateQuery` | **function** · `(view: ViewDef<any, any>, resolveServerCollection: (tableName: string) => Collection<any, st…, localParamCollections: ReadonlyMap…` | Server-side aggregate pushdown builder: runs pure-server `groupBy`/aggregates directly on the server's TanStack DB tables (with optional reactive local-param coll… *(also in `/server`)* |
+| `buildServerIncludeQuery` | **function** · `(plan: CutPlan, includeSpec: IncludeSpec, rootLive: Collection<any, string>, serverChildCollection: Collection<any, string> \| ((t…` | Builds a server-side correlated `include()` child live query from a `CutPlan`. *(also in `/server`)* |
+| `buildServerRootQuery` | **function** · `(plan: CutPlan, serverRootCollection: Collection<any, string>, params?: Params, options?: { readonly rootFilter?: (row: Record<st…` | Builds the server-side root live query (with RLS `scope`, `where`, `orderBy`, `limit`, `groupBy`) from a `CutPlan`. *(also in `/server`)* |
+| `buildServerSideJoinQuery` | **function** · `(plan: CutPlan, joinSpec: SideJoinSpec, rootLive: Collection<any, string>, serverRightCollection: Collection<any, string> \| ((tab…` | Builds a server-side side-join live query for a `CutPlan`. *(also in `/server`)* |
+| `computeWireProjectedColumns` | **function** · `(view: ViewDef<any, any>, privateColumns?: Readonly<Record<string, ReadonlySet<strin…) => Readonly<Record<string, readonly string…` | Server-only column-pruning analyzer for views with `wireProjection: "minimal"`. *(also in `/server`)* |
+| `createReactiveParamRelation` | **function** · `(id: string, initialValues?: readonly unknown[]) => ReactiveParamRelation` | Creates the internal reactive TanStack DB relation feeding cut parameters into server/client queries. *(also in `/server`)* |
+| `evaluatePushdownPredicate` | **function** · `(row: Readonly<Record<string, unknown>>, predicate: PushdownPredicateIr, params?: Params) => boolean` | Pure runtime evaluator for compiler-verified IR pushdown predicates. *(also in `/server`)* |
+| `evaluatePushdownPredicates` | **function** · `(row: Readonly<Record<string, unknown>>, predicates: readonly PushdownPredicateIr[], params?: Params) => boolean` | Evaluates compiled `PushdownPredicateIr` filters against a row in pure JS. *(also in `/server`)* |
+| `mergeCompiledProjectedColumns` | **function** · `(view: ViewDef<any, any>, compiledColumns: Readonly<Record<string, readonly string[]…, privateColumns?: Readonly<Record<string, R…` | Safely merges compiler-proven `projectedColumns` with mandatory runtime columns (`keyColumn`, `versionColumn`, `where`, `join`, `orderBy`, `groupBy`, `having`, `p… *(also in `/server`)* |
+| `paramValueKey` | **function** · `(value: unknown) => string` | Serializes a parameter value into a deterministic lookup key. *(also in `/server`)* |
+| `resolveCorsHeaders` | **Function** | `function resolveCorsHeaders(cors: CorsConfig \| undefined, request: Request, defaultMethods: string): Record<string, string>;` |
+| `serverInsertAsync` | **Function** | Routes progressive form / HTTP inserts through the server's single serialized |
+| `syncReactiveParamRelation` | **function** · `(rel: ReactiveParamRelation, nextValues: readonly unknown[]) => boolean` | Incrementally updates a reactive parameter relation in place without rebuilding the live query. *(also in `/server`)* |
+| `validateActionSchema` | **function** · `<T>(schema: ActionSchemaInput<T, any> \| StandardSchem…, value: unknown, label: string) => Promise<T>` | Validates `value` against a Standard Schema v1 (or Effect Schema) and throws a structured `IvmValidationError` (with `issues`) on failure. *(also in `/server`)* |
 
 ## `@doeixd/uivm/node`
 
-Node-only production HTTP server utilities (`startNodeServer`, `createStaticHandler`, plus re-exported `toNodeHandler` & Node middleware types). Keeps `@doeixd/uivm/server` 100% Edge-safe.
+Node server and static file helpers.
 
-- **Total exports:** 11
-- **Also re-exports from:** [@doeixd/uivm/server](#doeixduivmserver): `NodeIncomingMessageLike`, `NodeMiddleware`, `NodeServerResponseLike`, `ToNodeHandlerOptions`, `toNodeHandler` (5 symbols)
+- Shared with [@doeixd/uivm/server](#doeixduivmserver) — `NodeIncomingMessageLike`, `NodeMiddleware`, `NodeServerResponseLike`, `ToNodeHandlerOptions`, `toNodeHandler`
 
 ### Production Node Server & Static Assets
 
@@ -809,14 +845,13 @@ Node-only production HTTP server utilities (`startNodeServer`, `createStaticHand
 | `StaticHandler` | **interface** · `{ rootDir, serve() }` | TypeScript interface for `StaticHandler` in Production Node Server & Static Assets. |
 | `StaticHandlerOptions` | **interface** · `{ mimeTypes?, immutablePrefix?, cacheControl?, dotfiles?, serveIndex? }` | Configuration options interface for `StaticHandler`. |
 
----
 
 ## `@doeixd/uivm/dom`
 
-SolidJS 2.0 zero-JSX DOM sink: strictly typed `h` proxy (props-object + variadic children & descriptor arrays), `h.for`/`h.repeat`/`h.show`/`h.switch`/`h.matchTag`, `row()` lens, `Component.make`/`Component.Class`, Template Engine v2 (`Template.make`, `<template>.innerHTML` hoisting, walker, delegated events, SSR string fast-path, hydration adoption `_$*`), `withDevtools` passive tracing, headless form/filter renderers, `createAsyncView`, `createDraft`, `createTxState`, `bindHotkeys`, `useHead`, `mount`/`hydrate`/`mountSurface`.
+Typed `h` elements, keyed lists, forms, templates, and hydration.
 
-- **Total exports:** 262
-- **Also re-exports from:** [@doeixd/uivm/client](#doeixduivmclient): `MountStats`, `WritableField` (2 symbols) · [@doeixd/uivm/ssr](#doeixduivmssr): `beginSsrHeadCapture`, `endSsrHeadCapture`, `mergeHeadDescriptors`, `renderHeadToHtml` (4 symbols)
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `MountStats`, `WritableField`
+- Shared with [@doeixd/uivm/ssr](#doeixduivmssr) — `mergeHeadDescriptors`, `renderHeadToHtml`
 
 ### DOM Builder, Props & Control-Flow Types
 
@@ -1014,8 +1049,6 @@ SolidJS 2.0 zero-JSX DOM sink: strictly typed `h` proxy (props-object + variadic
 | `_$template` | **const** · `typeof createHtmlTemplate` | Template Engine v2 runtime helper: parses & caches a `<template>.innerHTML` DOM skeleton per `(html, document, generation)`. |
 | `_$walk` | **const** · `typeof walkTemplateNodes` | Template Engine v2 runtime helper: executes a flat bytecode walk (`WALK_FIRST`/`WALK_NEXT`/`WALK_PARENT`/`WALK_CAPTURE`) to capture dynamic slot nodes in one pass. |
 | `createSsrHtmlChunk` | **const** · `(html: string) => SsrHtmlNode` | Wraps a pre-escaped HTML string in a branded `SsrHtmlNode` chunk for Template Engine v2 SSR fast-path. |
-| `escapeAttr` | **const** · `(s: string) => string` | HTML-escapes a string for safe inclusion inside double-quoted HTML attributes. *(also in `/ssr`)* |
-| `escapeHtml` | **const** · `(s: string) => string` | HTML-escapes text content (`&`, `<`, `>`, `"`, `'`) to prevent XSS during SSR. *(also in `/ssr`)* |
 | `escapeHtmlAttr` | **const** · `(s: string) => string` | HTML-escapes an attribute value string for Template Engine v2 SSR. |
 | `escapeHtmlText` | **const** · `(s: string) => string` | HTML-escapes a text node string for Template Engine v2 SSR. |
 | `getHydrationCursor` | **const** · `() => HydrationCursor \| undefined` | Returns the active `HydrationCursor` during `hydrate()`, or `undefined` outside hydration. |
@@ -1122,13 +1155,21 @@ SolidJS 2.0 zero-JSX DOM sink: strictly typed `h` proxy (props-object + variadic
 | `DomBindingKind` | **type** · `"element" \| "text" \| "attr" \| "prop" \| "class" \| "style" \| "child" \| "list" \| "branch" \| "component"` | Zero-dependency shared WeakMap store for DOM node attribution. |
 | `SourceSpan` | **interface** · `{ file?, line?, column? }` | TypeScript interface for `SourceSpan` in WeakMap DOM Attribution. *(also in `/compiler`)* |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `_$prepareHydrate` | **Function** | `function _$prepareHydrate(root: Element): Element;` |
+| `_$ssrChild` | **Variable** | `_$ssrChild: typeof serializeSsrChild` |
+| `beginSsrHeadCapture` | **function** · `() => void` | Begins collecting `useHead` descriptors during a Node SSR render pass. *(also in `/dom`)* |
+| `endSsrHeadCapture` | **function** · `() => HeadDescriptor[]` | Ends the active SSR head capture pass, restores previous state, and returns collected descriptors. *(also in `/dom`)* |
+| `isSafeRowKey` | **Variable** | `isSafeRowKey: (k: string) => boolean` |
+| `registerUnownedDisposer` | **Variable** | `registerUnownedDisposer: (node: Node, dispose: () => void) => void` |
+| `serializeSsrChild` | **Function** | `function serializeSsrChild(c: unknown): string;` |
 
 ## `@doeixd/uivm/solid`
 
-First-class, router-free SolidJS 2.0 JSX adapter (`UivmProvider`, `useClient`, incremental keyed `useView`/`adaptMountedView`, data-only `useSurface`, JSX `createSolidForm`) with zero `@tanstack/db`, planner, router, or Vite runtime deps.
-
-- **Total exports:** 35
+Solid 2 providers, `useView`, `useSurface`, and forms.
 
 ### Router-Free SolidJS 2.0 JSX Adapter
 
@@ -1170,13 +1211,18 @@ First-class, router-free SolidJS 2.0 JSX adapter (`UivmProvider`, `useClient`, i
 | `UseSurfaceOptions` | **interface** · `<TParams> { client?, params?, services?, actions?, tracker?, parkMs?, … (+1) }` | Configuration options interface for `UseSurface`. |
 | `UseViewOptions` | **interface** · `{ client?, params?, parkMs?, maxParked?, keepPreviousData? }` | Configuration options interface for `UseView`. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `SolidClientSource` | **TypeAlias** | A fixed client or a Solid accessor returning the current client. |
+| `SolidHooks` | **Interface** | Bound hooks. A reactive client makes useSurface return an accessor. |
+| `createSolidHooks` | **Function** | On main, bind useClient, useView and useSurface to a client or accessor. See the [Solid guide](dom-and-devtools.md). |
+| `resetSolidFormIdScope` | **Variable** | `resetSolidFormIdScope: () => void` |
 
 ## `@doeixd/uivm/solid-router`
 
-Zero-dep `@solidjs/router` 2.x adapter (`createSolidRouterBridge`, `bridge.route({ contract, component })`, `createContractRouteConfig`, `withUivmRoute`, `syncSolidRouterState`, `useIvmView`, `useIvmSurface`, `dehydrateSolidRouter`).
-
-- **Total exports:** 31
+Solid Router integration and route contracts.
 
 ### Solid Router Bridge (`createSolidRouterBridge`)
 
@@ -1224,14 +1270,12 @@ Zero-dep `@solidjs/router` 2.x adapter (`createSolidRouterBridge`, `bridge.route
 | `SolidRouterLocationLike` | **interface** · `{ pathname, search, hash?, query? }` | Structural duck-typed interface matching `SolidRouterLocation` without a hard runtime dependency. |
 | `SolidRouterPreloadArgs` | **interface** · `<TParams> { params, location, intent }` | TypeScript interface for `SolidRouterPreloadArgs` in Solid Router Preload & SSR Dehydration. |
 
----
 
 ## `@doeixd/uivm/router`
 
-Type-safe nested router (`defineRoute`, `defineRouter`, `withSurfaces`, `LazySurface`, `redirect`, `notFound`, `blockNavigation`, `routerOutlet`, `mountRouterOutlet`, `routerLink`, live BFCache), unified route contracts (`route`, `routeFragment`, `routeView`, `defineContractRouter`), and progressive transition timing (`createTransitionCoordinator`, `resolveTransitionPolicy`, `createManagedSkeleton`, `createManagedSkeletonTimer`).
+Nested routes, transitions, prefetching, and history.
 
-- **Total exports:** 128
-- **Also re-exports from:** [@doeixd/uivm/dom](#doeixduivmdom): `HeadDescriptor`, `HeadLinkTag`, `HeadMetaTag` (3 symbols)
+- Shared with [@doeixd/uivm/dom](#doeixduivmdom) — `HeadDescriptor`, `HeadLinkTag`, `HeadMetaTag`
 
 ### Unified Route Contracts & Staged Fragments
 
@@ -1378,21 +1422,17 @@ Type-safe nested router (`defineRoute`, `defineRouter`, `withSurfaces`, `LazySur
 | `RouteTransitionPolicy` | **interface** · `{ holdMs?, indicatorDelayMs?, minimumIndicatorMs?, minimumSkeletonMs?, waitFor?, fallback? }` | TypeScript interface for `RouteTransitionPolicy` in Nested Router Definitions, Guards & Loaders. |
 | `WithSurfacesOverrides` | **interface** · `<Routes> extends Partial<Pick<RouterConfig<Route… {}` | Client-side router overrides accepted by `routerDef.withSurfaces(surfaces, overrides)`. |
 
----
 
 ## `@doeixd/uivm/ssr`
 
-Zero-dependency server HTML & streaming SSR (`createSsrRenderer`, `renderToHtml`, `renderToHtmlWithHead`, `renderHeadToHtml`, `mergeHeadDescriptors`, `renderToHtmlStream`, `createSsrDocument`, `escapeHtml`).
+HTML and head rendering, streaming, and template injection.
 
-- **Total exports:** 21
-- **Also re-exports from:** [@doeixd/uivm/dom](#doeixduivmdom): `HeadDescriptor`, `HeadLinkTag`, `HeadMetaTag`, `escapeAttr`, `escapeHtml` (5 symbols)
+- Shared with [@doeixd/uivm/dom](#doeixduivmdom) — `HeadDescriptor`, `HeadLinkTag`, `HeadMetaTag`
 
 ### Isomorphic Document Head SSR
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
-| `beginSsrHeadCapture` | **function** · `() => void` | Begins collecting `useHead` descriptors during a Node SSR render pass. *(also in `/dom`)* |
-| `endSsrHeadCapture` | **function** · `() => HeadDescriptor[]` | Ends the active SSR head capture pass, restores previous state, and returns collected descriptors. *(also in `/dom`)* |
 | `mergeHeadDescriptors` | **function** · `(descriptors: readonly HeadDescriptor[]) => HeadDescriptor` | Merges a list of `HeadDescriptor`s in mount order (outer -> inner). *(also in `/dom`)* |
 | `renderHeadToHtml` | **function** · `(head: HeadDescriptor) => string` | Renders a `HeadDescriptor` to strictly XSS-escaped HTML (`<title>`, `<meta>`, `<link>`). *(also in `/dom`)* |
 
@@ -1420,13 +1460,16 @@ Zero-dependency server HTML & streaming SSR (`createSsrRenderer`, `renderToHtml`
 | `RenderToHtmlWithHeadResult` | **interface** · `{ html, head, headHtml }` | Structured result type returned by `RenderToHtmlWithHead`. |
 | `SsrDocument` | **interface** · `{ head, body, documentElement, createElement(), createElementNS(), createTextNode(), … (+3) }` | TypeScript interface for `SsrDocument` in Low-Level HTML & Streaming SSR Primitives. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `escapeAttr` | **const** · `(s: string) => string` | HTML-escapes a string for safe inclusion inside double-quoted HTML attributes. *(also in `/ssr`)* |
+| `escapeHtml` | **const** · `(s: string) => string` | HTML-escapes text content (`&`, `<`, `>`, `"`, `'`) to prevent XSS during SSR. *(also in `/ssr`)* |
 
 ## `@doeixd/uivm/vite`
 
-Zero-dep Vite plugin (`uivmVitePlugin`, `createDevRuntimeManager`) supporting `solid: "standalone" \| "integrated" \| "uivm"`, `aotTemplates`, `optimizer`, generational HMR dev-server leases/draining, `virtual:uivm/*` modules, and `UIVM103` client→server build guards.
-
-- **Total exports:** 30
+Vite plugin, hot reload, and development server integration.
 
 ### Vite Plugin & Generational HMR Runtime Manager
 
@@ -1463,14 +1506,17 @@ Zero-dep Vite plugin (`uivmVitePlugin`, `createDevRuntimeManager`) supporting `s
 | `ViteTransformResultLike` | **interface** · `{ code, map? }` | Structural duck-typed interface matching `ViteTransformResult` without a hard runtime dependency. |
 | `ViteUserConfigLike` | **interface** · `{ resolve? }` | Structural duck-typed interface matching `ViteUserConfig` without a hard runtime dependency. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `VitePluginHookContextLike` | **Interface** | `interface VitePluginHookContextLike { addWatchFile?(id: string): void; warn?(warning: string \| { readonly message: string; readonly id?: string; readon…` |
 
 ## `@doeixd/uivm/compiler`
 
-Portable build-only static analyzer, whole-app query optimizer (`optimizeApplication`, `CompiledPlanBundle`, UI→SQL `FieldDemand` pruning, `include()`→`relCount`, cut merging, safe pushdown, PGO), diagnostics (`UIVM101`–`UIVM301`), and headless CLI (`runUivmCli`).
+Static analysis, query optimization, diagnostics, and CLI.
 
-- **Total exports:** 68
-- **Also re-exports from:** [@doeixd/uivm/dom](#doeixduivmdom): `SourceSpan` (1 symbols)
+- Shared with [@doeixd/uivm/dom](#doeixduivmdom) — `SourceSpan`
 
 ### Whole-App Query Optimizer
 
@@ -1549,14 +1595,17 @@ Portable build-only static analyzer, whole-app query optimizer (`optimizeApplica
 | `ViewExplanation` | **interface** · `{ version, viewId, name, kind, fingerprint, placement, … (+10) }` | TypeScript interface for `ViewExplanation` in Static Application Analyzer, Diagnostics & CLI. |
 | `VirtualModuleName` | **type** · `"schema" \| "forms" \| "queries" \| "routes" \| "plans"` | TypeScript type alias for `VirtualModuleName` in Static Application Analyzer, Diagnostics & CLI. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `JoinMetadata` | **Interface** | `interface JoinMetadata { readonly kind: "innerJoin" \| "leftJoin"; readonly table: string; readonly alias: string; readonly on?: string; }` |
 
 ## `@doeixd/uivm/solid-compiler`
 
-Build-only custom Solid 2 JSX compiler frontend (`compileSolidModule`, `compileSolidApp`), static `FieldDemand` extractor (`extractFieldDemands`, `extractProjectFieldDemands`), UIVM lowering passes (auto `<For each={list.rows()}>` → keyed `row(id)`, AOT `h.*` hoisting, `UIVM401`–`UIVM403`), and compiler IR/metadata tables.
+Solid JSX compilation and field demand analysis.
 
-- **Total exports:** 67
-- **Also re-exports from:** [@doeixd/uivm/dom](#doeixduivmdom): `WALK_CAPTURE`, `WALK_FIRST`, `WALK_NEXT`, `WALK_PARENT` (4 symbols)
+- Shared with [@doeixd/uivm/dom](#doeixduivmdom) — `WALK_CAPTURE`, `WALK_FIRST`, `WALK_NEXT`, `WALK_PARENT`
 
 ### Closed-Loop Whole-App Solid Pipeline (`compileSolidApp`)
 
@@ -1651,13 +1700,21 @@ Build-only custom Solid 2 JSX compiler frontend (`compileSolidModule`, `compileS
 | `RowFieldReadSite` | **interface** · `{ viewName, field, span }` | TypeScript interface for `RowFieldReadSite` in Static Field-Demand Extraction. |
 | `ViewReactiveReadSite` | **interface** · `{ variableName, viewName, method, node, span }` | TypeScript interface for `ViewReactiveReadSite` in Static Field-Demand Extraction. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `DiscoveredFileSymbols` | **Interface** | `interface DiscoveredFileSymbols { readonly viewNames: Record<string, string>; readonly surfaceViews: Record<string, Record<string, string>>; readonly v…` |
+| `HTML_TAGS` | **Variable** | `HTML_TAGS: ReadonlySet<string>` |
+| `NATIVE_CAPTURE_EVENTS` | **Variable** | `NATIVE_CAPTURE_EVENTS: ReadonlySet<string>` |
+| `ResolvedFileSymbolMaps` | **Interface** | `interface ResolvedFileSymbolMaps { readonly viewNameMap: Record<string, string>; readonly surfaceViewMap: Record<string, Record<string, string>>; reado…` |
+| `ResolvedProjectSymbolMaps` | **Interface** | `interface ResolvedProjectSymbolMaps { readonly byFile: ReadonlyMap<string, ResolvedFileSymbolMaps>; readonly knownRelations: Readonly<Record<string, Re…` |
+| `buildKnownRelationsFromGraph` | **Function** | Derives `knownRelations` (`viewName -> declared include field names`) from an |
+| `resolveProjectSymbolMaps` | **Function** | `function resolveProjectSymbolMaps(parsedFiles: readonly ParsedSource[], extraKnownRelations?: Readonly<Record<string, readonly string[] \| ReadonlySet<s…` |
 
 ## `@doeixd/uivm/drizzle`
 
-Structural Drizzle ORM & SQLite derivation seam (zero `drizzle-orm` runtime dep): `fromDrizzle`, `defineResource`, `createForm`, `createFilters`, `defineModelGrid`/`toTanStackColumns`, `collectionFromDrizzle`, `compileDrizzleArtifacts`, `tableFromDrizzle`, `createDrizzlePersistence`, `createSqlitePersistence`, and `drizzleLoadSubset`.
-
-- **Total exports:** 122
+Drizzle tables, SQLite persistence, and `createD1Persistence`.
 
 ### Drizzle & SQLite Persistence & Subset Translation
 
@@ -1801,13 +1858,25 @@ Structural Drizzle ORM & SQLite derivation seam (zero `drizzle-orm` runtime dep)
 | `SearchFilterConfig` | **interface** · `<TFilterField> { fields, urlKey?, label?, placeholder?, defaultValue? }` | Configuration descriptor for `SearchFilter`. |
 | `TanStackColumnDefLike` | **interface** · `<Row> { id, accessorKey, accessorFn, header, enableSorting, meta }` | Structural TanStack Table v8 `ColumnDef`-compatible descriptor (zero runtime dependency on `@tanstack/react-table`). |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `CreateD1PersistenceOptions` | **Interface** | `interface CreateD1PersistenceOptions { readonly seedBatchSize?: number; readonly seedVersion?: number; readonly seedKey?: string; }` |
+| `D1ColumnSpec` | **TypeAlias** | `type D1ColumnSpec = SqliteColumnSpec;` |
+| `D1DatabaseLike` | **Interface** | `interface D1DatabaseLike { prepare(query: string): D1PreparedStatementLike; batch<T = unknown>(statements: readonly D1PreparedStatementLike[]): Promise…` |
+| `D1PersistenceAdapter` | **Interface** | `interface D1PersistenceAdapter extends ServerPersistenceAdapter { migrate(): Promise<void>; seedIfEmpty(data: Readonly<Record<string, readonly Record<s…` |
+| `D1PreparedStatementLike` | **Interface** | `interface D1PreparedStatementLike { bind(...values: unknown[]): D1PreparedStatementLike; all<T = Record<string, unknown>>(): Promise<{ readonly results…` |
+| `D1ResultLike` | **Interface** | `interface D1ResultLike<T = Record<string, unknown>> { readonly results?: readonly T[]; readonly success?: boolean; readonly error?: string; }` |
+| `D1TableBinding` | **TypeAlias** | `type D1TableBinding<Row extends Record<string, unknown> = Record<string, unknown>> = SqliteTableBinding<Row>;` |
+| `ServerPersistOp` | **TypeAlias** | `type ServerPersistOp = PersistenceMutationOp;` |
+| `SqliteColumnReferenceSpec` | **Interface** | `interface SqliteColumnReferenceSpec { readonly table: string; readonly column: string; readonly onDelete?: SqliteForeignKeyAction; readonly onUpdate?: …` |
+| `SqliteForeignKeyAction` | **TypeAlias** | `type SqliteForeignKeyAction = "cascade" \| "restrict" \| "no action" \| "set null" \| "set default";` |
+| `createD1Persistence` | **Function** | Persist writes and load subsets using a Cloudflare D1 binding. |
 
 ## `@doeixd/uivm/rpc`
 
-Optional Effect RPC (`effect/rpc`) transport adapter (`IvmRpcGroup`, `createRpcServerBridge`, `createTransportFromRpcClient`).
-
-- **Total exports:** 12
+`IvmRpcGroup` and `createTransportFromRpcClient`.
 
 ### Effect RPC Transport Adapter
 
@@ -1826,13 +1895,10 @@ Optional Effect RPC (`effect/rpc`) transport adapter (`IvmRpcGroup`, `createRpcS
 | `RpcClientTransport` | **interface** · `extends Transport { status, lastWatermark, close() }` | TypeScript interface for `RpcClientTransport` in Effect RPC Transport Adapter. |
 | `RpcServerBridge` | **interface** · `{ serverTransport, handlersLayer, dispose() }` | TypeScript interface for `RpcServerBridge` in Effect RPC Transport Adapter. |
 
----
 
 ## `@doeixd/uivm/devtools`
 
-Zero-dep floating DevTools overlay (`mountDevtools`, including Scheduler & Navigation lanes) and passive `TraceEvent` v1 protocol (`createTraceRecorder`, `redactTraceValue`, `registerDomAttribution`, `inspectDomNode`, `explainClientState`, `createViteDevtoolsAdapter`).
-
-- **Total exports:** 43
+Element picker, live query inspection, and trace recording.
 
 ### Floating DevTools Overlay & Scheduler/Navigation Lane Types
 
@@ -1887,14 +1953,18 @@ Zero-dep floating DevTools overlay (`mountDevtools`, including Scheduler & Navig
 | `ViteDevtoolsAdapter` | **interface** · `{ version, snapshot(), subscribeFrom(), inspectNode(), explain(), startProfiling(), … (+3) }` | TypeScript interface for `ViteDevtoolsAdapter` in Passive `TraceEvent` v1 Protocol, Redaction, Attribution & Explainer. |
 | `ViteDevtoolsSnapshot` | **interface** · `{ version, generation, cursor, capabilities, snapshot, profile }` | Read-only diagnostic/inspection snapshot shape for `ViteDevtools`. |
 
----
+### Additional exports
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `DevtoolsPendingWrite` | **Interface** | `interface DevtoolsPendingWrite { readonly clientSeq: number; readonly kind?: "mutation" \| "action"; readonly table?: string; readonly op?: string; read…` |
+| `DevtoolsPlanHalf` | **Interface** | `interface DevtoolsPlanHalf { readonly where?: readonly unknown[]; readonly rootWhere?: readonly unknown[]; readonly joins: readonly unknown[]; readonly…` |
 
 ## `@doeixd/uivm/testing`
 
-Deterministic in-memory test harnesses (`createMemoryHarness`, `createTestApp`, `createMultiClientTestApp`, `resolveTestSurface`/`mountTestSurface`, `fixture`, `ViewRow`).
+In-memory harnesses, fixtures, and multi-client testing.
 
-- **Total exports:** 21
-- **Also re-exports from:** [@doeixd/uivm/client](#doeixduivmclient): `NormalizeViewRow` (1 symbols)
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `NormalizeViewRow`
 
 ### In-Memory Test Harness & Surface Test Helpers
 
@@ -1926,14 +1996,233 @@ Deterministic in-memory test harnesses (`createMemoryHarness`, `createTestApp`, 
 | `MultiClientTestApp` | **interface** · `<TTables, TCommands> { db, server, commands, client(), seed(), settle(), … (+1) }` | TypeScript interface for `MultiClientTestApp` in Multi-Client Network & Conflict Test Harness. |
 | `MultiClientTestAppOptions` | **interface** · `<TTables, TCommands> { db, views, commands?, initialData?, localData?, server?, … (+3) }` | Configuration options interface for `MultiClientTestApp`. |
 
----
 
-## `@doeixd/uivm` (Umbrella Entrypoint)
+## `@doeixd/uivm/pipeline`
 
-Full umbrella entrypoint re-exporting `@doeixd/uivm/core`, `@doeixd/uivm/client`, `@doeixd/uivm/server` (planner exports), and `@doeixd/uivm/dom` (renaming DOM `MountStats` to `DomMountStats`). Prefer narrow subpaths in application code for optimal tree-shaking.
+Transport observers, latency simulation, and offline behavior.
 
-- **Total exports:** 876
-- **Also re-exports from:** [@doeixd/uivm/dom](#doeixduivmdom): `ATTR_BRAND`, `AttrDescriptor`, `AttrInput`, `AttrsInput`, `BindHotkeysOptions`, `BindInputOptions`, … (61 symbols) · [@doeixd/uivm/client](#doeixduivmclient): `Action`, `ActionClientMessageLike`, `ActionDef`, `ActionInputOf`, `ActionOutputOf`, `ActionResult`, … (481 symbols) · [@doeixd/uivm/server](#doeixduivmserver): `ActionAuthorizeContext`, `ActionHandlerContext`, `ActionImpl`, `FormFields`, `FormHandler`, `FormHandlerEntry`, … (42 symbols) · [@doeixd/uivm/router](#doeixduivmrouter): `AnyRouteContract`, `AnyRouteFragment`, `AttemptHandle`, `ContractRouter`, `ContractRouterConfig`, `FallbackRevealInfo`, … (67 symbols) · [@doeixd/uivm/core](#doeixduivmcore): `AsyncResult`, `Cause`, `Clock`, `ClockSchema`, `Delta`, `DeltaFrame`, … (61 symbols) · [@doeixd/uivm/testing](#doeixduivmtesting): `ClientNetworkController`, `MemoryHarness`, `MemoryHarnessOptions`, `MultiClientHandle`, `MultiClientInstanceOptions`, `MultiClientTestApp`, … (20 symbols) · [@doeixd/uivm/drizzle](#doeixduivmdrizzle): `CollectionFromDrizzleOptions`, `ColumnKind`, `CompileDrizzleArtifactsOptions`, `CompiledArtifactManifest`, `CompiledDrizzleArtifacts`, `ConfigureModelInput`, … (122 symbols) · [@doeixd/uivm/compiler](#doeixduivmcompiler): `CompiledPlanBundle`, `CompiledViewPlan`, `FieldDemand`, `FieldDemandConsumerKind`, `FieldDemandInclude`, `MergedCutClientRefinement`, … (19 symbols) · [@doeixd/uivm/ssr](#doeixduivmssr): `mergeHeadDescriptors`, `renderHeadToHtml` (2 symbols)
+- Shared with [@doeixd/uivm/server](#doeixduivmserver) — `ControlContext`, `ControlMiddleware`, `ControlNext`, `RouteKind`, `RouteMiddleware`, `RouteMiddlewareContext`, `RouteMiddlewareNext`
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `DelayControlOptions` | **Interface** | `interface DelayControlOptions { readonly lane?: string \| ((ctx: ControlContext) => string \| undefined); readonly bypass?: (message: ClientMessage, ctx:…` |
+| `DelayTransportCapabilities` | **Interface** | `interface DelayTransportCapabilities { dropPending(reason?: unknown): number; setOfflineReplay(enabled: boolean): void; setConnected(connected: boolean…` |
+| `DelayTransportOptions` | **Interface** | `interface DelayTransportOptions { readonly lane?: string \| ((message: ClientMessage \| ServerMessage) => string \| undefined); readonly bypass?: (message…` |
+| `LatencyClock` | **Interface** | Zero-dependency bounded, keyed arrival-deadline FIFO latency scheduler. |
+| `LatencyController` | **Interface** | `interface LatencyController { get(lane?: string): number; set(ms: number, lane?: string): number; schedule<T>(task: () => T \| Promise<T>, options?: Lat…` |
+| `LatencyOptions` | **Interface** | `interface LatencyOptions { readonly defaultDelayMs?: number; readonly maxDelayMs?: number; readonly maxPendingPerLane?: number; readonly maxPendingTota…` |
+| `LatencyOverflowError` | **Class** | `class LatencyOverflowError extends Error { readonly reason: LatencyOverflowReason; readonly lane: string; constructor(reason: LatencyOverflowReason, la…` |
+| `LatencyOverflowReason` | **TypeAlias** | `type LatencyOverflowReason = "lane" \| "total" \| "closed";` |
+| `LatencyScheduleOptions` | **Interface** | `interface LatencyScheduleOptions { readonly lane?: string; readonly signal?: AbortSignal; readonly bypass?: boolean; }` |
+| `OfflineStageOptions` | **Interface** | `interface OfflineStageOptions extends OfflineTransportOptions { readonly closeInner?: boolean; }` |
+| `OfflineStageTransport` | **TypeAlias** | `type OfflineStageTransport<T extends Transport> = Omit<T, keyof OfflineTransport> & OfflineTransport;` |
+| `TransportObservation` | **TypeAlias** | `type TransportObservation = { readonly direction: "send"; readonly message: ClientMessage \| ServerMessage; readonly connId?: string; } \| { readonly dir…` |
+| `TransportObserver` | **TypeAlias** | `type TransportObserver = ((event: TransportObservation) => void) \| { readonly onSend?: (message: ClientMessage \| ServerMessage, meta?: { readonly connI…` |
+| `TransportStage` | **TypeAlias** | `type TransportStage<In extends Transport = Transport, Out extends Transport = In> = (transport: In) => Out;` |
+| `WrapTransportContext` | **Interface** | `interface WrapTransportContext { emitInbound(message: any): void; isClosed(): boolean; }` |
+| `WrapTransportHooks` | **Interface** | `interface WrapTransportHooks<TExtra extends object = Record<never, never>> { readonly send?: (message: ClientMessage \| ServerMessage, forward: (message…` |
+| `WrappedTransport` | **TypeAlias** | `type WrappedTransport<TInner extends Transport, TExtra extends object = Record<never, never>> = Omit<TInner, keyof TExtra \| "close"> & TExtra & { close…` |
+| `createLatency` | **Function** | Control simulated transport latency. |
+| `delayControl` | **Function** | `ControlMiddleware` adapter scheduling decoded SSE control POST requests through a |
+| `delayTransport` | **Function** | Client-to-server send delay stage backed by a `LatencyController`. |
+| `observeTransport` | **Function** | Observe traffic through a transport wrapper. |
+| `offline` | **Function** | Add offline queuing to a transport pipeline. |
+| `pipeTransport` | **Function** | Compose transport middleware in order. |
+| `wrapTransport` | **Function** | Capability-preserving transport decorator. |
+
+## `@doeixd/uivm/protocol`
+
+Packet types, message schemas, validation, and decoding.
+
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `BatchMutationOp`, `ClientMessage`, `ServerMessage`
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `AcceptedConnection` | **Interface** | Authenticated peer metadata passed when accepting a server connection. |
+| `ActionMessageSchema` | **Variable** | `ActionMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"action">; readonly clientSeq: Schema.Finite; readonly clientId: Schema.optionalKey<…` |
+| `BaseVersionSchema` | **Variable** | `BaseVersionSchema: Schema.Union<readonly [Schema.String, Schema.Finite]>` |
+| `BatchMutationOpSchema` | **Variable** | `BatchMutationOpSchema: Schema.Struct<{ readonly table: Schema.NonEmptyString; readonly op: Schema.Literals<readonly ["insert", "update", "delete"]>; re…` |
+| `ClientHelloPacket` | **Interface** | `interface ClientHelloPacket { readonly kind: "hello"; readonly version: 1; readonly resumeToken?: string; readonly cursor?: ResumeCursor; }` |
+| `ClientHelloPacketSchema` | **Variable** | `ClientHelloPacketSchema: Schema.Struct<{ readonly kind: Schema.Literal<"hello">; readonly version: Schema.Literal<1>; readonly resumeToken: Schema.opti…` |
+| `ClientMessagePacket` | **Interface** | `interface ClientMessagePacket { readonly kind: "message"; readonly message: ClientMessage; }` |
+| `ClientMessagePacketSchema` | **Variable** | `ClientMessagePacketSchema: Schema.Struct<{ readonly kind: Schema.Literal<"message">; readonly message: Schema.Union<readonly [Schema.Struct<{ readonly …` |
+| `ClientMessageSchema` | **Variable** | Canonical Effect Schema covering all 10 ClientMessage variants. |
+| `ClientPacket` | **TypeAlias** | Client -> server wire packet envelope. |
+| `ClientPacketSchema` | **Variable** | `ClientPacketSchema: Schema.Union<readonly [Schema.Struct<{ readonly kind: Schema.Literal<"hello">; readonly version: Schema.Literal<1>; readonly resume…` |
+| `ConnectionOptions` | **Interface** | Shared server-side connection hub tuning and backpressure limits. |
+| `ManagedTransport` | **Interface** | Lifecycle-managed client transport with status observation, explicit reconnect, and close. |
+| `MutateBatchMessageSchema` | **Variable** | `MutateBatchMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"mutateBatch">; readonly clientSeq: Schema.Finite; readonly clientId: Schema.op…` |
+| `MutateMessageSchema` | **Variable** | `MutateMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"mutate">; readonly clientSeq: Schema.Finite; readonly clientId: Schema.optionalKey<…` |
+| `MutationOpSchema` | **Variable** | `MutationOpSchema: Schema.Literals<readonly ["insert", "update", "delete"]>` |
+| `NdjsonPacketDecoderOptions` | **Interface** | `interface NdjsonPacketDecoderOptions { readonly maxFrameBytes?: number; readonly codec?: PacketCodec<string>; }` |
+| `PacketCodec` | **Interface** | Stateless single-packet wire codec (JSON string or binary Uint8Array). |
+| `PacketDecoder` | **Interface** | Incremental streaming frame decoder for chunked byte transports (TCP / Unix / WebTransport). |
+| `ParamsSchema` | **Variable** | Portable wire contract for all dynamic (Schema.Unknown) positions, including |
+| `PresenceMessageSchema` | **Variable** | `PresenceMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"presence">; readonly room: Schema.NonEmptyString; readonly peerId: Schema.NonEmpt…` |
+| `PresenceOpSchema` | **Variable** | `PresenceOpSchema: Schema.Literals<readonly ["join", "update", "leave"]>` |
+| `ResumeCursor` | **Interface** | Delivery cursor identifying the last applied replayable server frame in a server generation. |
+| `ResumeCursorSchema` | **Variable** | `ResumeCursorSchema: Schema.Struct<{ readonly generation: Schema.NonEmptyString; readonly sequence: Schema.Finite; }>` |
+| `ResyncMessageSchema` | **Variable** | `ResyncMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"resync">; readonly lastWatermark: Schema.String; }>` |
+| `ServerMessagePacket` | **Interface** | `interface ServerMessagePacket { readonly kind: "message"; readonly sequence?: number; readonly message: ServerMessage; }` |
+| `ServerMessagePacketSchema` | **Variable** | `ServerMessagePacketSchema: Schema.Struct<{ readonly kind: Schema.Literal<"message">; readonly sequence: Schema.optionalKey<Schema.Finite>; readonly mes…` |
+| `ServerMessageSchema` | **Variable** | Canonical Effect Schema for ServerMessage reusing DeltaFrameSchema from |
+| `ServerPacket` | **TypeAlias** | Server -> client wire packet envelope. |
+| `ServerPacketSchema` | **Variable** | `ServerPacketSchema: Schema.Union<readonly [Schema.Struct<{ readonly kind: Schema.Literal<"ready">; readonly version: Schema.Literal<1>; readonly resume…` |
+| `ServerReadyPacket` | **Interface** | `interface ServerReadyPacket { readonly kind: "ready"; readonly version: 1; readonly resumeToken: string; readonly resumed: boolean; readonly generation…` |
+| `ServerReadyPacketSchema` | **Variable** | `ServerReadyPacketSchema: Schema.Struct<{ readonly kind: Schema.Literal<"ready">; readonly version: Schema.Literal<1>; readonly resumeToken: Schema.NonE…` |
+| `SetLimitMessageSchema` | **Variable** | `SetLimitMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"setLimit">; readonly cutId: Schema.NonEmptyString; readonly limit: Schema.Finite;…` |
+| `SetPriorityMessageSchema` | **Variable** | `SetPriorityMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"setPriority">; readonly cutId: Schema.NonEmptyString; readonly paramEpoch: Sch…` |
+| `StructuredPacketCodec` | **Interface** | Plain-object codec for structured-clone transports (MessagePort / SharedWorker / Worker). |
+| `SubscribeMessageSchema` | **Variable** | `SubscribeMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"subscribe">; readonly cutId: Schema.NonEmptyString; readonly view: Schema.NonEmp…` |
+| `SubscribeWindowSchema` | **Variable** | `SubscribeWindowSchema: Schema.Struct<{ readonly requestId: Schema.Finite; readonly limit: Schema.Finite; }>` |
+| `UnsubscribeMessageSchema` | **Variable** | `UnsubscribeMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"unsubscribe">; readonly cutId: Schema.NonEmptyString; readonly clientId: Schem…` |
+| `UpdateParamsMessageSchema` | **Variable** | `UpdateParamsMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"updateParams">; readonly cutId: Schema.NonEmptyString; readonly params: Schem…` |
+| `WireData` | **TypeAlias** | Wire payload representation supported by standard network packet codecs. |
+| `WirePacket` | **TypeAlias** | Bidirectional protocol wire packet union. |
+| `WirePacketSchema` | **Variable** | `WirePacketSchema: Schema.Union<readonly [Schema.Struct<{ readonly kind: Schema.Literal<"hello">; readonly version: Schema.Literal<1>; readonly resumeTo…` |
+| `createJsonPacketCodec` | **Function** | JSON string packet codec reusing `stringifyDeltaFrame` / `parseDeltaFrame` / `decodeDeltaFrame` |
+| `createNdjsonPacketDecoder` | **Function** | Incremental UTF-8 newline-delimited JSON decoder for chunked byte streams (TCP/Unix/WebTransport). |
+| `createStructuredPacketCodec` | **Function** | Plain-object wire codec for structured-clone transports (`MessagePort` / `SharedWorker`). |
+| `decodeClientMessage` | **Variable** | Decodes and validates an untrusted value into a ClientMessage. |
+| `decodeServerMessage` | **Variable** | Decodes and validates a wire-encoded value into a ServerMessage (hydrating BigInt & AsyncResult). |
+| `isClientHelloPacket` | **Variable** | `isClientHelloPacket: (packet: WirePacket) => packet is ClientHelloPacket` |
+| `isClientMessagePacket` | **Variable** | `isClientMessagePacket: (packet: WirePacket) => packet is ClientMessagePacket` |
+| `isClientPacket` | **Variable** | `isClientPacket: (packet: WirePacket) => packet is ClientPacket` |
+| `isServerMessagePacket` | **Variable** | `isServerMessagePacket: (packet: WirePacket) => packet is ServerMessagePacket` |
+| `isServerPacket` | **Variable** | `isServerPacket: (packet: WirePacket) => packet is ServerPacket` |
+| `isServerReadyPacket` | **Variable** | `isServerReadyPacket: (packet: WirePacket) => packet is ServerReadyPacket` |
+| `isValidClientMessage` | **Variable** | Runtime type guard validating all 10 ClientMessage variants. |
+
+## `@doeixd/uivm/codecs/binary`
+
+Binary packet encoding and stream decoding.
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `BinaryCodecOptions` | **Interface** | `interface BinaryCodecOptions { readonly maxFrameSize?: number; }` |
+| `binaryStreamLimit` | **Function** | Negotiate the effective stream limit when a caller supplies a binary codec. |
+| `createBinaryCodec` | **Function** | Encode and decode binary packets. |
+| `createBinaryStreamDecoder` | **Function** | Decode binary packets across chunk boundaries. |
+
+## `@doeixd/uivm/transports`
+
+SSE, WebSocket, and MessagePort clients.
+
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `EventSourceCtorLike`, `EventSourceLike`, `SseClientTransport`, `SseClientTransportOptions`, `createSseTransport`
+- Shared with [@doeixd/uivm/protocol](#doeixduivmprotocol) — `ClientHelloPacket`, `ClientMessagePacket`, `ClientPacket`, `ManagedTransport`, `NdjsonPacketDecoderOptions`, `PacketCodec`, `PacketDecoder`, `ResumeCursor`, `ServerMessagePacket`, `ServerPacket`, `ServerReadyPacket`, `StructuredPacketCodec`, `WireData`, `WirePacket`, `createJsonPacketCodec`, `createNdjsonPacketDecoder`, `createStructuredPacketCodec`, `isClientHelloPacket`, `isClientMessagePacket`, `isClientPacket`, `isServerMessagePacket`, `isServerPacket`, `isServerReadyPacket`
+- Shared with [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) — `BinaryCodecOptions`, `createBinaryCodec`, `createBinaryStreamDecoder`
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `MessagePortCodec` | **TypeAlias** | `type MessagePortCodec = PacketCodec<any> \| StructuredPacketCodec;` |
+| `MessagePortControlSignal` | **Interface** | Transport-level MessagePort control envelope (outside `WirePacket`). |
+| `MessagePortLike` | **Interface** | Minimal MessagePort-compatible interface working with browser `MessagePort`, |
+| `MessagePortTransportOptions` | **Interface** | `interface MessagePortTransportOptions { readonly codec?: MessagePortCodec; readonly closePort?: boolean; readonly heartbeatMs?: number; readonly onErro…` |
+| `WebSocketCtorLike` | **TypeAlias** | `type WebSocketCtorLike = new (url: string, protocols?: string \| string[]) => WebSocketLike;` |
+| `WebSocketLike` | **Interface** | Minimal WebSocket client interface compatible with browsers, Node 22+, Bun, Deno, and test mocks. |
+| `WebSocketTransportOptions` | **Interface** | `interface WebSocketTransportOptions { readonly url: string; readonly codec?: PacketCodec<any>; readonly autoReconnect?: boolean; readonly reconnectDela…` |
+| `createWebSocketTransport` | **Function** | Connect a browser client to a WebSocket handler. |
+| `fromMessagePort` | **Function** | Connect a client through a MessagePort. |
+| `isMessagePortControlSignal` | **Variable** | `isMessagePortControlSignal: (value: unknown) => value is MessagePortControlSignal` |
+
+## `@doeixd/uivm/transports/server`
+
+Connection hub and server transport handlers.
+
+- Shared with [@doeixd/uivm/server](#doeixduivmserver) — `SseTransportHandler`, `SseTransportHandlerOptions`, `createSseTransportHandler`
+- Shared with [@doeixd/uivm/protocol](#doeixduivmprotocol) — `AcceptedConnection`, `ClientHelloPacket`, `ClientMessagePacket`, `ClientPacket`, `ConnectionOptions`, `NdjsonPacketDecoderOptions`, `PacketCodec`, `PacketDecoder`, `ResumeCursor`, `ServerMessagePacket`, `ServerPacket`, `ServerReadyPacket`, `StructuredPacketCodec`, `WireData`, `WirePacket`, `createJsonPacketCodec`, `createNdjsonPacketDecoder`, `createStructuredPacketCodec`
+- Shared with [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) — `BinaryCodecOptions`, `createBinaryCodec`, `createBinaryStreamDecoder`
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `AttachPeerOptions` | **Interface** | `interface AttachPeerOptions { readonly prebound?: { readonly connId?: string; readonly resumeToken?: string; }; }` |
+| `AttachedPeerHandle` | **Interface** | Per-socket control handle returned by `hub.attachPeer(...)`. |
+| `ConnectionHub` | **Interface** | `interface ConnectionHub<S = unknown> { readonly serverTransport: Transport; readonly generation: string; attachPeer(peer: ConnectionPeer, accepted: Acc…` |
+| `ConnectionPeer` | **Interface** | Physical peer endpoint bridged into `createConnectionHub`. |
+| `DurableObjectAttachment` | **Interface** | Minimal serializable metadata stored via `socket.serializeAttachment(...)` across hibernation. |
+| `DurableObjectServerLike` | **Interface** | Minimal UIVM server interface (`IvmServer` satisfies this directly). |
+| `DurableObjectStateLike` | **Interface** | Minimal Cloudflare `DurableObjectState` subset needed for Hibernatable WebSockets. |
+| `DurableObjectTransportHandler` | **Interface** | `interface DurableObjectTransportHandler<S = unknown> { readonly serverTransport: Transport; readonly generation: string; accept(socket: HibernatableWeb…` |
+| `DurableObjectTransportHandlerOptions` | **Interface** | `interface DurableObjectTransportHandlerOptions<S = unknown> { readonly state: DurableObjectStateLike; readonly server?: DurableObjectServerLike; readon…` |
+| `HibernatableWebSocketLike` | **Interface** | Minimal Cloudflare Hibernatable WebSocket interface (no `@cloudflare/workers-types` required). |
+| `MessagePortTransportHandler` | **Interface** | `interface MessagePortTransportHandler<S = unknown> { readonly serverTransport: Transport; readonly generation: string; accept(port: MessagePortLike, ac…` |
+| `MessagePortTransportHandlerOptions` | **Interface** | `interface MessagePortTransportHandlerOptions extends ConnectionOptions { readonly codec?: MessagePortCodec; readonly closePorts?: boolean; readonly onE…` |
+| `ServerWebSocketLike` | **Interface** | Minimal server-side WebSocket interface compatible with Node `ws`, Bun, Deno, |
+| `WebSocketTransportHandler` | **Interface** | `interface WebSocketTransportHandler<S = unknown> { readonly serverTransport: Transport; readonly generation: string; accept(socket: ServerWebSocketLike…` |
+| `WebSocketTransportHandlerOptions` | **Interface** | `interface WebSocketTransportHandlerOptions extends ConnectionOptions { readonly codec?: PacketCodec<any>; readonly onError?: (error: unknown, ctx: { re…` |
+| `createConnectionHub` | **Function** | Manage sessions and dispatch messages across connected clients. |
+| `createDurableObjectTransportHandler` | **Function** | Serve a Durable Object WebSocket transport. |
+| `createMessagePortTransportHandler` | **Function** | Serve a MessagePort connection. |
+| `createWebSocketTransportHandler` | **Function** | Accept WebSocket connections and route messages to a server. |
+
+## `@doeixd/uivm/effect/socket`
+
+Effect socket client and server adapters.
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `EffectSocketFraming` | **TypeAlias** | `type EffectSocketFraming = "message" \| "ndjson" \| "binary";` |
+| `EffectSocketServer` | **TypeAlias** | Adapts an Effect v4 `SocketServer.SocketServer` into a multi-client UIVM |
+| `EffectSocketServerHandle` | **Interface** | `interface EffectSocketServerHandle { readonly serverTransport: Transport; readonly run: Effect.Effect<never, SocketServer.SocketServerError>; readonly …` |
+| `EffectSocketServerOptions` | **Interface** | `interface EffectSocketServerOptions<S = unknown> extends ConnectionOptions { readonly authenticate: (socket: Socket.Socket) => Effect.Effect<AcceptedCo…` |
+| `EffectSocketTransportOptions` | **Interface** | `interface EffectSocketTransportOptions { readonly framing?: EffectSocketFraming; readonly codec?: PacketCodec<any>; readonly maxFrameSize?: number; rea…` |
+| `fromEffectSocket` | **Function** | Adapts an Effect v4 `Socket.Socket` into a scoped `@doeixd/uivm` `ManagedTransport`. |
+| `fromEffectSocketServer` | **Function** | `function fromEffectSocketServer<S = unknown>(server: EffectSocketServer, options: EffectSocketServerOptions<S>): Effect.Effect<EffectSocketServerHandle…` |
+
+## `@doeixd/uivm/effect/worker`
+
+Effect worker and runner adapters.
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `EffectWorkerRunnerHandle` | **Interface** | `interface EffectWorkerRunnerHandle { readonly serverTransport: Transport; readonly run: Effect.Effect<void, WorkerError>; readonly close: () => void; }` |
+| `EffectWorkerRunnerOptions` | **Interface** | `interface EffectWorkerRunnerOptions<S = unknown> extends ConnectionOptions { readonly sessionForPort: (portId: number) => AcceptedConnection<S>; readon…` |
+| `EffectWorkerTransportOptions` | **Interface** | `interface EffectWorkerTransportOptions { readonly codec?: StructuredPacketCodec; readonly maxQueueSize?: number; readonly onError?: (err: unknown) => v…` |
+| `fromEffectWorker` | **Function** | Adapts an Effect v4 `Worker.Worker` into a scoped `@doeixd/uivm` `ManagedTransport`. |
+| `fromEffectWorkerRunner` | **Function** | Adapts an Effect v4 `WorkerRunner.WorkerRunner` into a multi-port UIVM server |
+
+## `@doeixd/uivm/effect/rpc`
+
+`UivmRpcGroupV2`, `fromEffectRpcClient`, and server bridge.
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `EffectRpcClientOptions` | **Interface** | `interface EffectRpcClientOptions { readonly maxQueueSize?: number; readonly headers?: Readonly<Record<string, string>>; readonly onError?: (err: unknow…` |
+| `OpenRpc` | **Variable** | Opens or resumes a logical UIVM connection stream, emitting `ready` + `ServerPacket` frames. |
+| `ProtocolErrorSchema` | **Variable** | Typed protocol error returned by `uivm.v2.open` and `uivm.v2.send`. |
+| `SendRpc` | **Variable** | Sends any of the 10 `ClientMessage` variants for the connection identified by `connectionToken`. |
+| `UivmProtocolError` | **TypeAlias** | `type UivmProtocolError = Schema.Schema.Type<typeof ProtocolErrorSchema>;` |
+| `UivmRpcClientV2` | **TypeAlias** | `type UivmRpcClientV2 = RpcClient.RpcClient<UivmRpcsV2, any>;` |
+| `UivmRpcGroupV2` | **Variable** | Versioned Effect v4 RPC v2 group for `@doeixd/uivm`. |
+| `UivmRpcServerBridge` | **Interface** | `interface UivmRpcServerBridge { readonly serverTransport: Transport; readonly handlersLayer: Layer.Layer<Rpc.ToHandler<UivmRpcsV2>>; readonly close: ()…` |
+| `UivmRpcServerBridgeOptions` | **Interface** | `interface UivmRpcServerBridgeOptions<S = unknown> extends ConnectionOptions { readonly resolveSession?: (headers?: Readonly<Record<string, string>>) =>…` |
+| `UivmRpcsV2` | **TypeAlias** | `type UivmRpcsV2 = RpcGroup.Rpcs<typeof UivmRpcGroupV2>;` |
+| `createUivmRpcGroup` | **Function** | Factory returning the canonical `UivmRpcGroupV2` contract. |
+| `createUivmRpcServerBridge` | **Function** | Creates a multi-client Effect RPC v2 server bridge backed by `createConnectionHub`. |
+| `fromEffectRpcClient` | **Function** | Wraps an already-constructed `UivmRpcClientV2` (e.g. from `RpcTest.makeClient(UivmRpcGroupV2)` |
+| `fromEffectRpcProtocol` | **Function** | Builds a scoped `@doeixd/uivm` `ManagedTransport` from the ambient Effect v4 |
+| `makeProtocolError` | **Variable** | `makeProtocolError: (code: string, message: string) => UivmProtocolError` |
+
+## `@doeixd/uivm/cloudflare`
+
+`createDurableObjectTransportHandler`.
+
+- Shared with [@doeixd/uivm/transports/server](#doeixduivmtransportsserver) — `DurableObjectAttachment`, `DurableObjectServerLike`, `DurableObjectStateLike`, `DurableObjectTransportHandler`, `DurableObjectTransportHandlerOptions`, `HibernatableWebSocketLike`, `createDurableObjectTransportHandler`
+
+
+## `@doeixd/uivm`
+
+Combined core, planner, and DOM exports.
+
+- Shared with [@doeixd/uivm/dom](#doeixduivmdom) — `ATTR_BRAND`, `AttrDescriptor`, `AttrInput`, `AttrsInput`, `BindHotkeysOptions`, `BindInputOptions`, `BoundWriteHandleLike`, `ClassValue`, `ConflictDetails`, `DialogOptions`, `DomChild`, `DomChildren`, `DomPrimitive`, `DraftHandle`, `DraftOptions`, `DynamicPrefixedHelpers`, `ErrorBoundaryContext`, `HeadDescriptor`, `HeadLinkTag`, `HeadMetaTag`, `HotkeyBinding`, `HotkeyHandler`, `HotkeyMap`, `Html`, `HtmlTagBuilders`, `InputType`, `KeyedListOptions`, `KnownAttrHelpers`, `LiveValueLike`, `MatchEntryOptions`, `MatchErrorHandlers`, `MatchOneOptions`, `MaybeAccessor`, `MountHandle`, `ReactiveStream`, `StreamOrView`, `StyleObject`, `SurfaceLike`, `SurfaceMountHandle`, `SvgOnlyTagName`, `SvgTagBuilders`, `TagBuilder`, `TxFieldOptions`, `TxState`, `TxStateOptions`, `activeKeyedListCount`, `bindHotkeys`, `createDialog`, `createDraft`, `createTxState`, `effect`, `flush`, `h`, `isAttrDescriptor`, `mount`, `mountSurface`, `onCleanup`, `untrack`, `useHead`, `useStream`, `useValue`
+- Shared with [@doeixd/uivm/ssr](#doeixduivmssr) — `mergeHeadDescriptors`, `renderHeadToHtml`
+- Shared with [@doeixd/uivm/core](#doeixduivmcore) — `AsyncResult`, `Cause`, `Clock`, `ClockSchema`, `Delta`, `DeltaFrame`, `DeltaFrameJsonCodec`, `DeltaFrameSchema`, `DeltaFrameWireCodec`, `DeltaSchema`, `Entry`, `EntrySchema`, `Equal`, `IvmAuthError`, `IvmConflictError`, `IvmError`, `IvmErrorSchema`, `IvmHydrationError`, `IvmNotFoundError`, `IvmOfflineError`, `IvmValidationError`, `KeyPath`, `KeyPathSchema`, `LiveStream`, `LiveSubscribable`, `LiveValue`, `Option`, `PROTOCOL_VERSION`, `Priority`, `PrioritySchema`, `ReactiveBridge`, `Schema`, `StreamSubscribable`, `ValidationIssue`, `ValidationIssueSchema`, `WindowReadyMeta`, `WindowReadyMetaSchema`, `clock`, `createLiveValue`, `decodeDeltaFrame`, `encodeDeltaFrame`, `hasReactiveBridge`, `isIvmAuthError`, `isIvmConflictError`, `isIvmHydrationError`, `isIvmNotFoundError`, `isIvmOfflineError`, `isIvmValidationError`, `isNewerClock`, `isPathPrefix`, `liftInnerJoin`, `liftLeftJoin`, `mapEntry`, `matchesFilter`, `observeReactive`, `parseDeltaFrame`, `pathKey`, `pathStartsWith`, `setReactiveBridge`, `stringifyDeltaFrame`, `trackLiveStream`, `trackLiveValue`
+- Shared with [@doeixd/uivm/compiler](#doeixduivmcompiler) — `CompiledPlanBundle`, `CompiledViewPlan`, `FieldDemand`, `FieldDemandConsumerKind`, `FieldDemandInclude`, `MergedCutClientRefinement`, `MergedCutPlan`, `OptimizationReport`, `OptimizeApplicationOptions`, `OptimizeApplicationResult`, `OptimizedViewExplanation`, `OptimizedViewPlan`, `PgoRecommendation`, `PushdownPredicateIr`, `PushdownPredicateOp`, `PushdownRewrite`, `RelCountRewrite`, `RouteSsrPlan`, `WideningCulprit`
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `Action`, `ActionClientMessageLike`, `ActionDef`, `ActionInputOf`, `ActionOutputOf`, `ActionResult`, `ActionSchemaInput`, `AdoptionOutcome`, `AffectedTarget`, `AffectsQueryHelper`, `AffectsTableQueryHelper`, `AffectsTargetHelper`, `AnyBoundCommand`, `AnyCollection`, `AnyCollectionOptions`, `AnyCommandDef`, `AnyDbDecl`, `AnyQuerySpec`, `AnyRelationDef`, `AnyTableSource`, `AnyViewDef`, `ApplyTableDefaultsOptions`, `BasicIndex`, `BatchMutationOp`, `BatchTxBuilder`, `BoundCollections`, `BoundCommand`, `BoundCommandTree`, `BoundDb`, `BoundDbClient`, `BoundDbEntry`, `BoundLocalTableHandle`, `BoundRefinementConfig`, `BoundRefinementCtx`, `BoundStateSource`, `BoundStateValue`, `BoundTableHandle`, `BroadcastChannelCtorLike`, `BroadcastChannelLike`, `BroadcastFollowerOptions`, `BroadcastLeaderOptions`, `BroadcastLocalSyncOptions`, `BroadcastTabTransport`, `BrowserClientHandle`, `BrowserClientRouter`, `COMMAND_DEF_BRAND`, `ClientConfig`, `ClientDevEvent`, `ClientHydrationAccess`, `ClientInspectSnapshot`, `ClientMessage`, `ClientSchedulerConfig`, `ClientStatus`, `ClientTx`, `Collection`, `CollectionChange`, `CollectionOfSource`, `CollectionOptions`, `CommandCallArgs`, `CommandDef`, `CommandExecutionContext`, `CommandInvocation`, `CommandRemainingInput`, `CommandRunResult`, `CommandTree`, `CommandWithArg`, `CompiledQuerySpec`, `ComposableViewSource`, `ConfirmedSnapshot`, `ConflictNotice`, `CreateBrowserClientOptions`, `CursorBindingDescriptor`, `CursorDirection`, `CursorLiveChange`, `CursorOrderClause`, `CursorPageRequest`, `CursorPageResult`, `CursorToken`, `CursorWindow`, `CursorWindowMode`, `CursorWindowOptions`, `CustomCommandConfig`, `CutPlan`, `DbClient`, `DbCollectionOverrides`, `DbCreateClientConfig`, `DbCrudCommands`, `DbInputEntry`, `DbSchema`, `DefineActionConfig`, `DefineCommandsBuilderContext`, `DefineViewConfig`, `DerivedContext`, `DerivedInspectSnapshot`, `DerivedSourceDef`, `DerivedValueConfig`, `DerivedValueDef`, `DerivedValueOutputOf`, `DerivedViewConfig`, `DerivedViewDef`, `EntityCrudActions`, `EntityQueryRoot`, `EventSourceCtorLike`, `EventSourceLike`, `ExpireAfterPolicy`, `FRAGMENT_BRAND`, `FieldRule`, `FieldTargetDescriptor`, `Fragment`, `FragmentBaseRow`, `FragmentDef`, `FragmentRawRow`, `FragmentRow`, `FragmentSelectOutput`, `FragmentSpecOf`, `GroupedQuerySpec`, `HydrateFromWindowOptions`, `INCLUDE_FRAGMENT_BRAND`, `InMemoryTransport`, `IncludeFragmentDef`, `IncludeFragmentOptions`, `IncludeSpec`, `InferViewRow`, `InitialQueryBuilder`, `InsertRowOf`, `IvmClient`, `JoinType`, `KeyOfSource`, `LocalDeclOptions`, `LocalPersistenceHandle`, `LocalRefinementViewConfig`, `LocalSingleton`, `LocalSingletonOptions`, `LocalStateSource`, `LocalTableDecl`, `LocalTableOptions`, `LocalTablePolicy`, `ManualCollection`, `ManualCollectionOptions`, `ManualMutationHandler`, `ManyRelationDef`, `ManyRelationOptions`, `MaterializeDbDecl`, `MaterializedDbTables`, `MemoryUrlAdapter`, `MergedSpec`, `MountStats`, `MountViewOptions`, `MountedDerivedValue`, `MountedDerivedView`, `MountedView`, `NativeSource`, `NestedRelationProjection`, `NormalizeViewRow`, `NullsOrder`, `OfflineTransport`, `OfflineTransportOptions`, `OneRelationDef`, `OneRelationOptions`, `OrderBySpec`, `PROJECTION_BRAND`, `PaginateConfig`, `ParamFieldDef`, `ParamRefs`, `ParamSpec`, `ParamValuesOf`, `Params`, `PendingSelectors`, `PersistLocalTableOptions`, `PersistentDecl`, `PersistentDeclOptions`, `PreloadHandle`, `PreloadOptions`, `PreloadScheduler`, `PresenceRoomHandle`, `PriorityScopeHandle`, `ProjectionBaseRow`, `ProjectionDef`, `ProjectionFieldValue`, `ProjectionOptions`, `ProjectionRow`, `QUERY_SPEC_BRAND`, `Query`, `QueryAvailability`, `QueryBuilder`, `QueryCardinality`, `QueryCodecMap`, `QueryFreshness`, `QueryResult`, `QueryScheduling`, `QuerySpec`, `QuerySpecAst`, `QuerySpecBase`, `QuerySpecMeta`, `QueuedMutationMessage`, `RELATION_BRAND`, `REL_COUNT_BRAND`, `ReactiveParamInput`, `RelCountField`, `RelationDef`, `RelationHelpers`, `RelationalDbExtension`, `RelationalDbSchema`, `RelationalViewConfig`, `RelationsMap`, `RequirementsSpec`, `ResetSessionOptions`, `ResolveSurfaceOptions`, `ResolvedRequirements`, `ResolvedSurface`, `ResolvedSurfaceHandle`, `RetainLastPolicy`, `RowOfSource`, `RowStatusSelectors`, `SCHEDULED_WINDOWS_CAPABILITY`, `SERVICE_TAG_BRAND`, `ScheduledPreloadOptions`, `SchedulerClock`, `SchedulerCutRuntime`, `SchedulerHost`, `SchedulerInspectSnapshot`, `SchedulerJobSnapshot`, `SchedulerTraceEntry`, `SchemaActionEntry`, `SchemaActions`, `SchemaQueryNamespace`, `ServerDeclOptions`, `ServerMessage`, `ServerTableDecl`, `ServiceInputs`, `ServiceTag`, `ServiceType`, `SideJoinSpec`, `SingletonActions`, `SingletonDecl`, `SingletonDeclOptions`, `SingletonHandle`, `SingletonMeta`, `SingletonRow`, `SingletonState`, `SocketCodec`, `SocketLike`, `SortDirection`, `SourceOwnership`, `SseClientTransport`, `SseClientTransportOptions`, `SsrPayload`, `StorageLike`, `SubmissionPhase`, `SubmissionReceipt`, `SubmissionSelectors`, `SubmissionTracker`, `SubmissionTrackerOptions`, `Surface`, `SurfaceClassBase`, `SurfaceClassInstance`, `SurfaceDef`, `SurfaceDisposeOptions`, `SurfaceRequest`, `SyncUrlTableOptions`, `Table`, `TableCrudCommands`, `TableFieldRules`, `TableInput`, `TableKind`, `TableMeta`, `TableOptions`, `TableOutput`, `TableSchemaInput`, `TableValidateResult`, `TableValidationOutcome`, `TrackSubmissionSpec`, `Transport`, `TransportStatus`, `TraversalStep`, `TxResult`, `UndoEntry`, `UndoHistoryHandle`, `UndoHistoryOptions`, `UrlAdapter`, `UrlParamCodec`, `UrlParamOptions`, `UrlRoutePattern`, `UrlStateConfig`, `UrlStateDef`, `UrlTableSyncHandle`, `ValidFragmentSpec`, `ValidProjectionShape`, `ValidRelationsMap`, `View`, `ViewCoverage`, `ViewDef`, `ViewRowOf`, `ViewTablesWithParams`, `WarmError`, `WarmReason`, `WarmResult`, `WarmState`, `WarmStatus`, `WarmWindowOptions`, `WindowConfig`, `WindowPrefetchOptions`, `WireProjection`, `WritableField`, `add`, `affectsTarget`, `analyzeCutPlan`, `and`, `applyTableDefaults`, `assertCursorBinding`, `assertNoDuplicateSourceIds`, `attachBroadcastSync`, `attachRelations`, `avg`, `bindCommand`, `bindCommands`, `bindTableHandle`, `caseWhen`, `cleanRow`, `clientHydration`, `coalesce`, `collectionOptions`, `command`, `commandFromAction`, `compactObj`, `compareCursorTuples`, `compareRowsByCursor`, `compareScalarValues`, `compileQuerySpec`, `computeCursorBindingKey`, `concat`, `count`, `createBroadcastTabTransport`, `createBrowserClient`, `createBrowserUrlAdapter`, `createClient`, `createCollection`, `createCursorWindow`, `createCursorWindowFromStream`, `createDb`, `createExposedStream`, `createId`, `createInMemoryTransport`, `createLocalCollection`, `createManualCollection`, `createMemoryUrlAdapter`, `createOfflineTransport`, `createRowStatusSelectors`, `createSchemaActions`, `createSseTransport`, `createSubmissionTracker`, `createTransportFromSocket`, `createUndoHistory`, `decodeCursorToken`, `decodeStreamKey`, `defaultSchedulerClock`, `defaultSocketCodec`, `defineAction`, `defineCommands`, `defineDb`, `defineDerivedValue`, `defineDerivedView`, `defineSurface`, `defineUrlState`, `defineView`, `dehydrateClient`, `divide`, `encodeCursorToken`, `encodeStreamKey`, `entriesEqual`, `eq`, `estimateFrameBytes`, `expireAfter`, `extractCursorValues`, `fragment`, `fromCollection`, `getClientDerivedSnapshots`, `getClientSubmissionTracker`, `getSingletonMeta`, `getSourceId`, `getSourceMeta`, `getTableMeta`, `gt`, `gte`, `hydrateClient`, `hydrateFromWindow`, `ilike`, `inArray`, `include`, `includeFragment`, `indexedDBCollectionOptions`, `isActionDef`, `isBoundCommand`, `isCollection`, `isCollectionOptions`, `isCommandDef`, `isComposableViewSource`, `isDbDecl`, `isDerivedValue`, `isDerivedView`, `isForegroundPriority`, `isFragment`, `isIncludeFragment`, `isLocalSingleton`, `isNativeCollection`, `isNativeCollectionOptions`, `isNativeSource`, `isNestedRelationProjection`, `isNull`, `isProjection`, `isQuerySpec`, `isRelCountField`, `isRelationDef`, `isScheduledPreloadOptions`, `isSurfaceDef`, `isUndefined`, `length`, `like`, `local`, `localAtom`, `localOnlyCollectionOptions`, `localSingleton`, `localStorageCollectionOptions`, `localTable`, `lower`, `lt`, `lte`, `makeCursorToken`, `many`, `mask`, `materialize`, `materializeDbDecl`, `max`, `maxPriority`, `mergeRequirements`, `min`, `mountCursorWindow`, `mountDerivedValue`, `mountDerivedView`, `mountQuerySpec`, `multiply`, `not`, `one`, `or`, `param`, `persistLocalTable`, `persistent`, `planView`, `priorityRank`, `relCount`, `resolveCursorOrderClauses`, `retainLast`, `safeCleanupCollection`, `serializeView`, `server`, `service`, `singleton`, `sliceRowsByCursor`, `subtract`, `sum`, `syncUrlTable`, `table`, `toArray`, `unwrapDerivedValueViews`, `unwrapViewDefs`, `upper`, `urlParam`, `validatePaginateConfig`, `validateTableRow`, `view`, `warmCompletion`, `withCommands`, `withRequirements`
+- Shared with [@doeixd/uivm/router](#doeixduivmrouter) — `AnyRouteContract`, `AnyRouteFragment`, `AttemptHandle`, `ContractRouter`, `ContractRouterConfig`, `FallbackRevealInfo`, `FragmentStageResolutionResult`, `ManagedSkeletonState`, `ManagedSkeletonTimer`, `MountedRouteContract`, `ROUTE_CONTRACT_BRAND`, `ROUTE_FRAGMENT_BRAND`, `ROUTE_VIEW_REQ_BRAND`, `RedirectContinuationInput`, `RequiredViewStatus`, `ResolvedPageViews`, `ResolvedRouteActions`, `ResolvedTransitionPolicy`, `RouteActionInput`, `RouteAvailability`, `RouteContract`, `RouteContractError`, `RouteContractResolveResult`, `RouteFragment`, `RouteFragmentConfig`, `RouteFragmentContext`, `RouteFreshness`, `RouteScheduling`, `RouteStageRunner`, `RouteSurfaceContext`, `RouteSurfaceRenderFn`, `RouteViewInput`, `RouteViewModifiers`, `RouteViewRequirement`, `StartTransitionAttemptInput`, `TransitionClock`, `TransitionCoordinator`, `TransitionCoordinatorOptions`, `TransitionHistoryEntry`, `TransitionOutcome`, `TransitionPhase`, `TransitionPolicy`, `TransitionPolicyFieldSources`, `TransitionPolicyInput`, `TransitionPolicyLayers`, `TransitionPolicySource`, `TransitionSnapshot`, `TransitionWaitTarget`, `ViewOfSpec`, `ViewSpecLike`, `classifyRequiredView`, `createManagedSkeletonTimer`, `createRouteStageRunner`, `createTransitionCoordinator`, `defaultTransitionClock`, `defineContractRouter`, `isRouteContract`, `isRouteFragment`, `isRouteViewRequirement`, `planFragmentDag`, `resolveRouteFragments`, `resolveTransitionPolicy`, `resolveWaitForKeys`, `route`, `routeFragment`, `routeView`, `viewReq`
+- Shared with [@doeixd/uivm/server](#doeixduivmserver) — `ActionAuthorizeContext`, `ActionHandlerContext`, `ActionImpl`, `ClientToServerMessage`, `ControlContext`, `ControlMiddleware`, `ControlNext`, `CorsConfig`, `CorsOptions`, `FormFields`, `FormHandler`, `FormHandlerEntry`, `FormHandlerOptions`, `ImplementActionOptions`, `IvmPubSubBridge`, `IvmPubSubEvent`, `IvmServer`, `NodeIncomingMessageLike`, `NodeMiddleware`, `NodeServerResponseLike`, `PostgresPubSubClientLike`, `PubSubMutationOp`, `ReactiveParamRelation`, `RedisPublisherLike`, `RedisSubscriberLike`, `RouteKind`, `RouteMiddleware`, `RouteMiddlewareContext`, `RouteMiddlewareNext`, `ServerConfig`, `ServerDevEvent`, `ServerInspectSnapshot`, `ServerMutationOptions`, `ServerSchedulerConfig`, `ServerTransportRouting`, `SseTransportHandler`, `SseTransportHandlerOptions`, `ToNodeHandlerOptions`, `UivmCustomRoute`, `UivmHandler`, `UivmHandlerOptions`, `UivmMatchRequestLike`, `applyCompiledPlanToCutPlan`, `buildServerAggregateQuery`, `buildServerIncludeQuery`, `buildServerRootQuery`, `buildServerSideJoinQuery`, `computeWireProjectedColumns`, `createFormHandler`, `createMemoryPubSub`, `createPostgresPubSub`, `createReactiveParamRelation`, `createRedisPubSub`, `createServer`, `createSseTransportHandler`, `createUivmHandler`, `dehydrateCut`, `evaluatePushdownPredicate`, `evaluatePushdownPredicates`, `implementAction`, `mergeCompiledProjectedColumns`, `paramValueKey`, `resolveCorsHeaders`, `safeRedirectUrl`, `serverInsertAsync`, `serverTablesSnapshot`, `syncReactiveParamRelation`, `toNodeHandler`, `validateActionSchema`
+- Shared with [@doeixd/uivm/testing](#doeixduivmtesting) — `ClientNetworkController`, `MemoryHarness`, `MemoryHarnessOptions`, `MultiClientHandle`, `MultiClientInstanceOptions`, `MultiClientTestApp`, `MultiClientTestAppOptions`, `ResolveTestSurfaceOptions`, `ResolvedTestSurface`, `TableListInput`, `TestApp`, `TestAppOptions`, `TestDisposeOptions`, `ViewRow`, `createMemoryHarness`, `createMultiClientTestApp`, `createTestApp`, `fixture`, `mountTestSurface`, `resolveTestSurface`
+- Shared with [@doeixd/uivm/drizzle](#doeixduivmdrizzle) — `CollectionFromDrizzleOptions`, `ColumnKind`, `CompileDrizzleArtifactsOptions`, `CompiledArtifactManifest`, `CompiledDrizzleArtifacts`, `ConfigureModelInput`, `ConfiguredCollectionsMap`, `ConfiguredDrizzleModel`, `ConfiguredEntityPhantom`, `ConfiguredEntityRuntime`, `ConfiguredEntityTable`, `ConfiguredFieldsMap`, `ConfiguredPersistenceBindings`, `ConfiguredSchemasMap`, `ConfiguredTablesMap`, `CreateD1PersistenceOptions`, `CreateFiltersOptions`, `CreateFormOptions`, `CreateOf`, `CreateSqlitePersistenceOptions`, `D1ColumnSpec`, `D1DatabaseLike`, `D1PersistenceAdapter`, `D1PreparedStatementLike`, `D1ResultLike`, `D1TableBinding`, `DefaultProvenance`, `DraftOf`, `DraftStoreLike`, `DrizzleDbLike`, `DrizzleInsertOf`, `DrizzleLoadSubsetPlan`, `DrizzleModel`, `DrizzlePersistenceOptions`, `DrizzleSchemaMap`, `DrizzleSelectOf`, `DrizzleTableBinding`, `DrizzleTableLike`, `DrizzleTableOptions`, `DrizzleWhereAst`, `EntityConfigureOptions`, `EntityPublishPolicy`, `EntitySchemas`, `ErrorsOf`, `FieldConstraintConfig`, `FieldControlKind`, `FieldFilterConfig`, `FieldOf`, `FieldValidationResult`, `FilterFieldHandle`, `FilterOf`, `FilterStateFromConfig`, `FormFieldHandle`, `FormFieldKeysOfSpec`, `FormFieldOption`, `FormSubmitContext`, `FormSubmitResult`, `FromDrizzleOptions`, `GridColumnConfig`, `GridSelectionHandle`, `HeadlessFilters`, `HeadlessForm`, `HiddenContextInput`, `InputOf`, `InsertOf`, `KeyOf`, `LoadSubsetOptions`, `ModelFiltersConfig`, `ModelFiltersDef`, `ModelFormConfig`, `ModelFormDef`, `ModelFormFieldOverride`, `ModelFormFieldsSpec`, `ModelFormHandlerOptions`, `ModelGridColumnDef`, `ModelGridConfig`, `ModelGridDef`, `ModelSchema`, `NormalizedColumnModel`, `NormalizedEntityModel`, `NormalizedForeignKey`, `NormalizedRelation`, `ParsedOrderBy`, `PatchOf`, `PersistenceMutationOp`, `PublishedFieldMeta`, `RelationsOf`, `ResolvedFilterFieldMeta`, `ResolvedFormFieldMeta`, `ResourceConfig`, `ResourceDef`, `ResourceDetailConfig`, `ResourceListConfig`, `ResourcePolicies`, `ReversibleKeyCodec`, `RowOf`, `SearchFilterConfig`, `ServerPersistOp`, `ServerPersistenceAdapter`, `SimpleComparison`, `SqliteColumnReferenceSpec`, `SqliteColumnSpec`, `SqliteForeignKeyAction`, `SqlitePersistenceAdapter`, `SqliteStatementLike`, `SqliteSyncLike`, `SqliteTableBinding`, `SubsetLoadRequest`, `TanStackColumnDefLike`, `TypedSqlitePersistenceAdapter`, `ViewOf`, `collectionFromDrizzle`, `compileDrizzleArtifacts`, `createD1Persistence`, `createDrizzlePersistence`, `createFilters`, `createForm`, `createSqlitePersistence`, `defineModelFilters`, `defineModelForm`, `defineModelGrid`, `defineResource`, `drizzleLoadSubset`, `drizzleOrderBy`, `drizzleWhereAst`, `fromDrizzle`, `parseLoadSubsetOptions`, `parseOrderByExpression`, `parseWhereExpression`, `resource`, `selectColumnsForView`, `tableFromDrizzle`, `toTanStackColumns`
 
 ### Umbrella-Specific Aliases
 

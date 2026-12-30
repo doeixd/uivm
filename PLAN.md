@@ -1,6 +1,8 @@
 # Specification & Implementation Blueprint: UI View Maintenance (`@doeixd/uivm`)
 
-This document is the **authoritative, implementation-ready v0.3 blueprint** for `@doeixd/uivm` (**UI View Maintenance** — modular workspace packages `@doeixd/uivm-core`, `@doeixd/uivm-planner`, `@doeixd/uivm-dom`, plus umbrella `@doeixd/uivm`): a single-graph Incremental View Maintenance (IVM) runtime where the server and browser run the same relational queries and a fine-grained **SolidJS 2.0** DOM graph is the terminal `V` operator.
+> **Historical design document.** The examples, version numbers and constraints below describe the original design. For current behavior, use the [project README](README.md), [agent skill](skills/uivm/SKILL.md) and [public exports](skills/uivm/references/api-reference.md).
+
+This document records the **original v0.3 blueprint** for `@doeixd/uivm` (**UI View Maintenance** — modular workspace packages `@doeixd/uivm-core`, `@doeixd/uivm-planner`, `@doeixd/uivm-dom`, plus umbrella `@doeixd/uivm`): a single-graph Incremental View Maintenance (IVM) runtime where the server and browser run the same relational queries and a fine-grained **SolidJS 2.0** DOM graph is the terminal `V` operator.
 
 It is written to be **strictly unambiguous** for any implementing agent: follow the exact dependency choices, file manifest, verified API signatures, type-safety contracts, performance notes, and guardrails below.
 

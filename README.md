@@ -569,9 +569,12 @@ After installing the workspace dependencies, run these commands from the reposit
 
 ```sh
 npm run check   # Build the workspaces and run the test suite
+npm run docs:check  # Check public exports, documented imports and the npm README
 npm run size    # Check bundle budgets
 npm run bench   # Run the benchmarks
 ```
+
+After editing this README, run `npm run docs:sync` to update the npm copy with GitHub links. See the [documentation guide](docs/README.md) for the skill, references, and historical design notes.
 
 The Pulse demo has its own tests. After installing its dependencies, run `npm test` in `examples/fullstack-vite-plus`.
 

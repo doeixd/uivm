@@ -1,4 +1,6 @@
-# SolidJS 2.0 `h` Proxy DOM Sink & DevTools
+# Solid 2 rendering and DevTools
+
+Use the [JSX adapter](#solid-jsx) with an existing Solid toolchain. For HTML-shaped TypeScript, use the `h` renderer below. Both consume live views. The custom compiler, router and DevTools are optional.
 
 `@doeixd/uivm/dom` runs directly on **SolidJS 2.0 core** (`createSignal`, `createMemo`, `createProjection`, `createEffect`, `createRoot`, `onCleanup`, `flush`, `markRaw`, `untrack`) with **no JSX compiler and no Virtual DOM**. Real DOM nodes are constructed once and patched in place by split-phase reactive bindings.
 
@@ -60,7 +62,7 @@ Every `SingletonHandle` exposes `.field(key)` returning a typed `WritableField<T
 // Direct WritableField<T> binding (type-checked against field type!):
 h.input(h.bindInput(req.state.filters.field("search"), { debounceMs: 150 }));
 h.input(h.bindCheckbox(req.state.prefs.field("compact")));
-h.select(h.bindSelect(req.state.filters.field("status")), [...]);
+h.select(h.bindSelect(req.state.filters.field("status")), statusOptions);
 
 // Or explicit (getter, setter):
 h.input(h.bindInput(() => draft().title, (title) => client.db.draft.set({ title })));
@@ -77,7 +79,7 @@ All Solid 2.0 control-flow helpers are registered directly on the `h` proxy targ
   1. **Value-keyed array** (default): `h.for(() => items(), (item, index) => h.li([h.text(() => `${index()}:${item.title}`)]))` — preserves DOM nodes & input focus on reorder.
   2. **Custom-keyed array**: `h.for(() => rows(), { keyed: (r) => r.id, fallback: () => h.li(["Empty"]), render: (row, index) => h.li([h.text(() => row().title)]) })` — preserves DOM node & unsaved `<input>` state when an object with the same key is replaced.
   3. **Positional array**: `h.for(() => cells(), { keyed: false, render: (cell, index) => h.td([h.text(() => cell())]) })` — preserves node by slot index `index`.
-  4. **Live UIVM view / `LiveStream` / native TanStack DB `Collection`**: lowers directly to `keyedList` + `matchEntry`, preserving `O(1)` `orderVersion` reconciliation and exact native numeric/string keys:
+  4. **Live UIVM view / `LiveStream` / native TanStack DB `Collection`**: lowers directly to `keyedList` + `matchEntry`, using `orderVersion` when available to detect stable ordering:
      ```ts
      h.for(req.views.issues, {
        tag: "ul",
@@ -133,8 +135,8 @@ h.list(mounted, {
 
 **Performance & memory mechanics:**
 - Each mounted key gets its own child `createRoot` and `createSignal<Entry<A, E>>(initial, { equals: false })`.
-- Updating an existing key calls `existing.setEntry(...)` in place — **0 additional `render` calls** across the updated row and all siblings.
-- When structure and key order are unchanged (`sameKeyOrder`), DOM order reconciliation is skipped completely (`O(1)`).
+- A value-only update can replace the entry in place. Read reactive values inside the row so the renderer can reuse its DOM.
+- When structure and key order are unchanged, the renderer can skip DOM moves. Comparing key arrays can still take work proportional to the list length.
 - Removing a key disposes its Solid root (cascading cleanup to all nested `keyedList`s, effects, refs, and event listeners) and removes its DOM nodes.
 
 ### Column-Granular `createProjection` in `h.matchEntry`
@@ -235,7 +237,49 @@ All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactiv
 
 ---
 
-## 4. First-Class Router-Free SolidJS 2.0 JSX Adapter (`@doeixd/uivm/solid`)
+## Solid JSX
+
+### Choose how to supply the client
+
+On **npm v0.6.0**, pass a concrete client in `useView(view, { client })` or in `UivmProvider`. To share a typed hook without a provider, wrap the standalone hook in your app’s client module. The [quick start](https://github.com/doeixd/uivm#quick-start) shows both versions.
+
+On **main**, first check that the installed declarations export `createSolidHooks`. Bind once in the module that creates the client. Create server-rendered clients per request. The factory borrows its client and opens no subscriptions until a view or surface is used.
+
+```ts
+// tasks.ts, after constructing client
+import { createSolidHooks } from "@doeixd/uivm/solid";
+export const { useView, useSurface, useClient } = createSolidHooks(client);
+```
+
+```tsx
+// A component in a different module
+import { For } from "solid-js";
+import { projectTodos, useView } from "./tasks";
+
+export function Tasks(props: { projectId: string }) {
+  const list = useView(projectTodos, { params: { projectId: () => props.projectId } });
+  return <For each={list.allKeys()}>{id => {
+    const row = list.row(id);
+    return <p>{row.value()?.title} {row.error() ? "Change rejected" : ""}</p>;
+  }}</For>;
+}
+```
+
+Use a typed view definition to infer the selected columns and check declared parameters. A string name alone gives the bound hook no row schema. The bound hooks supply their own client. Use a standalone hook for a different client.
+
+### When the active client changes (main)
+
+Pass the accessor itself, as in `createSolidHooks(currentClient)`. Calling `currentClient()` before binding captures a snapshot.
+
+| Call | Fixed client | Client accessor |
+| --- | --- | --- |
+| `hooks.useView(view)` | Returns a view handle. | Keeps the handle, releases its old mount reference, and drops previous rows even with `keepPreviousData`. |
+| `hooks.useClient()` | Returns the concrete client. | Read in an event handler or tracked computation to get the current client. |
+| `const board = hooks.useSurface(surface)` | Read `board.views` and `board.actions`. | Read `board().views` and `board().actions` inside a reactive scope. Avoid retaining old actions across switches. |
+
+Standalone `useView(view, { client: currentClient })` also supports an accessor on main. Standalone `useSurface` still takes a concrete client. Client switching does not dispose application-owned clients.
+
+### Provider and standalone hooks
 
 Zero runtime dependency on `@tanstack/db`, `@doeixd/uivm-planner`, `@solidjs/router`, DOM `h` helpers, or Vite — depends only on `solid-js` and `@doeixd/uivm-core` via structural contracts:
 
@@ -265,7 +309,7 @@ function IssuesBoard(props: { projectId: string }) {
     keepPreviousData: false, // default false (prevents cross-scope row bleed)
   });
 
-  // Fine-grained O(1) rendering (1-row edit notifies ONLY `issues.row(id)` — `successKeys()` stays stable!):
+  // Value-only changes can keep the ordered keys stable.
   return (
     <Show when={issues.ready()} fallback={<p>{issues.error() ? String(issues.error()) : "Loading…"}</p>}>
       <ul>
@@ -283,16 +327,18 @@ function IssuesBoard(props: { projectId: string }) {
   // `one()`, `value()`, `count()`, `refreshing()`, `waiting()`, `mounted`, `stats()`, `dispose()`.
 }
 
+// The following examples belong inside a component under the provider.
+const client = useClient<typeof appClient>(); // appClient is the concrete provider client
 // 3. Wrap an existing MountedView without re-mounting:
 const handle = adaptMountedView(mounted, { ownsMounted: false });
 
 // 4. Data-only Surface or RouteContract resolution (NEVER invokes any `h` renderer!):
 const { views, values, writes, state, collections, actions, pending, submissions, params, tx } =
-  useSurface(IssuesRouteContract, { params: () => ({ projectId: props.projectId }) });
+  useSurface(IssuesRouteContract, { params: { projectId: "p-core" } });
 
 // 5. JSX-native spread props adapter for Drizzle `ModelFormDef` or `HeadlessForm`:
 const form = createSolidForm(quickCreateForm, {
-  context: { projectId: () => props.projectId },
+  context: { projectId: () => "p-core" },
   submit: ({ input }) => client.db.issues.insert(input),
 });
 // <form {...form.props()}><input {...form.context.projectId.props()} /><input {...form.fields.title.props()} /></form>

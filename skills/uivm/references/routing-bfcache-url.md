@@ -1,5 +1,13 @@
 # Routing, Live BFCache, Parallel Loaders & Typed URL State
 
+## Choose an integration
+
+- **Existing Solid Router app:** start with the bridge in section 4. Use its hooks for route parameters and intent preloading. `createSolidHooks` in the router-free adapter on main binds a client but does not synchronize a URL.
+- **Built-in UIVM router:** define the route tree once. Declare independent view requirements up front to avoid waiting for child components. Attach browser surfaces separately from server data loading.
+- **No router integration:** pass reactive parameters to `useView` or `client.mount`. Use URL state only for values that should survive navigation or sharing a link.
+
+A parked subscription remains live. Bound its lifetime and count. Avoid retaining prior results across changes in user or permission scope. Test back navigation, rapid parameter changes and failed loads separately.
+
 ## 1. Typed URL <-> `localSingleton` Sync (`@doeixd/uivm/client`)
 
 ```ts
@@ -303,7 +311,7 @@ export const Router = createRouter({
 </Router>
 
 // Inside JSX route components (delegates to `@doeixd/uivm/solid` incremental keyed store;
-// 0ms preload/BFCache adoption + auto-park on onCleanup):
+// reuse of compatible preloads and parked views with cleanup):
 const issues = bridge.useView(projectIssuesView, {
   // parkMs?: 30_000, maxParked?: 12, params?: ..., keepPreviousData?: false
 });

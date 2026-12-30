@@ -1,0 +1,27 @@
+# UIVM documentation
+
+Start with the [working task list](../README.md#quick-start). Use [Capabilities](../README.md#capabilities) to choose the next feature. The [Pulse guide](../examples/fullstack-vite-plus/README.md) covers the full application, and the [Solid Router example](../examples/solid-router-starter/README.md) shows how to keep an existing router.
+
+## Guides
+
+The [agent skill](../skills/uivm/SKILL.md) and application developers share these guides.
+
+| Question | Read |
+| --- | --- |
+| Which module exports this symbol? | [API index](../skills/uivm/references/api-reference.md) |
+| Which filters belong on the server? | [Queries and surfaces](../skills/uivm/references/queries-fragments-surfaces.md) |
+| How do I render, inspect, and dispose a view? | [Solid, DOM and DevTools](../skills/uivm/references/dom-and-devtools.md) |
+| When should I preload or park a view? | [Routing and navigation](../skills/uivm/references/routing-bfcache-url.md) |
+| What does a subscription send? | [Architecture and protocol](../skills/uivm/references/architecture-and-protocol.md) |
+| How do I deploy, persist, and test changes? | [Transports, security and persistence](../skills/uivm/references/transports-security-persistence.md) |
+
+## Maintaining the docs
+
+1. Edit the root README and run `npm run docs:sync` to generate the package README with absolute repository links.
+2. For API changes, update the relevant guide and export index. List each symbol under its defining entry point or in a shared export list. Mark features that are on main but unavailable in the published package.
+3. Run `npm run docs:check` from the repository root. It builds the workspaces, compares the index against the TypeScript exports, checks fenced JS/TS snippets for syntax and named UIVM imports, and checks README synchronization. It does not validate full call signatures or run snippets.
+4. Exercise changed examples with the target package version. Run `npm run check` for the workspace tests.
+
+## Design history
+
+The [original blueprint](../PLAN.md), [full-stack design](design-fullstack-dx-and-boilerplate-reduction.md), and [web primitives design](design-production-web-primitives.md) preserve earlier decisions. Use the built declarations and tests for current signatures and behavior.

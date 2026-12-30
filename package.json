@@ -21,6 +21,8 @@
     "test:watch": "vitest",
     "bench": "npm run build && node scripts/bench.mjs",
     "check": "npm run build && npm test",
+    "docs:check": "npm run build && node scripts/check-docs.mjs",
+    "docs:sync": "node scripts/check-docs.mjs --sync-readme",
     "size": "npm run build && node scripts/bundle-size.mjs",
     "demo": "vite --config examples/browser-demo/vite.config.ts",
     "demo:build": "vite build --config examples/browser-demo/vite.config.ts",

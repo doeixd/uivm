@@ -1,5 +1,7 @@
 # `@doeixd/uivm-dom`
 
-Fine-grained **SolidJS 2.0** DOM sink (props-object & descriptor `h` proxy API, `h.for`/`h.show`/`h.switch`/`h.matchTag`, `defineComponent`, `withDevtools`, experimental `h.template`, column-granular `createProjection` rows, `O(1)` `h.keyedList`, cascading cleanup), router-free Solid 2 JSX adapter (`@doeixd/uivm/solid`), zero-dependency HTML SSR (`@doeixd/uivm/ssr`), `@solidjs/router` 2.x adapter, and passive `TraceEvent` v1 DevTools overlay for [`@doeixd/uivm`](https://github.com/doeixd/uivm#readme).
+This package connects UIVM live views to Solid 2. Use the JSX adapter in an existing Solid app or the typed `h` renderer in plain TypeScript. Both support keyed lists, reactive row values, pending writes, and failures.
+
+For a live editor, read `list.allKeys()` and display `list.row(id).error()` alongside the value. For a summary, `successKeys()` includes successful entries only. See the [Solid guide](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/dom-and-devtools.md#solid-jsx) for hook versions, providers, and ownership.
 
 Most users should install `@doeixd/uivm` and import from `@doeixd/uivm/dom`, `@doeixd/uivm/solid`, `@doeixd/uivm/ssr`, `@doeixd/uivm/solid-router`, or `@doeixd/uivm/devtools`.

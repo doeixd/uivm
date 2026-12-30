@@ -24,16 +24,15 @@ Table ownership (`table()` = `"server"`, `localTable()` / `localSingleton()` = `
 | `orderBy(...)` + `limit(n)` | Pushed down when all `orderBy` refs belong to the root alias; server fetches `limit + overscan`. If `limit` is set with no `orderBy`, defaults to root PK ascending. | Full `orderBy` + `limit` always enforced on client result |
 
 ### Overscan
-Pass `overscan` to `defineView({ name, tables, query, overscan: 10 })` when client-side local filters (e.g., an unpushed local search predicate) may hide some server-returned rows, so the server sends `limit + overscan` rows to keep the client page full.
+Pass `overscan` to `defineView({ name, tables, query, overscan: 10 })` when client-side local filters (e.g., an unpushed local search predicate) may hide some server-returned rows, to request additional candidates. This can reduce short pages but cannot guarantee enough matches.
 
-### Single Multiplexed Subscription Guarantee
-A mounted view with 50 root rows, side joins, and correlated `include()` children opens **exactly 1 server cut subscription** (`subscribe` with 1 `cutId`). Root rows, side-joined rows, and included child rows all arrive multiplexed inside the same causally watermarked `DeltaFrame`s.
+### Subscription sharing
 
----
+A base view can carry root rows, side joins and correlated children through one cut. Derived views can reuse base subscriptions, but distinct sources, parameters, or permission scopes can require multiple cuts. Count physical subscriptions separately from transport connections.
 
 ## 2. Wire Protocol (`@doeixd/uivm/core`)
 
-All wire frames use **Effect `Schema`** (`effect`) so `bigint` clocks/watermarks (`Schema.BigIntFromString`) and tagged domain errors survive JSON round-trips intact.
+Delta frame JSON codecs use Effect Schema to encode typed clocks and watermarks. Do not assume arbitrary application payloads or error class prototypes survive JSON serialization.
 
 ### Core Schemas & Codecs
 ```ts
@@ -64,6 +63,7 @@ import {
   type KeyPath,
   type Entry,
   type Delta,
+  type WindowReadyMeta,
   type DeltaFrame,
   type LiveStream,
   type LiveValue,
@@ -91,6 +91,8 @@ type DeltaFrame = {
   readonly paramEpoch?: number;  // monotonic parameter epoch echoed by server
   readonly clientId?: string;
   readonly protocolVersion?: number; // PROTOCOL_VERSION = 1
+  readonly windowReady?: WindowReadyMeta;
+  readonly capabilities?: readonly string[];
   readonly hasMore?: boolean;    // true when `.limit(K)` has additional rows on server
 };
 ```
@@ -101,19 +103,22 @@ type DeltaFrame = {
 - **`[parentKey, field, childKey]`** — correlated `include()` child row (ref-counted by parent key on client).
 - **`cutId: "@ack"`, `path: [tableName, key]` (or `["@batch", ""]`)** — mutation acknowledgement carrying `ackClientSeq`, `weight: 1` + `AsyncResult.Success` on commit or `weight: -1` + `AsyncResult.Failure` on rejection.
 
-### Client & Server Wire Messages (`@doeixd/uivm/client` & `/server`)
-- **Client → Server (`ClientMessage`):**
-  - `{ type: "subscribe", cutId, view, params, paramEpoch?, limit? }`
-  - `{ type: "updateParams", cutId, params, paramEpoch? }`
-  - `{ type: "setLimit", cutId, limit }`
-  - `{ type: "unsubscribe", cutId }`
-  - `{ type: "presence", room, op: "join" | "update" | "leave", data? }`
-  - `{ type: "resync", lastWatermark? }`
-  - `{ type: "mutate", clientSeq, table, op: "insert" | "update" | "delete", key, row?, baseVersion? }`
-  - `{ type: "mutateBatch", clientSeq, ops: readonly BatchMutationOp[] }`
-  - `{ type: "action", clientSeq, action, input }`
-- **Server → Client (`ServerMessage`):**
-  - `{ type: "frame", frame: DeltaFrame }` (cut updates, `@ack`, `@action`, `@presence`, and `@resync` share this single envelope)
+### Client and server messages
+
+Import `ClientMessageSchema`, `ServerMessageSchema`, `decodeClientMessage` and `decodeServerMessage` from `@doeixd/uivm/protocol`. Use the installed schemas for the full wire contract. These are the fields most likely to matter when debugging.
+
+| Client message | Semantics |
+| --- | --- |
+| `subscribe` | Requires `cutId`, `view`, and `params` (arrays of values keyed by parameter name). Optional `window` contains `requestId` and `limit`. Optional metadata includes `paramEpoch`, `planFingerprint`, `priority`, and `clientId`. |
+| `updateParams` | Change `params` for a cut. May carry `paramEpoch` and `limit`. |
+| `setLimit` / `setPriority` | Adjust window size or priority. Window requests can include a request ID. |
+| `unsubscribe` | Release the named cut. |
+| `presence` | Supply `room`, `peerId`, and `op` (join, update, leave), plus optional data. |
+| `resync` | Supply `lastWatermark` as a string. |
+| `mutate` / `mutateBatch` | Send a client sequence and a single operation or an array of operations. Operations can include `baseVersion` and `baseClientSeq`. |
+| `action` | Send `clientSeq`, action name, and optional input. Mark an action idempotent only when replay is safe. |
+
+The server message is `{ type: "frame", frame: DeltaFrame }`. Packet transports wrap messages in envelopes for connection setup and routing. Keep dynamic values portable across codecs by encoding application dates, bigints, and binary values explicitly. The schema handles typed fields such as the watermark.
 
 ---
 
@@ -201,18 +206,10 @@ Calling `preload` again for the same `(view, canonicalParams)` refreshes the TTL
 
 ---
 
-## 6. Formally Verified Concurrency Invariants (TLA+ Specs)
+## 6. Concurrency models and runtime checks
 
-Three tricky distributed race conditions are model-checked in `specs/` and enforced in code:
+The repository’s `specs/` directory models selected invariants. Verify the behavior of the actual runtime separately.
 
-1. **Stale Parameter Frames (`specs/CutParamsFixed.tla` → `SettledMatchesCurrentParam`):**
-   - Every `updateParams` increments `client.paramEpoch`, sets `awaitingParamFrame = true` + `waiting = true`, and tags the wire message with `paramEpoch`.
-   - The server echoes `paramEpoch` on every `DeltaFrame`.
-   - Client `handleFrame` drops any frame where `(frame.paramEpoch ?? 0) < this.paramEpoch`, preventing an in-flight broadcast for parameter A from clearing `waiting` or overwriting mirrors after switching to parameter B.
-2. **Offline Queue FIFO & Idempotent Replay (`specs/OfflineQueueFixed.tla` → `FifoOrderPreserved`, `NoSpuriousReplayConflict`):**
-   - `createOfflineTransport` **never bypasses a non-empty queue** even when online; new mutations append and trigger a FIFO flush.
-   - On disconnect, unacked in-flight mutations move back to the front of the queue in `clientSeq` order.
-   - Server maintains a 512-entry LRU `recentAcks` map keyed by `clientSeq`: replaying an already-committed mutation whose `@ack` was lost over a dropped connection returns the cached `@ack` frame idempotently instead of throwing `IvmConflictError`.
-3. **Atomic Multi-Table Batch & TOCTOU Protection (`specs/ServerBatchFixed.tla` → `NoDuplicateInsertCommit`):**
-   - Server serializes all incoming client `mutate` and `mutateBatch` operations through a single `mutationChain`.
-   - `handleMutateBatch` runs in two phases: Phase 1 (async) runs all `authorize` hooks; Phase 2 (100% synchronous, uninterrupted) re-verifies live state + intra-batch staging (`stagedRows`), validates every row, and applies all table changes atomically under **1 LSN increment**. Even if a synchronous `server.insert()` races while Phase 1 awaits `authorize`, Phase 2 catches the conflict cleanly and rejects the entire batch.
+- **Parameter changes.** A mounted cut uses `paramEpoch` to reject stale responses. A Solid hook can rebind to a different mount. Use `keepPreviousData` only when retaining results across parameter changes is appropriate.
+- **Replay.** The server keeps up to 512 recent acknowledgements in memory. The key includes scope generation, target, client ID and sequence. A matching retry can reuse a cached acknowledgement. Eviction, a different connection scope or a restart can prevent a match. Use durable application-level idempotency for operations that must survive those boundaries.
+- **Atomic writes.** The server queues incoming mutations. Test concurrent changes during asynchronous authorization and persistence failures. Check that a rejected batch leaves all affected tables consistent.

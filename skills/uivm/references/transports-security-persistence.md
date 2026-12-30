@@ -1,6 +1,6 @@
 # Transports, Security (RLS & Validation), Persistence & Observability
 
-> **Bundle-boundary guardrail:** Never import `@doeixd/uivm/server`, `@doeixd/uivm/node`, `@doeixd/uivm/ssr`, `@doeixd/uivm/vite`, `@doeixd/uivm/compiler`, or server-only persistence helpers (`createSqlitePersistence`, `createDrizzlePersistence`) in browser modules (`uivmVitePlugin` enforces `UIVM103`). Structural schema helpers on `@doeixd/uivm/drizzle` (`fromDrizzle`, `createForm`, `createFilters`, `defineResource`) have zero Node/Drizzle runtime deps and are safe in shared/client modules.
+> **Bundle-boundary guardrail:** In deployed browser modules, avoid importing `@doeixd/uivm/server`, `@doeixd/uivm/node`, `@doeixd/uivm/ssr`, `@doeixd/uivm/vite`, `@doeixd/uivm/compiler`, or server-only persistence helpers (`createSqlitePersistence`, `createDrizzlePersistence`) (`uivmVitePlugin` checks `UIVM103`). Structural schema helpers on `@doeixd/uivm/drizzle` (`fromDrizzle`, `createForm`, `createFilters`, `defineResource`) have zero Node/Drizzle runtime deps and are safe in shared/client modules.
 
 ## 1. One-Call Browser Bootstrap, Unified Fullstack Server, Node Server, SSR & Vite Plugin
 
@@ -282,7 +282,23 @@ interface Transport {
   readonly lastWatermark?: bigint;
 }
 ```
-All wire transports default to `defaultSocketCodec`, which encodes/decodes `ServerMessage` `DeltaFrame`s via Effect `Schema` (`stringifyDeltaFrame` / `parseDeltaFrame` / `decodeDeltaFrame`) so `bigint` watermarks and `Ivm*Error` classes survive JSON intact.
+### Choose a transport
+
+A transport carries client and server messages. Match the client and server adapters to the same protocol. Packet codecs, connection setup, and replay behavior depend on the adapter.
+
+| Environment | Client | Server |
+| --- | --- | --- |
+| HTTP with an event stream and control requests | `createSseTransport` | `createSseTransportHandler` |
+| WebSocket packets | `createWebSocketTransport` | `createWebSocketTransportHandler` |
+| MessagePort | `fromMessagePort` | `createMessagePortTransportHandler` |
+| Cloudflare Durable Objects | WebSocket client | `createDurableObjectTransportHandler` from `@doeixd/uivm/cloudflare` |
+| Effect Socket or Worker | `fromEffectSocket` or `fromEffectWorker` | `fromEffectSocketServer` or `fromEffectWorkerRunner` |
+
+For the first three rows import clients from `@doeixd/uivm/transports` and handlers from `@doeixd/uivm/transports/server`. The Effect pairs use `@doeixd/uivm/effect/socket` and `@doeixd/uivm/effect/worker`. For Effect RPC v2 use `@doeixd/uivm/effect/rpc` on both ends. The older `@doeixd/uivm/rpc` API below has a different contract.
+
+- **Validate packets** with the schemas and JSON or structured codecs in `@doeixd/uivm/protocol`. Binary codecs live under `@doeixd/uivm/codecs/binary`. Agree on framing and codec at both ends.
+- **Compose middleware** with `pipeTransport` from `@doeixd/uivm/pipeline`. Use `observeTransport` to inspect events or `delayTransport` for latency tests. Avoid wrapping a browser client in two offline queues.
+- **Persist to D1** with `createD1Persistence` from `@doeixd/uivm/drizzle`. Storage and connection handling are independent choices.
 
 ### In-Memory Transport (Tests & Demos)
 ```ts
@@ -397,7 +413,7 @@ const unsubS = offline.onStatusChange((status) => console.log("status:", status)
 // Note: `client.status()` (`online`, `queuedMutations`, `pendingMutations`, `activeCuts`, `watermark`)
 // automatically wires to `offline.onStatusChange` & `offline.onQueueChange` with zero manual glue!
 ```
-- **Guaranteed FIFO + Idempotency:** `createOfflineTransport` never bypasses a non-empty queue, and `createServer` caches the last 512 `@ack` frames by `clientSeq` so replaying an already-committed mutation after a dropped ack returns the cached ack without throwing `IvmConflictError`.
+- **Replay limits.** The queue replays writes in order. The server caches up to 512 acknowledgements by scope generation, target, client ID and sequence. The cache is in memory. Use durable idempotency keys when duplicates after a restart, scope change or eviction would be harmful.
 
 ### Multi-Tab Local Sync (`attachBroadcastSync` & Declarative `broadcast` / `persist` Traits)
 Mark local tables/singletons declaratively with `persist: true | "<key>"` and/or `broadcast: true`, and `db.createClient({ persist, broadcast })` wires and tears them down automatically on `client.dispose()`. Or attach manually:
@@ -439,6 +455,10 @@ const followerTransport = createBroadcastTabTransport({
 ## 4. Security: RLS `scope`, `authorize`, Validation & Backpressure
 
 ### Read-Side Row-Level Security (`scope`)
+Resolve session data on the server for each connection. Keep server-rendered snapshots under the same read scope. Scoped cuts are isolated by default. Supply `scopeKey` only when every session with a given key can read the same records. Test with two sessions that should see different rows.
+
+The default wire projection is `full`. A narrow `.select()` or a hidden UI field can still leave private columns on the wire. Expose only client-safe source fields and verify actual frames and SSR snapshots.
+
 Configure per-table (`table("todos", { scope })`) and/or server-wide (`createServer({ session, scope })`):
 
 ```ts
@@ -446,7 +466,7 @@ const todos = table<Todo>("todos", {
   key: "id",
   scope: ({ session }) => {
     const tenantId = (session as { tenantId?: string } | undefined)?.tenantId;
-    return (row) => row.tenantId === tenantId;
+    return (row) => Boolean(tenantId) && row.tenantId === tenantId;
   },
 });
 
@@ -454,9 +474,12 @@ const server = createServer({
   transport,
   views: [projectTodos],
   tables: [todos],
-  session: { tenantId: "acme", role: "member" },
+  session: trustedSession, // single-session example
   // Optional server-wide scope applied in addition to table scopes:
-  scope: ({ table, session }) => (row) => row.tenantId === (session as any)?.tenantId,
+  scope: ({ session }) => {
+    const tenantId = (session as { tenantId?: string } | undefined)?.tenantId;
+    return row => Boolean(tenantId) && row.tenantId === tenantId;
+  },
 });
 ```
 - **Applied BEFORE `limit`:** Root cuts inject `scope` as a `rootFilter` (`fnWhere`) inside the root live query before `orderBy`/`limit`, preventing cross-tenant page starvation.
@@ -495,7 +518,7 @@ const forms = createFormHandler(server, {
                           // exists for that key, while required fields without defaults stay `""` so `rules` still trigger!
   forms: {
     issue: { table: issues, redirectTo: "/issues" }, // zero boilerplate when table defines `defaults` & `rules`!
-    custom: { table: issues, parse: (fields) => ({ ... }), emptyAsUndefined: true, redirectTo: "/issues" },
+    custom: { table: issues, parse: fields => parseIssueFields(fields), emptyAsUndefined: true, redirectTo: "/issues" },
     invite: inviteActionImpl,
   },
 });
@@ -559,7 +582,7 @@ Pass any live TanStack DB `Collection` (such as an `@tanstack/electric-db-collec
 import { createServer, table } from "@doeixd/uivm/server";
 
 const issues = table<Issue>("issues", {
-  scope: ({ session }) => (row) => row.tenantId === (session as Session)?.tenantId,
+  scope: ({ session }) => (row) => Boolean((session as Session)?.tenantId) && row.tenantId === (session as Session)?.tenantId,
 });
 
 const server = createServer({
@@ -641,7 +664,7 @@ const h = createMemoryHarness({
 const mounted = h.client.mount(projectTodos);
 await h.flush(); // drains transport + settles optimistic txs
 
-const typedRow: ViewRow<typeof projectTodos> = fixture(projectTodos, { ... });
+const typedRow: ViewRow<typeof projectTodos> = fixture(projectTodos, expectedRow);
 
 await h.dispose(); // cleanly disposes client, server, and drains transport
 ```

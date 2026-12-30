@@ -1,5 +1,12 @@
 # Tables, Queries, Fragments, Surfaces & Transactions
 
+## Choosing the smallest useful abstraction
+
+- Start with `defineDb` and `view`. Put a project ID in `params` when it determines which server records to send. Put a search string in a browser singleton when it only filters the loaded window.
+- Derive a list or scalar from an existing view with `view("filtered", { from: baseView, filter })` or `defineDerivedValue`. Each distinct upstream view can require a subscription. A local transformation adds no server query of its own.
+- Use a fragment for a repeated selection or nested relation. Use a surface to group views with state, commands and services. Both work without adopting the built-in router.
+- Validate writes and enforce permissions on the server. Client filtering, field selection and `mask()` do not establish read permissions. For browser-safe data sources, see [the server guide](transports-security-persistence.md).
+
 ## 1. Declaring Tables & Local State
 
 Import from `@doeixd/uivm/client` (or `@doeixd/uivm/server` for server-only modules):
@@ -393,7 +400,7 @@ const res = await txState.track(client.action(inviteMember, { email: "ada@exampl
 - `mounted.watermark` — latest server LSN seen by this cut (`bigint`).
 
 ### Client-Side Derived Views & Derived Scalar Values (`defineDerivedView` / `defineDerivedValue`)
-Refine, filter, enrich, or aggregate existing views purely right of the cut line with **0 extra server cuts** and **0 round-trips** on local filter edits (preserving `AsyncResult` `waiting`, `Failure`, and nested streams):
+Refine, filter, enrich, or aggregate already subscribed views in the browser with **0 extra server cuts** and **0 round-trips** on local filter edits (preserving `AsyncResult` `waiting`, `Failure`, and nested streams):
 
 ```ts
 import { defineDerivedView, defineDerivedValue } from "@doeixd/uivm/client";
