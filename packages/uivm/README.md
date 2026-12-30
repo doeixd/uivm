@@ -329,77 +329,199 @@ The typed [`DeltaFrame` protocol](https://github.com/doeixd/uivm/blob/main/packa
 
 ## Capabilities
 
-Start with the task list above. Each section below solves a problem you might run into as the app grows. You can use the query runtime with your existing Solid components and router.
+Try these changes independently against the [quick start](#quick-start). Each starts with the same two files, `tasks.ts` and `main.tsx`.
 
-[Loading and errors](#show-the-right-loading-and-error-states) · [Related data](#add-comments-counts-and-pagination) · [Writes and forms](#turn-an-edit-into-a-workflow) · [Navigation](#load-a-screen-before-its-components-mount) · [Offline](#keep-working-through-a-disconnect) · [Optimization](#find-and-reduce-wasted-work)
+[Counts](#show-1-of-2-without-a-second-request) · [Loading](#keep-the-list-visible-during-a-refresh) · [Transactions](#commit-two-edits-together) · [Pagination](#load-another-page-on-demand) · [Navigation](#preload-a-project-on-intent) · [Offline](#queue-an-edit-and-replay-it) · [DevTools](#see-what-work-an-edit-triggers)
 
-### Show the right loading and error states
+### Show 1 of 2 without a second request
 
-In the quick start, try replacing `list.allKeys()` with `list.successKeys()` and rejecting the locked edit again. The failed entry drops out of the list. That’s useful for a success-only summary, but it hides the error in an editor.
+In `main.tsx`, add `projectTodos` to the imports from `./tasks`. Inside `App`, read the project total alongside the filtered list.
 
-| What the user should see | What to read |
-| --- | --- |
-| A skeleton on the first load | Check `list.error()` first, then `list.ready()`. An empty result can be ready. |
-| The old list while a new filter loads | Pass `keepPreviousData: true` to `useView` and show an indicator with `list.refreshing()`. Use this only where showing old results makes sense. |
-| A saving indicator beside one task | Read `list.row(id).waiting()`. Use `list.waiting()` for a screen-wide indicator. |
-| A rejected edit beside its previous value | Iterate over `allKeys()` and read the row’s `value()` and `error()`. |
+```tsx
+const all = useView(projectTodos, { params: { projectId } });
+```
 
-The [Solid adapter tests](https://github.com/doeixd/uivm/blob/main/packages/dom/test/solid-adapter.test.ts) exercise refreshes, retries, and cleanup. The [browser demo](https://github.com/doeixd/uivm/tree/main/examples/browser-demo) shows which items render during a write.
+Add this line above `<ul>`.
 
-### Add comments, counts, and pagination
+```tsx
+<p>Showing {list.count()} of {all.count()}</p>
+```
 
-Suppose every task now needs a comment badge. Start by asking whether the screen needs the comments themselves.
+Complete **Review the PR** and check **Open only**.
 
-| What you need | Where to start |
-| --- | --- |
-| Just a number beside each task | Use [`relCount("comments")`](https://github.com/doeixd/uivm/blob/main/packages/planner/test/schema-queries-and-aggregates.test.ts) on a declared relation, or group comments by task ID on the server. |
-| Full threads on the detail page | Use [`include`](https://github.com/doeixd/uivm/blob/main/examples/todo-app/run.mjs) to load a nested relation with its parent. Share repeated field selections with a [fragment](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/shared/fragments.ts). |
-| A long list | Order the query and add `.limit(25)`. Call `loadMore(25)` on the mounted view to expand it. A local search sees only loaded rows. |
-| One total shared by several screens | Derive it from an existing view with `defineDerivedValue`. See [`totalIssuesValue` in Pulse](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/shared/views.ts). |
+```text
+Showing 2 of 2          Showing 1 of 2
+  Locked task             Locked task
+  Review the PR
+```
 
-### Turn an edit into a workflow
-
-A checkbox needs one `patch`. A **Create issue with first comment** button needs both writes to succeed together. Use a [transaction](https://github.com/doeixd/uivm/blob/main/examples/sqlite-drizzle/run.mjs) for that boundary. If a button, keyboard shortcut, and form all trigger the operation, put the behavior in a [command](https://github.com/doeixd/uivm/blob/main/packages/planner/test/commands-tracking-and-routes.test.ts) and share its pending state.
+Both views use the same project rows. With pagination, these counts describe the loaded window. For a total across the whole project, ask the server to count.
 
 <details>
-<summary>Forms, validation, and server actions</summary>
+<summary>Count every task in each project on the server</summary>
 
-- **Reuse a schema.** [`fromDrizzle`](https://github.com/doeixd/uivm/blob/main/packages/planner/test/drizzle-derivation.test.ts) derives table metadata from Drizzle. Define field rules once and use `createForm` to manage input and validation. The same model can supply filters and grid columns.
-- **Keep privileged work on the server.** Share a typed `defineAction` contract and register its `implementAction` handler on the server. Validate and authorize there, even if the browser already checked the form.
-- **Support ordinary HTML submissions.** The [SSE server example](https://github.com/doeixd/uivm/blob/main/examples/sse-server/server.mjs) accepts form posts and JSON. In JSX, use `createSolidForm` for reactive input props.
+In `tasks.ts`, add this view before `createServer`. Register it in both `views` arrays alongside `projectTodos`.
+
+```ts
+import { count } from "@doeixd/uivm/client";
+
+export const projectCounts = view("projectCounts", {
+  from: { todos: db.tables.todos },
+  query: (q, t) => q.from({ todo: t.todos })
+    .groupBy(({ todo }) => todo.projectId)
+    .select(({ todo }) => ({
+      projectId: todo.projectId,
+      total: count(todo.id),
+    })),
+});
+```
+
+Import `projectCounts` in `main.tsx` and declare `const counts = useView(projectCounts)` inside `App`. Once loaded, `counts.rows()` returns one result per project.
+
+```json
+[
+  { "projectId": "p1", "total": 2 },
+  { "projectId": "p2", "total": 1 }
+]
+```
+
+[Pulse uses the same pattern for comment badges](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/shared/views.ts).
 
 </details>
 
-### Load a screen before its components mount
+### Keep the list visible during a refresh
 
-If a project page mounts, fetches a project, then mounts a list that requests issues, you’ve created a waterfall. When the URL already contains the project ID, both queries can start together. Declare them in the [route definition](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/shared/routes.ts). Group the views, actions, and state a component needs in a [surface](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/queries-fragments-surfaces.md).
+Replace the `list` declaration inside `App`. Add the status line above the list.
 
-For navigation, choose the kind of work you want to reuse.
+```tsx
+const list = useView(filteredTodos, {
+  params: { projectId },
+  keepPreviousData: true,
+});
+const status = () => list.refreshing() ? "Updating…" :
+  list.ready() ? "" : list.error() ? "Could not load tasks" : "Loading…";
+```
 
-- **First visit.** Render on the server, serialize confirmed results, and [hydrate them in the browser](https://github.com/doeixd/uivm/blob/main/examples/todo-app/run.mjs).
-- **Likely next visit.** Start a low-priority `client.preload`. The [scheduler](https://github.com/doeixd/uivm/blob/main/packages/planner/test/priority-preload-scheduler.test.ts) can promote an in-flight preload when the user opens the destination. [Pulse](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/client/issue-warming.ts) uses this for keyboard navigation.
-- **Back navigation.** `client.park` keeps a subscription live briefly after leaving a screen. [Bound the lifetime and count](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/client/router-browser.ts) because parked views still consume memory and server resources.
+```tsx
+<p role="status">{status()}</p>
+```
 
-Already using Solid Router? The [JSX starter](https://github.com/doeixd/uivm/blob/main/examples/solid-router-starter/src/app.tsx) shows route preloading and router-free hooks side by side.
+When you switch projects, the previous rows stay visible until the next result arrives. The in-memory server can settle too quickly to see the indicator. Try the same interaction in [Pulse](https://uivm-pulse-demo.pages.dev/projects/p-core/issues) with **API Delay** set to **2s**. Use this option only when it’s appropriate to show the previous results. For row-level errors, keep `list.allKeys()` in the editor so a rejected task stays visible.
 
-### Keep working through a disconnect
+### Commit two edits together
 
-Start with the [Pulse offline experiment](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/README.md#try-writes-and-recovery). Go offline, edit a task, reconnect, and watch the queued write replay. The [browser client](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/client/main.ts) combines an offline queue with cross-tab updates.
+Add this function to `tasks.ts`. It completes a task and creates a follow-up in the same transaction.
 
-An offline queue handles **unsent writes**. Subscription recovery handles **missed reads**. When the server sends `@resync`, the client cancels stale preloads and resubscribes live views. For competing edits, configure `versionColumn` and handle `IvmConflictError` so users can resolve a stale write.
+```ts
+export function finishAndFollowUp(id: string) {
+  return client.tx.batch(tx => {
+    tx.patch(db.tables.todos, id, { done: true });
+    tx.insert(db.tables.todos, {
+      id: crypto.randomUUID(), projectId: "p1", title: "Notify the team", done: false,
+    });
+  });
+}
+```
 
-### Find and reduce wasted work
+Import `finishAndFollowUp` in `main.tsx`. Add these buttons inside the fragment and stay on Project 1.
 
-Open [DevTools](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/dom-and-devtools.md) first. Inspect a row, its live query, and the work scheduled during navigation. The next step depends on what you find.
+```tsx
+<>
+  <button onClick={() => finishAndFollowUp("1")}>Try locked task</button>
+  <button onClick={() => finishAndFollowUp("2")}>Finish review</button>
+</>
+```
 
-| Symptom | What to try |
-| --- | --- |
-| Editing one row updates a whole list | Iterate over keys and read `row(id).value()` inside the item. Reading `rows()` gives the consumer a dependency on the entire array. |
-| The server sends large nested records nobody displays | Check the selected fields and relations. The optional optimizer can prune unused columns and nested results. |
-| Two screens request overlapping data | Compare the query plans. Compatible views can share server work. Different permissions, limits, or grouping can require separate subscriptions. |
+**Try locked task** rejects the batch. No follow-up remains. **Finish review** marks the review complete and adds **Notify the team**. The [SQLite example](https://github.com/doeixd/uivm/blob/main/examples/sqlite-drizzle/run.mjs) repeats this across tables and verifies the writes after restarting the database.
+
+### Load another page on demand
+
+In `tasks.ts`, chain `.limit(1)` after `.orderBy(...)` in `projectTodos`. In `main.tsx`, import `projectTodos` from `./tasks` and `adaptMountedView` from `@doeixd/uivm/solid`. Replace the `list` declaration with the following.
+
+```tsx
+const page = client.mount(projectTodos, { params: { projectId } });
+const list = adaptMountedView(page, { ownsMounted: true, parkMs: 0 });
+```
+
+Replace the **Open only** label and its checkbox with this button. This example renders the paged server view directly.
+
+```tsx
+<button onPointerEnter={() => page.prefetchMore(1)}
+        onClick={() => page.loadMore(1)}>
+  Load one more
+</button>
+```
+
+Project 1 starts with **Locked task**. Hover to prepare the next row, then click to reveal **Review the PR**. `ownsMounted: true` lets the adapter release the mount when the component is disposed.
+
+### Preload a project on intent
+
+Import `projectTodos` from `./tasks` in `main.tsx`. Define `prepare` inside `App`, then replace the Project 2 button. Hovering or tabbing to it starts the request before the click.
+
+```tsx
+const prepare = () => client.preload(projectTodos, { projectId: ["p2"] }, { ttlMs: 10_000 });
+```
+
+```tsx
+<button onPointerEnter={prepare} onFocus={prepare} onClick={() => setProject("p2")}>
+  Project 2
+</button>
+```
+
+Click within ten seconds and the matching view can reuse the preload. To see the difference between preparing a destination and keeping a previous screen live, compare [Pulse’s preloads](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/client/issue-warming.ts) with its [parking limits](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/client/router-browser.ts).
+
+### Queue an edit and replay it
+
+In `tasks.ts`, wrap the client side of the transport. Replace the existing `client` declaration and leave the server unchanged.
+
+```ts
+import { createOfflineTransport } from "@doeixd/uivm/client";
+
+export const connection = createOfflineTransport(transport.client);
+export const client = db.createClient({ transport: connection, views: [projectTodos] });
+```
+
+Import `connection` in `main.tsx` and add these buttons to `App`.
+
+```tsx
+<>
+  <button onClick={() => connection.setOnline(false)}>Go offline</button>
+  <button onClick={() => connection.setOnline(true)}>Reconnect</button>
+</>
+```
+
+Go offline after the list loads, complete **Review the PR**, then reconnect.
+
+```text
+Before the edit     [Complete]  Review the PR
+Offline edit        [Reopen]    Review the PR — saving
+After reconnect     [Reopen]    Review the PR
+```
+
+This queue lives in memory. See [storage and replay limits](https://github.com/doeixd/uivm/blob/main/skills/uivm/references/transports-security-persistence.md) before persisting edits across reloads.
+
+### See what work an edit triggers
+
+In a development build, add this to `main.tsx` after the app mounts.
+
+```ts
+import { mountDevtools } from "@doeixd/uivm/devtools";
+
+const tools = mountDevtools(client);
+tools.setOpen(true);
+```
+
+Watch the live queries as you toggle **Open only**, then switch to **Project 2**. The first change filters the loaded rows. The second asks for a different set of server rows. For a DOM-level view, run `npm run demo` in the repository and inspect the per-row render counters.
 
 <details>
 <summary>How the build tools connect UI reads to query plans</summary>
+
+In the [two-view benchmark](https://github.com/doeixd/uivm/blob/main/scripts/bench.mjs), the issue list and its filtered counterpart share a server subscription once the optimizer combines their field requirements.
+
+| Initial load | Subscriptions | Data sent |
+| --- | ---: | ---: |
+| Separate views | 2 | 658.9 KB |
+| Merged views with unused columns removed | 1 | 90.0 KB |
 
 The [Solid compiler](https://github.com/doeixd/uivm/blob/main/packages/solid-compiler/src/field-demand.ts) inspects which fields components read. The [whole-app optimizer](https://github.com/doeixd/uivm/blob/main/packages/planner/src/optimizer.ts) traces those reads through derived views to their sources. It keeps fields required for keys, filters, and ordering. A dynamic property read can force it to keep a wider selection.
 
