@@ -359,6 +359,25 @@ const CSS = `
 .uvdt-tbl th{font-weight:500;color:var(--dm);background:var(--sf)}
 .uvdt-tbl tr:last-child td{border-bottom:none}
 .uvdt-empty{text-align:center;padding:20px 8px}
+@media(max-width:640px){
+[data-uivm-devtools][data-open="true"]{left:0!important;right:0!important;top:auto!important;bottom:0!important;width:100vw}
+[data-uivm-devtools][data-open="true"] .uvdt-panel{width:100vw!important;max-width:100vw!important;height:74dvh;max-height:calc(100dvh - 48px - env(safe-area-inset-top));border-radius:14px 14px 0 0;border-left:none;border-right:none;border-bottom:none;padding-bottom:env(safe-area-inset-bottom)}
+.uvdt-pill{padding:5px 9px;gap:6px;font-size:11px;max-width:calc(100vw - 20px)}
+.uvdt-pill .uvdt-mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.uvdt-hdr{cursor:default;padding:8px 10px;gap:6px}
+.uvdt-hdr .uvdt-dim{display:none}
+[data-uivm-devtools-wide]{display:none}
+.uvdt-btn{min-height:28px;padding:4px 8px}
+.uvdt-tabs{overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;gap:12px;padding:0 10px}
+.uvdt-tabs::-webkit-scrollbar{display:none}
+.uvdt-tab{flex:none;white-space:nowrap;padding:9px 2px}
+.uvdt-prof-bar{flex-wrap:wrap;gap:6px;padding:6px 10px}
+.uvdt-body{padding:8px 10px;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.uvdt-bar{flex-wrap:wrap;gap:6px}
+.uvdt-in{font-size:16px;min-height:34px}
+.uvdt-sgrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.uvdt-tbl{display:block;overflow-x:auto}
+}
 `;
 
 function append(parent: Node, child: Child): void {
@@ -676,6 +695,7 @@ export function mountDevtools(
     {
       "data-uivm-devtools": "true",
       "data-theme": theme,
+      "data-open": open ? "true" : "false",
       class: "uvdt-root",
     },
     el("style", undefined, CSS),
@@ -716,8 +736,8 @@ export function mountDevtools(
   function attachDrag(handleEl: HTMLElement, isLauncher: boolean): void {
     handleEl.addEventListener("pointerdown", (e: PointerEvent) => {
       if (e.button !== 0) return;
-      // Don't start drag when clicking header action buttons
-      if (!isLauncher && (e.target as HTMLElement | null)?.closest("button")) return;
+      // Don't start drag when clicking header action buttons, or on mobile full-width bottom sheet
+      if (!isLauncher && ((e.target as HTMLElement | null)?.closest("button") || (typeof window !== "undefined" && window.innerWidth <= 640))) return;
 
       const startX = e.clientX;
       const startY = e.clientY;
@@ -1580,6 +1600,7 @@ export function mountDevtools(
   function setOpen(next: boolean): void {
     if (unmounted) return;
     open = next;
+    rootEl.setAttribute("data-open", open ? "true" : "false");
     if (open) {
       snapshot = client.inspect();
       lastPaneFp = "";

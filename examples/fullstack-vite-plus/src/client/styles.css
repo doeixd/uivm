@@ -2986,7 +2986,7 @@ h1:focus,
     bottom: calc(58px + env(safe-area-inset-bottom));
   }
 
-  [data-uivm-devtools] {
+  [data-uivm-devtools][data-open="false"] {
     bottom: calc(58px + env(safe-area-inset-bottom)) !important;
     right: 10px !important;
   }
