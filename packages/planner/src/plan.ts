@@ -5,6 +5,7 @@ import {
   safeCleanupCollection,
   type ManualCollection,
 } from "./collections.js";
+import type { CompiledViewPlan, PushdownPredicateIr } from "./optimizer.js";
 import { getTableMeta, type TableKind, type TableMeta, type ViewDef } from "./query.js";
 
 export type Params = Readonly<Record<string, readonly unknown[]>>;
@@ -651,6 +652,7 @@ export function buildServerRootQuery(
  */
 export function computeWireProjectedColumns(
   view: ViewDef<any, any>,
+  privateColumns?: Readonly<Record<string, ReadonlySet<string>>>,
 ): Readonly<Record<string, readonly string[]>> | undefined {
   if (view.plan.wireProjection !== "minimal") return undefined;
   const stubs = {} as Record<string, Collection<any, string>>;
@@ -729,7 +731,10 @@ export function computeWireProjectedColumns(
       for (const val of Object.values(obj)) walkRefs(val, map);
     };
     for (const meta of aliasMeta.values()) {
-      if (meta.kind === "server") addCol(meta.name, meta.keyColumn);
+      if (meta.kind === "server") {
+        addCol(meta.name, meta.keyColumn);
+        if (meta.versionColumn) addCol(meta.name, meta.versionColumn);
+      }
     }
     walkRefs(ir.select, aliasMeta);
     for (const w of ir.where ?? []) walkRefs(unwrapWhere(w), aliasMeta);
@@ -739,12 +744,248 @@ export function computeWireProjectedColumns(
     for (const h of ir.having ?? []) walkRefs(h, aliasMeta);
     const out: Record<string, readonly string[]> = {};
     for (const [tableName, cols] of byTable) {
-      if (!opaqueTables.has(tableName)) out[tableName] = [...cols];
+      if (!opaqueTables.has(tableName)) {
+        const priv = privateColumns?.[tableName];
+        out[tableName] = priv ? [...cols].filter((c) => !priv.has(c)) : [...cols];
+      }
     }
     return out;
   } finally {
     for (const c of collections.reverse()) safeCleanupCollection(c);
   }
+}
+
+/**
+ * Safely merges compiler-proven `projectedColumns` with mandatory runtime columns
+ * (`keyColumn`, `versionColumn`, `where`, `join`, `orderBy`, `groupBy`, `having`,
+ * `params`, and include correlation keys) so compiled plans NEVER drop a required
+ * column at runtime.
+ */
+export function mergeCompiledProjectedColumns(
+  view: ViewDef<any, any>,
+  compiledColumns: Readonly<Record<string, readonly string[]>>,
+  privateColumns?: Readonly<Record<string, ReadonlySet<string>>>,
+): Readonly<Record<string, readonly string[]>> | undefined {
+  if (!compiledColumns || Object.keys(compiledColumns).length === 0) return undefined;
+  const stubs = {} as Record<string, Collection<any, string>>;
+  const idToMeta = new Map<string, TableMeta<any, any>>();
+  const collections: Array<Collection<any, string>> = [];
+  for (const [key, tableDef] of Object.entries(view.tables)) {
+    const meta = getTableMeta(tableDef as any);
+    const id = `__ivm_cproj__:${meta.name}`;
+    const stub = createLocalCollection(meta, [], id);
+    stubs[key] = stub;
+    collections.push(stub);
+    idToMeta.set(id, meta);
+  }
+  try {
+    const builder = (view.query as any)(new Query(), stubs);
+    const ir = (builder as { _getQuery?: () => any })._getQuery?.();
+    if (!ir || ir.fnWhere?.length) return undefined;
+    const aliasMeta = new Map<string, TableMeta<any, any>>();
+    const metaOfRef = (ref: any) => (ref?.collection?.id ? idToMeta.get(ref.collection.id) : undefined);
+    if (ir.from?.type === "collectionRef") {
+      const m = metaOfRef(ir.from);
+      if (m) aliasMeta.set(ir.from.alias, m);
+    }
+    for (const j of ir.join ?? []) {
+      if (j?.from?.type === "collectionRef") {
+        const m = metaOfRef(j.from);
+        if (m) aliasMeta.set(j.from.alias, m);
+      }
+    }
+
+    const mandatory = new Map<string, Set<string>>();
+    const addCol = (tableName: string, col: string) => {
+      let set = mandatory.get(tableName);
+      if (!set) mandatory.set(tableName, (set = new Set()));
+      set.add(col);
+    };
+
+    const walkMandatoryRefs = (node: unknown, map: ReadonlyMap<string, TableMeta<any, any>>) => {
+      if (!node || typeof node !== "object") return;
+      const obj = node as Record<string, any>;
+      if (obj.type === "ref") {
+        const alias = aliasOf(obj);
+        const meta = alias ? map.get(alias) : undefined;
+        if (!meta || meta.kind !== "server") return;
+        const p: readonly string[] = obj.path ?? [];
+        if (p.length >= 2) addCol(meta.name, String(p[p.length - 1]));
+        return;
+      }
+      if (obj.type === "includesSubquery") {
+        const childFrom = obj.query?.from;
+        const childMeta = childFrom?.type === "collectionRef" ? metaOfRef(childFrom) : undefined;
+        const childMap = new Map(map);
+        if (childMeta && childFrom?.alias) {
+          childMap.set(childFrom.alias, childMeta);
+          if (childMeta.kind === "server") {
+            addCol(childMeta.name, childMeta.keyColumn);
+            if (childMeta.versionColumn) addCol(childMeta.name, childMeta.versionColumn);
+          }
+        }
+        walkMandatoryRefs(obj.correlationField, map);
+        walkMandatoryRefs(obj.childCorrelationField, childMap);
+        for (const w of obj.query?.where ?? []) walkMandatoryRefs(unwrapWhere(w), childMap);
+        for (const o of obj.query?.orderBy ?? []) walkMandatoryRefs(o?.expression, childMap);
+        return;
+      }
+      if (Array.isArray(obj)) {
+        for (const item of obj) walkMandatoryRefs(item, map);
+        return;
+      }
+      if (obj.type === "func" || obj.type === "agg") {
+        for (const arg of obj.args ?? []) walkMandatoryRefs(arg, map);
+        return;
+      }
+      for (const val of Object.values(obj)) walkMandatoryRefs(val, map);
+    };
+
+    for (const meta of aliasMeta.values()) {
+      if (meta.kind === "server") {
+        addCol(meta.name, meta.keyColumn);
+        if (meta.versionColumn) addCol(meta.name, meta.versionColumn);
+      }
+    }
+    for (const spec of view.plan.params) {
+      const m = aliasMeta.get(spec.serverAlias);
+      if (m && m.kind === "server") addCol(m.name, spec.serverColumn);
+    }
+    for (const w of ir.where ?? []) walkMandatoryRefs(unwrapWhere(w), aliasMeta);
+    for (const j of ir.join ?? []) walkMandatoryRefs(j?.on, aliasMeta);
+    for (const o of ir.orderBy ?? []) walkMandatoryRefs(o?.expression, aliasMeta);
+    for (const g of ir.groupBy ?? []) walkMandatoryRefs(g, aliasMeta);
+    for (const h of ir.having ?? []) walkMandatoryRefs(h, aliasMeta);
+    if (ir.select) {
+      // Only scan includes inside select for mandatory correlation keys
+      const scanInc = (node: unknown) => {
+        if (!node || typeof node !== "object") return;
+        const obj = node as Record<string, any>;
+        if (obj.type === "includesSubquery") {
+          walkMandatoryRefs(obj, aliasMeta);
+          return;
+        }
+        if (!("type" in obj)) {
+          for (const val of Object.values(obj)) scanInc(val);
+        }
+      };
+      scanInc(ir.select);
+    }
+
+    const out: Record<string, readonly string[]> = {};
+    for (const [tableName, cols] of Object.entries(compiledColumns)) {
+      if (!Array.isArray(cols) || cols.length === 0) continue;
+      const priv = privateColumns?.[tableName];
+      const merged = new Set<string>();
+      for (const c of cols) {
+        if (!priv?.has(c)) merged.add(c);
+      }
+      for (const req of mandatory.get(tableName) ?? []) {
+        if (!priv?.has(req)) merged.add(req);
+      }
+      out[tableName] = [...merged].sort();
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  } finally {
+    for (const c of collections.reverse()) safeCleanupCollection(c);
+  }
+}
+
+/**
+ * Applies safe compiler optimizations (`prunedIncludes`, `wireProjection`, `projectedColumns`)
+ * onto a runtime `CutPlan` without mutating the original plan.
+ */
+export function applyCompiledPlanToCutPlan(
+  plan: CutPlan,
+  compiledView: CompiledViewPlan,
+): CutPlan {
+  const prunedIncSet =
+    compiledView.prunedIncludes && compiledView.prunedIncludes.length > 0
+      ? new Set(compiledView.prunedIncludes)
+      : undefined;
+  const serverIncludes = prunedIncSet
+    ? plan.server.includes.filter((inc) => !prunedIncSet.has(inc.field))
+    : plan.server.includes;
+  return {
+    ...plan,
+    wireProjection: compiledView.wireProjection,
+    ...(compiledView.projectedColumns ? { projectedColumns: compiledView.projectedColumns } : {}),
+    server: {
+      ...plan.server,
+      includes: serverIncludes,
+    },
+  };
+}
+
+/** Pure runtime evaluator for compiler-verified IR pushdown predicates. */
+export function evaluatePushdownPredicate(
+  row: Readonly<Record<string, unknown>>,
+  predicate: PushdownPredicateIr,
+  params?: Params,
+): boolean {
+  switch (predicate.op) {
+    case "and":
+      return predicate.args.every((arg) => evaluatePushdownPredicate(row, arg, params));
+    case "or":
+      return predicate.args.some((arg) => evaluatePushdownPredicate(row, arg, params));
+    case "isNull":
+      return row[predicate.field] === null || row[predicate.field] === undefined;
+    case "isNotNull":
+      return row[predicate.field] !== null && row[predicate.field] !== undefined;
+    case "inArray": {
+      const val = row[predicate.field];
+      const list =
+        predicate.values ??
+        (predicate.param && params ? resolveParamValues(params, predicate.param) : undefined);
+      return Array.isArray(list) ? list.includes(val) : false;
+    }
+    case "eq":
+    case "neq":
+    case "gt":
+    case "gte":
+    case "lt":
+    case "lte": {
+      const left = row[predicate.field];
+      const right =
+        predicate.param !== undefined && params
+          ? resolveParamValues(params, predicate.param)?.[0]
+          : predicate.value;
+      if (predicate.op === "eq") return left === right;
+      if (predicate.op === "neq") return left !== right;
+      if (typeof left === "number" && typeof right === "number") {
+        if (predicate.op === "gt") return left > right;
+        if (predicate.op === "gte") return left >= right;
+        if (predicate.op === "lt") return left < right;
+        return left <= right;
+      }
+      if (typeof left === "string" && typeof right === "string") {
+        if (predicate.op === "gt") return left > right;
+        if (predicate.op === "gte") return left >= right;
+        if (predicate.op === "lt") return left < right;
+        return left <= right;
+      }
+      return false;
+    }
+  }
+}
+
+function resolveParamValues(params: Params, paramName: string): readonly unknown[] | undefined {
+  if (paramName in params) return params[paramName];
+  for (const [k, v] of Object.entries(params)) {
+    if (k.endsWith(`.${paramName}`)) return v;
+  }
+  return undefined;
+}
+
+export function evaluatePushdownPredicates(
+  row: Readonly<Record<string, unknown>>,
+  predicates: readonly PushdownPredicateIr[],
+  params?: Params,
+): boolean {
+  for (const pred of predicates) {
+    if (!evaluatePushdownPredicate(row, pred, params)) return false;
+  }
+  return true;
 }
 
 /**

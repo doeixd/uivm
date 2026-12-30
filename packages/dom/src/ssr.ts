@@ -10,6 +10,17 @@
  */
 import { flush, mount } from "./index.js";
 import {
+  BOOLEAN_ATTRS,
+  camelToKebab,
+  escapeHtmlAttr,
+  escapeHtmlText,
+  isSsrHtmlChunk,
+  SSR_FLAG,
+  SSR_HYDRATION_MARKERS,
+  SSR_STRING_MODE,
+  VOID_ELEMENTS,
+} from "./template-runtime.js";
+import {
   beginSsrHeadCapture,
   endSsrHeadCapture,
   mergeHeadDescriptors,
@@ -20,6 +31,8 @@ import {
 } from "./head.js";
 
 export {
+  escapeHtmlText as escapeHtml,
+  escapeHtmlAttr as escapeAttr,
   mergeHeadDescriptors,
   renderHeadToHtml,
   type HeadDescriptor,
@@ -27,57 +40,8 @@ export {
   type HeadMetaTag,
 };
 
-const VOID_ELEMENTS = new Set([
-  "area",
-  "base",
-  "br",
-  "col",
-  "embed",
-  "hr",
-  "img",
-  "input",
-  "link",
-  "meta",
-  "param",
-  "source",
-  "track",
-  "wbr",
-]);
-
-const BOOLEAN_ATTRS = new Set([
-  "disabled",
-  "checked",
-  "selected",
-  "readonly",
-  "required",
-  "multiple",
-  "novalidate",
-  "hidden",
-  "open",
-  "autofocus",
-  "autoplay",
-  "controls",
-  "loop",
-  "muted",
-  "defer",
-  "async",
-]);
-
-export function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
-export function escapeAttr(str: string): string {
-  return escapeHtml(str).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-
-function camelToKebab(prop: string): string {
-  if (prop.startsWith("--")) return prop;
-  return prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
-}
+const escapeHtml = escapeHtmlText;
+const escapeAttr = escapeHtmlAttr;
 
 class SsrNode {
   parentNode: SsrNode | null = null;
@@ -483,14 +447,14 @@ export function createSsrDocument(): SsrDocument {
 export interface RenderToHtmlOptions {
   /** Optional `data-theme` attribute applied on the virtual `documentElement` during SSR. */
   readonly theme?: string;
+  /** Emit explicit `<!---->` markers between adjacent dynamic text slots during SSR. */
+  readonly hydrationMarkers?: boolean;
 }
 
-const SSR_FLAG = Symbol.for("uivm.ssr.active");
-
 /**
- * Renders any `@doeixd/uivm/dom` tree (`h.*`, `mountSurface`, `mountRouterOutlet`) to
- * a strictly XSS-escaped HTML string on the server with ZERO browser/jsdom dependency
- * and automatic cleanup of all Solid owners and server cuts.
+ * Renders any `@doeixd/uivm/dom` tree (`h.*`, `CompiledTemplate`, `mountSurface`,
+ * `mountRouterOutlet`) to a strictly XSS-escaped HTML string on the server with ZERO
+ * browser/jsdom dependency and automatic cleanup of all Solid owners and server cuts.
  */
 export function renderToHtml(
   renderFn: () => Node,
@@ -505,14 +469,23 @@ export function renderToHtml(
   const hadDocument = "document" in g;
   const prevDocument = g.document;
   const prevSsrFlag = g[SSR_FLAG];
+  const prevStringMode = g[SSR_STRING_MODE];
+  const prevHydrationMarkers = g[SSR_HYDRATION_MARKERS];
   g.document = ssrDoc;
   g[SSR_FLAG] = true;
+  g[SSR_STRING_MODE] = true;
+  if (options?.hydrationMarkers) g[SSR_HYDRATION_MARKERS] = true;
 
   let handle: ReturnType<typeof mount> | undefined;
   try {
     handle = mount(host as unknown as Element, renderFn);
     flush();
-    return host.childNodes.map((c) => c.toHtml()).join("");
+    if (host.childNodes.length === 1 && isSsrHtmlChunk(host.childNodes[0])) {
+      return host.childNodes[0].html;
+    }
+    return host.childNodes
+      .map((c) => (isSsrHtmlChunk(c) ? c.html : c.toHtml()))
+      .join("");
   } finally {
     try {
       handle?.unmount();
@@ -521,6 +494,10 @@ export function renderToHtml(
     }
     if (prevSsrFlag === undefined) delete g[SSR_FLAG];
     else g[SSR_FLAG] = prevSsrFlag;
+    if (prevStringMode === undefined) delete g[SSR_STRING_MODE];
+    else g[SSR_STRING_MODE] = prevStringMode;
+    if (prevHydrationMarkers === undefined) delete g[SSR_HYDRATION_MARKERS];
+    else g[SSR_HYDRATION_MARKERS] = prevHydrationMarkers;
     if (hadDocument) g.document = prevDocument;
     else delete g.document;
   }

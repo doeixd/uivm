@@ -33,13 +33,115 @@ export const ATTR_BRAND: unique symbol = Symbol("ivm.attr") as never;
 
 export type MaybeAccessor<T> = T | (() => T);
 
+export type Truthy<T> = Exclude<NonNullable<T>, false | "" | 0>;
+
+export type ButtonType = "button" | "submit" | "reset";
+
+export type LinkTarget = "_self" | "_blank" | "_parent" | "_top" | (string & {});
+
+export type FormMethod = "get" | "post" | "dialog" | (string & {});
+
+export type AriaRole =
+  | "alert"
+  | "alertdialog"
+  | "application"
+  | "article"
+  | "banner"
+  | "button"
+  | "cell"
+  | "checkbox"
+  | "columnheader"
+  | "combobox"
+  | "complementary"
+  | "contentinfo"
+  | "dialog"
+  | "document"
+  | "feed"
+  | "figure"
+  | "form"
+  | "grid"
+  | "gridcell"
+  | "group"
+  | "heading"
+  | "img"
+  | "link"
+  | "list"
+  | "listbox"
+  | "listitem"
+  | "log"
+  | "main"
+  | "marquee"
+  | "math"
+  | "menu"
+  | "menubar"
+  | "menuitem"
+  | "menuitemcheckbox"
+  | "menuitemradio"
+  | "navigation"
+  | "none"
+  | "note"
+  | "option"
+  | "presentation"
+  | "progressbar"
+  | "radio"
+  | "radiogroup"
+  | "region"
+  | "row"
+  | "rowgroup"
+  | "rowheader"
+  | "scrollbar"
+  | "search"
+  | "searchbox"
+  | "separator"
+  | "slider"
+  | "spinbutton"
+  | "status"
+  | "switch"
+  | "tab"
+  | "table"
+  | "tablist"
+  | "tabpanel"
+  | "term"
+  | "textbox"
+  | "timer"
+  | "toolbar"
+  | "tooltip"
+  | "tree"
+  | "treegrid"
+  | "treeitem"
+  | (string & {});
+
+export type InputMode =
+  | "none"
+  | "text"
+  | "decimal"
+  | "numeric"
+  | "tel"
+  | "search"
+  | "email"
+  | "url"
+  | (string & {});
+
+export type EnterKeyHint =
+  | "enter"
+  | "done"
+  | "go"
+  | "next"
+  | "previous"
+  | "search"
+  | "send"
+  | (string & {});
+
+export type PopoverMode = "auto" | "manual" | boolean | (string & {});
+
 export type ClassValue =
   | string
   | false
   | null
   | undefined
+  | (() => ClassValue)
   | ReadonlyArray<ClassValue>
-  | Readonly<Record<string, boolean | null | undefined>>;
+  | Readonly<Record<string, MaybeAccessor<boolean | null | undefined>>>;
 
 export type StyleObject = Partial<
   Omit<
@@ -116,7 +218,7 @@ export type ElementForTag<TTag extends string> = TTag extends keyof HTMLElementT
     ? SVGElementTagNameMap[TTag]
     : Element;
 
-export type TargetedEvent<E extends Event, El extends Element> = E & {
+export type TargetedEvent<E extends Event, El extends Element> = Omit<E, "currentTarget"> & {
   readonly currentTarget: El;
 };
 
@@ -166,6 +268,21 @@ export interface BaseEventProps<El extends Element> {
   readonly onCopy?: (event: TargetedEvent<ClipboardEvent, El>) => void;
   readonly onCut?: (event: TargetedEvent<ClipboardEvent, El>) => void;
   readonly onPaste?: (event: TargetedEvent<ClipboardEvent, El>) => void;
+  readonly onBeforeInput?: (event: TargetedEvent<InputEvent, El>) => void;
+  readonly onSelect?: (event: TargetedEvent<Event, El>) => void;
+  readonly onToggle?: (event: TargetedEvent<Event, El>) => void;
+  readonly onClose?: (event: TargetedEvent<Event, El>) => void;
+  readonly onCancel?: (event: TargetedEvent<Event, El>) => void;
+  readonly onInvalid?: (event: TargetedEvent<Event, El>) => void;
+  readonly onAnimationStart?: (event: TargetedEvent<AnimationEvent, El>) => void;
+  readonly onAnimationEnd?: (event: TargetedEvent<AnimationEvent, El>) => void;
+  readonly onAnimationIteration?: (event: TargetedEvent<AnimationEvent, El>) => void;
+  readonly onTransitionStart?: (event: TargetedEvent<TransitionEvent, El>) => void;
+  readonly onTransitionEnd?: (event: TargetedEvent<TransitionEvent, El>) => void;
+  readonly onTransitionCancel?: (event: TargetedEvent<TransitionEvent, El>) => void;
+  readonly onCompositionStart?: (event: TargetedEvent<CompositionEvent, El>) => void;
+  readonly onCompositionUpdate?: (event: TargetedEvent<CompositionEvent, El>) => void;
+  readonly onCompositionEnd?: (event: TargetedEvent<CompositionEvent, El>) => void;
   readonly onLoad?: (event: TargetedEvent<Event, El>) => void;
   readonly onError?: (event: TargetedEvent<Event, El>) => void;
 }
@@ -184,7 +301,7 @@ export interface GlobalElementProps<El extends Element> {
   readonly style?: MaybeAccessor<StyleObject | null | undefined>;
   readonly id?: MaybeAccessor<string | null | undefined>;
   readonly title?: MaybeAccessor<string | null | undefined>;
-  readonly role?: MaybeAccessor<string | null | undefined>;
+  readonly role?: MaybeAccessor<AriaRole | null | undefined>;
   readonly hidden?: MaybeAccessor<boolean>;
   readonly tabIndex?: MaybeAccessor<number | null | undefined>;
   readonly tabindex?: MaybeAccessor<number | null | undefined>;
@@ -198,11 +315,11 @@ export interface GlobalElementProps<El extends Element> {
   readonly slot?: MaybeAccessor<string | null | undefined>;
   readonly part?: MaybeAccessor<string | null | undefined>;
   readonly inert?: MaybeAccessor<boolean>;
-  readonly inputMode?: MaybeAccessor<string | null | undefined>;
-  readonly inputmode?: MaybeAccessor<string | null | undefined>;
-  readonly enterKeyHint?: MaybeAccessor<string | null | undefined>;
-  readonly enterkeyhint?: MaybeAccessor<string | null | undefined>;
-  readonly popover?: MaybeAccessor<string | boolean | null | undefined>;
+  readonly inputMode?: MaybeAccessor<InputMode | null | undefined>;
+  readonly inputmode?: MaybeAccessor<InputMode | null | undefined>;
+  readonly enterKeyHint?: MaybeAccessor<EnterKeyHint | null | undefined>;
+  readonly enterkeyhint?: MaybeAccessor<EnterKeyHint | null | undefined>;
+  readonly popover?: MaybeAccessor<PopoverMode | null | undefined>;
   readonly autofocus?: MaybeAccessor<boolean>;
   readonly autoFocus?: MaybeAccessor<boolean>;
   /** Imperative DOM ref callback (never evaluated as a getter; optional cleanup runs on disposal). */
@@ -452,7 +569,7 @@ export interface SvgPresentationProps {
 export interface HtmlElementSpecificPropsMap {
   readonly a: {
     readonly href?: MaybeAccessor<string | null | undefined>;
-    readonly target?: MaybeAccessor<string | null | undefined>;
+    readonly target?: MaybeAccessor<LinkTarget | null | undefined>;
     readonly rel?: MaybeAccessor<string | null | undefined>;
     readonly download?: MaybeAccessor<string | boolean | null | undefined>;
     readonly hrefLang?: MaybeAccessor<string | null | undefined>;
@@ -464,7 +581,7 @@ export interface HtmlElementSpecificPropsMap {
   };
   readonly area: {
     readonly href?: MaybeAccessor<string | null | undefined>;
-    readonly target?: MaybeAccessor<string | null | undefined>;
+    readonly target?: MaybeAccessor<LinkTarget | null | undefined>;
     readonly rel?: MaybeAccessor<string | null | undefined>;
     readonly alt?: MaybeAccessor<string | null | undefined>;
     readonly coords?: MaybeAccessor<string | null | undefined>;
@@ -484,13 +601,13 @@ export interface HtmlElementSpecificPropsMap {
   };
   readonly base: {
     readonly href?: MaybeAccessor<string | null | undefined>;
-    readonly target?: MaybeAccessor<string | null | undefined>;
+    readonly target?: MaybeAccessor<LinkTarget | null | undefined>;
   };
   readonly blockquote: {
     readonly cite?: MaybeAccessor<string | null | undefined>;
   };
   readonly button: {
-    readonly type?: MaybeAccessor<"button" | "submit" | "reset" | (string & {}) | null | undefined>;
+    readonly type?: MaybeAccessor<ButtonType | null | undefined>;
     readonly disabled?: MaybeAccessor<boolean>;
     readonly name?: MaybeAccessor<string | null | undefined>;
     readonly value?: MaybeAccessor<string | number | null | undefined>;
@@ -543,11 +660,11 @@ export interface HtmlElementSpecificPropsMap {
   };
   readonly form: {
     readonly action?: MaybeAccessor<string | null | undefined>;
-    readonly method?: MaybeAccessor<"get" | "post" | "dialog" | (string & {}) | null | undefined>;
+    readonly method?: MaybeAccessor<FormMethod | null | undefined>;
     readonly enctype?: MaybeAccessor<string | null | undefined>;
     readonly encType?: MaybeAccessor<string | null | undefined>;
     readonly name?: MaybeAccessor<string | null | undefined>;
-    readonly target?: MaybeAccessor<string | null | undefined>;
+    readonly target?: MaybeAccessor<LinkTarget | null | undefined>;
     readonly novalidate?: MaybeAccessor<boolean>;
     readonly noValidate?: MaybeAccessor<boolean>;
     readonly autocomplete?: MaybeAccessor<string | null | undefined>;
@@ -851,17 +968,15 @@ export interface KnownAttrHelpers {
   Href(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
   Src(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
   Alt(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
-  Role(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
+  Role(value: MaybeAccessor<AriaRole | null | undefined>): AttrDescriptor;
   Rel(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
-  Target(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
+  Target(value: MaybeAccessor<LinkTarget | null | undefined>): AttrDescriptor;
   HtmlFor(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
   For(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
   Lang(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
   Dir(value: MaybeAccessor<"ltr" | "rtl" | "auto" | null | undefined>): AttrDescriptor;
   Action(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
-  Method(
-    value: MaybeAccessor<"get" | "post" | "dialog" | (string & {}) | null | undefined>,
-  ): AttrDescriptor;
+  Method(value: MaybeAccessor<FormMethod | null | undefined>): AttrDescriptor;
   Autocomplete(value: MaybeAccessor<string | null | undefined>): AttrDescriptor;
   Tabindex(value: MaybeAccessor<number | null | undefined>): AttrDescriptor;
   Colspan(value: MaybeAccessor<number | null | undefined>): AttrDescriptor;
@@ -1018,9 +1133,57 @@ export interface RowLens<A, E = unknown> {
 
 export interface SwitchMatchBranch<T = unknown> {
   readonly __uivmMatch: true;
-  readonly when: Accessor<T | false | null | undefined>;
-  readonly render: (value: Accessor<NonNullable<T>>) => DomChild;
+  readonly when: Accessor<T>;
+  readonly render: (value: Accessor<Truthy<T>>) => DomChild;
 }
+
+export interface ForLiveTemplateDirectOptions<
+  A,
+  E = unknown,
+  TTag extends keyof HTMLElementTagNameMap = "div",
+> {
+  readonly tag?: TTag;
+  readonly attrs?: TagAttrsInput<TTag>;
+  readonly loading?: () => DomChild;
+  readonly empty?: () => DomChild;
+  readonly onInitial?: (entry: Accessor<Entry<A, E>>) => DomChild;
+  readonly onFailure?: (cause: Accessor<Cause.Cause<E>>, entry: Accessor<Entry<A, E>>) => DomChild;
+  readonly disposeStream?: boolean;
+  readonly template: CompiledTemplate<Accessor<A>, any>;
+  readonly mapProps?: undefined;
+}
+
+export interface ForLiveTemplateMappedOptions<
+  A,
+  P,
+  E = unknown,
+  TKey extends string | number = string,
+  TTag extends keyof HTMLElementTagNameMap = "div",
+> {
+  readonly tag?: TTag;
+  readonly attrs?: TagAttrsInput<TTag>;
+  readonly loading?: () => DomChild;
+  readonly empty?: () => DomChild;
+  readonly onInitial?: (entry: Accessor<Entry<A, E>>) => DomChild;
+  readonly onFailure?: (cause: Accessor<Cause.Cause<E>>, entry: Accessor<Entry<A, E>>) => DomChild;
+  readonly disposeStream?: boolean;
+  readonly template: CompiledTemplate<P, any>;
+  readonly mapProps: (
+    value: Accessor<A>,
+    key: TKey,
+    result: Accessor<Entry<A, E>>,
+  ) => P;
+}
+
+export type ForLiveTemplateOptions<
+  A,
+  P = Accessor<A>,
+  E = unknown,
+  TKey extends string | number = string,
+  TTag extends keyof HTMLElementTagNameMap = "div",
+> =
+  | ForLiveTemplateDirectOptions<A, E, TTag>
+  | ForLiveTemplateMappedOptions<A, P, E, TKey, TTag>;
 
 export interface ForLiveOptions<
   A,
@@ -1044,6 +1207,65 @@ export interface ForLiveOptions<
     result: Accessor<Entry<A, E>>,
   ) => DomChild;
 }
+
+export interface ForArrayKeyedTemplateDirectOptions<T> {
+  readonly keyed: (item: T) => string | number;
+  readonly template: CompiledTemplate<Accessor<T>, any>;
+  readonly mapProps?: undefined;
+  readonly fallback?: () => DomChild;
+}
+
+export interface ForArrayKeyedTemplateMappedOptions<T, P> {
+  readonly keyed: (item: T) => string | number;
+  readonly template: CompiledTemplate<P, any>;
+  readonly mapProps: (item: Accessor<T>, index: Accessor<number>) => P;
+  readonly fallback?: () => DomChild;
+}
+
+export type ForArrayKeyedTemplateOptions<T, P = Accessor<T>> =
+  | ForArrayKeyedTemplateDirectOptions<T>
+  | ForArrayKeyedTemplateMappedOptions<T, P>;
+
+export interface ForArrayPositionalTemplateDirectOptions<T> {
+  readonly keyed: false;
+  readonly template: CompiledTemplate<Accessor<T>, any>;
+  readonly mapProps?: undefined;
+  readonly fallback?: () => DomChild;
+}
+
+export interface ForArrayPositionalTemplateMappedOptions<T, P> {
+  readonly keyed: false;
+  readonly template: CompiledTemplate<P, any>;
+  readonly mapProps: (item: Accessor<T>, index: number) => P;
+  readonly fallback?: () => DomChild;
+}
+
+export type ForArrayPositionalTemplateOptions<T, P = Accessor<T>> =
+  | ForArrayPositionalTemplateDirectOptions<T>
+  | ForArrayPositionalTemplateMappedOptions<T, P>;
+
+export interface ForArrayValueTemplateDirectOptions<T> {
+  readonly keyed?: true;
+  readonly template: CompiledTemplate<T, any>;
+  readonly mapProps?: undefined;
+  readonly fallback?: () => DomChild;
+}
+
+export interface ForArrayValueTemplateMappedOptions<T, P> {
+  readonly keyed?: true;
+  readonly template: CompiledTemplate<P, any>;
+  readonly mapProps: (item: T, index: Accessor<number>) => P;
+  readonly fallback?: () => DomChild;
+}
+
+export type ForArrayValueTemplateOptions<T, P = T> =
+  | ForArrayValueTemplateDirectOptions<T>
+  | ForArrayValueTemplateMappedOptions<T, P>;
+
+export type ForArrayTemplateOptions<T, P = any> =
+  | ForArrayKeyedTemplateOptions<T, P>
+  | ForArrayPositionalTemplateOptions<T, P>
+  | ForArrayValueTemplateOptions<T, P>;
 
 export interface ForArrayKeyedOptions<T> {
   readonly keyed: (item: T) => string | number;
@@ -1071,22 +1293,27 @@ export interface RepeatOptions {
 }
 
 export interface ShowKeyedOptions<T> {
-  readonly when: Accessor<T | null | undefined | false | "">;
+  readonly when: Accessor<T>;
   readonly keyed: true;
-  readonly render: (value: NonNullable<T>) => DomChild;
+  readonly render: (value: Truthy<T>) => DomChild;
   readonly fallback?: () => DomChild;
 }
 
 export interface ShowRetainedOptions<T> {
-  readonly when: Accessor<T | null | undefined | false | "">;
+  readonly when: Accessor<T>;
   readonly keyed?: false;
-  readonly render: (value: Accessor<NonNullable<T>>) => DomChild;
+  readonly render: (value: Accessor<Truthy<T>>) => DomChild;
   readonly fallback?: () => DomChild;
 }
 
 export type MatchTagHandlers<U extends { readonly _tag: string }> = {
   readonly [K in U["_tag"]]: (value: Accessor<Extract<U, { readonly _tag: K }>>) => DomChild;
 };
+
+export type MatchTagHandlersWithWildcard<U extends { readonly _tag: string }> =
+  Partial<MatchTagHandlers<U>> & {
+    readonly _: (value: Accessor<U>) => DomChild;
+  };
 
 export type BaseStreamOrView<A, E = unknown> =
   | LiveStream<A, E>
@@ -1208,9 +1435,25 @@ export type Html = HtmlTagBuilders &
      * - Arrays: default value-keyed `(item, index)`, custom `keyed: item => id`, or positional `keyed: false`
      * - Live UIVM views / streams / native TanStack DB collections: `{ tag, itemTag, itemAttrs, loading, empty, onInitial, onFailure, render }`
      */
+    for<A, P, TKey extends string | number = string, TTag extends keyof HTMLElementTagNameMap = "div">(
+      source: CollectionLike<A, TKey>,
+      options: ForLiveTemplateMappedOptions<A, P, unknown, TKey, TTag>,
+    ): HTMLElementTagNameMap[TTag];
+    for<A, TKey extends string | number = string, TTag extends keyof HTMLElementTagNameMap = "div">(
+      source: CollectionLike<A, TKey>,
+      options: ForLiveTemplateDirectOptions<A, unknown, TTag>,
+    ): HTMLElementTagNameMap[TTag];
     for<A, TKey extends string | number = string, TTag extends keyof HTMLElementTagNameMap = "div", TItemTag extends keyof HTMLElementTagNameMap = "div">(
       source: CollectionLike<A, TKey>,
       options: ForLiveOptions<A, unknown, TKey, TTag, TItemTag>,
+    ): HTMLElementTagNameMap[TTag];
+    for<A, P, E = unknown, TTag extends keyof HTMLElementTagNameMap = "div">(
+      source: StreamOrView<A, E>,
+      options: ForLiveTemplateMappedOptions<A, P, E, string, TTag>,
+    ): HTMLElementTagNameMap[TTag];
+    for<A, E = unknown, TTag extends keyof HTMLElementTagNameMap = "div">(
+      source: StreamOrView<A, E>,
+      options: ForLiveTemplateDirectOptions<A, E, TTag>,
     ): HTMLElementTagNameMap[TTag];
     for<A, E = unknown, TTag extends keyof HTMLElementTagNameMap = "div", TItemTag extends keyof HTMLElementTagNameMap = "div">(
       source: StreamOrView<A, E>,
@@ -1219,6 +1462,30 @@ export type Html = HtmlTagBuilders &
     for<T>(
       items: readonly T[] | Accessor<readonly T[] | null | undefined | false>,
       render: (item: T, index: Accessor<number>) => DomChild,
+    ): Comment;
+    for<T, P>(
+      items: readonly T[] | Accessor<readonly T[] | null | undefined | false>,
+      options: ForArrayKeyedTemplateMappedOptions<T, P>,
+    ): Comment;
+    for<T>(
+      items: readonly T[] | Accessor<readonly T[] | null | undefined | false>,
+      options: ForArrayKeyedTemplateDirectOptions<T>,
+    ): Comment;
+    for<T, P>(
+      items: readonly T[] | Accessor<readonly T[] | null | undefined | false>,
+      options: ForArrayPositionalTemplateMappedOptions<T, P>,
+    ): Comment;
+    for<T>(
+      items: readonly T[] | Accessor<readonly T[] | null | undefined | false>,
+      options: ForArrayPositionalTemplateDirectOptions<T>,
+    ): Comment;
+    for<T, P>(
+      items: readonly T[] | Accessor<readonly T[] | null | undefined | false>,
+      options: ForArrayValueTemplateMappedOptions<T, P>,
+    ): Comment;
+    for<T>(
+      items: readonly T[] | Accessor<readonly T[] | null | undefined | false>,
+      options: ForArrayValueTemplateDirectOptions<T>,
     ): Comment;
     for<T>(
       items: readonly T[] | Accessor<readonly T[] | null | undefined | false>,
@@ -1237,16 +1504,16 @@ export type Html = HtmlTagBuilders &
     repeat(options: RepeatOptions): Comment;
     /** Narrowed conditional rendering (positional retained form, or `{ when, keyed, render, fallback }` object form). */
     show<T>(
-      when: Accessor<T | null | undefined | false | "">,
-      render: (value: Accessor<NonNullable<T>>) => DomChild,
+      when: Accessor<T>,
+      render: (value: Accessor<Truthy<T>>) => DomChild,
       fallback?: () => DomChild,
     ): Comment;
     show<T>(options: ShowKeyedOptions<T>): Comment;
     show<T>(options: ShowRetainedOptions<T>): Comment;
     /** Ordered switch branch constructor for `h.switch([h.match(...), ...], fallback?)`. */
     match<T>(
-      when: Accessor<T | false | null | undefined>,
-      render: (value: Accessor<NonNullable<T>>) => DomChild,
+      when: Accessor<T>,
+      render: (value: Accessor<Truthy<T>>) => DomChild,
     ): SwitchMatchBranch<T>;
     /** Exhaustive discriminant table switch OR ordered first-match predicate switch. */
     switch<K extends string | number>(
@@ -1269,17 +1536,25 @@ export type Html = HtmlTagBuilders &
     ): Comment;
     matchTag<U extends { readonly _tag: string }>(
       value: Accessor<U>,
+      handlers: MatchTagHandlersWithWildcard<U>,
+    ): Comment;
+    matchTag<U extends { readonly _tag: string }>(
+      value: Accessor<U>,
       handlers: Partial<MatchTagHandlers<U>>,
       fallback: (value: Accessor<U>) => DomChild,
     ): Comment;
     when<T>(
-      condition: Accessor<T | false | null | undefined>,
-      render: (value: Accessor<T>) => DomChild,
+      condition: Accessor<T>,
+      render: (value: Accessor<Truthy<T>>) => DomChild,
       fallback?: () => DomChild,
     ): Node;
     text(value: MaybeAccessor<string | number | bigint | null | undefined>): Text;
     /** Experimental slot-based DOM skeleton template helper (`h.template((t, slot) => ...)`). */
     template<P, R extends Node = HTMLElement>(
+      definition: TemplateDefinition<P>,
+    ): CompiledTemplate<P, R>;
+    template<P, R extends Node = HTMLElement>(
+      name: string,
       definition: TemplateDefinition<P>,
     ): CompiledTemplate<P, R>;
     /** Accessible form renderer wired to a headless `HeadlessForm` controller. */

@@ -141,21 +141,31 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     const handle = mount(container, () => createPulseApp(client, router, controls));
     await wait(80);
 
-    // 2. Overview page renders all 3 seeded projects & live aggregate count (6 seeded issues)
+    // 2. Overview page renders all 3 seeded projects & live aggregate count (361 real SolidJS issues)
     expect(container.querySelectorAll("[data-project-card]").length).toBe(3);
-    expect(container.querySelector("[data-total-issues]")!.textContent).toBe("6");
+    expect(container.querySelector("[data-total-issues]")!.textContent).toBe("361");
 
-    // 3. Navigate into nested Project Issues page (/projects/p-core/issues)
+    // 3. Navigate into nested Project Issues page (/projects/p-core/issues) -> paginated 25-row initial window!
     (container.querySelector('[data-project-card="p-core"]') as HTMLElement).click();
     flush();
     await wait(80);
-    expect(container.querySelectorAll("[data-issue-row]").length).toBe(3);
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(25);
     expect(
-      container.querySelector('[data-issue-row="i-102"] [data-comment-count]')?.textContent,
+      container.querySelector('[data-issue-row="solid-5798"] [data-comment-count]')?.textContent,
     ).toBe("2");
     expect(
-      container.querySelector('[data-issue-row="i-101"] [data-comment-count]')?.textContent,
+      container.querySelector('[data-issue-row="solid-5796"] [data-comment-count]')?.textContent,
     ).toBe("0");
+
+    // 3b. Pagination: "Load 25 more" expands live cut window 25 -> 50 without remounting existing rows!
+    const existingTopRow = container.querySelector('[data-issue-row="solid-5798"]');
+    const loadMoreBtn = container.querySelector("[data-load-more]") as HTMLButtonElement;
+    expect(loadMoreBtn).toBeTruthy();
+    loadMoreBtn.click();
+    flush();
+    await wait(80);
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(50);
+    expect(container.querySelector('[data-issue-row="solid-5798"]')).toBe(existingTopRow);
 
     // 4a. Validation UI: too-short title triggers structured inline error & does NOT create a row
     const input = container.querySelector("[data-new-issue-input]") as HTMLInputElement;
@@ -164,7 +174,7 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     (container.querySelector("[data-create-issue]") as HTMLButtonElement).click();
     flush();
     expect(container.querySelector("[data-validation-error]")?.textContent).toContain("at least 3");
-    expect(runtime1.repo.counts().issues).toBe(6);
+    expect(runtime1.repo.counts().issues).toBe(361);
 
     // 4b. Instant submit via "Add Issue" button (even without awaiting flush after input, and while a filter is active!)
     client.db.filters.set({ status: "done" });
@@ -173,13 +183,13 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     (container.querySelector("[data-create-issue]") as HTMLButtonElement).click();
     await wait(90);
     expect(container.querySelector("[data-validation-error]")).toBeNull();
-    expect(container.querySelectorAll("[data-issue-row]:not(.hidden)").length).toBe(4);
+    expect(container.querySelectorAll("[data-issue-row]:not(.hidden)").length).toBe(50);
     expect(client.db.filters.get().status).toBe("all");
-    expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 7, comments: 3 });
+    expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 362, comments: 13 });
 
     // 4c. Keyboard / Vim navigation, URL query-param sync, & Theme toggle
-    client.db.filters.set({ status: "in_progress", search: "paramEpoch" });
-    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues?status=in_progress&q=paramEpoch");
+    client.db.filters.set({ status: "backlog", search: "field guess" });
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues?status=backlog&q=field+guess");
     expect(container.querySelectorAll("[data-issue-row]:not(.hidden)").length).toBe(1);
     client.db.filters.set({ status: "all", search: "" });
     expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues");
@@ -213,22 +223,22 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     (container.querySelector("[data-create-batch]") as HTMLButtonElement).click();
     flush();
     await wait(90);
-    expect(container.querySelectorAll("[data-issue-row]").length).toBe(5);
-    expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 8, comments: 4 });
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(50);
+    expect(runtime1.repo.counts()).toEqual({ projects: 3, issues: 363, comments: 14 });
 
-    // 5. Navigate into nested Issue Detail page (/projects/p-core/issues/i-102) by clicking anywhere on the row!
+    // 5. Navigate into nested Issue Detail page (/projects/p-core/issues/solid-5798) by clicking anywhere on the row!
     const layoutElBefore = container.querySelector('[data-project-layout="p-core"]');
     expect(layoutElBefore).toBeTruthy();
-    const issueLink = container.querySelector('[data-open-issue="i-102"]') as HTMLAnchorElement;
-    expect(issueLink.getAttribute("href")).toBe("/projects/p-core/issues/i-102");
-    const issueRow102 = container.querySelector('[data-issue-row="i-102"] .issue-key') as HTMLElement;
-    issueRow102.click();
+    const issueLink = container.querySelector('[data-open-issue="solid-5798"]') as HTMLAnchorElement;
+    expect(issueLink.getAttribute("href")).toBe("/projects/p-core/issues/solid-5798");
+    const issueRow5798 = container.querySelector('[data-issue-row="solid-5798"] .issue-key') as HTMLElement;
+    issueRow5798.click();
     flush();
     await wait(90);
     // Persistent nested ProjectLayout stayed mounted (identical DOM node!)
     expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
     const titleInput = container.querySelector("[data-detail-title]") as HTMLInputElement;
-    expect(titleInput.value).toContain("paramEpoch");
+    expect(titleInput.value).toContain("field guess");
     expect(container.querySelectorAll("[data-comment-id]").length).toBe(2);
 
     const commentInput = container.querySelector("[data-comment-input]") as HTMLInputElement;
@@ -239,20 +249,20 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     flush();
     await wait(90);
     expect(container.querySelectorAll("[data-comment-id]").length).toBe(3);
-    expect(runtime1.repo.counts().comments).toBe(5);
+    expect(runtime1.repo.counts().comments).toBe(15);
 
     // 5a. Stepping next/previous issue with `j`/`k` (including held key `repeat: true`!) on IssueDetailPage
-    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("2 / 5");
+    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("3 / 50");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
     flush();
     await wait(95);
-    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues/i-103");
-    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("3 / 5");
-    // Holding `k` down (`repeat: true`) steps smoothly back to i-102!
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues/solid-5796");
+    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("4 / 50");
+    // Holding `k` down (`repeat: true`) steps smoothly back to solid-5798!
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", repeat: true, bubbles: true }));
     flush();
     await wait(95);
-    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues/i-102");
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues/solid-5798");
     expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
 
     // 5b. Browser Back from IssueDetail -> Issues adopts warm BFCache cut with 0 extra server subscribes!
@@ -266,9 +276,9 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues");
     expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
     expect(runtime1.server.stats().subscribeCount).toBe(subsBeforeBack);
-    expect(container.querySelectorAll("[data-issue-row]").length).toBe(5);
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(50);
     expect(
-      container.querySelector('[data-issue-row="i-102"] [data-comment-count]')?.textContent,
+      container.querySelector('[data-issue-row="solid-5798"] [data-comment-count]')?.textContent,
     ).toBe("3");
 
     // 6. Navigate to nested Project Settings page -> test offline mode & RBAC role toggle
@@ -276,12 +286,12 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     flush();
     await wait(80);
     const settingsName = container.querySelector("[data-settings-name]") as HTMLInputElement;
-    expect(settingsName.value).toBe("Core Runtime");
+    expect(settingsName.value).toBe("SolidJS Core & Signals");
 
     // Go offline -> edit project name -> buffered in offline queue -> reconnect & replay!
     (container.querySelector("[data-toggle-offline]") as HTMLButtonElement).click();
     expect(client.status().online).toBe(false);
-    settingsName.value = "Core Runtime v2";
+    settingsName.value = "SolidJS Core & Signals v2";
     settingsName.dispatchEvent(new Event("change", { bubbles: true }));
     flush();
     await wait(40);
@@ -298,11 +308,11 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     router.navigate("issues", { projectId: "p-core" });
     flush();
     await wait(80);
-    (container.querySelector('[data-delete-issue="i-101"]') as HTMLButtonElement).click();
+    (container.querySelector('[data-delete-issue="solid-5798"]') as HTMLButtonElement).click();
     flush();
     await wait(90);
     expect(container.textContent).toContain("RBAC Denied");
-    expect(runtime1.repo.counts().issues).toBe(8); // Not deleted!
+    expect(runtime1.repo.counts().issues).toBe(363); // Not deleted!
 
     // Clean teardown -> zero leaks!
     handle.unmount();
@@ -318,20 +328,20 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     // 7. Restart server from the SAME SQLite file -> verify ALL mutations survived!
     const runtime2 = createPulseRuntime({ dbPath });
     const reloaded = runtime2.repo.loadAll();
-    expect(reloaded.projects.find((p) => p.id === "p-core")?.name).toBe("Core Runtime v2");
+    expect(reloaded.projects.find((p) => p.id === "p-core")?.name).toBe("SolidJS Core & Signals v2");
     expect(reloaded.issues.some((i) => i.title === "Ship full-stack Vite+ template")).toBe(true);
     expect(reloaded.comments.some((c) => c.body === "Persisted straight into SQLite!")).toBe(true);
 
-    // 8. List-only SSR dehydration excludes full comment bodies/authors (Follow-up 6 Milestone 1)
+    // 8. List-only SSR dehydration sends ONLY the bounded 25-row page 1 and excludes full comment bodies!
     //    and Settings route omits unused `projectIssuesView`!
     const listSnap = pulseRouterDef.dehydrate(runtime2.server, "/projects/p-core/issues");
     expect(listSnap.tables.projects?.length).toBe(3);
-    expect(listSnap.tables.issues?.length).toBe(5);
+    expect(listSnap.tables.issues?.length).toBe(25);
     expect(listSnap.tables["__agg:issueCommentCounts"]?.length).toBeGreaterThanOrEqual(2);
     expect(listSnap.tables.comments).toBeUndefined();
     const listSnapJson = JSON.stringify(listSnap);
     expect(listSnapJson).not.toContain("Persisted straight into SQLite!");
-    expect(listSnapJson).not.toContain("Verified with tla-ts");
+    expect(listSnapJson).not.toContain("Reproduced on main — matches the D-34");
 
     const settingsSnap = pulseRouterDef.dehydrate(runtime2.server, "/projects/p-core/settings");
     expect(settingsSnap.tables.projects?.length).toBe(3);
@@ -344,9 +354,9 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     });
     expect(ssrRes.kind).toBe("ok");
     if (ssrRes.kind !== "ok") throw new Error("Expected ok SSR result");
-    expect(ssrRes.html).toContain("Core Runtime v2");
+    expect(ssrRes.html).toContain("SolidJS Core &amp; Signals v2");
     expect(ssrRes.html).toContain('action="/api/uivm/form/issue"');
-    expect(ssrRes.html).toContain('href="/projects/p-core/issues/i-102"');
+    expect(ssrRes.html).toContain('href="/projects/p-core/issues/solid-5798"');
     expect(ssrRes.html).toContain("Ship full-stack Vite+ template");
 
     const fd = new FormData();

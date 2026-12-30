@@ -109,8 +109,8 @@ describe("@doeixd/uivm/ssr — zero-dependency HTML SSR, streaming & zero-flash 
     ssrRouter.dispose();
     ssrClient.dispose();
 
-    // Verify semantic HTML, real <a href>, selected <option>, checked checkbox, & strict XSS escaping!
-    expect(html).toContain('<a href="/projects/p1/issues">Core Issues</a>');
+    // Verify semantic HTML, real <a href>, aria-current="page", selected <option>, checked checkbox, & strict XSS escaping!
+    expect(html).toContain('<a href="/projects/p1/issues" aria-current="page">Core Issues</a>');
     expect(html).toContain('Ship &lt;SSR&gt; &amp; HTML');
     expect(html).not.toContain("<script>alert(1)</script>");
     expect(html).toContain("Initial &lt;script&gt;alert(1)&lt;/script&gt; body");

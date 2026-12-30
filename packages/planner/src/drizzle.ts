@@ -10,6 +10,7 @@ import {
   type ParsedOrderBy,
   type SimpleComparison,
 } from "@tanstack/db";
+import type { CompiledPlanBundle } from "./optimizer.js";
 import { table, type Table, type TableOptions } from "./query.js";
 
 export interface DrizzleTableOptions<Row extends object, InputRow extends object = Row>
@@ -142,6 +143,29 @@ export interface SubsetLoadRequest {
   readonly table: string;
   readonly params: Record<string, readonly unknown[]>;
   readonly limit?: number;
+  /** Optional column allowlist (e.g. from `selectColumnsForView(compiledPlans, viewName, tableName)`). */
+  readonly columns?: readonly string[];
+}
+
+/**
+ * Resolves the minimal SQL `SELECT` column list for `(viewName, tableName)` from
+ * a build-time `CompiledPlanBundle`. Returns `undefined` when no closed projection
+ * is available (callers fall back to selecting all table columns).
+ */
+export function selectColumnsForView(
+  compiledPlans: CompiledPlanBundle | undefined,
+  viewName: string,
+  tableName: string,
+): readonly string[] | undefined {
+  if (!compiledPlans || compiledPlans.protocolVersion !== 1) return undefined;
+  const fromSql = compiledPlans.sqlProjections?.[viewName]?.[tableName];
+  if (Array.isArray(fromSql) && fromSql.length > 0) return fromSql;
+  const viewPlan = compiledPlans.views?.[viewName];
+  if (viewPlan && viewPlan.wireProjection === "minimal") {
+    const cols = viewPlan.projectedColumns?.[tableName];
+    if (Array.isArray(cols) && cols.length > 0) return cols;
+  }
+  return undefined;
 }
 
 /**
@@ -182,7 +206,7 @@ export interface DrizzleTableBinding<Row extends Record<string, unknown> = Recor
 }
 
 export interface DrizzleDbLike {
-  select(): any;
+  select(fields?: Record<string, any>): any;
   insert(table: any): any;
   update(table: any): any;
   delete(table: any): any;
@@ -296,7 +320,7 @@ export function createDrizzlePersistence(
       return out;
     },
 
-    async loadSubset({ table: tableName, params, limit }) {
+    async loadSubset({ table: tableName, params, limit, columns }) {
       const entry = resolved.get(tableName);
       if (!entry) return [];
       const conditions: unknown[] = [];
@@ -311,7 +335,18 @@ export function createDrizzlePersistence(
           conditions.push(options.inArray(col, values));
         }
       }
-      let query = db.select().from(entry.table);
+      let selectMap: Record<string, any> | undefined;
+      if (Array.isArray(columns) && columns.length > 0) {
+        selectMap = {};
+        if (entry.table[entry.keyColumn]) {
+          selectMap[entry.keyColumn] = entry.table[entry.keyColumn];
+        }
+        for (const colName of columns) {
+          if (entry.table[colName]) selectMap[colName] = entry.table[colName];
+        }
+        if (Object.keys(selectMap).length === 0) selectMap = undefined;
+      }
+      let query = (selectMap ? db.select(selectMap) : db.select()).from(entry.table);
       if (conditions.length === 1) {
         query = query.where(conditions[0]);
       } else if (conditions.length > 1 && options.and) {
@@ -954,7 +989,7 @@ export function createSqlitePersistence(
       return out;
     },
 
-    loadSubset({ table: tableName, params, limit }) {
+    loadSubset({ table: tableName, params, limit, columns }) {
       const entry = resolved.get(tableName);
       if (!entry) return [];
 
@@ -986,7 +1021,20 @@ export function createSqlitePersistence(
         }
       }
 
-      let sql = entry.selectSql;
+      let selectedCols: ResolvedSqliteColumn[] | undefined;
+      if (Array.isArray(columns) && columns.length > 0) {
+        const picked = new Map<string, ResolvedSqliteColumn>();
+        picked.set(entry.pkColumn.name, entry.pkColumn);
+        for (const req of columns) {
+          const col = entry.byPropOrName.get(req);
+          if (col) picked.set(col.name, col);
+        }
+        selectedCols = [...picked.values()];
+      }
+
+      let sql = selectedCols
+        ? `SELECT ${selectedCols.map((c) => quoteSqlIdent(c.name)).join(", ")} FROM ${quoteSqlIdent(entry.sqlTableName)}`
+        : entry.selectSql;
       if (clauses.length > 0) {
         sql += ` WHERE ${clauses.join(" AND ")}`;
       }
@@ -1004,7 +1052,10 @@ export function createSqlitePersistence(
       }
 
       const rows = db.prepare(sql).all(...boundValues);
-      return Array.isArray(rows) ? rows.map((r) => deserializeDbRow(entry, r)) : [];
+      if (!Array.isArray(rows)) return [];
+      if (!selectedCols) return rows.map((r) => deserializeDbRow(entry, r));
+      const partialEntry: ResolvedSqliteTable = { ...entry, columns: selectedCols };
+      return rows.map((r) => deserializeDbRow(partialEntry, r));
     },
   };
 }

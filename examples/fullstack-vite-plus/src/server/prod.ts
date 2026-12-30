@@ -21,7 +21,7 @@ const runtime = createPulseRuntime({ dbPath });
 const { url } = await startNodeServer({
   handler: runtime.handler,
   ssr: runtime.ssr,
-  getExtra: () => ({ role: runtime.getRole() }),
+  getExtra: () => ({ role: runtime.getRole(), apiDelayMs: runtime.getDelayMs() }),
   staticDir: distDir,
   port,
   onClose: () => runtime.close(),

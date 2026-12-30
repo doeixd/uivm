@@ -33,4 +33,5 @@ jobs:
           npm publish -w packages/core --access public --provenance
           npm publish -w packages/planner --access public --provenance
           npm publish -w packages/dom --access public --provenance
+          npm publish -w packages/solid-compiler --access public --provenance
           npm publish -w packages/uivm --access public --provenance

@@ -92,6 +92,108 @@ export interface DevtoolsLocalTableDetail {
   readonly sampleRows?: readonly unknown[];
 }
 
+export interface DevtoolsSchedulerJobSnapshot {
+  readonly id: string;
+  readonly view: string;
+  readonly priority?: string;
+  readonly requestedPriority?: string;
+  readonly effectivePriority: string;
+  readonly state?: string;
+  readonly reason?: string;
+  readonly confirmedRows?: number;
+  readonly loadedRows?: number;
+  readonly targetRows?: number;
+  readonly chunks?: number;
+  readonly bytes?: number;
+  readonly inFlight?: boolean;
+  readonly hasMore?: boolean;
+  readonly explanation?: string;
+  readonly promotionReason?: string;
+  readonly paramsRedacted?: boolean;
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly requestedLimit?: number;
+  readonly confirmedLimit?: number;
+  readonly cutId?: string;
+  readonly status?: {
+    readonly state: string;
+    readonly reason?: string;
+    readonly loadedRows: number;
+    readonly targetRows?: number;
+    readonly chunks: number;
+    readonly bytes?: number;
+    readonly inFlight: boolean;
+    readonly hasMore?: boolean;
+  };
+}
+
+export interface DevtoolsSchedulerSnapshot {
+  readonly jobs: readonly DevtoolsSchedulerJobSnapshot[];
+  readonly activeHolds?: readonly string[];
+  readonly activeHoldReasons?: readonly string[];
+  readonly holdCount?: number;
+  readonly inFlightCount?: number;
+  readonly metrics?: {
+    readonly prefetchedBytesUsed?: number;
+    readonly unusedBytesEvicted?: number;
+    readonly prefetchedBytesWasted?: number;
+    readonly totalBytesMeasured?: number;
+    readonly activeCuts?: number;
+    readonly parkedCuts?: number;
+    readonly promotions?: number;
+    readonly evictions?: number;
+  };
+  readonly cache?: {
+    readonly parkedViews?: number;
+    readonly maxViews?: number;
+    readonly estimatedBytes?: number;
+    readonly maxBytes?: number;
+  };
+}
+
+export interface DevtoolsNavigationRecord {
+  readonly navigationId: number;
+  readonly from?: string;
+  readonly to?: string;
+  readonly displayedRoute?: string;
+  readonly requestedRoute?: string;
+  readonly phase: string;
+  readonly outcome?: string;
+  readonly policySource?: string;
+  readonly holdMs?: number;
+  readonly holdRemainingMs?: number;
+  readonly holdReason?: string;
+  readonly timeToShellMs?: number;
+  readonly timeToUsableMs?: number;
+  readonly requiredKeys?: readonly string[];
+  readonly deferredKeys?: readonly string[];
+  readonly pendingRequired?: readonly string[];
+  readonly pendingDeferred?: readonly string[];
+  readonly indicatorVisible?: boolean;
+  readonly indicatorShown?: boolean;
+  readonly fallbackRevealed?: boolean;
+  readonly skeletonVisible?: boolean;
+  readonly warmHit?: boolean;
+  readonly cacheAdopted?: boolean;
+  readonly supersessionReason?: string;
+  readonly params?: Readonly<Record<string, unknown>>;
+}
+
+export interface DevtoolsOutletLike {
+  readonly transition?: () => {
+    readonly navigationId: number;
+    readonly from?: string;
+    readonly to?: string;
+    readonly phase: string;
+    readonly indicatorVisible: boolean;
+    readonly pendingRequired: readonly string[];
+    readonly pendingDeferred: readonly string[];
+    readonly holdRemainingMs: number;
+    readonly policySource?: string;
+    readonly supersessionReason?: string;
+  };
+  getTransitionHistory?(): readonly DevtoolsNavigationRecord[];
+}
+
 export interface DevtoolsInspectSnapshot {
   readonly lastWatermark: bigint;
   readonly status?: DevtoolsStatusSnapshot;
@@ -106,6 +208,10 @@ export interface DevtoolsInspectSnapshot {
   readonly localTables: Readonly<Record<string, number>>;
   readonly localTableDetails?: readonly DevtoolsLocalTableDetail[];
   readonly preloadCount: number;
+  /** Passive scheduler & warm-cache snapshot (reading never starts or retains queries). */
+  readonly scheduler?: DevtoolsSchedulerSnapshot;
+  /** Optional passive navigation lane history records. */
+  readonly navigationHistory?: readonly DevtoolsNavigationRecord[];
 }
 
 export interface DevtoolsClientLike {
@@ -129,6 +235,8 @@ export interface MountDevtoolsOptions {
   readonly theme?: "dark" | "light" | "system";
   /** Optional external TraceRecorder to share with Vite DevTools / CLI adapters. */
   readonly recorder?: TraceRecorder;
+  /** Optional router outlet handle for passive Navigation lane inspection. */
+  readonly outlet?: DevtoolsOutletLike;
 }
 
 export interface DevtoolsHandle {
@@ -159,7 +267,7 @@ interface RecordedEvent {
 }
 
 type Theme = "dark" | "light";
-type TabKey = "cuts" | "state" | "events";
+type TabKey = "cuts" | "scheduler" | "state" | "events";
 type EventFilter = "all" | "writes" | "views" | "errors";
 type Child = Node | string | number | false | null | undefined | readonly Child[];
 
@@ -169,79 +277,88 @@ const POS_STORAGE_KEY = "uivm:devtools:pos";
 /* Tailwind Zinc palette (dark + light) with restrained emerald/amber/red status tokens. */
 const CSS = `
 [data-uivm-devtools],[data-uivm-devtools] *{box-sizing:border-box}
-[data-uivm-devtools]{--dt-bg:#09090b;--dt-surface:#18181b;--dt-hover:#27272a;--dt-border:#27272a;--dt-border-hi:#3f3f46;--dt-text:#f4f4f5;--dt-strong:#fafafa;--dt-muted:#a1a1aa;--dt-dim:#71717a;--dt-code:#050507;--dt-code-fg:#d4d4d8;--dt-ok:#34d399;--dt-warn:#fbbf24;--dt-err:#f87171;--dt-dot-ok:#10b981;--dt-dot-warn:#f59e0b;--dt-dot-off:#ef4444;--dt-shadow:0 16px 40px rgba(0,0,0,.55)}
-[data-uivm-devtools][data-theme="light"]{--dt-bg:#ffffff;--dt-surface:#fafafa;--dt-hover:#f4f4f5;--dt-border:#e4e4e7;--dt-border-hi:#d4d4d8;--dt-text:#18181b;--dt-strong:#09090b;--dt-muted:#52525b;--dt-dim:#71717a;--dt-code:#f4f4f5;--dt-code-fg:#27272a;--dt-ok:#059669;--dt-warn:#d97706;--dt-err:#dc2626;--dt-dot-ok:#10b981;--dt-dot-warn:#f59e0b;--dt-dot-off:#ef4444;--dt-shadow:0 12px 32px rgba(9,9,11,.12),0 1px 3px rgba(9,9,11,.06)}
-.uvdt-root{position:fixed;z-index:999999;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:12px;color:var(--dt-text);-webkit-font-smoothing:antialiased;contain:layout style}
-.uvdt-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
-.uvdt-pill{display:inline-flex;align-items:center;gap:8px;background:var(--dt-bg);color:var(--dt-text);border:1px solid var(--dt-border);border-radius:8px;padding:6px 11px;cursor:grab;font:inherit;box-shadow:var(--dt-shadow);user-select:none;touch-action:none;transition:border-color .12s,background .12s}
-.uvdt-pill:hover{background:var(--dt-surface);border-color:var(--dt-border-hi)}
-.uvdt-pill.drag{cursor:grabbing}
-.uvdt-grip{color:var(--dt-dim);display:inline-flex;align-items:center;justify-content:center;flex:none}
+[data-uivm-devtools]{--bg:#09090b;--sf:#18181b;--hv:#27272a;--bd:#27272a;--bh:#3f3f46;--tx:#f4f4f5;--st:#fafafa;--mu:#a1a1aa;--dm:#71717a;--cd:#050507;--cf:#d4d4d8;--ok:#34d399;--wn:#fbbf24;--er:#f87171;--d1:#10b981;--d2:#f59e0b;--d3:#ef4444;--sh:0 16px 40px rgba(0,0,0,.55)}
+[data-uivm-devtools][data-theme="light"]{--bg:#fff;--sf:#fafafa;--hv:#f4f4f5;--bd:#e4e4e7;--bh:#d4d4d8;--tx:#18181b;--st:#09090b;--mu:#52525b;--dm:#71717a;--cd:#f4f4f5;--cf:#27272a;--ok:#059669;--wn:#d97706;--er:#dc2626;--sh:0 12px 32px rgba(9,9,11,.12),0 1px 3px rgba(9,9,11,.06)}
+.uvdt-root{position:fixed;z-index:999999;font:12px system-ui,-apple-system,sans-serif;color:var(--tx);contain:layout style}
+.uvdt-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.uvdt-pill,.uvdt-grip,.uvdt-tab,.uvdt-seg{display:inline-flex;align-items:center}
+.uvdt-hdr,.uvdt-prof-bar,.uvdt-row,.uvdt-bar,.uvdt-sec,.uvdt-top{display:flex;align-items:center}
+.uvdt-hdr,.uvdt-prof-bar,.uvdt-bar,.uvdt-sec,.uvdt-top{justify-content:space-between}
+.uvdt-pill{gap:8px;background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:6px 11px;cursor:grab;font:inherit;box-shadow:var(--sh);user-select:none;touch-action:none}
+.uvdt-pill:hover{background:var(--sf);border-color:var(--bh)}
+.uvdt-pill.drag,.uvdt-hdr.drag{cursor:grabbing}
+.uvdt-grip{color:var(--dm);flex:none}
 .uvdt-grip svg{display:block}
-.uvdt-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dt-dot-ok)}
-.uvdt-dot.warn{background:var(--dt-dot-warn)}
-.uvdt-dot.off{background:var(--dt-dot-off)}
-.uvdt-brand{font-weight:600;color:var(--dt-strong);letter-spacing:-.01em}
-.uvdt-muted{color:var(--dt-muted)}
-.uvdt-dim{color:var(--dt-dim)}
-.uvdt-ok{color:var(--dt-ok)}
-.uvdt-warn{color:var(--dt-warn)}
-.uvdt-err{color:var(--dt-err)}
-.uvdt-panel{width:460px;max-width:94vw;max-height:74vh;display:flex;flex-direction:column;background:var(--dt-bg);border:1px solid var(--dt-border);border-radius:10px;box-shadow:var(--dt-shadow);overflow:hidden;transition:width .15s}
+.uvdt-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--d1)}
+.uvdt-dot.warn{background:var(--d2)}
+.uvdt-dot.off{background:var(--d3)}
+.uvdt-brand{font-weight:600;color:var(--st)}
+.uvdt-muted,.uvdt-sub,.uvdt-sub-r{color:var(--mu)}
+.uvdt-dim,.uvdt-stat-l,.uvdt-empty{color:var(--dm)}
+.uvdt-ok{color:var(--ok)}
+.uvdt-warn{color:var(--wn)}
+.uvdt-err{color:var(--er)}
+.uvdt-panel{width:460px;max-width:94vw;max-height:74vh;display:flex;flex-direction:column;background:var(--bg);border:1px solid var(--bd);border-radius:10px;box-shadow:var(--sh);overflow:hidden}
 .uvdt-panel.wide{width:660px}
-.uvdt-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;background:var(--dt-surface);border-bottom:1px solid var(--dt-border);cursor:grab;user-select:none;touch-action:none}
-.uvdt-hdr.drag{cursor:grabbing}
-.uvdt-row{display:flex;align-items:center;gap:7px;min-width:0}
-.uvdt-btn{background:transparent;color:var(--dt-muted);border:1px solid transparent;border-radius:5px;padding:3px 7px;cursor:pointer;font:inherit;font-size:11px;transition:background .12s,color .12s}
-.uvdt-btn:hover{background:var(--dt-hover);color:var(--dt-strong)}
-.uvdt-btn.on{background:var(--dt-hover);color:var(--dt-strong);border-color:var(--dt-border-hi)}
-.uvdt-btn.rec{color:var(--dt-err);border-color:var(--dt-err)}
-.uvdt-prof-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 12px;background:var(--dt-surface);border-bottom:1px solid var(--dt-border);font-size:11px}
-.uvdt-insp{margin:8px 12px 0;padding:8px 10px;border:1px solid var(--dt-border-hi);border-radius:8px;background:var(--dt-surface)}
-.uvdt-chain{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding-top:6px;border-top:1px solid var(--dt-border)}
-.uvdt-chain-step{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;font-size:11px}
-.uvdt-hl{position:fixed;pointer-events:none;z-index:999998;border:2px solid #10b981;background:rgba(16,185,129,.12);border-radius:3px;transition:all .05s}
-.uvdt-tabs{display:flex;gap:14px;padding:0 12px;background:var(--dt-bg);border-bottom:1px solid var(--dt-border)}
-.uvdt-tab{background:transparent;color:var(--dt-dim);border:none;border-bottom:2px solid transparent;padding:8px 2px;margin-bottom:-1px;cursor:pointer;font:inherit;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:5px;transition:color .12s,border-color .12s}
-.uvdt-tab:hover{color:var(--dt-text)}
-.uvdt-tab.on{color:var(--dt-strong);border-bottom-color:var(--dt-strong)}
-.uvdt-cnt{font-size:11px;color:var(--dt-dim);font-weight:400}
-.uvdt-tab.on .uvdt-cnt{color:var(--dt-muted)}
-.uvdt-body{padding:10px 12px;overflow-y:auto;flex:1;line-height:1.45;scrollbar-width:thin;scrollbar-color:var(--dt-border-hi) transparent}
-.uvdt-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
-.uvdt-in{flex:1;background:var(--dt-surface);color:var(--dt-text);border:1px solid var(--dt-border);border-radius:6px;padding:5px 9px;font:inherit;font-size:12px;outline:none}
-.uvdt-in::placeholder{color:var(--dt-dim)}
-.uvdt-in:focus{border-color:var(--dt-border-hi)}
-.uvdt-sec{font-size:11px;font-weight:500;color:var(--dt-dim);margin:12px 0 6px;display:flex;align-items:center;justify-content:space-between}
+.uvdt-hdr,.uvdt-prof-bar{gap:8px;background:var(--sf);border-bottom:1px solid var(--bd)}
+.uvdt-hdr{padding:9px 12px;cursor:grab;user-select:none;touch-action:none}
+.uvdt-prof-bar,.uvdt-btn,.uvdt-cnt,.uvdt-sub,.uvdt-sub-r,.uvdt-stat-v,.uvdt-pre,.uvdt-seg-btn,.uvdt-ev-row,.uvdt-tbl,.uvdt-chain-step{font-size:11px}
+.uvdt-prof-bar{padding:5px 12px}
+.uvdt-row{gap:7px;min-width:0}
+.uvdt-btn,.uvdt-tab,.uvdt-seg-btn{background:transparent;cursor:pointer;font:inherit}
+.uvdt-btn{color:var(--mu);border:1px solid transparent;border-radius:5px;padding:3px 7px}
+.uvdt-btn:hover,.uvdt-btn.on{background:var(--hv);color:var(--st)}
+.uvdt-btn.on{border-color:var(--bh)}
+.uvdt-btn.rec{color:var(--er);border-color:var(--er)}
+.uvdt-insp{margin:8px 12px 0;padding:8px 10px;border:1px solid var(--bh);border-radius:8px;background:var(--sf)}
+.uvdt-chain{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding-top:6px;border-top:1px solid var(--bd)}
+.uvdt-chain-step{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px}
+.uvdt-hl{position:fixed;pointer-events:none;z-index:999998;border:2px solid #10b981;background:rgba(16,185,129,.12);border-radius:3px}
+.uvdt-tabs{display:flex;gap:14px;padding:0 12px;background:var(--bg);border-bottom:1px solid var(--bd)}
+.uvdt-tab{color:var(--dm);border:none;border-bottom:2px solid transparent;padding:8px 2px;margin-bottom:-1px;font-weight:500;gap:5px}
+.uvdt-tab:hover{color:var(--tx)}
+.uvdt-tab.on{color:var(--st);border-bottom-color:var(--st)}
+.uvdt-cnt{color:var(--dm);font-weight:400}
+.uvdt-tab.on .uvdt-cnt{color:var(--mu)}
+.uvdt-body{padding:10px 12px;overflow-y:auto;flex:1;line-height:1.45}
+.uvdt-bar{gap:8px;margin-bottom:8px}
+.uvdt-in{flex:1;background:var(--sf);color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:5px 9px;font:inherit;outline:none}
+.uvdt-in::placeholder{color:var(--dm)}
+.uvdt-in:focus{border-color:var(--bh)}
+.uvdt-sec{font-size:11px;font-weight:500;color:var(--dm);margin:12px 0 6px}
 .uvdt-sec:first-child{margin-top:0}
-.uvdt-list{border:1px solid var(--dt-border);border-radius:8px;overflow:hidden;background:var(--dt-surface)}
-.uvdt-card{border-bottom:1px solid var(--dt-border)}
-.uvdt-card:last-child{border-bottom:none}
-.uvdt-ch{display:flex;flex-direction:column;gap:3px;padding:8px 10px;cursor:pointer;user-select:none;transition:background .1s}
-.uvdt-ch:hover{background:var(--dt-hover)}
-.uvdt-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.uvdt-name{font-weight:500;color:var(--dt-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.uvdt-chev{color:var(--dt-dim);font-size:10px;width:10px;flex:none}
-.uvdt-sub{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding-left:17px;font-size:11px;color:var(--dt-muted)}
-.uvdt-sub-r{font-size:11px;color:var(--dt-muted);white-space:nowrap;flex:none}
-.uvdt-exp{padding:8px 10px 10px;border-top:1px solid var(--dt-border);background:var(--dt-bg)}
-.uvdt-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--dt-border)}
+.uvdt-list,.uvdt-status,.uvdt-seg{border:1px solid var(--bd);background:var(--sf)}
+.uvdt-list,.uvdt-status{border-radius:8px}
+.uvdt-list{overflow:hidden}
+.uvdt-card,.uvdt-ev{border-bottom:1px solid var(--bd)}
+.uvdt-card:last-child,.uvdt-ev:last-child{border-bottom:none}
+.uvdt-ch{display:flex;flex-direction:column;gap:3px;padding:8px 10px;cursor:pointer;user-select:none}
+.uvdt-ch:hover,.uvdt-ev:hover{background:var(--hv)}
+.uvdt-top{gap:10px}
+.uvdt-name{font-weight:500;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.uvdt-chev{color:var(--dm);font-size:10px;width:10px;flex:none}
+.uvdt-sub{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding-left:17px}
+.uvdt-sub-r{white-space:nowrap;flex:none}
+.uvdt-exp{padding:8px 10px 10px;border-top:1px solid var(--bd);background:var(--bg)}
+.uvdt-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--bd)}
 .uvdt-kv-row{display:flex;flex-direction:column;gap:1px}
-.uvdt-stat-l{font-size:10px;color:var(--dt-dim)}
-.uvdt-stat-v{font-size:11px;color:var(--dt-text)}
-.uvdt-pre{margin:0;padding:8px;border-radius:6px;background:var(--dt-code);border:1px solid var(--dt-border);color:var(--dt-code-fg);font-size:11px;line-height:1.45;max-height:210px;overflow:auto;white-space:pre-wrap;word-break:break-word}
-.uvdt-status{border:1px solid var(--dt-border);border-radius:8px;padding:9px 10px;margin-bottom:10px;background:var(--dt-surface)}
-.uvdt-sgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--dt-border)}
-.uvdt-seg{display:inline-flex;gap:2px;background:var(--dt-surface);border:1px solid var(--dt-border);border-radius:6px;padding:2px}
-.uvdt-seg-btn{background:transparent;color:var(--dt-muted);border:none;border-radius:4px;padding:2px 8px;cursor:pointer;font:inherit;font-size:11px}
-.uvdt-seg-btn:hover{color:var(--dt-strong)}
-.uvdt-seg-btn.on{background:var(--dt-hover);color:var(--dt-strong);font-weight:500}
-.uvdt-ev{border-bottom:1px solid var(--dt-border);padding:6px 8px;cursor:pointer}
-.uvdt-ev:last-child{border-bottom:none}
-.uvdt-ev:hover{background:var(--dt-hover)}
-.uvdt-ev-row{display:flex;align-items:baseline;gap:8px;font-size:11px}
+.uvdt-stat-l,.uvdt-tbl th{font-size:10px}
+.uvdt-stat-v{color:var(--tx)}
+.uvdt-pre{margin:0;padding:8px;border-radius:6px;background:var(--cd);border:1px solid var(--bd);color:var(--cf);max-height:210px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.uvdt-status{padding:9px 10px;margin-bottom:10px}
+.uvdt-sgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--bd)}
+.uvdt-seg{gap:2px;border-radius:6px;padding:2px}
+.uvdt-seg-btn{color:var(--mu);border:none;border-radius:4px;padding:2px 8px}
+.uvdt-seg-btn:hover{color:var(--st)}
+.uvdt-seg-btn.on{background:var(--hv);color:var(--st);font-weight:500}
+.uvdt-ev{padding:6px 8px;cursor:pointer}
+.uvdt-ev-row{display:flex;align-items:baseline;gap:8px}
 .uvdt-ev-type{font-weight:500;flex:none}
-.uvdt-empty{text-align:center;color:var(--dt-dim);padding:20px 8px}
+.uvdt-tbl{width:100%;border-collapse:collapse}
+.uvdt-tbl th,.uvdt-tbl td{padding:5px 7px;text-align:left;border-bottom:1px solid var(--bd);vertical-align:top}
+.uvdt-tbl th{font-weight:500;color:var(--dm);background:var(--sf)}
+.uvdt-tbl tr:last-child td{border-bottom:none}
+.uvdt-empty{text-align:center;padding:20px 8px}
 `;
 
 function append(parent: Node, child: Child): void {
@@ -275,6 +392,11 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+const div = (c?: string, ch?: Child, p?: Record<string, unknown>) => el("div", c ? { class: c, ...p } : p, ch);
+const sp = (c?: string, ch?: Child) => el("span", c ? { class: c } : undefined, ch);
+const mkBtn = (label: Child, onClick: (e: Event) => void, p?: Record<string, unknown>) =>
+  el("button", { type: "button", class: "uvdt-btn", onClick, ...p }, label);
+
 function readStorage(key: string): string | null {
   try {
     return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
@@ -302,24 +424,8 @@ function resolveInitialTheme(opt?: "dark" | "light" | "system"): Theme {
 }
 
 function safeJson(value: unknown, space = 2): string {
-  const seen = new WeakSet<object>();
   try {
-    return (
-      JSON.stringify(
-        value,
-        (_k, v) => {
-          if (typeof v === "bigint") return `${v.toString()}n`;
-          if (v instanceof Map) return Object.fromEntries(v);
-          if (v instanceof Set) return [...v];
-          if (v && typeof v === "object") {
-            if (seen.has(v)) return "[Circular]";
-            seen.add(v);
-          }
-          return v;
-        },
-        space,
-      ) ?? String(value)
-    );
+    return JSON.stringify(redactTraceValue(value), null, space) ?? String(value);
   } catch {
     return String(value);
   }
@@ -383,8 +489,28 @@ function summarizeEvent(event: DevtoolsClientEvent): string {
     case "session:reset":
       return "Session reset & caches cleared";
     default:
-      return safeJson(redactTraceValue(event), 0);
+      return /^(?:preload|scheduler|transition):/.test(event.type)
+        ? `${event.view ?? event.cutId ?? "job"} · ${event.type}`
+        : safeJson(redactTraceValue(event), 0);
   }
+}
+
+const fmtBytes = (n = 0): string => (n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`);
+
+const schedTone = (s: string): string =>
+  /^(?:active|running|promoted|completed|committed)$/i.test(s)
+    ? "uvdt-ok"
+    : /^(?:suspended|parked|holding|fallback)$/i.test(s)
+      ? "uvdt-warn"
+      : /^(?:failed|cancelled|superseded|error)$/i.test(s)
+        ? "uvdt-err"
+        : "uvdt-muted";
+
+function redactParamLabel(params?: Readonly<Record<string, unknown>>, redacted?: boolean): string {
+  if (redacted) return "params:[redacted]";
+  if (!params) return "";
+  const keys = Object.keys(redactTraceValue(params) as Record<string, unknown>);
+  return keys.length ? `params(${keys.join(",")}):[redacted]` : "params:[redacted]";
 }
 
 function eventToneClass(event: DevtoolsClientEvent): string {
@@ -425,6 +551,7 @@ function tabFingerprint(
   snap: DevtoolsInspectSnapshot,
   activeTab: TabKey,
   expanded: ReadonlySet<string>,
+  navRecords?: readonly DevtoolsNavigationRecord[],
 ): string {
   const st = snap.status;
   let out = `${snap.lastWatermark}|${st?.online ?? 1}|${st?.queuedMutations ?? 0}|${st?.pendingMutations ?? 0}|${snap.preloadCount}|${snap.pendingMutations.length}`;
@@ -439,6 +566,8 @@ function tabFingerprint(
         if (d.kind === "value" || expanded.has(`derived:${d.name}`)) out += `:${safeJson(d.sample, 0)}`;
       }
     }
+  } else if (activeTab === "scheduler") {
+    out += safeJson([snap.scheduler, navRecords], 0);
   } else if (activeTab === "state") {
     for (const m of snap.pendingMutations) out += `|m:${m.clientSeq}:${m.op}:${m.table}:${m.key}`;
     const locals = snap.localTableDetails;
@@ -461,39 +590,24 @@ function dotClass(snap: DevtoolsInspectSnapshot): string {
 }
 
 function renderDataBlock(title: string, data: unknown): HTMLElement {
-  const json = safeJson(redactTraceValue(data), 2);
-  const copyBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "uvdt-btn",
-      onClick: (e: Event) => {
-        e.stopPropagation();
-        try {
-          void navigator.clipboard?.writeText(json);
-        } catch {
-          /* ignore in headless environments */
-        }
-        copyBtn.textContent = "Copied";
-        const t = setTimeout(() => {
-          copyBtn.textContent = "Copy";
-        }, 1200);
-        (t as { unref?: () => void }).unref?.();
-      },
-    },
-    "Copy",
-  );
-  return el("div", undefined, [
-    el("div", { class: "uvdt-sec", style: "margin:0 0 5px" }, [el("span", undefined, title), copyBtn]),
+  const json = safeJson(data, 2);
+  const copyBtn = mkBtn("Copy", (e) => {
+    e.stopPropagation();
+    try {
+      void navigator.clipboard?.writeText(json);
+    } catch {}
+    copyBtn.textContent = "Copied";
+    const t = setTimeout(() => (copyBtn.textContent = "Copy"), 1200);
+    (t as { unref?: () => void }).unref?.();
+  });
+  return div("", [
+    div("uvdt-sec", [sp("", title), copyBtn], { style: "margin:0 0 5px" }),
     el("pre", { class: "uvdt-pre uvdt-mono" }, json),
   ]);
 }
 
 function statCell(label: string, value: string): HTMLElement {
-  return el("div", { class: "uvdt-kv-row" }, [
-    el("div", { class: "uvdt-stat-l" }, label),
-    el("div", { class: "uvdt-stat-v uvdt-mono" }, value),
-  ]);
+  return div("uvdt-kv-row", [div("uvdt-stat-l", label), div("uvdt-stat-v uvdt-mono", value)]);
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -659,14 +773,13 @@ export function mountDevtools(
   const pillDot = el("span", { class: "uvdt-dot" });
   const pillSummary = el("span", { class: "uvdt-muted uvdt-mono" });
   const grip = el("span", { class: "uvdt-grip", "aria-hidden": "true" });
-  grip.innerHTML =
-    '<svg width="8" height="12" viewBox="0 0 8 12" fill="currentColor"><circle cx="2" cy="2" r="1"/><circle cx="6" cy="2" r="1"/><circle cx="2" cy="6" r="1"/><circle cx="6" cy="6" r="1"/><circle cx="2" cy="10" r="1"/><circle cx="6" cy="10" r="1"/></svg>';
+  grip.innerHTML = '<svg width="8" height="12" viewBox="0 0 8 12" fill="currentColor"><path d="M2 1a1 1 0 1 0 0 2 1 1 0 0 0 0-2m4 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2M2 5a1 1 0 1 0 0 2 1 1 0 0 0 0-2m4 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2M2 9a1 1 0 1 0 0 2 1 1 0 0 0 0-2m4 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2"/></svg>';
   const pillBtn = el(
     "button",
     {
       type: "button",
       class: "uvdt-pill",
-      title: "Click to open UIVM DevTools · Drag to move",
+      title: "Open DevTools",
       "data-uivm-devtools-toggle": "true",
       onClick: () => {
         if (suppressNextPillClick) {
@@ -676,13 +789,12 @@ export function mountDevtools(
         setOpen(true);
       },
     },
-    [grip, pillDot, el("span", { class: "uvdt-brand" }, "UIVM"), pillSummary],
+    [grip, pillDot, sp("uvdt-brand", "UIVM"), pillSummary],
   );
   attachDrag(pillBtn, true);
 
-  // Open drawer shell
-  const hdrDot = el("span", { class: "uvdt-dot" });
-  const hdrWm = el("span", { class: "uvdt-dim uvdt-mono", title: "Server commit watermark" });
+  const hdrDot = sp("uvdt-dot");
+  const hdrWm = sp("uvdt-dim uvdt-mono");
 
   const tabBtns: Record<TabKey, HTMLButtonElement> = {} as Record<TabKey, HTMLButtonElement>;
   const tabCnts: Record<TabKey, HTMLSpanElement> = {} as Record<TabKey, HTMLSpanElement>;
@@ -693,6 +805,7 @@ export function mountDevtools(
     (
       [
         ["cuts", "Views"],
+        ["scheduler", "Scheduler"],
         ["state", "State"],
         ["events", "Activity"],
       ] as const
@@ -731,84 +844,47 @@ export function mountDevtools(
       renderViewsList();
     },
   });
-  const clearSearchBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "uvdt-btn",
-      style: "display:none",
-      onClick: () => {
-        viewSearch = "";
-        searchInput.value = "";
-        clearSearchBtn.style.display = "none";
-        renderViewsList();
-      },
-    },
+  const clearSearchBtn = mkBtn(
     "Clear",
+    () => {
+      viewSearch = "";
+      searchInput.value = "";
+      clearSearchBtn.style.display = "none";
+      renderViewsList();
+    },
+    { style: "display:none" },
   );
-  const viewsSearchBar = el("div", { class: "uvdt-bar" }, [searchInput, clearSearchBtn]);
-  const viewsListEl = el("div");
-  const cutsPane = el("div", undefined, [viewsSearchBar, viewsListEl]);
+  const viewsSearchBar = div("uvdt-bar", [searchInput, clearSearchBtn]);
+  const viewsListEl = div();
+  const cutsPane = div("", [viewsSearchBar, viewsListEl]);
+  const schedulerPane = div();
+  const statePane = div();
 
-  // State pane
-  const statePane = el("div");
-
-  // Activity pane
   const filterBtns: Record<EventFilter, HTMLButtonElement> = {} as Record<EventFilter, HTMLButtonElement>;
-  const eventsBar = el("div", { class: "uvdt-bar" }, [
-    el(
-      "div",
-      { class: "uvdt-seg" },
-      (
-        [
-          ["all", "All"],
-          ["writes", "Writes"],
-          ["views", "Views"],
-          ["errors", "Errors"],
-        ] as const
-      ).map(([key, label]) => {
-        const btn = el(
-          "button",
-          {
-            type: "button",
-            "data-uivm-devtools-filter": key,
-            class: key === "all" ? "uvdt-seg-btn on" : "uvdt-seg-btn",
-            onClick: () => {
-              eventFilter = key;
-              for (const k of Object.keys(filterBtns) as EventFilter[]) {
-                filterBtns[k].className = k === eventFilter ? "uvdt-seg-btn on" : "uvdt-seg-btn";
-              }
-              renderEventsList();
-            },
-          },
-          label,
-        );
-        filterBtns[key] = btn;
-        return btn;
-      }),
-    ),
-    el(
-      "button",
-      {
-        type: "button",
-        class: "uvdt-btn",
-        "data-uivm-devtools-clear": "true",
-        onClick: () => {
-          events = [];
-          renderTabs();
+  const eventsBar = div("uvdt-bar", [
+    div(
+      "uvdt-seg",
+      ([["all", "All"], ["writes", "Writes"], ["views", "Views"], ["errors", "Errors"]] as const).map(([key, label]) =>
+        (filterBtns[key] = mkBtn(label, () => {
+          eventFilter = key;
+          for (const k of Object.keys(filterBtns) as EventFilter[]) {
+            filterBtns[k].className = k === eventFilter ? "uvdt-seg-btn on" : "uvdt-seg-btn";
+          }
           renderEventsList();
-        },
-      },
-      "Clear",
+        }, { "data-uivm-devtools-filter": key, class: key === "all" ? "uvdt-seg-btn on" : "uvdt-seg-btn" })),
+      ),
     ),
+    mkBtn("Clear", () => {
+      events = [];
+      renderTabs();
+      renderEventsList();
+    }, { "data-uivm-devtools-clear": "true" }),
   ]);
-  const eventsListEl = el("div");
+  const eventsListEl = div();
   let eventsContainerEl: HTMLElement | null = null;
-  const eventsPane = el("div", undefined, [eventsBar, eventsListEl]);
-
-  const bodyEl = el("div", { class: "uvdt-body" }, [cutsPane, statePane, eventsPane]);
-
-  const inspectorCardEl = el("div", { style: "display:none" });
+  const eventsPane = div("", [eventsBar, eventsListEl]);
+  const bodyEl = div("uvdt-body", [cutsPane, schedulerPane, statePane, eventsPane]);
+  const inspectorCardEl = div("", undefined, { style: "display:none" });
 
   function renderInspectorCard(): void {
     if (!open) return;
@@ -835,13 +911,10 @@ export function mountDevtools(
 
     if (!inspectedChain) {
       inspectorCardEl.replaceChildren(
-        el("div", { class: "uvdt-insp", "data-uivm-dt-inspector": "empty" }, [
-          el("div", { class: "uvdt-top" }, [
-            el("span", { class: "uvdt-name uvdt-mono" }, `Picked: ${inspectedMissTarget ?? "unknown"}`),
-            closeBtn,
-          ]),
-          el("div", { class: "uvdt-dim", style: "margin-top:4px" }, "No UIVM attribution metadata registered on this node or its ancestors."),
-        ]),
+        div("uvdt-insp", [
+          div("uvdt-top", [sp("uvdt-name uvdt-mono", `Picked: ${inspectedMissTarget ?? "unknown"}`), closeBtn]),
+          div("uvdt-dim", "No UIVM attribution metadata registered on this node or its ancestors.", { style: "margin-top:4px" }),
+        ], { "data-uivm-dt-inspector": "empty" }),
       );
       return;
     }
@@ -850,52 +923,28 @@ export function mountDevtools(
     const summaryRows: HTMLElement[] = [];
     if (r.binding) summaryRows.push(statCell("Binding", r.binding));
     if (r.component || r.surface) summaryRows.push(statCell("Component / Surface", [r.component, r.surface].filter(Boolean).join(" · ")));
-    if (r.view) {
-      const viewsLabel = r.parentViews?.length ? `${r.view} ← ${r.parentViews.join(" ← ")}` : r.view;
-      summaryRows.push(statCell("View", viewsLabel));
-    }
-    if (r.fragment || r.relation) {
-      summaryRows.push(statCell("Fragment / Relation", [r.fragment, r.relation].filter(Boolean).join(" · ")));
-    }
-    if (r.cutId || r.placement) {
-      summaryRows.push(statCell("Cut / Placement", [r.cutId, r.placement].filter(Boolean).join(" · ")));
-    }
-    if (r.table || r.key) {
-      summaryRows.push(statCell("Table / Key", [r.table, r.key].filter(Boolean).join(":")));
-    }
-    if (r.source) {
-      const loc = `${r.source.file}${r.source.line !== undefined ? `:${r.source.line}` : ""}${r.source.column !== undefined ? `:${r.source.column}` : ""}`;
-      summaryRows.push(statCell("Source", loc));
-    }
+    if (r.view) summaryRows.push(statCell("View", r.parentViews?.length ? `${r.view} ← ${r.parentViews.join(" ← ")}` : r.view));
+    if (r.fragment || r.relation) summaryRows.push(statCell("Fragment / Relation", [r.fragment, r.relation].filter(Boolean).join(" · ")));
+    if (r.cutId || r.placement) summaryRows.push(statCell("Cut / Placement", [r.cutId, r.placement].filter(Boolean).join(" · ")));
+    if (r.table || r.key) summaryRows.push(statCell("Table / Key", [r.table, r.key].filter(Boolean).join(":")));
+    if (r.source) summaryRows.push(statCell("Source", `${r.source.file}${r.source.line !== undefined ? `:${r.source.line}` : ""}${r.source.column !== undefined ? `:${r.source.column}` : ""}`));
 
     const chainSteps = inspectedChain.chain.map((entry, idx) => {
       const m = entry.meta;
-      const parts = [
-        m.label,
-        m.binding ? `binding=${m.binding}` : "",
-        m.component ? `component=${m.component}` : "",
-        m.surface ? `surface=${m.surface}` : "",
-        m.view ? `view=${m.view}` : "",
-        m.fragment ? `fragment=${m.fragment}` : "",
-        m.relation ? `rel=${m.relation}` : "",
-        m.cutId ? `cut=${m.cutId}` : "",
-      ].filter(Boolean);
-      return el("div", { class: "uvdt-chain-step uvdt-mono" }, [
-        el("span", { class: "uvdt-dim" }, idx === 0 ? "Node" : "↑"),
-        el("span", { class: "uvdt-ok" }, entry.tagName),
-        parts.length > 0 && el("span", { class: "uvdt-muted" }, parts.join(" · ")),
+      const parts = [m.label, m.binding && `binding=${m.binding}`, m.component && `component=${m.component}`, m.surface && `surface=${m.surface}`, m.view && `view=${m.view}`, m.fragment && `fragment=${m.fragment}`, m.relation && `rel=${m.relation}`, m.cutId && `cut=${m.cutId}`].filter(Boolean);
+      return div("uvdt-chain-step uvdt-mono", [
+        sp("uvdt-dim", idx === 0 ? "Node" : "↑"),
+        sp("uvdt-ok", entry.tagName),
+        parts.length > 0 && sp("uvdt-muted", parts.join(" · ")),
       ]);
     });
 
     inspectorCardEl.replaceChildren(
-      el("div", { class: "uvdt-insp", "data-uivm-dt-inspector": "true" }, [
-        el("div", { class: "uvdt-top" }, [
-          el("span", { class: "uvdt-name uvdt-mono" }, `Picked: ${inspectedChain.target}`),
-          closeBtn,
-        ]),
-        summaryRows.length > 0 && el("div", { class: "uvdt-grid", style: "margin-top:6px;margin-bottom:4px" }, summaryRows),
-        el("div", { class: "uvdt-chain" }, chainSteps),
-      ]),
+      div("uvdt-insp", [
+        div("uvdt-top", [sp("uvdt-name uvdt-mono", `Picked: ${inspectedChain.target}`), closeBtn]),
+        summaryRows.length > 0 && div("uvdt-grid", summaryRows, { style: "margin-top:6px;margin-bottom:4px" }),
+        div("uvdt-chain", chainSteps),
+      ], { "data-uivm-dt-inspector": "true" }),
     );
   }
 
@@ -918,18 +967,10 @@ export function mountDevtools(
     highlightEl.style.height = `${Math.max(0, Math.round(rect.height))}px`;
   }
 
-  const pickerBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "uvdt-btn",
-      title: "Pick DOM element to inspect UIVM binding attribution",
-      "data-uivm-dt-picker": "true",
-      "aria-pressed": "false",
-      onClick: () => setPickerActive(!pickerActive),
-    },
-    "Pick",
-  );
+  const pickerBtn = mkBtn("Pick", () => setPickerActive(!pickerActive), {
+    "data-uivm-dt-picker": "true",
+    "aria-pressed": "false",
+  });
 
   function setPickerActive(next: boolean): void {
     if (pickerActive === next) return;
@@ -1004,130 +1045,55 @@ export function mountDevtools(
 
   // Profiler bar (Record / Stop, Export Redacted Trace, live summary counters)
   const profileSummaryEl = el("span", { class: "uvdt-dim uvdt-mono", "data-uivm-dt-summary": "true" });
-  const profileBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "uvdt-btn",
-      title: "Start or stop explicit trace profiling session",
-      "data-uivm-dt-profile": "true",
-      onClick: () => {
-        if (recorder.isProfiling()) recorder.stopProfiling();
-        else recorder.startProfiling();
-        renderProfilerBar();
-      },
-    },
-    "Record",
-  );
-  const exportBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "uvdt-btn",
-      title: "Export redacted TraceEvent v1 JSON",
-      "data-uivm-dt-export": "true",
-      onClick: () => {
-        const exported = recorder.exportRedactedTrace();
-        const json = safeJson(exported, 2);
-        try {
-          void navigator.clipboard?.writeText(json);
-        } catch {
-          /* ignore in headless environments */
-        }
-        exportBtn.textContent = "Exported";
-        const t = setTimeout(() => {
-          exportBtn.textContent = "Export";
-        }, 1200);
-        (t as { unref?: () => void }).unref?.();
-      },
-    },
-    "Export",
-  );
-  const profilerBarEl = el("div", { class: "uvdt-prof-bar" }, [
-    el("div", { class: "uvdt-row" }, [profileBtn, exportBtn]),
-    profileSummaryEl,
-  ]);
+  const profileBtn = mkBtn("Record", () => {
+    if (recorder.isProfiling()) recorder.stopProfiling();
+    else recorder.startProfiling();
+    renderProfilerBar();
+  }, { "data-uivm-dt-profile": "true" });
+  const exportBtn = mkBtn("Export", () => {
+    try {
+      void navigator.clipboard?.writeText(safeJson(recorder.exportRedactedTrace(), 2));
+    } catch {}
+    exportBtn.textContent = "Exported";
+    const t = setTimeout(() => (exportBtn.textContent = "Export"), 1200);
+    (t as { unref?: () => void }).unref?.();
+  }, { "data-uivm-dt-export": "true" });
+  const profilerBarEl = div("uvdt-prof-bar", [div("uvdt-row", [profileBtn, exportBtn]), profileSummaryEl]);
 
   function renderProfilerBar(): void {
     if (!open) return;
     const sum = recorder.getProfileSummary();
     profileBtn.textContent = sum.active ? "Stop" : "Record";
     profileBtn.className = sum.active ? "uvdt-btn rec" : "uvdt-btn";
-    const bytesLabel = sum.bytes >= 1024 ? `${(sum.bytes / 1024).toFixed(1)}KB` : `${sum.bytes}B`;
-    profileSummaryEl.textContent = `${sum.totalEvents} ev · ${sum.deltas} Δ · ${bytesLabel} · ${sum.rejects} rej`;
+    profileSummaryEl.textContent = `${sum.totalEvents} ev · ${sum.deltas} Δ · ${fmtBytes(sum.bytes)} · ${sum.rejects} rej`;
   }
 
-  const themeBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "uvdt-btn",
-      "data-uivm-devtools-theme": "true",
-      onClick: () => setTheme(theme === "dark" ? "light" : "dark"),
-    },
-    "",
-  );
+  const themeBtn = mkBtn("", () => setTheme(theme === "dark" ? "light" : "dark"), { "data-uivm-devtools-theme": "true" });
   const syncThemeBtn = () => {
     themeBtn.textContent = theme === "dark" ? "Light" : "Dark";
-    themeBtn.title = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
   };
   syncThemeBtn();
 
-  const wideBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "uvdt-btn",
-      title: "Toggle wide drawer",
-      "data-uivm-devtools-wide": "true",
-      onClick: () => {
-        wide = !wide;
-        panelEl.className = wide ? "uvdt-panel wide" : "uvdt-panel";
-        wideBtn.textContent = wide ? "⤡" : "⤢";
-        applyPosition(true);
-      },
-    },
-    "⤢",
-  );
+  const wideBtn = mkBtn("⤢", () => {
+    wide = !wide;
+    panelEl.className = wide ? "uvdt-panel wide" : "uvdt-panel";
+    wideBtn.textContent = wide ? "⤡" : "⤢";
+    applyPosition(true);
+  }, { "data-uivm-devtools-wide": "true" });
 
-  const hdrEl = el("div", { class: "uvdt-hdr", title: "Drag to move" }, [
-    el("div", { class: "uvdt-row" }, [hdrDot, el("span", { class: "uvdt-brand" }, "UIVM"), hdrWm]),
-    el("div", { class: "uvdt-row" }, [
+  const hdrEl = div("uvdt-hdr", [
+    div("uvdt-row", [hdrDot, sp("uvdt-brand", "UIVM"), hdrWm]),
+    div("uvdt-row", [
       pickerBtn,
       themeBtn,
-      el(
-        "button",
-        {
-          type: "button",
-          class: "uvdt-btn",
-          "data-uivm-devtools-refresh": "true",
-          onClick: () => syncSnapshot(true),
-        },
-        "Refresh",
-      ),
+      mkBtn("Refresh", () => syncSnapshot(true), { "data-uivm-devtools-refresh": "true" }),
       wideBtn,
-      el(
-        "button",
-        {
-          type: "button",
-          class: "uvdt-btn",
-          "data-uivm-devtools-close": "true",
-          title: "Close (Esc)",
-          onClick: () => setOpen(false),
-        },
-        "✕",
-      ),
+      mkBtn("✕", () => setOpen(false), { "data-uivm-devtools-close": "true" }),
     ]),
   ]);
   attachDrag(hdrEl, false);
 
-  const panelEl = el("div", { class: "uvdt-panel", "data-uivm-devtools-panel": "true" }, [
-    hdrEl,
-    tabsRow,
-    profilerBarEl,
-    inspectorCardEl,
-    bodyEl,
-  ]);
+  const panelEl = div("uvdt-panel", [hdrEl, tabsRow, profilerBarEl, inspectorCardEl, bodyEl], { "data-uivm-devtools-panel": "true" });
 
   const toggleExpanded = (key: string) => {
     if (expanded.has(key)) expanded.delete(key);
@@ -1169,19 +1135,36 @@ export function mountDevtools(
     hdrWm.textContent = `wm:${snapshot.lastWatermark.toString()}`;
   }
 
+  function getPassiveNavRecords(): readonly DevtoolsNavigationRecord[] {
+    const seen = new Set<number>();
+    const out: DevtoolsNavigationRecord[] = [];
+    for (const r of [...(snapshot.navigationHistory ?? []), ...(options.outlet?.getTransitionHistory?.() ?? [])]) {
+      if (!seen.has(r.navigationId)) (seen.add(r.navigationId), out.push(r));
+    }
+    const live = options.outlet?.transition?.();
+    if (live && live.navigationId > 0 && !seen.has(live.navigationId)) {
+      out.push({ ...live, displayedRoute: live.phase === "holding" ? live.from : live.to, requestedRoute: live.to });
+    }
+    return out;
+  }
+
   function renderTabs(): void {
     const s = snapshot;
     const derived = s.derivedViews?.length ?? 0;
+    const jobCount = s.scheduler?.jobs.length ?? 0;
+    const navCount = getPassiveNavRecords().length;
     tabCnts.cuts.textContent = derived > 0 ? `${s.activeCuts.length}+${derived}` : String(s.activeCuts.length);
+    tabCnts.scheduler.textContent = navCount > 0 ? `${jobCount}+${navCount}` : String(jobCount);
     tabCnts.events.textContent = String(events.length);
     tabCnts.state.textContent =
       s.pendingMutations.length > 0
         ? `${s.pendingMutations.length} pending`
         : String(s.localTableDetails?.length ?? Object.keys(s.localTables).length);
-    for (const k of ["cuts", "state", "events"] as const) {
+    for (const k of ["cuts", "scheduler", "state", "events"] as const) {
       tabBtns[k].className = k === tab ? "uvdt-tab on" : "uvdt-tab";
     }
     cutsPane.style.display = tab === "cuts" ? "" : "none";
+    schedulerPane.style.display = tab === "scheduler" ? "" : "none";
     statePane.style.display = tab === "state" ? "" : "none";
     eventsPane.style.display = tab === "events" ? "" : "none";
   }
@@ -1209,107 +1192,69 @@ export function mountDevtools(
     }
 
     if (cuts.length > 0) {
-      append(frag, el("div", { class: "uvdt-sec" }, [el("span", undefined, `Views (${cuts.length})`), el("span", undefined, "Click to inspect")]));
-      const list = el("div", { class: "uvdt-list" });
+      append(frag, div("uvdt-sec", [sp("", `Views (${cuts.length})`), sp("", "Click to inspect")]));
+      const list = div("uvdt-list");
       for (const cut of cuts) {
         const cardKey = `cut:${cut.cutId}`;
         const isExp = expanded.has(cardKey);
         const paramPairs = formatParams(cut.params);
-        const rowsLabel = `${cut.stats.visible} row${cut.stats.visible === 1 ? "" : "s"}`;
-        const rightMeta = [
-          placementLabel(cut.plan.placement),
-          rowsLabel,
-          cut.stats.nestedStreams > 0 ? `${cut.stats.nestedStreams} nested` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-
+        const rightMeta = [placementLabel(cut.plan.placement), `${cut.stats.visible} row${cut.stats.visible === 1 ? "" : "s"}`, cut.stats.nestedStreams > 0 && `${cut.stats.nestedStreams} nested`].filter(Boolean).join(" · ");
         const samples = isExp ? cut.sampleRows : undefined;
         append(
           list,
-          el("div", { class: "uvdt-card", "data-uivm-cut": cut.cutId }, [
-            el("div", { class: "uvdt-ch", onClick: () => toggleExpanded(cardKey) }, [
-              el("div", { class: "uvdt-top" }, [
-                el("div", { class: "uvdt-row" }, [
-                  el("span", { class: "uvdt-chev" }, isExp ? "▾" : "▸"),
-                  el("span", { class: "uvdt-name" }, cut.view),
-                ]),
-                el("span", { class: "uvdt-sub-r uvdt-mono" }, rightMeta),
+          div("uvdt-card", [
+            div("uvdt-ch", [
+              div("uvdt-top", [
+                div("uvdt-row", [sp("uvdt-chev", isExp ? "▾" : "▸"), sp("uvdt-name", cut.view)]),
+                sp("uvdt-sub-r uvdt-mono", rightMeta),
               ]),
-              el("div", { class: "uvdt-sub uvdt-mono" }, [
-                el("span", { class: "uvdt-dim" }, `root=${cut.plan.root}`),
-                ...paramPairs.map(([k, v]) => el("span", undefined, [el("span", { class: "uvdt-dim" }, `${k}:`), v])),
+              div("uvdt-sub uvdt-mono", [
+                sp("uvdt-dim", `root=${cut.plan.root}`),
+                ...paramPairs.map(([k, v]) => sp("", [sp("uvdt-dim", `${k}:`), v])),
               ]),
-            ]),
+            ], { onClick: () => toggleExpanded(cardKey) }),
             isExp &&
-              el("div", { class: "uvdt-exp" }, [
-                el("div", { class: "uvdt-grid" }, [
+              div("uvdt-exp", [
+                div("uvdt-grid", [
                   statCell("Server work", describeHalf(cut.plan.server)),
                   statCell("Client work", describeHalf(cut.plan.client)),
                   statCell("Cut / Watermark", `${cut.cutId} · wm:${cut.watermark.toString()}`),
                   statCell("Mirror / Nested", `${cut.stats.mirrorRows} mirror · ${cut.stats.nestedEntries} nested`),
                 ]),
                 samples && samples.length > 0
-                  ? renderDataBlock(
-                      `Rows (${samples.length}${cut.stats.visible > samples.length ? ` of ${cut.stats.visible}` : ""})`,
-                      samples,
-                    )
-                  : el("div", { class: "uvdt-dim" }, "No rows currently match this view."),
+                  ? renderDataBlock(`Rows (${samples.length}${cut.stats.visible > samples.length ? ` of ${cut.stats.visible}` : ""})`, samples)
+                  : div("uvdt-dim", "No rows currently match this view."),
               ]),
-          ]),
+          ], { "data-uivm-cut": cut.cutId }),
         );
       }
       append(frag, list);
     }
 
     if (filteredDerived.length > 0) {
-      append(
-        frag,
-        el("div", { class: "uvdt-sec" }, [
-          el("span", undefined, `Derived (${filteredDerived.length})`),
-          el("span", undefined, "Local · 0 server cuts"),
-        ]),
-      );
-      const list = el("div", { class: "uvdt-list" });
+      append(frag, div("uvdt-sec", [sp("", `Derived (${filteredDerived.length})`), sp("", "Local · 0 server cuts")]));
+      const list = div("uvdt-list");
       for (const d of filteredDerived) {
         const cardKey = `derived:${d.name}`;
         const isExp = expanded.has(cardKey);
-        const kindLabel = d.kind === "value" ? "derived value" : "derived view";
-        const rightMeta = [
-          kindLabel,
-          d.visible !== undefined ? `${d.visible} row${d.visible === 1 ? "" : "s"}` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
+        const rightMeta = [d.kind === "value" ? "derived value" : "derived view", d.visible !== undefined && `${d.visible} row${d.visible === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
         const sample = d.kind === "value" || isExp ? d.sample : undefined;
-
         append(
           list,
-          el("div", { class: "uvdt-card", "data-uivm-derived": d.name }, [
-            el("div", { class: "uvdt-ch", onClick: () => toggleExpanded(cardKey) }, [
-              el("div", { class: "uvdt-top" }, [
-                el("div", { class: "uvdt-row" }, [
-                  el("span", { class: "uvdt-chev" }, isExp ? "▾" : "▸"),
-                  el("span", { class: "uvdt-name" }, d.name),
-                ]),
-                el("span", { class: "uvdt-sub-r uvdt-mono" }, rightMeta),
+          div("uvdt-card", [
+            div("uvdt-ch", [
+              div("uvdt-top", [
+                div("uvdt-row", [sp("uvdt-chev", isExp ? "▾" : "▸"), sp("uvdt-name", d.name)]),
+                sp("uvdt-sub-r uvdt-mono", rightMeta),
               ]),
-              el("div", { class: "uvdt-sub" }, [
-                el("span", { class: "uvdt-dim" }, `from ${d.sources.join(", ") || "local"}`),
-                d.kind === "value" &&
-                  sample !== undefined &&
-                  el("span", { class: "uvdt-mono" }, compactValue(sample, 48)),
+              div("uvdt-sub", [
+                sp("uvdt-dim", `from ${d.sources.join(", ") || "local"}`),
+                d.kind === "value" && sample !== undefined && sp("uvdt-mono", compactValue(sample, 48)),
               ]),
-            ]),
+            ], { onClick: () => toggleExpanded(cardKey) }),
             isExp &&
-              el(
-                "div",
-                { class: "uvdt-exp" },
-                sample !== undefined
-                  ? renderDataBlock(d.kind === "value" ? "Current value" : "Derived rows", sample)
-                  : el("div", { class: "uvdt-dim" }, "No sample available."),
-              ),
-          ]),
+              div("uvdt-exp", sample !== undefined ? renderDataBlock(d.kind === "value" ? "Current value" : "Derived rows", sample) : div("uvdt-dim", "No sample available.")),
+          ], { "data-uivm-derived": d.name }),
         );
       }
       append(frag, list);
@@ -1336,134 +1281,72 @@ export function mountDevtools(
     if (st) {
       append(
         frag,
-        el(
-          "div",
-          {
-            class: "uvdt-status",
-            "data-uivm-devtools-status": st.online ? "online" : "offline",
-          },
-          [
-            el("div", { class: "uvdt-top" }, [
-              el("div", { class: "uvdt-row" }, [
-                el("span", { class: st.online ? "uvdt-dot" : "uvdt-dot off" }),
-                el("span", { class: st.online ? "uvdt-name uvdt-ok" : "uvdt-name uvdt-warn" }, st.online ? "ONLINE" : "OFFLINE"),
-              ]),
-              el("span", { class: "uvdt-dim" }, st.online ? "Sync connected" : "Queueing writes locally"),
-            ]),
-            el("div", { class: "uvdt-sgrid" }, [
-              statCell("Watermark", s.lastWatermark.toString()),
-              statCell("Pending", String(st.pendingMutations)),
-              statCell("Queued", String(st.queuedMutations)),
-              statCell("Preloaded", String(s.preloadCount)),
-            ]),
-          ],
-        ),
+        div("uvdt-status", [
+          div("uvdt-top", [
+            div("uvdt-row", [sp(st.online ? "uvdt-dot" : "uvdt-dot off"), sp(st.online ? "uvdt-name uvdt-ok" : "uvdt-name uvdt-warn", st.online ? "ONLINE" : "OFFLINE")]),
+            sp("uvdt-dim", st.online ? "Sync connected" : "Queueing writes locally"),
+          ]),
+          div("uvdt-sgrid", [
+            statCell("Watermark", s.lastWatermark.toString()),
+            statCell("Pending", String(st.pendingMutations)),
+            statCell("Queued", String(st.queuedMutations)),
+            statCell("Preloaded", String(s.preloadCount)),
+          ]),
+        ], { "data-uivm-devtools-status": st.online ? "online" : "offline" }),
       );
     }
 
-    append(frag, el("div", { class: "uvdt-sec" }, el("span", undefined, `Pending writes (${s.pendingMutations.length})`)));
+    append(frag, div("uvdt-sec", sp("", `Pending writes (${s.pendingMutations.length})`)));
     if (s.pendingMutations.length === 0) {
-      append(frag, el("div", { class: "uvdt-dim", style: "margin-bottom:10px" }, "All writes synced."));
+      append(frag, div("uvdt-dim", "All writes synced.", { style: "margin-bottom:10px" }));
     } else {
-      const list = el("div", { class: "uvdt-list" });
+      const list = div("uvdt-list");
       for (const m of s.pendingMutations) {
-        append(
-          list,
-          el(
-            "div",
-            { class: "uvdt-card" },
-            el(
-              "div",
-              { class: "uvdt-ch" },
-              el("div", { class: "uvdt-row uvdt-mono" }, [
-                el("span", { class: "uvdt-warn" }, m.op),
-                el("span", undefined, `#${m.clientSeq} ${m.table}:${m.key}`),
-              ]),
-            ),
-          ),
-        );
+        append(list, div("uvdt-card", div("uvdt-ch", div("uvdt-row uvdt-mono", [sp("uvdt-warn", m.op), sp("", `#${m.clientSeq} ${m.table}:${m.key}`)]))));
       }
       append(frag, list);
     }
 
-    append(
-      frag,
-      el("div", { class: "uvdt-sec" }, [
-        el("span", undefined, `Local state (${localList.length})`),
-        el("span", undefined, "Click to inspect"),
-      ]),
-    );
+    append(frag, div("uvdt-sec", [sp("", `Local state (${localList.length})`), sp("", "Click to inspect")]));
     if (localList.length === 0) {
-      append(frag, el("div", { class: "uvdt-empty" }, "No local tables configured."));
+      append(frag, div("uvdt-empty", "No local tables configured."));
     } else {
-      const list = el("div", { class: "uvdt-list" });
+      const list = div("uvdt-list");
       for (const t of localList) {
         const cardKey = `local:${t.name}`;
         const isExp = expanded.has(cardKey);
         const samples = t.singleton || isExp ? t.sampleRows : undefined;
-        const singletonObj =
-          t.singleton &&
-          samples?.[0] &&
-          typeof samples[0] === "object" &&
-          !Array.isArray(samples[0])
-            ? (samples[0] as Record<string, unknown>)
-            : undefined;
+        const singletonObj = t.singleton && samples?.[0] && typeof samples[0] === "object" && !Array.isArray(samples[0]) ? (samples[0] as Record<string, unknown>) : undefined;
         const kvEntries = singletonObj ? Object.entries(singletonObj).slice(0, 6) : [];
-        const traits = [
-          t.ownership && t.ownership !== "owned" ? t.ownership : "",
-          t.readiness && t.readiness !== "ready" ? t.readiness : "",
-          t.singleton ? "singleton" : "",
-          t.persist ? (typeof t.persist === "string" ? `persist:${t.persist}` : "persist") : "",
-          t.broadcast ? "broadcast" : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
+        const traits = [t.ownership && t.ownership !== "owned" && t.ownership, t.readiness && t.readiness !== "ready" && t.readiness, t.singleton && "singleton", t.persist && (typeof t.persist === "string" ? `persist:${t.persist}` : "persist"), t.broadcast && "broadcast"].filter(Boolean).join(" · ");
 
         append(
           list,
-          el("div", { class: "uvdt-card", "data-uivm-local-table": t.name }, [
-            el("div", { class: "uvdt-ch", onClick: () => toggleExpanded(cardKey) }, [
-              el("div", { class: "uvdt-top" }, [
-                el("div", { class: "uvdt-row" }, [
-                  el("span", { class: "uvdt-chev" }, isExp ? "▾" : "▸"),
-                  el(
-                    "span",
-                    { class: "uvdt-name" },
-                    t.name === "__uivm_route"
-                      ? "Router params (__uivm_route)"
-                      : [t.name, el("span", { class: "uvdt-dim uvdt-mono", style: "font-weight:400" }, `: ${t.rows} row(s)`)],
-                  ),
+          div("uvdt-card", [
+            div("uvdt-ch", [
+              div("uvdt-top", [
+                div("uvdt-row", [
+                  sp("uvdt-chev", isExp ? "▾" : "▸"),
+                  sp("uvdt-name", t.name === "__uivm_route" ? "Router params (__uivm_route)" : [t.name, el("span", { class: "uvdt-dim uvdt-mono", style: "font-weight:400" }, `: ${t.rows} row(s)`)]),
                 ]),
-                traits && el("span", { class: "uvdt-sub-r uvdt-mono" }, traits),
+                traits && sp("uvdt-sub-r uvdt-mono", traits),
               ]),
-              kvEntries.length > 0 &&
-                el(
-                  "div",
-                  { class: "uvdt-sub uvdt-mono" },
-                  kvEntries.map(([k, v]) => el("span", undefined, [el("span", { class: "uvdt-dim" }, `${k}:`), " ", compactValue(v, 24)])),
-                ),
-            ]),
+              kvEntries.length > 0 && div("uvdt-sub uvdt-mono", kvEntries.map(([k, v]) => sp("", [sp("uvdt-dim", `${k}:`), " ", compactValue(v, 24)]))),
+            ], { onClick: () => toggleExpanded(cardKey) }),
             isExp &&
-              el(
-                "div",
-                { class: "uvdt-exp" },
-                [
-                  (t.sourceId || t.ownership || t.readiness) &&
-                    el("div", { class: "uvdt-grid" }, [
-                      statCell("Source ID", t.sourceId ?? t.name),
-                      statCell("Ownership", t.ownership ?? "owned"),
-                      statCell("Readiness", t.readiness ?? "ready"),
-                      statCell("Execution", t.execution ?? "client"),
-                    ]),
-                  samples && samples.length > 0
-                    ? renderDataBlock(
-                        t.singleton ? "Current state" : `Rows (${samples.length})`,
-                        t.singleton ? samples[0] : samples,
-                      )
-                    : el("div", { class: "uvdt-dim" }, "Empty table."),
-                ],
-              ),
-          ]),
+              div("uvdt-exp", [
+                (t.sourceId || t.ownership || t.readiness) &&
+                  div("uvdt-grid", [
+                    statCell("Source ID", t.sourceId ?? t.name),
+                    statCell("Ownership", t.ownership ?? "owned"),
+                    statCell("Readiness", t.readiness ?? "ready"),
+                    statCell("Execution", t.execution ?? "client"),
+                  ]),
+                samples && samples.length > 0
+                  ? renderDataBlock(t.singleton ? "Current state" : `Rows (${samples.length})`, t.singleton ? samples[0] : samples)
+                  : div("uvdt-dim", "Empty table."),
+              ]),
+          ], { "data-uivm-local-table": t.name }),
         );
       }
       append(frag, list);
@@ -1475,18 +1358,14 @@ export function mountDevtools(
   function buildEventRow(item: RecordedEvent): HTMLElement {
     const evKey = `ev:${item.id}`;
     const isExp = expanded.has(evKey);
-    return el(
-      "div",
-      { class: "uvdt-ev", "data-uivm-event": item.event.type, onClick: () => toggleExpanded(evKey) },
-      [
-        el("div", { class: "uvdt-ev-row" }, [
-          el("span", { class: "uvdt-dim uvdt-mono" }, item.time),
-          el("span", { class: `uvdt-ev-type uvdt-mono ${eventToneClass(item.event)}` }, item.event.type),
-          el("span", { class: "uvdt-muted" }, summarizeEvent(item.event)),
-        ]),
-        isExp && el("div", { style: "margin-top:6px" }, renderDataBlock("Event payload", item.event)),
-      ],
-    );
+    return div("uvdt-ev", [
+      div("uvdt-ev-row", [
+        sp("uvdt-dim uvdt-mono", item.time),
+        sp(`uvdt-ev-type uvdt-mono ${eventToneClass(item.event)}`, item.event.type),
+        sp("uvdt-muted", summarizeEvent(item.event)),
+      ]),
+      isExp && div("", renderDataBlock("Event payload", item.event), { style: "margin-top:6px" }),
+    ], { "data-uivm-event": item.event.type, onClick: () => toggleExpanded(evKey) });
   }
 
   function updateErrorFilterLabel(): void {
@@ -1538,16 +1417,118 @@ export function mountDevtools(
     }
   }
 
+  function renderSchedulerPane(): void {
+    const scrollTop = bodyEl.scrollTop;
+    const sch = snapshot.scheduler;
+    const holds = sch?.activeHolds ?? sch?.activeHoldReasons ?? [];
+    const jobs = sch?.jobs ?? [];
+    const navs = getPassiveNavRecords();
+    const m = sch?.metrics;
+    const frag = document.createDocumentFragment();
+    if (sch) {
+      append(
+        frag,
+        div("uvdt-status", [
+          div("uvdt-top", [
+            sp("uvdt-name", holds.length ? `Holds: ${holds.join(", ")}` : "No foreground holds"),
+            sp("uvdt-dim uvdt-mono", `${jobs.length} job(s)`),
+          ]),
+          div("uvdt-sgrid", [
+            statCell("Used", fmtBytes(m?.prefetchedBytesUsed)),
+            statCell("Wasted", fmtBytes(m?.unusedBytesEvicted ?? m?.prefetchedBytesWasted)),
+            statCell("Active", String(m?.activeCuts ?? snapshot.activeCuts.length)),
+            statCell("Parked", String(m?.parkedCuts ?? sch.cache?.parkedViews ?? snapshot.preloadCount)),
+          ]),
+        ], { "data-uivm-devtools-scheduler-summary": "true" }),
+      );
+    }
+
+    append(frag, div("uvdt-sec", [sp("", `Scheduler (${jobs.length})`), sp("", "Passive")]));
+    if (!jobs.length) {
+      append(frag, div("uvdt-empty", "No scheduled preload jobs."));
+    } else {
+      const tbody = el("tbody");
+      for (const j of jobs) {
+        const js = j.status ?? j;
+        const st = js.state ?? "queued";
+        const conf = j.confirmedRows ?? js.loadedRows ?? 0;
+        const tgt = js.targetRows ?? j.requestedLimit;
+        const reqP = j.priority ?? j.requestedPriority;
+        const expl = [j.explanation, j.promotionReason && `promoted:${j.promotionReason}`, js.reason && `reason:${js.reason}`, js.bytes !== undefined && fmtBytes(js.bytes), redactParamLabel(j.params, j.paramsRedacted)].filter(Boolean).join(" · ");
+        append(
+          tbody,
+          el("tr", { "data-uivm-scheduler-job": j.id }, [
+            el("td", { class: "uvdt-name uvdt-mono" }, j.view),
+            el("td", { class: "uvdt-mono uvdt-muted" }, reqP && reqP !== j.effectivePriority ? `${j.effectivePriority} (←${reqP})` : j.effectivePriority),
+            el("td", { class: "uvdt-mono" }, tgt !== undefined ? `${conf}/${tgt}` : String(conf)),
+            el("td", { class: `uvdt-mono ${schedTone(st)}` }, st[0]!.toUpperCase() + st.slice(1)),
+            el("td", { class: "uvdt-muted" }, expl || "—"),
+          ]),
+        );
+      }
+      append(
+        frag,
+        div("uvdt-list", el("table", { class: "uvdt-tbl", "data-uivm-devtools-scheduler-table": "true" }, [
+          el("thead", undefined, el("tr", undefined, ["View", "Class", "Confirmed", "State", "Explanation"].map((h) => el("th", undefined, h)))),
+          tbody,
+        ])),
+      );
+    }
+
+    append(frag, div("uvdt-sec", [sp("", `Navigation (${navs.length})`), sp("", "Displayed → Requested")]));
+    if (!navs.length) {
+      append(frag, div("uvdt-empty", "No navigation transitions recorded."));
+    } else {
+      const list = div("uvdt-list", undefined, { "data-uivm-devtools-nav-lane": "true" });
+      for (const n of [...navs].reverse()) {
+        const st = n.outcome ?? n.phase;
+        const reqD = n.requiredKeys ?? n.pendingRequired ?? [];
+        const defD = n.deferredKeys ?? n.pendingDeferred ?? [];
+        const meta = [
+          n.policySource && `policy:${n.policySource}`,
+          n.holdMs !== undefined && `hold:${n.holdMs}ms`,
+          n.holdRemainingMs !== undefined && n.phase === "holding" && `rem:${Math.round(n.holdRemainingMs)}ms`,
+          n.timeToShellMs !== undefined && `shell:${Math.round(n.timeToShellMs)}ms`,
+          n.timeToUsableMs !== undefined && `usable:${Math.round(n.timeToUsableMs)}ms`,
+          (n.indicatorVisible ?? n.indicatorShown) && "indicator",
+          (n.skeletonVisible ?? n.fallbackRevealed) && "skeleton",
+          n.warmHit && "warm",
+          n.cacheAdopted && "adopted",
+          n.supersessionReason && `superseded:${n.supersessionReason}`,
+          redactParamLabel(n.params),
+        ].filter(Boolean).join(" · ");
+        const deps = [reqD.length && `req:[${reqD.join(",")}]`, defD.length && `def:[${defD.join(",")}]`].filter(Boolean).join(" · ");
+        append(
+          list,
+          div("uvdt-card", div("uvdt-ch", [
+            div("uvdt-top", [
+              sp("uvdt-name uvdt-mono", `#${n.navigationId} ${n.displayedRoute ?? n.from ?? "(none)"} → ${n.requestedRoute ?? n.to ?? "(unknown)"}`),
+              sp(`uvdt-sub-r uvdt-mono ${schedTone(st)}`, st),
+            ]),
+            div("uvdt-sub uvdt-mono", meta || n.phase),
+            deps && div("uvdt-sub uvdt-mono", deps),
+          ]), { "data-uivm-nav-entry": String(n.navigationId) }),
+        );
+      }
+      append(frag, list);
+    }
+
+    schedulerPane.replaceChildren(frag);
+    bodyEl.scrollTop = scrollTop;
+  }
+
   function renderActivePane(force = false): void {
     if (!open) return;
     if (tab === "events") {
       if (force) renderEventsList();
       return;
     }
-    const fp = tabFingerprint(snapshot, tab, expanded);
+    const navRecords = tab === "scheduler" ? getPassiveNavRecords() : undefined;
+    const fp = tabFingerprint(snapshot, tab, expanded, navRecords);
     if (!force && fp === lastPaneFp) return;
     lastPaneFp = fp;
     if (tab === "cuts") renderViewsList();
+    else if (tab === "scheduler") renderSchedulerPane();
     else renderStatePane();
   }
 

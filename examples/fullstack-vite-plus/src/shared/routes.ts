@@ -42,22 +42,34 @@ export const pulseRoutes = [
         id: "projectIndex",
         path: "",
         query: issueFilterQuery,
-        views: [projectIssuesView, issueCommentCountsView],
+        views: [projectIssuesView, issueCommentCountsView, projectStatsView],
+        transition: {
+          holdMs: 150,
+          waitFor: [projectIssuesView],
+        },
       }),
       defineRoute({
         id: "issues",
         path: "issues",
         query: issueFilterQuery,
-        views: [projectIssuesView, issueCommentCountsView],
+        views: [projectIssuesView, issueCommentCountsView, projectStatsView],
+        transition: {
+          holdMs: 150,
+          waitFor: [projectIssuesView],
+        },
       }),
       defineRoute({
         id: "issueDetail",
         path: "issues/:issueId",
         views: [projectIssuesView, issueDetailView],
+        transition: {
+          waitFor: [issueDetailView],
+        },
       }),
       defineRoute({
         id: "settings",
         path: "settings",
+        transition: { holdMs: 0 },
       }),
     ],
   }),

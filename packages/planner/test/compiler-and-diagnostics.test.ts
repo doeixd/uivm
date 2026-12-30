@@ -97,16 +97,16 @@ describe("UIVM static analyzer on real Pulse fixture", () => {
     const projectIssues = graph.nodes.find((n) => n.name === "projectIssues");
     expect(projectIssues?.sourceSpan.file).toBe("src/shared/views.ts");
     expect(projectIssues?.sourceSpan.line).toBeGreaterThan(50);
-    expect(projectIssues?.metadata.limit).toBe(100);
+    expect(projectIssues?.metadata.limit).toBe(25);
 
-    // UIVM201 must automatically fire for filteredIssues after projectIssues.limit(100)
+    // UIVM201 must automatically fire for filteredIssues after projectIssues.limit(25)
     const uivm201 = graph.diagnostics.filter((d) => d.code === "UIVM201");
     expect(uivm201.length).toBe(1);
     expect(uivm201[0]!.evidence.derivedView).toBe("filteredIssues");
     expect(uivm201[0]!.evidence.parentView).toBe("projectIssues");
-    expect(uivm201[0]!.evidence.limit).toBe(100);
-    expect(uivm201[0]!.message).toContain("limit(100)");
-    expect(uivm201[0]!.message).toContain("101");
+    expect(uivm201[0]!.evidence.limit).toBe(25);
+    expect(uivm201[0]!.message).toContain("limit(25)");
+    expect(uivm201[0]!.message).toContain("26");
 
     // Bounded toasts table must NOT trigger UIVM204
     expect(graph.diagnostics.filter((d) => d.code === "UIVM204")).toHaveLength(0);
@@ -131,7 +131,7 @@ describe("UIVM static analyzer on real Pulse fixture", () => {
       "client-map",
       "dom-list",
     ]);
-    expect(filteredExp.stages.find((s) => s.stage === "server-order-limit")?.limit).toBe(100);
+    expect(filteredExp.stages.find((s) => s.stage === "server-order-limit")?.limit).toBe(25);
     expect(filteredExp.parameterSources).toEqual([
       expect.objectContaining({
         param: "projectId",

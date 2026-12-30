@@ -78,7 +78,7 @@ describe("Issue #2 integration: Pulse compiler analysis + parallel @doeixd/uivm/
       });
       createEffect(
         () => {
-          if (typeof out === "function") out();
+          if (typeof out === "function") (out as () => unknown)();
         },
         () => {},
       );
@@ -92,14 +92,15 @@ describe("Issue #2 integration: Pulse compiler analysis + parallel @doeixd/uivm/
     // Same live Pulse data & commentCount aggregate through @doeixd/uivm/solid incremental keyed cells!
     expect(handle.error()).toBeUndefined();
     expect(handle.ready()).toBe(true);
-    expect(handle.successKeys()).toEqual(["i-101", "i-102", "i-103"]);
-    const row102 = handle.row("i-102");
-    expect(row102.value()?.commentCount).toBe(2);
+    expect(handle.successKeys().length).toBe(25);
+    expect(handle.successKeys()).toContain("solid-5798");
+    const row5798 = handle.row("solid-5798");
+    expect(row5798.value()?.commentCount).toBe(2);
 
     // Filter locally via client.db.filters -> incremental view updates live!
-    client.db.filters.set({ search: "paramEpoch" });
+    client.db.filters.set({ search: "field guess" });
     flush();
-    expect(handle.successKeys()).toEqual(["i-102"]);
+    expect(handle.successKeys()).toEqual(["solid-5798"]);
 
     disposeRoot();
     client.dispose();
@@ -127,7 +128,7 @@ describe("Issue #2 integration: Pulse compiler analysis + parallel @doeixd/uivm/
     await mem.idle();
 
     // Perform a live SQLite-backed mutation + typed server action
-    await client.tx.patch(issues, "i-102", { title: "Updated paramEpoch title" }).when("settled");
+    await client.tx.patch(issues, "solid-5798", { title: "Updated field guess title" }).when("settled");
     await client.action(switchRoleAction, { role: "member" });
     await mem.idle();
 
@@ -167,8 +168,8 @@ describe("Issue #2 integration: Pulse compiler analysis + parallel @doeixd/uivm/
     expect(report.definitions["demo.switchRole"]?.events).toBeGreaterThanOrEqual(2);
 
     // Verify SQLite actually persisted the mutation
-    const stored = runtime.repo.loadAll().issues.find((i) => i.id === "i-102");
-    expect(stored?.title).toBe("Updated paramEpoch title");
+    const stored = runtime.repo.loadAll().issues.find((i) => i.id === "solid-5798");
+    expect(stored?.title).toBe("Updated field guess title");
     expect(runtime.getRole()).toBe("member");
 
     recorder.dispose();
@@ -225,19 +226,19 @@ describe("Issue #2 integration: Pulse compiler analysis + parallel @doeixd/uivm/
       }),
     );
 
-    const row102Title = container.querySelector('[data-key="i-102"] .pulse-issue-title') as HTMLElement;
-    const row102Count = container.querySelector('[data-key="i-102"] .pulse-comment-count') as HTMLElement;
-    expect(row102Title).not.toBeNull();
-    expect(row102Title.textContent).toContain("paramEpoch");
-    expect(row102Count.textContent).toBe("2");
+    const row5798Title = container.querySelector('[data-key="solid-5798"] .pulse-issue-title') as HTMLElement;
+    const row5798Count = container.querySelector('[data-key="solid-5798"] .pulse-comment-count') as HTMLElement;
+    expect(row5798Title).not.toBeNull();
+    expect(row5798Title.textContent).toContain("field guess");
+    expect(row5798Count.textContent).toBe("2");
 
     // Inspect the nested Text node inside the live rendered title span
-    const titleChain = inspectDomNode(row102Title.firstChild);
+    const titleChain = inspectDomNode(row5798Title.firstChild);
     expect(titleChain).toBeDefined();
     expect(titleChain!.target).toBe("#text");
     expect(titleChain!.resolved.component).toBe("PulseIssueList");
     expect(titleChain!.resolved.view).toBe("filteredIssues");
-    expect(titleChain!.resolved.key).toBe("i-102");
+    expect(titleChain!.resolved.key).toBe("solid-5798");
     expect(titleChain!.resolved.fields).toContain("title");
     expect(titleChain!.resolved.source).toEqual({
       file: "src/client/surfaces/IssuesPage.ts",
@@ -246,9 +247,9 @@ describe("Issue #2 integration: Pulse compiler analysis + parallel @doeixd/uivm/
     });
 
     // Inspect the commentCount badge element too
-    const countChain = inspectDomNode(row102Count.firstChild);
+    const countChain = inspectDomNode(row5798Count.firstChild);
     expect(countChain).toBeDefined();
-    expect(countChain!.resolved.key).toBe("i-102");
+    expect(countChain!.resolved.key).toBe("solid-5798");
     expect(countChain!.resolved.fields).toContain("commentCount");
     expect(countChain!.resolved.view).toBe("filteredIssues");
 
@@ -288,6 +289,9 @@ describe("Issue #2 integration: Pulse compiler analysis + parallel @doeixd/uivm/
     });
 
     const fakeViteServer = {
+      middlewares: {
+        use() {},
+      },
       ssrLoadModule: async () => {
         throw new Error("should use custom loadModule");
       },
@@ -302,7 +306,7 @@ describe("Issue #2 integration: Pulse compiler analysis + parallel @doeixd/uivm/
     expect(roleResp1.status).toBe(200);
     const roleData1 = (await roleResp1.json()) as { role: string; sqlite: { issues: number } };
     expect(roleData1.role).toBe("admin");
-    expect(roleData1.sqlite.issues).toBe(6);
+    expect(roleData1.sqlite.issues).toBe(361);
 
     // 2. Trigger hot reload while lease1 is STILL in-flight!
     const drainPromise = manager.invalidate("src/server/runtime.ts changed");

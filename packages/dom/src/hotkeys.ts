@@ -35,6 +35,18 @@ interface Entry {
 }
 
 const SSR_FLAG = Symbol.for("uivm.ssr.active");
+let activeHotkeyGate: (() => boolean) | undefined;
+
+/** Runs `fn` with an active-surface gate so offscreen staged surfaces never intercept global hotkeys. */
+export function withHotkeysGate<T>(isActive: () => boolean, fn: () => T): T {
+  const prev = activeHotkeyGate;
+  activeHotkeyGate = prev ? () => prev() && isActive() : isActive;
+  try {
+    return fn();
+  } finally {
+    activeHotkeyGate = prev;
+  }
+}
 
 function parseCombo(raw: string): Combo {
   const tok = raw.trim();
@@ -77,6 +89,7 @@ export function bindHotkeys(bindings: HotkeyMap, options: BindHotkeysOptions = {
     return () => {};
   }
   const target = options.target ?? window;
+  const gate = activeHotkeyGate;
   const timeout = options.chordTimeoutMs ?? 850;
   const singles: Array<readonly [Combo, Entry]> = [];
   const chords: Array<readonly [string, Combo, Combo, Entry]> = [];
@@ -128,7 +141,7 @@ export function bindHotkeys(bindings: HotkeyMap, options: BindHotkeysOptions = {
 
   const onKeyDown = (event: Event) => {
     const e = event as KeyboardEvent;
-    if (options.enabled && !options.enabled()) return clearChord();
+    if ((gate && !gate()) || (options.enabled && !options.enabled())) return clearChord();
     if (/^(Shift|Control|Meta|Alt)$/.test(e.key)) return;
     const inInput =
       isInputEl(e.target) ||

@@ -33,9 +33,9 @@ export const pulseClientRouterDef = pulseRouterDef.withSurfaces(
   {
     queryTables: [filtersUrl],
     cache: {
-      parkMs: 30_000,
-      maxParked: 12,
-      prefetchTtlMs: 8_000,
+      parkMs: 60_000,
+      maxParked: 40,
+      prefetchTtlMs: 60_000,
       restoreScroll: true,
     },
   },

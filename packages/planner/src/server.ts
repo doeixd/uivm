@@ -19,8 +19,17 @@ import {
   type DeltaFrame,
   type Entry,
   type KeyPath,
+  type Priority,
   type ValidationIssue,
+  type WindowReadyMeta,
 } from "@doeixd/uivm-core";
+import {
+  SCHEDULED_WINDOWS_CAPABILITY,
+  estimateFrameBytes,
+  isForegroundPriority,
+  maxPriority,
+  priorityRank,
+} from "./scheduler.js";
 import {
   defineAction,
   implementAction,
@@ -44,12 +53,15 @@ import {
   type ManualCollection,
 } from "./collections.js";
 import {
+  applyCompiledPlanToCutPlan,
   buildServerAggregateQuery,
   buildServerIncludeQuery,
   buildServerRootQuery,
   buildServerSideJoinQuery,
   computeWireProjectedColumns,
   createReactiveParamRelation,
+  evaluatePushdownPredicates,
+  mergeCompiledProjectedColumns,
   paramValueKey,
   syncReactiveParamRelation,
   type CutPlan,
@@ -58,6 +70,7 @@ import {
   type ReactiveParamRelation,
   type SideJoinSpec,
 } from "./plan.js";
+import type { CompiledPlanBundle, CompiledViewPlan, PushdownPredicateIr } from "./optimizer.js";
 import { applyTableDefaults, getTableMeta, type Table, type TableMeta, type ViewDef } from "./query.js";
 import type { ClientMessage, ServerMessage, Transport } from "./transport.js";
 
@@ -114,6 +127,13 @@ export type ServerDevEvent =
       readonly clientSeq?: number;
     };
 
+export interface ServerSchedulerConfig {
+  readonly maxBackgroundQueries?: number;
+  readonly maxBackgroundQueriesPerClient?: number;
+  readonly maxBackgroundBytesPerSecond?: number;
+  readonly advertisedCapabilities?: readonly string[];
+}
+
 export interface ServerInspectSnapshot {
   readonly lsn: bigint;
   readonly subscribeCount: number;
@@ -125,8 +145,15 @@ export interface ServerInspectSnapshot {
     readonly rootRows: number;
     readonly sideRows: number;
     readonly includeRows: number;
+    readonly priority?: Priority;
+    readonly arrangementPriority?: Priority;
   }>;
   readonly tables: Readonly<Record<string, number>>;
+  readonly scheduler?: {
+    readonly queuedBackgroundTasks: number;
+    readonly inFlightBackgroundQueries: number;
+    readonly capabilities: readonly string[];
+  };
 }
 
 export interface ServerConfig {
@@ -177,6 +204,10 @@ export interface ServerConfig {
   /** Unique server node identifier used for pub/sub echo suppression. */
   readonly nodeId?: string;
   readonly maxQueueSize?: number;
+  /** Optional server-side background preload fairness, concurrency, and capability configuration. */
+  readonly scheduler?: ServerSchedulerConfig;
+  /** Optional build-time compiled optimization plans (`virtual:uivm/plans`). 100% opt-in. */
+  readonly compiledPlans?: CompiledPlanBundle;
   /** Optional zero-overhead observability / DevTools hook. */
   readonly onEvent?: (event: ServerDevEvent) => void;
 }
@@ -201,6 +232,8 @@ export interface IvmServer {
     sharedArrangements: number;
     /** Total TanStack DB query graphs constructed (stays flat on incremental param updates & shared subscribers). */
     arrangementBuilds: number;
+    /** Number of registered views actively optimized via `compiledPlans`. */
+    optimizedViews: number;
   };
   /** Snapshot active cuts, CutPlans, LSN, and table sizes for DevTools / telemetry. */
   inspect(): ServerInspectSnapshot;
@@ -278,11 +311,20 @@ const pickWireRow = (
   projectedColumns: Readonly<Record<string, readonly string[]>> | undefined,
   tableName: string,
   row: AnyRow,
+  privateColumns?: ReadonlySet<string>,
 ): AnyRow => {
   const cols = projectedColumns?.[tableName];
-  if (!cols || cols.length === 0) return row;
+  if (!cols || cols.length === 0) {
+    if (!privateColumns || privateColumns.size === 0) return row;
+    const out: AnyRow = {};
+    for (const key of Object.keys(row)) {
+      if (!privateColumns.has(key)) out[key] = row[key];
+    }
+    return out;
+  }
   const out: AnyRow = {};
   for (const col of cols) {
+    if (privateColumns?.has(col)) continue;
     if (col in row) out[col] = row[col];
   }
   return out;
@@ -299,11 +341,14 @@ const safeKey = (meta: TableMeta<any, any>, row: AnyRow): string => {
 interface SharedArrangementCtx {
   readonly view: ViewDef<any, any>;
   readonly plan: CutPlan;
+  readonly planTag?: string;
   readonly rootMeta: TableMeta<any, any>;
   readonly tables: ReadonlyMap<string, ManualCollection<any>>;
   readonly nextLiveId: () => string;
   readonly hasRootScope: boolean;
   readonly projectedColumns?: Readonly<Record<string, readonly string[]>>;
+  readonly getPrivateColumns?: (tableName: string) => ReadonlySet<string> | undefined;
+  readonly pushdownPredicates?: readonly PushdownPredicateIr[];
   readonly isRowVisible: (tableName: string, meta: TableMeta<any, any>, row: AnyRow) => boolean;
 }
 
@@ -408,10 +453,76 @@ class SharedArrangement {
     private readonly ctx: SharedArrangementCtx,
     params: Params,
     private readonly limitOverride?: number,
+    private readonly zeroOverscan = false,
   ) {
     this.registryKey = registryKey;
     this.build(params);
     this.emit = true;
+  }
+
+  effectivePriority(): Priority {
+    let best: Priority | undefined;
+    for (const sub of this.subscribers) {
+      best = best ? maxPriority(best, sub.priority) : sub.priority;
+    }
+    return best ?? "user-visible";
+  }
+
+  hasMoreBeyondLimit(effectiveLimit: number, params: Params): boolean {
+    const baseLimit = this.ctx.plan.server.limit;
+    const overscan = this.zeroOverscan ? 0 : (baseLimit?.overscan ?? 0);
+    if (this.rootRows.size > effectiveLimit) return true;
+    if (overscan > 0) return false;
+    if (this.rootRows.size < effectiveLimit) return false;
+    if (this.ctx.plan.serverAggregate) return false;
+    const rootTable = this.ctx.tables.get(this.ctx.plan.root);
+    if (!rootTable || rootTable.collection.size <= effectiveLimit) return false;
+
+    // Exact +1 probe for filtered/parameterized/scoped queries when rootCount === effectiveLimit
+    const probePlan: CutPlan = {
+      ...this.ctx.plan,
+      server: {
+        ...this.ctx.plan.server,
+        limit: { count: effectiveLimit + 1, overscan: 0 },
+      },
+    };
+    const pushdownPreds = this.ctx.pushdownPredicates;
+    const hasCustomRootFilter =
+      this.ctx.hasRootScope || Boolean(pushdownPreds && pushdownPreds.length > 0);
+    const probeBuilder = buildServerRootQuery(
+      probePlan,
+      rootTable.collection as AnyCollection,
+      params,
+      hasCustomRootFilter
+        ? {
+            rootFilter: (row) => {
+              const cleaned = cleanRow(row);
+              if (
+                this.ctx.hasRootScope &&
+                !this.ctx.isRowVisible(probePlan.root, this.ctx.rootMeta, cleaned)
+              ) {
+                return false;
+              }
+              if (pushdownPreds && pushdownPreds.length > 0) {
+                if (!evaluatePushdownPredicates(cleaned, pushdownPreds, params)) return false;
+              }
+              return true;
+            },
+          }
+        : undefined,
+    );
+    const probeLive = createLiveQueryCollection({
+      id: `sh:probe:${this.ctx.view.name}:${this.ctx.nextLiveId()}`,
+      query: probeBuilder as any,
+      autoIndex: "eager",
+      defaultIndexType: BasicIndex,
+    } as any) as unknown as AnyCollection & { startSyncImmediate(): void };
+    try {
+      probeLive.startSyncImmediate();
+      return probeLive.size > effectiveLimit;
+    } finally {
+      cleanupLive(probeLive);
+    }
   }
 
   private makeLive(builder: unknown, tag: string): AnyCollection {
@@ -436,7 +547,7 @@ class SharedArrangement {
               ...basePlan.server,
               limit: {
                 count: this.limitOverride,
-                overscan: basePlan.server.limit?.overscan ?? 0,
+                overscan: this.zeroOverscan ? 0 : (basePlan.server.limit?.overscan ?? 0),
               },
             },
           }
@@ -461,15 +572,25 @@ class SharedArrangement {
       paramCollections.set(spec.key, rel.manual.collection as unknown as AnyCollection);
     }
 
+    const pushdownPreds = this.ctx.pushdownPredicates;
+    const hasCustomRootFilter = this.ctx.hasRootScope || Boolean(pushdownPreds && pushdownPreds.length > 0);
     const rootBuilder = buildServerRootQuery(
       plan,
       rootTable.collection as AnyCollection,
       params,
       {
-        ...(this.ctx.hasRootScope
+        ...(hasCustomRootFilter
           ? {
-              rootFilter: (row) =>
-                this.ctx.isRowVisible(plan.root, this.ctx.rootMeta, cleanRow(row)),
+              rootFilter: (row) => {
+                const cleaned = cleanRow(row);
+                if (this.ctx.hasRootScope && !this.ctx.isRowVisible(plan.root, this.ctx.rootMeta, cleaned)) {
+                  return false;
+                }
+                if (pushdownPreds && pushdownPreds.length > 0) {
+                  if (!evaluatePushdownPredicates(cleaned, pushdownPreds, params)) return false;
+                }
+                return true;
+              },
             }
           : {}),
         ...(paramCollections.size > 0 ? { paramCollections } : {}),
@@ -681,7 +802,12 @@ class SharedArrangement {
           if (!refs) this.rootKeyRefs.set(key, (refs = new Set()));
           refs.add(changeKey);
 
-          const raw = pickWireRow(this.ctx.projectedColumns, this.ctx.plan.root, rawFull);
+          const raw = pickWireRow(
+            this.ctx.projectedColumns,
+            this.ctx.plan.root,
+            rawFull,
+            this.ctx.getPrivateColumns?.(this.ctx.plan.root),
+          );
           const old = this.rootRows.get(key);
           if (old === undefined) {
             this.rootRows.set(key, raw);
@@ -753,7 +879,12 @@ class SharedArrangement {
             continue;
           }
           if (key === "undefined") continue;
-          const row = pickWireRow(this.ctx.projectedColumns, joinSpec.table, rowFull);
+          const row = pickWireRow(
+            this.ctx.projectedColumns,
+            joinSpec.table,
+            rowFull,
+            this.ctx.getPrivateColumns?.(joinSpec.table),
+          );
           const entryKey = `${alias}\u0000${key}`;
           const old = this.sideEntries.get(entryKey);
           if (!old) {
@@ -841,7 +972,12 @@ class SharedArrangement {
             }
             continue;
           }
-          const wireChild = pickWireRow(this.ctx.projectedColumns, includeSpec.table, cleanChild);
+          const wireChild = pickWireRow(
+            this.ctx.projectedColumns,
+            includeSpec.table,
+            cleanChild,
+            this.ctx.getPrivateColumns?.(includeSpec.table),
+          );
           const entryKey = `${field}\u0000${parentKey}\u0000${childKey}`;
           const old = this.includeEntries.get(entryKey);
           if (!old) {
@@ -957,6 +1093,7 @@ interface ArrangementRegistry {
     scopeId: string,
     params: Params,
     limitOverride?: number,
+    zeroOverscan?: boolean,
   ): SharedArrangement;
   transition(
     cut: CutSession,
@@ -966,6 +1103,7 @@ interface ArrangementRegistry {
     nextParams: Params,
     nextLimit?: number,
     allowInPlaceParams?: boolean,
+    zeroOverscan?: boolean,
   ): { readonly next: SharedArrangement; readonly diffs?: RowDelta[] };
   release(cut: CutSession, shared: SharedArrangement): void;
 }
@@ -977,30 +1115,52 @@ class CutSession {
   private paramEpoch = 0;
   private currentParams: Params = {};
   private limitOverride?: number;
+  private zeroOverscan = false;
+  priority: Priority = "user-visible";
 
   constructor(
     private readonly ctx: SharedArrangementCtx & {
       readonly cutId: string;
       readonly scopeId: string;
       readonly registry: ArrangementRegistry;
-      readonly send: (message: ServerMessage) => void;
+      readonly send: (message: ServerMessage, priority: Priority, onSent?: () => void) => void;
       readonly getLsn: () => bigint;
+      readonly supportsScheduledWindows: boolean;
+      readonly advertisedCapabilities: readonly string[];
     },
   ) {}
 
-  start(params: Params = {}, paramEpoch = 0): void {
+  start(
+    params: Params = {},
+    paramEpoch = 0,
+    options?: {
+      readonly priority?: Priority;
+      readonly window?: { readonly requestId: number; readonly limit: number };
+      readonly onSent?: () => void;
+    },
+  ): void {
     this.paramEpoch = paramEpoch;
     this.currentParams = params;
+    this.priority = options?.priority ?? "user-visible";
+    if (options?.window && this.ctx.supportsScheduledWindows && Number.isFinite(options.window.limit)) {
+      this.limitOverride = Math.max(1, Math.floor(options.window.limit));
+      this.zeroOverscan = true;
+    }
     const shared = this.ctx.registry.acquire(
       this,
       this.ctx,
       this.ctx.scopeId,
       params,
       this.limitOverride,
+      this.zeroOverscan,
     );
     this.current = shared;
     this.pending = shared.snapshotDeltas();
-    this.flush(true);
+    this.flush(true, {
+      ...(options?.window !== undefined ? { windowRequestId: options.window.requestId } : {}),
+      includeCapabilities: true,
+      ...(options?.onSent ? { onSent: options.onSent } : {}),
+    });
   }
 
   updateParams(params: Params, paramEpoch?: number): void {
@@ -1018,6 +1178,7 @@ class CutSession {
       params,
       this.limitOverride,
       true,
+      this.zeroOverscan,
     );
     this.current = next;
     if (diffs !== undefined) this.pending = diffs;
@@ -1025,12 +1186,49 @@ class CutSession {
   }
 
   /** Incrementally expand or resize a top-K window without resetting already-mounted rows. */
-  setLimit(nextLimit: number): void {
-    if (this.disposed || !Number.isFinite(nextLimit)) return;
-    const clamped = Math.max(1, Math.floor(nextLimit));
-    if (this.limitOverride === clamped) return;
+  setLimit(
+    nextLimit: number,
+    options?: {
+      readonly paramEpoch?: number;
+      readonly requestId?: number;
+      readonly priority?: Priority;
+      readonly onSent?: () => void;
+    },
+  ): void {
+    if (this.disposed || !Number.isFinite(nextLimit)) {
+      options?.onSent?.();
+      return;
+    }
+    if (options?.paramEpoch !== undefined && options.paramEpoch < this.paramEpoch) {
+      options?.onSent?.();
+      return;
+    }
+    if (options?.priority) {
+      this.priority = options.priority;
+    }
+    const wantsUnbounded = nextLimit <= 0 && !this.ctx.plan.server.limit;
+    const clamped = wantsUnbounded ? undefined : Math.max(1, Math.floor(nextLimit));
+    const hasWindowReq = options?.requestId !== undefined && this.ctx.supportsScheduledWindows;
+    const nextZeroOverscan = wantsUnbounded ? false : hasWindowReq ? true : this.zeroOverscan;
+
+    if (this.limitOverride === clamped && this.zeroOverscan === nextZeroOverscan) {
+      if (hasWindowReq) {
+        // Deterministic completion fence even for duplicate unchanged limit!
+        this.flush(true, {
+          windowRequestId: options!.requestId!,
+          ...(options?.onSent ? { onSent: options.onSent } : {}),
+        });
+      } else {
+        options?.onSent?.();
+      }
+      return;
+    }
     this.limitOverride = clamped;
-    if (!this.current) return;
+    this.zeroOverscan = nextZeroOverscan;
+    if (!this.current) {
+      options?.onSent?.();
+      return;
+    }
     const { next, diffs } = this.ctx.registry.transition(
       this,
       this.current,
@@ -1039,10 +1237,24 @@ class CutSession {
       this.currentParams,
       clamped,
       false,
+      this.zeroOverscan,
     );
     this.current = next;
     if (diffs !== undefined) this.pending = diffs;
-    this.flush(true);
+    this.flush(true, {
+      ...(options?.requestId !== undefined ? { windowRequestId: options.requestId } : {}),
+      ...(options?.onSent ? { onSent: options.onSent } : {}),
+    });
+  }
+
+  setPriority(nextPriority: Priority, paramEpoch?: number): void {
+    if (this.disposed) return;
+    if (paramEpoch !== undefined && paramEpoch < this.paramEpoch) return;
+    this.priority = nextPriority;
+  }
+
+  effectivePriority(): Priority {
+    return this.current ? maxPriority(this.priority, this.current.effectivePriority()) : this.priority;
   }
 
   pushDelta(delta: RowDelta): void {
@@ -1050,9 +1262,22 @@ class CutSession {
     this.pending.push(delta);
   }
 
-  flush(force = false): void {
-    if (this.disposed) return;
-    if (!force && this.pending.length === 0) return;
+  flush(
+    force = false,
+    options?: {
+      readonly windowRequestId?: number;
+      readonly includeCapabilities?: boolean;
+      readonly onSent?: () => void;
+    },
+  ): void {
+    if (this.disposed) {
+      options?.onSent?.();
+      return;
+    }
+    if (!force && this.pending.length === 0) {
+      options?.onSent?.();
+      return;
+    }
     const lsn = this.ctx.getLsn();
     const deltas = this.pending.map((delta) => makeDelta(delta, lsn));
     this.pending = [];
@@ -1060,16 +1285,20 @@ class CutSession {
     const effectiveLimit = this.limitOverride ?? baseLimit?.count;
     let hasMore: boolean | undefined;
     if (effectiveLimit !== undefined) {
-      const rootCount = this.current?.rootRows.size ?? 0;
-      const overscan = baseLimit?.overscan ?? 0;
-      if (rootCount > effectiveLimit) {
-        hasMore = true;
-      } else if (overscan === 0 && rootCount === effectiveLimit) {
-        const rootTable = this.ctx.tables.get(this.ctx.plan.root);
-        hasMore = (rootTable?.collection.size ?? 0) > effectiveLimit;
-      } else {
-        hasMore = false;
-      }
+      hasMore = this.current
+        ? this.current.hasMoreBeyondLimit(effectiveLimit, this.currentParams)
+        : false;
+    }
+    let windowReady: WindowReadyMeta | undefined;
+    if (options?.windowRequestId !== undefined && this.ctx.supportsScheduledWindows) {
+      const appliedLimit = effectiveLimit ?? (this.current?.rootRows.size ?? 0);
+      const more = hasMore ?? false;
+      windowReady = {
+        requestId: options.windowRequestId,
+        appliedLimit,
+        hasMore: more,
+        exhausted: !more,
+      };
     }
     const frame: DeltaFrame = {
       cutId: this.ctx.cutId,
@@ -1077,8 +1306,12 @@ class CutSession {
       deltas,
       ...(this.paramEpoch > 0 ? { paramEpoch: this.paramEpoch } : {}),
       ...(hasMore !== undefined ? { hasMore } : {}),
+      ...(windowReady !== undefined ? { windowReady } : {}),
+      ...(options?.includeCapabilities
+        ? { capabilities: this.ctx.advertisedCapabilities }
+        : {}),
     };
-    this.ctx.send({ type: "frame", frame });
+    this.ctx.send({ type: "frame", frame }, this.effectivePriority(), options?.onSent);
   }
 
   get viewName(): string {
@@ -1094,6 +1327,8 @@ class CutSession {
       rootRows: arr?.rootRows.size ?? 0,
       sideRows: arr?.sideEntries.size ?? 0,
       includeRows: arr?.includeEntries.size ?? 0,
+      priority: this.priority,
+      arrangementPriority: this.effectivePriority(),
     };
   }
 
@@ -1238,34 +1473,137 @@ export function createServer(config: ServerConfig): IvmServer {
     }
   };
 
+  const advertisedCapabilities: readonly string[] =
+    config.scheduler?.advertisedCapabilities ?? [SCHEDULED_WINDOWS_CAPABILITY];
+  const supportsScheduledWindows = advertisedCapabilities.includes(SCHEDULED_WINDOWS_CAPABILITY);
+  const maxBgGlobal =
+    config.scheduler?.maxBackgroundQueries !== undefined &&
+    config.scheduler.maxBackgroundQueries > 0
+      ? Math.floor(config.scheduler.maxBackgroundQueries)
+      : Number.POSITIVE_INFINITY;
+  const maxBgPerClient =
+    config.scheduler?.maxBackgroundQueriesPerClient !== undefined &&
+    config.scheduler.maxBackgroundQueriesPerClient > 0
+      ? Math.floor(config.scheduler.maxBackgroundQueriesPerClient)
+      : Number.POSITIVE_INFINITY;
+  const maxBgBytesPerSec =
+    config.scheduler?.maxBackgroundBytesPerSecond !== undefined &&
+    config.scheduler.maxBackgroundBytesPerSecond > 0
+      ? config.scheduler.maxBackgroundBytesPerSecond
+      : Number.POSITIVE_INFINITY;
+
   const maxQueueSize = Math.max(1, config.maxQueueSize ?? 1000);
-  const outbound: ServerMessage[] = [];
+  const foregroundOutbound: Array<{ readonly message: ServerMessage; readonly onSent?: () => void }> = [];
+  const backgroundOutbound: Array<{
+    readonly message: ServerMessage;
+    readonly bytes: number;
+    readonly onSent?: () => void;
+  }> = [];
+  let bgByteTokens = Number.isFinite(maxBgBytesPerSec)
+    ? Math.max(maxBgBytesPerSec, 64_000)
+    : Number.POSITIVE_INFINITY;
+  let lastBgTokenRefill = Date.now();
+  let bgRefillTimer: ReturnType<typeof setTimeout> | undefined;
   let drainingOutbound = false;
   let requestClose: () => void = () => {};
   const attachedTransports = new Map<Transport, () => void>();
+  const transportIds = new WeakMap<Transport, string>();
+  let transportSeq = 0;
 
-  const drainOutbound = () => {
-    drainingOutbound = false;
-    while (!closed && outbound.length > 0) {
-      const message = outbound.shift()!;
-      for (const attached of [...attachedTransports.keys()]) {
-        try {
-          attached.send(message);
-        } catch {
-          /* transport closed */
-        }
+  interface QueuedBgTask {
+    readonly cutId: string;
+    readonly clientKey: string;
+    priority: Priority;
+    cancelled: boolean;
+    readonly run: (releasePermit: () => void) => void;
+  }
+  const bgTaskQueue: QueuedBgTask[] = [];
+  let inFlightBgGlobal = 0;
+  const inFlightBgByClient = new Map<string, number>();
+
+  const refillBgTokens = () => {
+    if (!Number.isFinite(maxBgBytesPerSec)) return;
+    const now = Date.now();
+    const elapsed = Math.max(0, now - lastBgTokenRefill);
+    lastBgTokenRefill = now;
+    const burst = Math.max(maxBgBytesPerSec, 64_000);
+    bgByteTokens = Math.min(burst, bgByteTokens + (elapsed / 1000) * maxBgBytesPerSec);
+  };
+
+  const deliverMessage = (message: ServerMessage) => {
+    for (const attached of [...attachedTransports.keys()]) {
+      try {
+        attached.send(message);
+      } catch {
+        /* transport closed */
       }
     }
   };
 
-  const send = (message: ServerMessage) => {
-    if (closed || attachedTransports.size === 0) return;
-    if (outbound.length >= maxQueueSize) {
-      outbound.length = 0;
+  const scheduleOutboundDrain = () => {
+    if (drainingOutbound || closed) return;
+    drainingOutbound = true;
+    queueMicrotask(drainOutbound);
+  };
+
+  const drainOutbound = () => {
+    drainingOutbound = false;
+    while (!closed && (foregroundOutbound.length > 0 || backgroundOutbound.length > 0)) {
+      // ALWAYS drain critical/foreground frames (@ack, @action, visible views) ahead of background work!
+      if (foregroundOutbound.length > 0) {
+        const item = foregroundOutbound.shift()!;
+        deliverMessage(item.message);
+        item.onSent?.();
+        continue;
+      }
+      // Background outbound: honor server background byte budget
+      if (Number.isFinite(maxBgBytesPerSec)) {
+        refillBgTokens();
+        if (bgByteTokens <= 0) {
+          if (!bgRefillTimer) {
+            const waitMs = Math.max(1, Math.ceil((-bgByteTokens / maxBgBytesPerSec) * 1000));
+            bgRefillTimer = setTimeout(() => {
+              bgRefillTimer = undefined;
+              if (!closed) drainOutbound();
+            }, waitMs);
+            (bgRefillTimer as { unref?: () => void }).unref?.();
+          }
+          break;
+        }
+      }
+      const bgItem = backgroundOutbound.shift()!;
+      if (Number.isFinite(maxBgBytesPerSec)) {
+        bgByteTokens -= bgItem.bytes;
+      }
+      deliverMessage(bgItem.message);
+      bgItem.onSent?.();
+    }
+  };
+
+  const send = (
+    message: ServerMessage,
+    priority: Priority = "critical",
+    onSent?: () => void,
+  ) => {
+    if (closed || attachedTransports.size === 0) {
+      onSent?.();
+      return;
+    }
+    const isControl =
+      message.type === "frame" &&
+      (message.frame.cutId === "@ack" ||
+        message.frame.cutId === "@action" ||
+        message.frame.cutId === "@planFallback" ||
+        message.frame.cutId === "@resync" ||
+        message.frame.cutId.startsWith("@presence:"));
+    const isFg = isControl || isForegroundPriority(priority);
+    const totalQueued = foregroundOutbound.length + backgroundOutbound.length;
+    if (totalQueued >= maxQueueSize) {
+      foregroundOutbound.length = 0;
+      backgroundOutbound.length = 0;
       requestClose();
       return;
     }
-    outbound.push(message);
     frameCount++;
     if (onEventHandler && message.type === "frame") {
       emitEvent({
@@ -1275,9 +1613,88 @@ export function createServer(config: ServerConfig): IvmServer {
         deltaCount: message.frame.deltas.length,
       });
     }
-    if (!drainingOutbound) {
-      drainingOutbound = true;
-      queueMicrotask(drainOutbound);
+    if (isFg) {
+      foregroundOutbound.push({ message, ...(onSent ? { onSent } : {}) });
+    } else {
+      const bytes = message.type === "frame" ? estimateFrameBytes(message.frame) : 128;
+      backgroundOutbound.push({ message, bytes, ...(onSent ? { onSent } : {}) });
+    }
+    scheduleOutboundDrain();
+  };
+
+  const pumpBgTasks = () => {
+    if (closed) return;
+    while (bgTaskQueue.length > 0 && inFlightBgGlobal < maxBgGlobal) {
+      let chosenIdx = -1;
+      for (let i = 0; i < bgTaskQueue.length; i++) {
+        const task = bgTaskQueue[i]!;
+        if (task.cancelled) {
+          bgTaskQueue.splice(i, 1);
+          i--;
+          continue;
+        }
+        const clientActive = inFlightBgByClient.get(task.clientKey) ?? 0;
+        if (clientActive < maxBgPerClient) {
+          if (
+            chosenIdx < 0 ||
+            priorityRank(task.priority) > priorityRank(bgTaskQueue[chosenIdx]!.priority)
+          ) {
+            chosenIdx = i;
+          }
+        }
+      }
+      if (chosenIdx < 0) break;
+      const [task] = bgTaskQueue.splice(chosenIdx, 1);
+      if (!task || task.cancelled) continue;
+      inFlightBgGlobal += 1;
+      inFlightBgByClient.set(task.clientKey, (inFlightBgByClient.get(task.clientKey) ?? 0) + 1);
+      let released = false;
+      const releasePermit = () => {
+        if (released) return;
+        released = true;
+        inFlightBgGlobal = Math.max(0, inFlightBgGlobal - 1);
+        const cur = (inFlightBgByClient.get(task.clientKey) ?? 1) - 1;
+        if (cur <= 0) inFlightBgByClient.delete(task.clientKey);
+        else inFlightBgByClient.set(task.clientKey, cur);
+        if (!closed) queueMicrotask(pumpBgTasks);
+      };
+      task.run(releasePermit);
+    }
+  };
+
+  const scheduleOrRunCutTask = (
+    cutId: string,
+    clientKey: string,
+    priority: Priority,
+    run: (releasePermit: () => void) => void,
+  ) => {
+    if (isForegroundPriority(priority) || (!Number.isFinite(maxBgGlobal) && !Number.isFinite(maxBgPerClient))) {
+      run(() => {});
+      return;
+    }
+    bgTaskQueue.push({ cutId, clientKey, priority, cancelled: false, run });
+    pumpBgTasks();
+  };
+
+  const promoteQueuedTasksForCut = (cutId: string) => {
+    const promoted: QueuedBgTask[] = [];
+    for (let i = bgTaskQueue.length - 1; i >= 0; i--) {
+      if (bgTaskQueue[i]!.cutId === cutId) {
+        const [task] = bgTaskQueue.splice(i, 1);
+        if (task && !task.cancelled) promoted.unshift(task);
+      }
+    }
+    for (const task of promoted) {
+      task.run(() => {});
+    }
+  };
+
+  const cancelQueuedTasksForCut = (cutId: string) => {
+    for (let i = bgTaskQueue.length - 1; i >= 0; i--) {
+      if (bgTaskQueue[i]!.cutId === cutId) {
+        bgTaskQueue[i]!.cancelled = true;
+        bgTaskQueue.splice(i, 1);
+      }
     }
   };
 
@@ -1602,7 +2019,9 @@ export function createServer(config: ServerConfig): IvmServer {
       ...(typeof actualVersion === "string" || typeof actualVersion === "number"
         ? { actualVersion }
         : {}),
-      ...(visible ? { currentRow: cleanRow(existing) } : {}),
+      ...(visible
+        ? { currentRow: pickWireRow(undefined, tableName, cleanRow(existing), getPrivateColumns(tableName)) }
+        : {}),
     });
   };
 
@@ -2037,7 +2456,11 @@ export function createServer(config: ServerConfig): IvmServer {
       { table: tableName, op, key: result.key, ...(result.row !== undefined ? { row: result.row } : {}) },
     ]);
     if (clientSeq !== undefined) {
-      sendAck(clientSeq, tableName, result.key, true, result.row, clientId);
+      const ackValue =
+        result.row !== undefined
+          ? pickWireRow(undefined, tableName, result.row, getPrivateColumns(tableName))
+          : undefined;
+      sendAck(clientSeq, tableName, result.key, true, ackValue, clientId);
     }
     return result;
   };
@@ -2274,7 +2697,13 @@ export function createServer(config: ServerConfig): IvmServer {
           clientSeq: msg.clientSeq,
         });
       }
-      sendAck(msg.clientSeq, "@batch", "", true, results, msg.clientId);
+      const ackResults = results.map((r) => ({
+        ...r,
+        ...(r.row !== undefined
+          ? { row: pickWireRow(undefined, r.table, r.row, getPrivateColumns(r.table)) }
+          : {}),
+      }));
+      sendAck(msg.clientSeq, "@batch", "", true, ackResults, msg.clientId);
     } catch (error) {
       if (closed) return;
       const first = msg.ops[0];
@@ -2417,13 +2846,124 @@ export function createServer(config: ServerConfig): IvmServer {
     }
   };
 
+  const compiledBundle =
+    config.compiledPlans &&
+    config.compiledPlans.protocolVersion === 1 &&
+    typeof config.compiledPlans.bundleFingerprint === "string" &&
+    config.compiledPlans.views &&
+    typeof config.compiledPlans.views === "object"
+      ? config.compiledPlans
+      : undefined;
+
+  const privateColumnsByTable = new Map<string, Set<string>>();
+  const addPrivateCols = (tableName: string, cols: Iterable<string> | undefined) => {
+    if (!cols) return;
+    let set = privateColumnsByTable.get(tableName);
+    for (const c of cols) {
+      if (typeof c !== "string" || c.length === 0) continue;
+      if (!set) privateColumnsByTable.set(tableName, (set = new Set()));
+      set.add(c);
+    }
+  };
+  for (const [tableName, tbl] of tables) {
+    const metaAny = tbl.meta as unknown as Record<string, unknown>;
+    if (Array.isArray(metaAny.privateColumns)) addPrivateCols(tableName, metaAny.privateColumns);
+    const pub = metaAny.publish as { private?: readonly string[] } | undefined;
+    if (Array.isArray(pub?.private)) addPrivateCols(tableName, pub.private);
+    const fields = metaAny.fields as Record<string, { private?: boolean; publish?: string }> | undefined;
+    if (fields && typeof fields === "object") {
+      for (const [fn, fm] of Object.entries(fields)) {
+        if (fm?.private === true || fm?.publish === "private") addPrivateCols(tableName, [fn]);
+      }
+    }
+  }
+  if (compiledBundle?.privateColumns) {
+    for (const [tableName, cols] of Object.entries(compiledBundle.privateColumns)) {
+      addPrivateCols(tableName, cols);
+    }
+  }
+  if (compiledBundle?.views) {
+    for (const cv of Object.values(compiledBundle.views)) {
+      if (cv?.privateColumns) {
+        for (const [tableName, cols] of Object.entries(cv.privateColumns)) {
+          addPrivateCols(tableName, cols);
+        }
+      }
+    }
+  }
+  const privateColumnsRecord: Readonly<Record<string, ReadonlySet<string>>> = Object.fromEntries(
+    privateColumnsByTable.entries(),
+  );
+  const getPrivateColumns = (tableName: string): ReadonlySet<string> | undefined =>
+    privateColumnsByTable.get(tableName);
+
+  const validatedCompiledViews = new Map<string, CompiledViewPlan>();
+  const compiledViewsByName = new Map<string, CompiledViewPlan>();
+  if (compiledBundle) {
+    const mergedPhysicalNames = new Set(
+      (compiledBundle.mergedCuts ?? []).map((mc) => mc.physicalCutName),
+    );
+    for (const view of views) {
+      const cv = compiledBundle.views?.[view.name];
+      if (!cv) continue;
+      if (cv.viewName !== view.name) continue;
+      if (typeof cv.planFingerprint !== "string" || cv.planFingerprint.length === 0) continue;
+      if (cv.rootTable !== undefined && cv.rootTable !== view.plan.root) continue;
+      if (view.plan.placement === "server" && !tables.has(view.plan.root)) continue;
+      validatedCompiledViews.set(view.name, cv);
+      const hasOpt =
+        cv.wireProjection === "minimal" ||
+        Boolean(cv.prunedIncludes && cv.prunedIncludes.length > 0) ||
+        Boolean(cv.pushdownPredicates && cv.pushdownPredicates.length > 0) ||
+        Boolean(cv.mergedInto) ||
+        mergedPhysicalNames.has(view.name);
+      if (hasOpt) compiledViewsByName.set(view.name, cv);
+    }
+  }
+  const optimizedViewsCount = compiledViewsByName.size;
+
+  const effectivePlanCache = new Map<string, CutPlan>();
+  const getEffectivePlan = (view: ViewDef<any, any>): CutPlan => {
+    const cv = compiledViewsByName.get(view.name);
+    if (!cv) return view.plan;
+    let cached = effectivePlanCache.get(view.name);
+    if (!cached) {
+      cached = applyCompiledPlanToCutPlan(view.plan, cv);
+      effectivePlanCache.set(view.name, cached);
+    }
+    return cached;
+  };
+
   const projectedColumnsCache = new Map<string, Readonly<Record<string, readonly string[]>> | undefined>();
+  const dynamicProjectedColumnsCache = new Map<string, Readonly<Record<string, readonly string[]>> | undefined>();
+  const getDynamicProjectedColumns = (
+    view: ViewDef<any, any>,
+  ): Readonly<Record<string, readonly string[]>> | undefined => {
+    if (!dynamicProjectedColumnsCache.has(view.name)) {
+      dynamicProjectedColumnsCache.set(
+        view.name,
+        view.plan.wireProjection === "minimal"
+          ? computeWireProjectedColumns(view, privateColumnsRecord)
+          : undefined,
+      );
+    }
+    return dynamicProjectedColumnsCache.get(view.name);
+  };
   const getProjectedColumns = (
     view: ViewDef<any, any>,
   ): Readonly<Record<string, readonly string[]>> | undefined => {
-    if (view.plan.wireProjection !== "minimal") return undefined;
     if (!projectedColumnsCache.has(view.name)) {
-      projectedColumnsCache.set(view.name, computeWireProjectedColumns(view));
+      const cv = compiledViewsByName.get(view.name);
+      if (cv && cv.wireProjection === "minimal" && cv.projectedColumns) {
+        projectedColumnsCache.set(
+          view.name,
+          mergeCompiledProjectedColumns(view, cv.projectedColumns, privateColumnsRecord),
+        );
+      } else if (view.plan.wireProjection === "minimal") {
+        projectedColumnsCache.set(view.name, computeWireProjectedColumns(view, privateColumnsRecord));
+      } else {
+        projectedColumnsCache.set(view.name, undefined);
+      }
     }
     return projectedColumnsCache.get(view.name);
   };
@@ -2436,7 +2976,10 @@ export function createServer(config: ServerConfig): IvmServer {
     scopeId: string,
     params: Params,
     limitOverride?: number,
-  ): string => `${viewName}\u0000${scopeId}\u0000${limitOverride ?? ""}\u0000${canonicalParamsKey(params)}`;
+    planTag = "default",
+    zeroOverscan = false,
+  ): string =>
+    `${viewName}\u0000${planTag}\u0000${scopeId}\u0000${limitOverride ?? ""}\u0000${zeroOverscan ? "w" : "d"}\u0000${canonicalParamsKey(params)}`;
 
   const viewHasAnyScope = (view: ViewDef<any, any>): boolean => {
     if (config.scope) return true;
@@ -2448,19 +2991,33 @@ export function createServer(config: ServerConfig): IvmServer {
   };
 
   const registry: ArrangementRegistry = {
-    acquire(cut, ctx, scopeId, params, limitOverride) {
-      const key = makeArrangementKey(ctx.view.name, scopeId, params, limitOverride);
+    acquire(cut, ctx, scopeId, params, limitOverride, zeroOverscan = false) {
+      const key = makeArrangementKey(
+        ctx.view.name,
+        scopeId,
+        params,
+        limitOverride,
+        ctx.planTag,
+        zeroOverscan,
+      );
       let shared = sharedArrangements.get(key);
       if (!shared) {
         arrangementBuilds++;
-        shared = new SharedArrangement(key, ctx, params, limitOverride);
+        shared = new SharedArrangement(key, ctx, params, limitOverride, zeroOverscan);
         sharedArrangements.set(key, shared);
       }
       shared.subscribers.add(cut);
       return shared;
     },
-    transition(cut, current, ctx, scopeId, nextParams, nextLimit, allowInPlaceParams) {
-      const nextKey = makeArrangementKey(ctx.view.name, scopeId, nextParams, nextLimit);
+    transition(cut, current, ctx, scopeId, nextParams, nextLimit, allowInPlaceParams, zeroOverscan = false) {
+      const nextKey = makeArrangementKey(
+        ctx.view.name,
+        scopeId,
+        nextParams,
+        nextLimit,
+        ctx.planTag,
+        zeroOverscan,
+      );
       if (nextKey === current.registryKey) {
         return { next: current, diffs: [] };
       }
@@ -2479,7 +3036,7 @@ export function createServer(config: ServerConfig): IvmServer {
         return { next: current };
       }
       arrangementBuilds++;
-      const next = new SharedArrangement(nextKey, ctx, nextParams, nextLimit);
+      const next = new SharedArrangement(nextKey, ctx, nextParams, nextLimit, zeroOverscan);
       sharedArrangements.set(nextKey, next);
       const diffs = diffSharedArrangements(current, next);
       this.release(cut, current);
@@ -2497,50 +3054,115 @@ export function createServer(config: ServerConfig): IvmServer {
     },
   };
 
-  const handleClientMessage = (msg: ClientMessage) => {
+  const validPriority = (raw: unknown): Priority | undefined =>
+    raw === "critical" || raw === "user-visible" || raw === "background" || raw === "idle"
+      ? raw
+      : undefined;
+
+  const handleClientMessage = (msg: ClientMessage, sourceTransport?: Transport) => {
     if (closed) return;
     if (!msg || typeof msg !== "object") return;
+    const clientKey = sourceTransport ? (transportIds.get(sourceTransport) ?? "default") : "default";
     if (msg.type === "subscribe") {
       if (typeof msg.cutId !== "string" || typeof msg.view !== "string") return;
-      subscribeCount++;
       const view = viewsByName.get(msg.view);
       if (!view) return;
-      cuts.get(msg.cutId)?.dispose();
-      const plan = view.plan;
-      const rootTable = tables.get(plan.root);
-      if (!rootTable) return;
-      const cleanParams = sanitizeParams(msg.params);
-      const hasRootScope = Boolean(rootTable.meta.scope || config.scope);
-      const hasScope = viewHasAnyScope(view);
-      const scopeId = !hasScope
-        ? "public"
-        : config.scopeKey
-          ? `scope:${config.scopeKey(session)}`
-          : `cut:${msg.cutId}`;
-      const sessionCut = new CutSession({
-        cutId: msg.cutId,
-        scopeId,
-        registry,
-        view,
-        plan,
-        rootMeta: rootTable.meta,
-        tables,
-        send,
-        getLsn: () => lsn,
-        nextLiveId: () => `${++liveSeq}`,
-        hasRootScope,
-        projectedColumns: getProjectedColumns(view),
-        isRowVisible: (tableName, meta, row) => isRowVisible(tableName, meta, row, session),
-      });
-      cuts.set(msg.cutId, sessionCut);
-      emitEvent({
-        type: "cut:subscribe",
-        cutId: msg.cutId,
-        view: view.name,
-        params: cleanParams,
-      });
-      ensureSubsetLoaded(plan, cleanParams);
-      sessionCut.start(cleanParams, typeof msg.paramEpoch === "number" ? msg.paramEpoch : 0);
+      const priority: Priority = validPriority(msg.priority) ?? "user-visible";
+      const windowSpec =
+        msg.window &&
+        typeof msg.window === "object" &&
+        typeof msg.window.requestId === "number" &&
+        typeof msg.window.limit === "number"
+          ? { requestId: msg.window.requestId, limit: msg.window.limit }
+          : undefined;
+      cancelQueuedTasksForCut(msg.cutId);
+      const executeSubscribe = (releasePermit: () => void) => {
+        if (closed) {
+          releasePermit();
+          return;
+        }
+        subscribeCount++;
+        cuts.get(msg.cutId)?.dispose();
+        const validatedView = validatedCompiledViews.get(view.name);
+        const clientFp =
+          typeof msg.planFingerprint === "string" && msg.planFingerprint.length > 0
+            ? msg.planFingerprint
+            : undefined;
+        const fingerprintMismatch =
+          clientFp !== undefined && (!validatedView || validatedView.planFingerprint !== clientFp);
+        const useCompiled = !fingerprintMismatch && compiledViewsByName.has(view.name);
+        const plan = useCompiled ? getEffectivePlan(view) : view.plan;
+        const compiledView = useCompiled ? compiledViewsByName.get(view.name) : undefined;
+        const rootTable = tables.get(plan.root);
+        if (!rootTable) {
+          releasePermit();
+          return;
+        }
+        if (fingerprintMismatch) {
+          send(
+            {
+              type: "frame",
+              frame: {
+                cutId: "@planFallback",
+                watermark: lsn,
+                deltas: [
+                  {
+                    path: [msg.cutId, view.name],
+                    value: success(validatedView?.planFingerprint ?? ""),
+                    weight: 1,
+                    clock: clock(lsn, 0),
+                  },
+                ],
+              },
+            },
+            "critical",
+          );
+        }
+        const cleanParams = sanitizeParams(msg.params);
+        const hasRootScope = Boolean(rootTable.meta.scope || config.scope);
+        const hasScope = viewHasAnyScope(view);
+        const scopeId = !hasScope
+          ? "public"
+          : config.scopeKey
+            ? `scope:${config.scopeKey(session)}`
+            : `cut:${msg.cutId}`;
+        const sessionCut = new CutSession({
+          cutId: msg.cutId,
+          scopeId,
+          registry,
+          view,
+          plan,
+          planTag: useCompiled ? `compiled:${compiledView!.planFingerprint}` : "dynamic",
+          rootMeta: rootTable.meta,
+          tables,
+          send,
+          getLsn: () => lsn,
+          nextLiveId: () => `${++liveSeq}`,
+          hasRootScope,
+          supportsScheduledWindows,
+          advertisedCapabilities,
+          projectedColumns: useCompiled ? getProjectedColumns(view) : getDynamicProjectedColumns(view),
+          getPrivateColumns,
+          ...(compiledView?.pushdownPredicates && compiledView.pushdownPredicates.length > 0
+            ? { pushdownPredicates: compiledView.pushdownPredicates }
+            : {}),
+          isRowVisible: (tableName, meta, row) => isRowVisible(tableName, meta, row, session),
+        });
+        cuts.set(msg.cutId, sessionCut);
+        emitEvent({
+          type: "cut:subscribe",
+          cutId: msg.cutId,
+          view: view.name,
+          params: cleanParams,
+        });
+        ensureSubsetLoaded(plan, cleanParams);
+        sessionCut.start(cleanParams, typeof msg.paramEpoch === "number" ? msg.paramEpoch : 0, {
+          priority,
+          ...(windowSpec ? { window: windowSpec } : {}),
+          onSent: releasePermit,
+        });
+      };
+      scheduleOrRunCutTask(msg.cutId, clientKey, priority, executeSubscribe);
     } else if (msg.type === "updateParams") {
       if (typeof msg.cutId !== "string") return;
       const cut = cuts.get(msg.cutId);
@@ -2558,9 +3180,36 @@ export function createServer(config: ServerConfig): IvmServer {
       }
     } else if (msg.type === "setLimit") {
       if (typeof msg.cutId !== "string" || typeof msg.limit !== "number") return;
-      cuts.get(msg.cutId)?.setLimit(msg.limit);
+      const cut = cuts.get(msg.cutId);
+      const priority: Priority = validPriority(msg.priority) ?? cut?.effectivePriority() ?? "user-visible";
+      const executeSetLimit = (releasePermit: () => void) => {
+        const target = cuts.get(msg.cutId);
+        if (!target) {
+          releasePermit();
+          return;
+        }
+        target.setLimit(msg.limit, {
+          ...(typeof msg.paramEpoch === "number" ? { paramEpoch: msg.paramEpoch } : {}),
+          ...(typeof msg.requestId === "number" ? { requestId: msg.requestId } : {}),
+          priority,
+          onSent: releasePermit,
+        });
+      };
+      scheduleOrRunCutTask(msg.cutId, clientKey, priority, executeSetLimit);
+    } else if (msg.type === "setPriority") {
+      if (typeof msg.cutId !== "string") return;
+      const nextPrio = validPriority(msg.priority);
+      if (!nextPrio) return;
+      const cut = cuts.get(msg.cutId);
+      if (cut) {
+        cut.setPriority(nextPrio, typeof msg.paramEpoch === "number" ? msg.paramEpoch : undefined);
+      }
+      if (isForegroundPriority(nextPrio)) {
+        promoteQueuedTasksForCut(msg.cutId);
+      }
     } else if (msg.type === "unsubscribe") {
       if (typeof msg.cutId !== "string") return;
+      cancelQueuedTasksForCut(msg.cutId);
       const cut = cuts.get(msg.cutId);
       if (cut) {
         emitEvent({
@@ -2587,7 +3236,10 @@ export function createServer(config: ServerConfig): IvmServer {
     if (closed) return () => {};
     const existing = attachedTransports.get(nextTransport);
     if (existing) return existing;
-    const unsub = nextTransport.onMessage(handleClientMessage);
+    if (!transportIds.has(nextTransport)) {
+      transportIds.set(nextTransport, `t:${++transportSeq}`);
+    }
+    const unsub = nextTransport.onMessage((msg: ClientMessage) => handleClientMessage(msg, nextTransport));
     let detached = false;
     const detach = () => {
       if (detached) return;
@@ -2617,23 +3269,26 @@ export function createServer(config: ServerConfig): IvmServer {
     if (!view) {
       const out: Record<string, ReadonlyArray<Record<string, unknown>>> = {};
       for (const [name, table] of tables) {
+        const priv = getPrivateColumns(name);
         out[name] = table.collection.toArray
           .map((row) => cleanRow(row as AnyRow))
-          .filter((row) => isRowVisible(name, table.meta, row, effectiveSession));
+          .filter((row) => isRowVisible(name, table.meta, row, effectiveSession))
+          .map((row) => pickWireRow(undefined, name, row, priv));
       }
       return out;
     }
-    const plan = view.plan;
+    const plan = getEffectivePlan(view);
+    const compiledView = compiledViewsByName.get(view.name);
+    const pushdownPreds = compiledView?.pushdownPredicates;
     const rootTable = tables.get(plan.root);
     if (!rootTable) return {};
     const out: Record<string, Map<string, Record<string, unknown>>> = {};
-    const addRow = (tableName: string, meta: TableMeta<any, any>, row: AnyRow) => {
-      const cleaned = cleanRow(row);
-      if (!isRowVisible(tableName, meta, cleaned, effectiveSession)) return;
+    const addRow = (tableName: string, meta: TableMeta<any, any>, fullRow: AnyRow, wireRow: AnyRow) => {
+      if (!isRowVisible(tableName, meta, fullRow, effectiveSession)) return;
       let bucket = out[tableName];
       if (!bucket) out[tableName] = bucket = new Map();
-      const key = safeKeyOf(meta, cleaned);
-      bucket.set(key, cleaned);
+      const key = safeKeyOf(meta, fullRow);
+      bucket.set(key, wireRow);
     };
     const tempLives: AnyCollection[] = [];
     const tempManuals: ManualCollection<any>[] = [];
@@ -2695,20 +3350,30 @@ export function createServer(config: ServerConfig): IvmServer {
         }
         return { [`__agg:${view.name}`]: aggRows };
       }
+      const hasPushdown = Boolean(pushdownPreds && pushdownPreds.length > 0);
       const rootLive =
         params !== undefined ||
         plan.server.rootWhere.length > 0 ||
         plan.server.limit !== undefined ||
-        hasRootScope
+        hasRootScope ||
+        hasPushdown
           ? makeTempLive(
               buildServerRootQuery(
                 plan,
                 rootTable.collection as AnyCollection,
                 effectiveParams,
-                hasRootScope
+                hasRootScope || hasPushdown
                   ? {
-                      rootFilter: (row) =>
-                        isRowVisible(plan.root, rootTable.meta, cleanRow(row), effectiveSession),
+                      rootFilter: (row) => {
+                        const cleaned = cleanRow(row);
+                        if (hasRootScope && !isRowVisible(plan.root, rootTable.meta, cleaned, effectiveSession)) {
+                          return false;
+                        }
+                        if (hasPushdown && !evaluatePushdownPredicates(cleaned, pushdownPreds!, effectiveParams)) {
+                          return false;
+                        }
+                        return true;
+                      },
                     }
                   : undefined,
               ),
@@ -2721,7 +3386,12 @@ export function createServer(config: ServerConfig): IvmServer {
         const cleaned = cleanRow(row as AnyRow);
         if (!isRowVisible(plan.root, rootTable.meta, cleaned, effectiveSession)) continue;
         visibleRootKeys.add(safeKeyOf(rootTable.meta, cleaned));
-        addRow(plan.root, rootTable.meta, pickWireRow(viewProj, plan.root, cleaned));
+        addRow(
+          plan.root,
+          rootTable.meta,
+          cleaned,
+          pickWireRow(viewProj, plan.root, cleaned, getPrivateColumns(plan.root)),
+        );
       }
       const resolveTable = (name: string): AnyCollection | undefined =>
         tables.get(name)?.collection as AnyCollection | undefined;
@@ -2745,7 +3415,12 @@ export function createServer(config: ServerConfig): IvmServer {
           if (row?.__right) {
             const cleanedRight = cleanRow(row.__right as AnyRow);
             if (isRowVisible(joinSpec.table, rightTable.meta, cleanedRight, effectiveSession)) {
-              addRow(joinSpec.table, rightTable.meta, pickWireRow(viewProj, joinSpec.table, cleanedRight));
+              addRow(
+                joinSpec.table,
+                rightTable.meta,
+                cleanedRight,
+                pickWireRow(viewProj, joinSpec.table, cleanedRight, getPrivateColumns(joinSpec.table)),
+              );
             }
           }
         }
@@ -2764,7 +3439,12 @@ export function createServer(config: ServerConfig): IvmServer {
           if (row?.__child) {
             const cleanedChild = cleanRow(row.__child as AnyRow);
             if (isRowVisible(incSpec.table, childTable.meta, cleanedChild, effectiveSession)) {
-              addRow(incSpec.table, childTable.meta, pickWireRow(viewProj, incSpec.table, cleanedChild));
+              addRow(
+                incSpec.table,
+                childTable.meta,
+                cleanedChild,
+                pickWireRow(viewProj, incSpec.table, cleanedChild, getPrivateColumns(incSpec.table)),
+              );
             }
           }
         }
@@ -2871,6 +3551,7 @@ export function createServer(config: ServerConfig): IvmServer {
       frameCount,
       sharedArrangements: sharedArrangements.size,
       arrangementBuilds,
+      optimizedViews: optimizedViewsCount,
     }),
     inspect: (): ServerInspectSnapshot => {
       const tableCounts: Record<string, number> = {};
@@ -2881,6 +3562,11 @@ export function createServer(config: ServerConfig): IvmServer {
         frameCount,
         activeCuts: [...cuts.values()].map((cut) => cut.inspectCut()),
         tables: tableCounts,
+        scheduler: {
+          queuedBackgroundTasks: bgTaskQueue.length,
+          inFlightBackgroundQueries: inFlightBgGlobal,
+          capabilities: advertisedCapabilities,
+        },
       };
     },
     attachTransport,
@@ -2888,6 +3574,13 @@ export function createServer(config: ServerConfig): IvmServer {
       if (closed) return;
       closed = true;
       cancelSubsetEviction();
+      if (bgRefillTimer !== undefined) {
+        clearTimeout(bgRefillTimer);
+        bgRefillTimer = undefined;
+      }
+      bgTaskQueue.length = 0;
+      inFlightBgGlobal = 0;
+      inFlightBgByClient.clear();
       try {
         unsubPubSub?.();
       } catch {
@@ -2896,7 +3589,8 @@ export function createServer(config: ServerConfig): IvmServer {
       presenceRooms.clear();
       lazyLoadedKeys.clear();
       loadedSubsets.clear();
-      outbound.length = 0;
+      foregroundOutbound.length = 0;
+      backgroundOutbound.length = 0;
       drainingOutbound = false;
       for (const detach of [...attachedTransports.values()]) {
         try {

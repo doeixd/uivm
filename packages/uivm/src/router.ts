@@ -1,6 +1,7 @@
 export * from "@doeixd/uivm-planner/router";
 export {
   blockNavigation,
+  createManagedSkeleton,
   mountRouterOutlet,
   routerLink,
   routerOutlet,
@@ -8,6 +9,8 @@ export {
   type DeclarativeRouterOutletHandle,
   type DeclarativeRouterOutletOptions,
   type LazySurfaceLike,
+  type ManagedSkeletonHandle,
+  type ManagedSkeletonState as DomManagedSkeletonState,
   type RouterErrorFallbackContext,
   type RouterLayerLike,
   type RouterLike,
@@ -15,4 +18,5 @@ export {
   type RouterMatchLike,
   type RouterOutletHandle,
   type RouterOutletOptions,
+  type RouterTransitionOptions,
 } from "@doeixd/uivm-dom/router";

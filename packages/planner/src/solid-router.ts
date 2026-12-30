@@ -12,7 +12,7 @@ import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
 import type { Params } from "./plan.js";
 import { getSingletonMeta, getTableMeta, type LocalSingleton, type ViewDef } from "./query.js";
 import type { IvmServer } from "./server.js";
-import type { Surface } from "./surface.js";
+import { isSurfaceDef, type Surface } from "./surface.js";
 
 // ---------------------------------------------------------------------------
 // Structural `@solidjs/router` 2.x types (zero hard dependency!)
@@ -96,6 +96,7 @@ function isViewDef(x: unknown): x is ViewDef<any, any> {
 }
 
 function isSurface(x: unknown): x is Surface<any, any, any> {
+  if (isSurfaceDef(x)) return true;
   return Boolean(x && typeof x === "object" && "requires" in x && "resolve" in x && "render" in x);
 }
 

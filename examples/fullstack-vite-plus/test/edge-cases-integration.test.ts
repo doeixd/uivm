@@ -195,28 +195,28 @@ describe("Pulse full-stack edge-case & integration suite", () => {
     const { baseUrl, runtime } = await startLiveHttpRuntime();
     const app = mountLiveClient(baseUrl, "/projects/p-core/issues", "kb-filter");
 
-    await waitFor(() => app.rootEl.querySelectorAll("[data-issue-row]").length === 3);
-    expect(app.rootEl.querySelectorAll("[data-issue-row]").length).toBe(3);
+    await waitFor(() => app.rootEl.querySelectorAll("[data-issue-row]").length === 25);
+    expect(app.rootEl.querySelectorAll("[data-issue-row]").length).toBe(25);
 
-    // Record baseline state of i-101 and i-102 in SQLite
-    const before101 = runtime.repo.loadAll().issues.find((i) => i.id === "i-101")!;
-    const before102 = runtime.repo.loadAll().issues.find((i) => i.id === "i-102")!;
-    expect(before101.done).toBe(true);
-    expect(before101.status).toBe("done");
-    expect(before102.done).toBe(false);
-    expect(before102.status).toBe("in_progress");
+    // Record baseline state of solid-5798 (1st row) and solid-5796 (filtered row) in SQLite
+    const beforeFirst = runtime.repo.loadAll().issues.find((i) => i.id === "solid-5798")!;
+    const beforeTarget = runtime.repo.loadAll().issues.find((i) => i.id === "solid-5796")!;
+    expect(beforeFirst.done).toBe(false);
+    expect(beforeFirst.status).toBe("backlog");
+    expect(beforeTarget.done).toBe(true);
+    expect(beforeTarget.status).toBe("done");
 
-    // Focus i-101 via Vim `j` keydown and verify data-kb-focused="true"
+    // Focus solid-5798 via Vim `j` keydown and verify data-kb-focused="true"
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
     flush();
     expect(
-      app.rootEl.querySelector('[data-issue-row="i-101"][data-kb-focused="true"]'),
+      app.rootEl.querySelector('[data-issue-row="solid-5798"][data-kb-focused="true"]'),
     ).toBeTruthy();
 
-    // Filter via the search input so i-101 disappears and ONLY i-102 remains visible
+    // Filter via the search input so solid-5798 disappears and ONLY solid-5796 remains visible
     const searchInput = app.rootEl.querySelector('input[type="search"]') as HTMLInputElement;
     expect(searchInput).toBeTruthy();
-    searchInput.value = "paramEpoch";
+    searchInput.value = "pending document";
     searchInput.dispatchEvent(new Event("input", { bubbles: true }));
     flush();
 
@@ -226,12 +226,12 @@ describe("Pulse full-stack edge-case & integration suite", () => {
       document.activeElement.blur();
     }
 
-    // Only i-102 is visible; i-101 is filtered out
+    // Only solid-5796 is visible; solid-5798 is filtered out
     const visibleRows = app.rootEl.querySelectorAll("[data-issue-row]");
     expect(visibleRows.length).toBe(1);
-    expect(visibleRows[0]!.getAttribute("data-issue-row")).toBe("i-102");
-    expect(app.rootEl.querySelector('[data-issue-row="i-101"]')).toBeNull();
-    expect(app.rootEl.querySelector('[data-issue-row="i-102"][data-kb-focused="true"]')).toBeNull();
+    expect(visibleRows[0]!.getAttribute("data-issue-row")).toBe("solid-5796");
+    expect(app.rootEl.querySelector('[data-issue-row="solid-5798"]')).toBeNull();
+    expect(app.rootEl.querySelector('[data-issue-row="solid-5796"][data-kb-focused="true"]')).toBeNull();
 
     // Dispatch destructive shortcuts: d (delete), x (toggle done), s (cycle status)
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "d", bubbles: true }));
@@ -240,33 +240,33 @@ describe("Pulse full-stack edge-case & integration suite", () => {
     flush();
     await wait(120);
 
-    // Assert i-102 was NOT deleted, NOT toggled done, and status did NOT change
+    // Assert solid-5796 was NOT deleted, NOT toggled done, and status did NOT change
     const afterFilterIssues = runtime.repo.loadAll().issues;
-    expect(afterFilterIssues.length).toBe(6);
-    const mid102 = afterFilterIssues.find((i) => i.id === "i-102")!;
-    expect(mid102).toBeTruthy();
-    expect(mid102.done).toBe(before102.done);
-    expect(mid102.status).toBe(before102.status);
+    expect(afterFilterIssues.length).toBe(361);
+    const midTarget = afterFilterIssues.find((i) => i.id === "solid-5796")!;
+    expect(midTarget).toBeTruthy();
+    expect(midTarget.done).toBe(beforeTarget.done);
+    expect(midTarget.status).toBe(beforeTarget.status);
     expect(app.rootEl.querySelectorAll("[data-issue-row]").length).toBe(1);
     expect(
-      (app.rootEl.querySelector('[data-issue-row="i-102"] input[type="checkbox"]') as HTMLInputElement)
+      (app.rootEl.querySelector('[data-issue-row="solid-5796"] input[type="checkbox"]') as HTMLInputElement)
         .checked,
-    ).toBe(false);
+    ).toBe(true);
 
-    // Clear filter -> verify i-101 reappears intact and unchanged too!
+    // Clear filter -> verify solid-5798 reappears intact and unchanged too!
     searchInput.value = "";
     searchInput.dispatchEvent(new Event("input", { bubbles: true }));
     flush();
     await wait(60);
 
-    expect(app.rootEl.querySelectorAll("[data-issue-row]").length).toBe(3);
-    const after101 = runtime.repo.loadAll().issues.find((i) => i.id === "i-101")!;
-    expect(after101).toBeTruthy();
-    expect(after101.done).toBe(before101.done);
-    expect(after101.status).toBe(before101.status);
-    expect(after101.title).toBe(before101.title);
+    expect(app.rootEl.querySelectorAll("[data-issue-row]").length).toBe(25);
+    const afterFirst = runtime.repo.loadAll().issues.find((i) => i.id === "solid-5798")!;
+    expect(afterFirst).toBeTruthy();
+    expect(afterFirst.done).toBe(beforeFirst.done);
+    expect(afterFirst.status).toBe(beforeFirst.status);
+    expect(afterFirst.title).toBe(beforeFirst.title);
     expect(
-      app.rootEl.querySelector('[data-issue-row="i-101"][data-kb-focused="true"]'),
+      app.rootEl.querySelector('[data-issue-row="solid-5798"][data-kb-focused="true"]'),
     ).toBeTruthy();
   });
 
@@ -277,61 +277,61 @@ describe("Pulse full-stack edge-case & integration suite", () => {
 
     await waitFor(
       () =>
-        clientA.rootEl.querySelectorAll("[data-issue-row]").length === 3 &&
-        clientB.rootEl.querySelectorAll("[data-issue-row]").length === 3,
+        clientA.rootEl.querySelectorAll("[data-issue-row]").length === 25 &&
+        clientB.rootEl.querySelectorAll("[data-issue-row]").length === 25,
     );
 
-    const pinBtnA101 = clientA.rootEl.querySelector('[data-pin-issue="i-101"]') as HTMLButtonElement;
-    const pinBtnB101 = clientB.rootEl.querySelector('[data-pin-issue="i-101"]') as HTMLButtonElement;
-    expect(pinBtnA101.textContent).toBe("☆");
-    expect(pinBtnB101.textContent).toBe("☆");
+    const pinBtnA = clientA.rootEl.querySelector('[data-pin-issue="solid-5798"]') as HTMLButtonElement;
+    const pinBtnB = clientB.rootEl.querySelector('[data-pin-issue="solid-5798"]') as HTMLButtonElement;
+    expect(pinBtnA.getAttribute("data-pinned")).toBe("false");
+    expect(pinBtnB.getAttribute("data-pinned")).toBe("false");
     expect(clientA.rootEl.querySelectorAll("[data-pinned-bar] [data-pin-key]").length).toBe(0);
     expect(clientB.rootEl.querySelectorAll("[data-pinned-bar] [data-pin-key]").length).toBe(0);
 
-    // Client A pins i-101
-    pinBtnA101.click();
+    // Client A pins solid-5798
+    pinBtnA.click();
     flush();
 
-    const chipA101 = clientA.rootEl.querySelector('[data-pinned-bar] [data-pin-key="i-101"]');
-    expect(chipA101).toBeTruthy();
-    expect(chipA101!.textContent).toContain("CORE-101");
-    expect(pinBtnA101.textContent).toBe("★");
+    const chipA = clientA.rootEl.querySelector('[data-pinned-bar] [data-pin-key="solid-5798"]');
+    expect(chipA).toBeTruthy();
+    expect(chipA!.textContent).toContain("SOLID-5798");
+    expect(pinBtnA.getAttribute("data-pinned")).toBe("true");
 
-    // Client B's pinned bar MUST stay strictly empty and star stays "☆"
+    // Client B's pinned bar MUST stay strictly empty and pin remains false
     await wait(60);
     expect(clientB.rootEl.querySelectorAll("[data-pinned-bar] [data-pin-key]").length).toBe(0);
-    expect(pinBtnB101.textContent).toBe("☆");
+    expect(pinBtnB.getAttribute("data-pinned")).toBe("false");
 
-    // Client B pinning a different issue (i-103) stays isolated from Client A
-    (clientB.rootEl.querySelector('[data-pin-issue="i-103"]') as HTMLButtonElement).click();
+    // Client B pinning a different issue (solid-5796) stays isolated from Client A
+    (clientB.rootEl.querySelector('[data-pin-issue="solid-5796"]') as HTMLButtonElement).click();
     flush();
     expect(clientB.rootEl.querySelectorAll("[data-pinned-bar] [data-pin-key]").length).toBe(1);
-    expect(clientB.rootEl.querySelector('[data-pinned-bar] [data-pin-key="i-103"]')).toBeTruthy();
+    expect(clientB.rootEl.querySelector('[data-pinned-bar] [data-pin-key="solid-5796"]')).toBeTruthy();
     expect(clientA.rootEl.querySelectorAll("[data-pinned-bar] [data-pin-key]").length).toBe(1);
-    expect(clientA.rootEl.querySelector('[data-pinned-bar] [data-pin-key="i-103"]')).toBeNull();
+    expect(clientA.rootEl.querySelector('[data-pinned-bar] [data-pin-key="solid-5796"]')).toBeNull();
 
-    // Client A unpins i-101 via the pinned-bar `×` button
-    const unpinBtnA = chipA101!.querySelector("button") as HTMLButtonElement;
+    // Client A unpins solid-5798 via the pinned-bar `×` button
+    const unpinBtnA = chipA!.querySelector("button") as HTMLButtonElement;
     expect(unpinBtnA.textContent).toBe("×");
     unpinBtnA.click();
     flush();
 
-    expect(clientA.rootEl.querySelector('[data-pinned-bar] [data-pin-key="i-101"]')).toBeNull();
+    expect(clientA.rootEl.querySelector('[data-pinned-bar] [data-pin-key="solid-5798"]')).toBeNull();
     expect(clientA.rootEl.querySelectorAll("[data-pinned-bar] [data-pin-key]").length).toBe(0);
-    expect(pinBtnA101.textContent).toBe("☆");
+    expect(pinBtnA.getAttribute("data-pinned")).toBe("false");
 
-    // Client B's pin on i-103 remains unaffected
-    expect(clientB.rootEl.querySelector('[data-pinned-bar] [data-pin-key="i-103"]')).toBeTruthy();
+    // Client B's pin on solid-5796 remains unaffected
+    expect(clientB.rootEl.querySelector('[data-pinned-bar] [data-pin-key="solid-5796"]')).toBeTruthy();
   });
 
   it("3. Live `commentCount` aggregate over real HTTP SSE: edit preserves count, insert 0->1, delete 1->0", async () => {
     const { baseUrl, runtime } = await startLiveHttpRuntime();
     const tabA = mountLiveClient(baseUrl, "/projects/p-core/issues", "agg-A");
-    const tabB = mountLiveClient(baseUrl, "/projects/p-core/issues/i-102", "agg-B");
+    const tabB = mountLiveClient(baseUrl, "/projects/p-core/issues/solid-5798", "agg-B");
 
     await waitFor(
       () =>
-        tabA.rootEl.querySelectorAll("[data-issue-row]").length === 3 &&
+        tabA.rootEl.querySelectorAll("[data-issue-row]").length === 25 &&
         tabB.rootEl.querySelectorAll("[data-comment-id]").length === 2,
       "initial tabA issues & tabB comments",
     );
@@ -339,67 +339,67 @@ describe("Pulse full-stack edge-case & integration suite", () => {
     const countOf = (issueId: string) =>
       tabA.rootEl.querySelector(`[data-issue-row="${issueId}"] [data-comment-count]`)?.textContent;
 
-    expect(countOf("i-101")).toBe("0");
-    expect(countOf("i-102")).toBe("2");
+    expect(countOf("solid-5796")).toBe("0");
+    expect(countOf("solid-5798")).toBe("2");
 
-    // Step A: Tab B edits an existing comment's body on i-102 -> Tab A's count stays "2"
-    const patchTx = tabB.client.db.comments.patch("c-1", {
+    // Step A: Tab B edits an existing comment's body on solid-5798 -> Tab A's count stays "2"
+    const patchTx = tabB.client.db.comments.patch("c-solid-1", {
       body: "Edited comment body without changing count",
     });
     await patchTx.settled;
     await wait(80);
     expect(
-      runtime.repo.loadAll().comments.find((c) => c.id === "c-1")?.body,
+      runtime.repo.loadAll().comments.find((c) => c.id === "c-solid-1")?.body,
     ).toBe("Edited comment body without changing count");
-    expect(countOf("i-102")).toBe("2");
-    expect(countOf("i-101")).toBe("0");
+    expect(countOf("solid-5798")).toBe("2");
+    expect(countOf("solid-5796")).toBe("0");
 
-    // Step B: Tab B adds a comment on i-101 (0 -> 1) -> Tab A's count updates live "0" -> "1"
+    // Step B: Tab B adds a comment on solid-5796 (0 -> 1) -> Tab A's count updates live "0" -> "1"
     const insertTx = tabB.client.db.comments.insert({
-      id: "c-live-101",
-      issueId: "i-101",
+      id: "c-live-5796",
+      issueId: "solid-5796",
       author: "Grace",
-      body: "First comment on i-101 over SSE",
+      body: "First comment on solid-5796 over SSE",
     });
     await insertTx.settled;
-    await waitFor(() => countOf("i-101") === "1", "tabA i-101 count 0 -> 1");
-    expect(countOf("i-101")).toBe("1");
-    expect(countOf("i-102")).toBe("2");
+    await waitFor(() => countOf("solid-5796") === "1", "tabA solid-5796 count 0 -> 1");
+    expect(countOf("solid-5796")).toBe("1");
+    expect(countOf("solid-5798")).toBe("2");
 
-    // Step C: Tab B opens i-101 and deletes that comment via the UI delete button (1 -> 0)
+    // Step C: Tab B opens solid-5796 and deletes that comment via the UI delete button (1 -> 0)
     //         -> Tab A's count decrements live "1" -> "0"
-    tabB.router.navigate("issueDetail", { projectId: "p-core", issueId: "i-101" });
+    tabB.router.navigate("issueDetail", { projectId: "p-core", issueId: "solid-5796" });
     flush();
     await waitFor(
-      () => tabB.rootEl.querySelector('[data-comment-id="c-live-101"]') !== null,
-      "tabB renders c-live-101 on i-101",
+      () => tabB.rootEl.querySelector('[data-comment-id="c-live-5796"]') !== null,
+      "tabB renders c-live-5796 on solid-5796",
     );
     const delBtn = tabB.rootEl.querySelector(
-      '[data-comment-id="c-live-101"] button[aria-label="Delete comment"]',
+      '[data-comment-id="c-live-5796"] button[aria-label="Delete comment"]',
     ) as HTMLButtonElement;
     expect(delBtn).toBeTruthy();
     delBtn.click();
     flush();
-    await waitFor(() => countOf("i-101") === "0", "tabA i-101 count 1 -> 0");
-    expect(countOf("i-101")).toBe("0");
-    expect(countOf("i-102")).toBe("2");
-    expect(runtime.repo.loadAll().comments.some((c) => c.id === "c-live-101")).toBe(false);
-    expect(tabB.rootEl.querySelector('[data-comment-id="c-live-101"]')).toBeNull();
+    await waitFor(() => countOf("solid-5796") === "0", "tabA solid-5796 count 1 -> 0");
+    expect(countOf("solid-5796")).toBe("0");
+    expect(countOf("solid-5798")).toBe("2");
+    expect(runtime.repo.loadAll().comments.some((c) => c.id === "c-live-5796")).toBe(false);
+    expect(tabB.rootEl.querySelector('[data-comment-id="c-live-5796"]')).toBeNull();
   });
 
-  it("4. Cold `/projects/p-core/settings` route isolation: renders Core Runtime with zero active cuts for projectIssues or issueCommentCounts", async () => {
+  it("4. Cold `/projects/p-core/settings` route isolation: renders SolidJS Core & Signals with zero active cuts for projectIssues or issueCommentCounts", async () => {
     const { baseUrl, runtime } = await startLiveHttpRuntime();
     const app = mountLiveClient(baseUrl, "/projects/p-core/settings", "cold-settings");
 
     await waitFor(
       () =>
         (app.rootEl.querySelector("[data-settings-name]") as HTMLInputElement | null)?.value ===
-        "Core Runtime",
+        "SolidJS Core & Signals",
     );
 
     const nameInput = app.rootEl.querySelector("[data-settings-name]") as HTMLInputElement;
     expect(nameInput).toBeTruthy();
-    expect(nameInput.value).toBe("Core Runtime");
+    expect(nameInput.value).toBe("SolidJS Core & Signals");
 
     // Inspect active server cuts: ZERO cuts for projectIssues, issueCommentCounts, issueDetail, or projectStats
     const snapshot = runtime.server.inspect();
@@ -430,7 +430,7 @@ describe("Pulse full-stack edge-case & integration suite", () => {
   it("5. Progressive native POST `/api/uivm/form/issue` edge cases: validation, defaults, 303 redirect, and JSON negotiation", async () => {
     const { baseUrl, runtime } = await startLiveHttpRuntime();
     const initialCount = runtime.repo.counts().issues;
-    expect(initialCount).toBe(6);
+    expect(initialCount).toBe(361);
 
     // 5a. Whitespace-padded 2-char title ("  ab  ") with Accept: application/json -> 400 & NOT created in SQLite
     {

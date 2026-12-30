@@ -146,14 +146,14 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     const { baseUrl, runtime } = await startLiveHttpRuntime();
 
     // 1. SSR endpoint returns confirmed snapshot tailored to nested issue detail route
-    const ssrRes = await fetch(`${baseUrl}/api/uivm/ssr?path=/projects/p-core/issues/i-102`);
+    const ssrRes = await fetch(`${baseUrl}/api/uivm/ssr?path=/projects/p-core/issues/solid-5798`);
     expect(ssrRes.status).toBe(200);
     const snapshot = (await ssrRes.json()) as {
       watermark: string;
       tables: Record<string, any[]>;
     };
     expect(snapshot.tables.projects?.length).toBe(3);
-    expect(snapshot.tables.issues?.some((i) => i.id === "i-102")).toBe(true);
+    expect(snapshot.tables.issues?.some((i) => i.id === "solid-5798")).toBe(true);
     expect(snapshot.tables.comments?.length).toBe(2);
 
     // 2. Malformed control POST rejected cleanly with HTTP 400
@@ -262,19 +262,19 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
       return { client, offline, router, controls, rootEl };
     };
 
-    // Tab A opens `/projects/p-core/issues`, Tab B opens `/projects/p-core/issues/i-102`
+    // Tab A opens `/projects/p-core/issues`, Tab B opens `/projects/p-core/issues/solid-5798`
     const tabA = makeClientApp("/projects/p-core/issues", "tabA");
-    const tabB = makeClientApp("/projects/p-core/issues/i-102", "tabB");
+    const tabB = makeClientApp("/projects/p-core/issues/solid-5798", "tabB");
     await waitFor(
       () =>
-        tabA.rootEl.querySelectorAll("[data-issue-row]").length === 3 &&
+        tabA.rootEl.querySelectorAll("[data-issue-row]").length === 25 &&
         tabB.rootEl.querySelectorAll("[data-comment-id]").length === 2,
     );
 
-    expect(tabA.rootEl.querySelectorAll("[data-issue-row]").length).toBe(3);
+    expect(tabA.rootEl.querySelectorAll("[data-issue-row]").length).toBe(25);
     expect(tabB.rootEl.querySelectorAll("[data-comment-id]").length).toBe(2);
 
-    // 1. Tab B posts a comment on i-102 over real HTTP -> Tab A's live comment pill updates 2 -> 3!
+    // 1. Tab B posts a comment on solid-5798 over real HTTP -> Tab A's live comment pill updates 2 -> 3!
     const commentInput = tabB.rootEl.querySelector("[data-comment-input]") as HTMLInputElement;
     commentInput.value = "Live across real HTTP SSE!";
     commentInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -284,27 +284,27 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     await waitFor(
       () =>
         tabB.rootEl.querySelectorAll("[data-comment-id]").length === 3 &&
-        (tabA.rootEl.querySelector('[data-issue-row="i-102"] .comment-pill')?.textContent?.includes("3") ?? false),
+        (tabA.rootEl.querySelector('[data-issue-row="solid-5798"] .comment-pill')?.textContent?.includes("3") ?? false),
     );
 
     expect(tabB.rootEl.querySelectorAll("[data-comment-id]").length).toBe(3);
-    const tabARow102 = tabA.rootEl.querySelector('[data-issue-row="i-102"]')!;
-    expect(tabARow102.querySelector(".comment-pill")!.textContent).toContain("3");
+    const tabARow5798 = tabA.rootEl.querySelector('[data-issue-row="solid-5798"]')!;
+    expect(tabARow5798.querySelector(".comment-pill")!.textContent).toContain("3");
 
     // 2. Local filter sync across tabs via BroadcastChannel (zero server round-trip)
-    tabA.client.db.filters.set({ search: "paramEpoch" });
+    tabA.client.db.filters.set({ search: "field guess" });
     await wait(60);
-    expect(tabB.client.db.filters.get().search).toBe("paramEpoch");
-    // On Tab A, only i-102 matches search "paramEpoch" (other 2 rows get `.hidden`)
+    expect(tabB.client.db.filters.get().search).toBe("field guess");
+    // On Tab A, only solid-5798 matches search "field guess"
     expect(tabA.rootEl.querySelectorAll("[data-issue-row]:not(.hidden)").length).toBe(1);
 
-    // 3. Tab A goes offline, queues a patch + new issue, then reconnects -> both persist to SQLite & appear on Tab B!
+    // 3. Tab A goes offline, queues a patch + new comment, then reconnects -> both persist to SQLite & appear on Tab B!
     tabA.client.db.filters.set({ search: "" });
     tabA.controls.setOnline(false);
-    tabA.client.db.issues.patch("i-102", { title: "Updated while offline" });
+    tabA.client.db.issues.patch("solid-5798", { title: "Updated while offline" });
     tabA.client.db.comments.insert({
       id: "c-offline-1",
-      issueId: "i-102",
+      issueId: "solid-5798",
       author: "OfflineUser",
       body: "Replayed in FIFO order!",
     });
@@ -328,7 +328,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
 
     // 4. Verify SQLite file directly reflects all cross-client mutations
     const verifyRepo = createPulseRuntime({ dbPath });
-    expect(verifyRepo.repo.loadAll().issues.find((i) => i.id === "i-102")?.title).toBe(
+    expect(verifyRepo.repo.loadAll().issues.find((i) => i.id === "solid-5798")?.title).toBe(
       "Updated while offline",
     );
     verifyRepo.close();

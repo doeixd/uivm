@@ -51,6 +51,13 @@ const ISSUE_SHORTCUTS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ["Back from detail", ["u", "esc"]],
 ];
 
+export type PulseAppOutlet = ReturnType<typeof routerOutlet>;
+
+export interface PulseAppOptions {
+  /** Optional hook to receive the root `routerOutlet` handle (e.g. for dev-only DevTools Navigation lane). */
+  readonly onOutlet?: (outlet: PulseAppOutlet) => void;
+}
+
 /**
  * Root persistent shell + declarative nested router outlet:
  *   /                                      -> OverviewPage
@@ -62,6 +69,7 @@ export function createPulseApp(
   client: IvmClient,
   router: PulseRouter,
   controls: AppControls,
+  options?: PulseAppOptions,
 ): HTMLElement {
   const sidebarProjects = client.mount(allProjectsView);
   const toastsStream = client.localStream(toasts);
@@ -76,9 +84,44 @@ export function createPulseApp(
       : "dark";
   if (themeState.get().mode !== initialTheme) themeState.set({ mode: initialTheme });
 
+  let themeSwitchRaf1: number | undefined;
+  let themeSwitchRaf2: number | undefined;
+  const clearThemeSwitchRafs = () => {
+    if (typeof cancelAnimationFrame === "function") {
+      if (themeSwitchRaf1 !== undefined) cancelAnimationFrame(themeSwitchRaf1);
+      if (themeSwitchRaf2 !== undefined) cancelAnimationFrame(themeSwitchRaf2);
+    }
+    themeSwitchRaf1 = undefined;
+    themeSwitchRaf2 = undefined;
+  };
+
   effect(() => {
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    const next = themeState().mode === "light" ? "light" : "dark";
+    if (root.dataset.theme === next) return;
+    clearThemeSwitchRafs();
+    root.classList.add("theme-switching");
+    root.dataset.theme = next;
+    // Commit updated CSS custom properties synchronously with transitions disabled
+    void root.offsetWidth;
+    if (typeof requestAnimationFrame === "function") {
+      themeSwitchRaf1 = requestAnimationFrame(() => {
+        themeSwitchRaf1 = undefined;
+        themeSwitchRaf2 = requestAnimationFrame(() => {
+          themeSwitchRaf2 = undefined;
+          root.classList.remove("theme-switching");
+        });
+      });
+    } else {
+      root.classList.remove("theme-switching");
+    }
+  });
+
+  onCleanup(() => {
+    clearThemeSwitchRafs();
     if (typeof document !== "undefined") {
-      document.documentElement.dataset.theme = themeState().mode === "light" ? "light" : "dark";
+      document.documentElement.classList.remove("theme-switching");
     }
   });
 
@@ -114,10 +157,18 @@ export function createPulseApp(
 
   const feedback: FeedbackHandle = { notify, openPalette, toggleShortcuts };
 
+  const setDelay = (delayMs: number) => {
+    runtimeState.set({ apiDelayMs: delayMs });
+    if (controls.setApiDelay) {
+      void controls.setApiDelay(delayMs);
+    }
+  };
+
   const buildCommands = (): PaletteCommand[] => {
     const mode = themeState().mode;
     const online = client.status().online;
     const role = runtimeState().role;
+    const apiDelayMs = runtimeState().apiDelayMs;
     const projectId = router.params().projectId || "p-core";
     const list: PaletteCommand[] = [
       {
@@ -162,6 +213,19 @@ export function createPulseApp(
             "info",
             next ? "Back online — replaying queued writes" : "Offline mode — writes will queue",
           );
+        },
+      },
+      {
+        id: "toggle-delay",
+        label:
+          apiDelayMs > 0
+            ? `Disable Artificial API Delay (currently +${apiDelayMs}ms)`
+            : "Enable Artificial API Delay (+400ms)",
+        group: "Runtime",
+        run: () => {
+          const next = apiDelayMs > 0 ? 0 : 400;
+          setDelay(next);
+          notify("info", next > 0 ? `API delay enabled (+${next}ms)` : "API delay disabled (0ms)");
         },
       },
       {
@@ -246,10 +310,14 @@ export function createPulseApp(
     },
   );
 
-  // Declarative zero-flicker nested router outlet with held transitions & route-level fault isolation!
+  // Declarative zero-flicker nested router outlet with progressive hold/indicator policy & route-level fault isolation!
   const outlet = routerOutlet(router, {
     services: { client, router, controls, feedback },
-    transitionHoldMs: 100,
+    transition: {
+      holdMs: 150,
+      indicatorDelayMs: 50,
+      minimumIndicatorMs: 100,
+    },
     errorFallback: ({ error, reset }) =>
       h.div(
         { class: "page" },
@@ -261,6 +329,7 @@ export function createPulseApp(
         ),
       ),
   });
+  options?.onOutlet?.(outlet);
 
   onCleanup(() => {
     sidebarProjects.dispose();
@@ -269,12 +338,12 @@ export function createPulseApp(
 
   return h.div(
     { class: "shell" },
-    // 2px indeterminate top progress hairline driven automatically by `client.status().pendingMutations`!
+    // 2px indeterminate top progress hairline driven strictly by navigation transitions (never row mutations!)
     h.div(
       {
         class: () => ({
           "top-progress": true,
-          active: outlet.isTransitioning() || client.status().pendingMutations > 0,
+          active: outlet.transition().indicatorVisible,
         }),
         "aria-hidden": "true",
       },
@@ -358,11 +427,17 @@ export function createPulseApp(
                   online: client.status().online,
                   offline: !client.status().online,
                 }),
+                "data-mutation-status": () =>
+                  client.status().pendingMutations > 0 ? "saving" : "idle",
               },
-              () =>
-                client.status().online
-                  ? "Live · SSE"
-                  : `Offline · ${client.status().queuedMutations}`,
+              () => {
+                const st = client.status();
+                const delay = runtimeState().apiDelayMs;
+                if (!st.online) return `Offline · ${st.queuedMutations}`;
+                if (st.pendingMutations > 0) return `Saving · ${st.pendingMutations}`;
+                if (delay > 0) return `Live · +${delay}ms`;
+                return "Live · SSE";
+              },
             ),
           ),
         ),
@@ -379,6 +454,31 @@ export function createPulseApp(
             },
             () => (themeState().mode === "dark" ? SunIcon(12) : MoonIcon(12)),
             h.span(() => (themeState().mode === "dark" ? "Light" : "Dark")),
+          ),
+        ),
+        h.div(
+          { class: "status-row" },
+          h.span({ class: "footer-label" }, "API Delay"),
+          h.div(
+            { class: "role-segmented", role: "group", "aria-label": "Artificial API delay" },
+            ...([
+              [0, "Off"],
+              [350, "350ms"],
+              [900, "900ms"],
+            ] as const).map(([ms, label]) =>
+              h.button(
+                {
+                  type: "button",
+                  "data-api-delay": String(ms),
+                  class: () => ({
+                    "role-seg-btn": true,
+                    active: runtimeState().apiDelayMs === ms,
+                  }),
+                  onClick: () => setDelay(ms),
+                },
+                label,
+              ),
+            ),
           ),
         ),
         h.div(

@@ -86,14 +86,40 @@ export function ArrowUpRightIcon(size = 13) {
 
 /** Minimal comment speech bubble icon */
 export function CommentIcon(size = 13) {
-  return h.svg(svgBase(size), [
+  return h.svg(svgBase(size, [h.Attr("stroke-width", "1.45")]), [
     h.path([
       h.Attr(
         "d",
-        "M3.25 3.25h9.5A1.25 1.25 0 0 1 14 4.5v5.75a1.25 1.25 0 0 1-1.25 1.25H6.5L3.5 13.75V11.5h-.25A1.25 1.25 0 0 1 2 10.25V4.5a1.25 1.25 0 0 1 1.25-1.25Z",
+        "M3.5 3.25h9A1.5 1.5 0 0 1 14 4.75v5a1.5 1.5 0 0 1-1.5 1.5H7.25L4.25 13.5v-2.25H3.5A1.5 1.5 0 0 1 2 9.75v-5a1.5 1.5 0 0 1 1.5-1.5Z",
       ),
     ]),
   ]);
+}
+
+/** Reactive star icon for pinning issues (replaces misaligned Unicode stars) */
+export function StarIcon(filled: () => boolean, size = 14) {
+  return h.svg(
+    [
+      h.Attr("viewBox", "0 0 16 16"),
+      h.Attr("width", size),
+      h.Attr("height", size),
+      h.Attr("fill", () => (filled() ? "currentColor" : "none")),
+      h.Attr("stroke", "currentColor"),
+      h.Attr("stroke-width", "1.45"),
+      h.Attr("stroke-linecap", "round"),
+      h.Attr("stroke-linejoin", "round"),
+      h.Attr("aria-hidden", "true"),
+      h.Class(() => `icon star-icon${filled() ? " filled" : ""}`),
+    ],
+    [
+      h.path([
+        h.Attr(
+          "d",
+          "M8 2.25l1.72 3.49 3.85.56-2.79 2.72.66 3.83L8 11.04l-3.44 1.81.66-3.83-2.79-2.72 3.85-.56L8 2.25Z",
+        ),
+      ]),
+    ],
+  );
 }
 
 /** Minimal X close icon */
@@ -202,12 +228,12 @@ export type IssuePriority = "low" | "medium" | "high";
 function renderStatusSvg(status: IssueStatus, size: number) {
   if (status === "done") {
     return h.svg(svgBase(size, [h.Attr("stroke", "none")]), [
-      h.circle([h.Attr("cx", "8"), h.Attr("cy", "8"), h.Attr("r", "6"), h.Attr("fill", "#22c55e")]),
+      h.circle([h.Attr("cx", "8"), h.Attr("cy", "8"), h.Attr("r", "5.75"), h.Attr("fill", "var(--emerald)")]),
       h.path([
-        h.Attr("d", "M5.4 8.15l1.75 1.75 3.45-3.65"),
+        h.Attr("d", "M5.45 8.15l1.7 1.7 3.4-3.55"),
         h.Attr("fill", "none"),
         h.Attr("stroke", "var(--bg-canvas)"),
-        h.Attr("stroke-width", "1.7"),
+        h.Attr("stroke-width", "1.65"),
         h.Attr("stroke-linecap", "round"),
         h.Attr("stroke-linejoin", "round"),
       ]),
@@ -219,12 +245,12 @@ function renderStatusSvg(status: IssueStatus, size: number) {
         h.Attr("cx", "8"),
         h.Attr("cy", "8"),
         h.Attr("r", "5.5"),
-        h.Attr("stroke", "#eab308"),
-        h.Attr("stroke-width", "1.5"),
+        h.Attr("stroke", "var(--amber)"),
+        h.Attr("stroke-width", "1.45"),
       ]),
       h.path([
-        h.Attr("d", "M8 4.25a3.75 3.75 0 0 1 0 7.5Z"),
-        h.Attr("fill", "#eab308"),
+        h.Attr("d", "M8 4.4a3.6 3.6 0 0 1 0 7.2Z"),
+        h.Attr("fill", "var(--amber)"),
         h.Attr("stroke", "none"),
       ]),
     ]);
@@ -234,9 +260,9 @@ function renderStatusSvg(status: IssueStatus, size: number) {
       h.Attr("cx", "8"),
       h.Attr("cy", "8"),
       h.Attr("r", "5.5"),
-      h.Attr("stroke", "#71717a"),
-      h.Attr("stroke-width", "1.5"),
-      h.Attr("stroke-dasharray", "2.1 2.1"),
+      h.Attr("stroke", "var(--text-muted)"),
+      h.Attr("stroke-width", "1.45"),
+      h.Attr("stroke-dasharray", "2.15 2.15"),
     ]),
   ]);
 }
@@ -252,9 +278,9 @@ export function StatusIcon(status: () => IssueStatus, size = 14) {
 export function PriorityIcon(priority: () => IssuePriority, size = 14) {
   const activeColor = () => {
     const p = priority();
-    if (p === "high") return "#ef4444";
-    if (p === "medium") return "#eab308";
-    return "#a1a1aa";
+    if (p === "high") return "var(--red)";
+    if (p === "medium") return "var(--amber)";
+    return "var(--text-secondary)";
   };
   const dim = "var(--border-hover)";
 
@@ -269,26 +295,26 @@ export function PriorityIcon(priority: () => IssuePriority, size = 14) {
     ],
     [
       h.rect([
-        h.Attr("x", "2.25"),
+        h.Attr("x", "2.5"),
         h.Attr("y", "9.5"),
         h.Attr("width", "2.5"),
-        h.Attr("height", "4"),
+        h.Attr("height", "3.75"),
         h.Attr("rx", "0.75"),
         h.Attr("fill", () => activeColor()),
       ]),
       h.rect([
         h.Attr("x", "6.75"),
-        h.Attr("y", "6.25"),
+        h.Attr("y", "6.5"),
         h.Attr("width", "2.5"),
-        h.Attr("height", "7.25"),
+        h.Attr("height", "6.75"),
         h.Attr("rx", "0.75"),
         h.Attr("fill", () => (priority() === "low" ? dim : activeColor())),
       ]),
       h.rect([
-        h.Attr("x", "11.25"),
-        h.Attr("y", "2.75"),
+        h.Attr("x", "11"),
+        h.Attr("y", "3.25"),
         h.Attr("width", "2.5"),
-        h.Attr("height", "10.75"),
+        h.Attr("height", "10"),
         h.Attr("rx", "0.75"),
         h.Attr("fill", () => (priority() === "high" ? activeColor() : dim)),
       ]),

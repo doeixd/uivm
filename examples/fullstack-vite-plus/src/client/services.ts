@@ -7,6 +7,7 @@ export type PulseRouter = IvmRouter<typeof pulseRoutes>;
 export interface AppControls {
   setOnline(online: boolean): void;
   setRole(role: "admin" | "member"): Promise<void>;
+  setApiDelay?(delayMs: number): Promise<void>;
 }
 
 export interface FeedbackHandle {

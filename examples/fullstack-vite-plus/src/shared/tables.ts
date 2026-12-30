@@ -127,9 +127,10 @@ export const theme = localSingleton<ThemeState>(
 
 export interface RuntimeState {
   role: "admin" | "member";
+  apiDelayMs: number;
 }
 
-export const runtime = localSingleton<RuntimeState>("runtime", { role: "admin" });
+export const runtime = localSingleton<RuntimeState>("runtime", { role: "admin", apiDelayMs: 0 });
 
 /** Local application UI state (keyboard focus cursor, Vim chord, overlays) stored in UIVM. */
 export interface UiState {

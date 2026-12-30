@@ -135,6 +135,30 @@ export type Delta<A = unknown, E = unknown> = {
 
 export const PROTOCOL_VERSION = 1 as const;
 
+export const PrioritySchema = Schema.Literals([
+  "critical",
+  "user-visible",
+  "background",
+  "idle",
+]);
+export type Priority = "critical" | "user-visible" | "background" | "idle";
+
+export const WindowReadyMetaSchema = Schema.Struct({
+  requestId: Schema.Number,
+  appliedLimit: Schema.Number,
+  hasMore: Schema.Boolean,
+  exhausted: Schema.optionalKey(Schema.Boolean),
+  rejected: Schema.optionalKey(Schema.Boolean),
+});
+
+export type WindowReadyMeta = {
+  readonly requestId: number;
+  readonly appliedLimit: number;
+  readonly hasMore: boolean;
+  readonly exhausted?: boolean;
+  readonly rejected?: boolean;
+};
+
 export const DeltaFrameSchema = Schema.Struct({
   cutId: Schema.String,
   watermark: Schema.BigIntFromString,
@@ -143,6 +167,8 @@ export const DeltaFrameSchema = Schema.Struct({
   clientId: Schema.optionalKey(Schema.String),
   protocolVersion: Schema.optionalKey(Schema.Number),
   hasMore: Schema.optionalKey(Schema.Boolean),
+  windowReady: Schema.optionalKey(WindowReadyMetaSchema),
+  capabilities: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 
 export type DeltaFrame = {
@@ -153,6 +179,8 @@ export type DeltaFrame = {
   readonly clientId?: string;
   readonly protocolVersion?: number;
   readonly hasMore?: boolean;
+  readonly windowReady?: WindowReadyMeta;
+  readonly capabilities?: readonly string[];
 };
 
 export const DeltaFrameWireCodec = Schema.toCodecJson(DeltaFrameSchema);

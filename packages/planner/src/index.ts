@@ -6,6 +6,7 @@ export * from "./schema-queries.js";
 export * from "./pagination.js";
 export * from "./commands-and-tracking.js";
 export * from "./route-contract.js";
+export * from "./transition-coordinator.js";
 export * from "./action.js";
 export * from "./fragment.js";
 export * from "./plan.js";
@@ -15,6 +16,7 @@ export * from "./server.js";
 export * from "./form.js";
 export * from "./http-handler.js";
 export * from "./pubsub.js";
+export * from "./scheduler.js";
 export * from "./client.js";
 export * from "./db.js";
 export * from "./derived.js";
@@ -26,3 +28,24 @@ export * from "./hydrate.js";
 export * from "./browser.js";
 export * from "./testing.js";
 export * from "./drizzle.js";
+export type {
+  CompiledPlanBundle,
+  CompiledViewPlan,
+  FieldDemand,
+  FieldDemandConsumerKind,
+  FieldDemandInclude,
+  MergedCutClientRefinement,
+  MergedCutPlan,
+  OptimizationReport,
+  OptimizeApplicationOptions,
+  OptimizeApplicationResult,
+  OptimizedViewExplanation,
+  OptimizedViewPlan,
+  PgoRecommendation,
+  PushdownPredicateIr,
+  PushdownPredicateOp,
+  PushdownRewrite,
+  RelCountRewrite,
+  RouteSsrPlan,
+  WideningCulprit,
+} from "./optimizer.js";

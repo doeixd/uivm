@@ -13,6 +13,57 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+  OPTIMIZER_PROTOCOL_VERSION,
+  buildCompiledPlanBundle,
+  optimizeApplication,
+  stripClientCompiledPlanBundle,
+  type CompiledPlanBundle,
+  type CompiledViewPlan,
+  type FieldDemand,
+  type FieldDemandConsumerKind,
+  type FieldDemandInclude,
+  type MergedCutClientRefinement,
+  type MergedCutPlan,
+  type OptimizationReport,
+  type OptimizeApplicationOptions,
+  type OptimizeApplicationResult,
+  type OptimizedViewExplanation,
+  type OptimizedViewPlan,
+  type PgoRecommendation,
+  type PushdownPredicateIr,
+  type PushdownPredicateOp,
+  type PushdownRewrite,
+  type RelCountRewrite,
+  type RouteSsrPlan,
+  type WideningCulprit,
+} from "./optimizer.js";
+
+export {
+  OPTIMIZER_PROTOCOL_VERSION,
+  buildCompiledPlanBundle,
+  optimizeApplication,
+  stripClientCompiledPlanBundle,
+  type CompiledPlanBundle,
+  type CompiledViewPlan,
+  type FieldDemand,
+  type FieldDemandConsumerKind,
+  type FieldDemandInclude,
+  type MergedCutClientRefinement,
+  type MergedCutPlan,
+  type OptimizationReport,
+  type OptimizeApplicationOptions,
+  type OptimizeApplicationResult,
+  type OptimizedViewExplanation,
+  type OptimizedViewPlan,
+  type PgoRecommendation,
+  type PushdownPredicateIr,
+  type PushdownPredicateOp,
+  type PushdownRewrite,
+  type RelCountRewrite,
+  type RouteSsrPlan,
+  type WideningCulprit,
+};
 
 // ============================================================================
 // Public Types & Constants
@@ -64,7 +115,10 @@ export type DiagnosticCode =
   | "UIVM202"
   | "UIVM203"
   | "UIVM204"
-  | "UIVM301";
+  | "UIVM205"
+  | "UIVM206"
+  | "UIVM301"
+  | "UIVM302";
 
 export type DiagnosticSeverity = "off" | "info" | "warn" | "error";
 export type EmittedDiagnosticSeverity = "info" | "warn" | "error";
@@ -177,6 +231,28 @@ export interface NodeMetadata {
   readonly tableRef?: string;
   readonly sourceTable?: string;
   readonly key?: string;
+  readonly versionColumn?: string;
+  readonly hasAuthorize?: boolean;
+  readonly hasScope?: boolean;
+  readonly authorizeOpaque?: boolean;
+  readonly scopeOpaque?: boolean;
+  readonly authorizeFields?: readonly string[];
+  readonly scopeFields?: readonly string[];
+  readonly scopeKey?: string;
+  readonly filterSource?: string;
+  readonly mapSource?: string;
+  readonly derivedRowFieldReads?: readonly string[];
+  readonly derivedIncludeReads?: readonly FieldDemandInclude[];
+  readonly derivedOpaqueReason?: string;
+  readonly derivedMapAnalyzed?: boolean;
+  readonly surfaceBodyAnalyzed?: boolean;
+  readonly surfaceDemands?: readonly {
+    readonly viewName: string;
+    readonly columns: readonly string[] | "*";
+    readonly includeFields?: readonly FieldDemandInclude[];
+    readonly wideningReason?: string;
+    readonly sourceSpan?: SourceSpan;
+  }[];
   readonly codecs?: Readonly<Record<string, string>>;
   readonly wireProjection?: string;
   readonly opaqueReason?: string;
@@ -373,6 +449,7 @@ export interface CompiledVirtualModule {
 
 export interface CompileApplicationOptions {
   readonly target: "client" | "server";
+  readonly optimize?: boolean | Omit<OptimizeApplicationOptions, "graph">;
 }
 
 export interface CompiledApplication {
@@ -382,6 +459,7 @@ export interface CompiledApplication {
   readonly fingerprint: string;
   readonly modules: Readonly<Record<VirtualModuleName, CompiledVirtualModule>>;
   readonly files: Readonly<Record<string, string>>;
+  readonly optimization?: OptimizeApplicationResult;
 }
 
 export interface UivmCliOptions {
@@ -584,7 +662,10 @@ const VALID_DIAGNOSTIC_CODES = new Set<DiagnosticCode>([
   "UIVM202",
   "UIVM203",
   "UIVM204",
+  "UIVM205",
+  "UIVM206",
   "UIVM301",
+  "UIVM302",
 ]);
 
 function isIdentStart(ch: string): boolean {
@@ -2763,7 +2844,71 @@ function extractModuleDeclarations(
       let sourceTableRef: string | undefined;
       let requiredContext: string[] | undefined;
       let key: string | undefined;
+      let versionColumn: string | undefined;
+      let hasAuthorize: boolean | undefined;
+      let hasScope: boolean | undefined;
+      let authorizeOpaque: boolean | undefined;
+      let scopeOpaque: boolean | undefined;
+      let authorizeFields: string[] | undefined;
+      let scopeFields: string[] | undefined;
+      let scopeKey: string | undefined;
       let codecs: Record<string, string> | undefined;
+
+      const inspectTableGuard = (
+        kindLabel: "authorize" | "scope",
+        vStart: number,
+        vEnd: number,
+      ): { readonly opaque: boolean; readonly fields: string[] } => {
+        const raw = sliceRaw(mod.source, tokens, vStart, vEnd);
+        if (/\.\.\.\w+/.test(raw) || /\b(row|r)\s*\[/.test(raw)) {
+          return { opaque: true, fields: [] };
+        }
+        // Try to find inner row param name (for scope: ({ session }) => (row) => ... or authorize: ({ row }) => ...)
+        let rowIdent: string | undefined;
+        let lastArrow = -1;
+        for (let k = vStart; k < vEnd; k++) {
+          if (tokens[k]?.value === "=>") lastArrow = k;
+        }
+        if (kindLabel === "authorize") {
+          rowIdent = "row";
+        } else if (lastArrow !== -1) {
+          // Look backward from lastArrow for `(row)` or `row`
+          for (let k = lastArrow - 1; k >= vStart; k--) {
+            if (tokens[k]?.value === ")" || tokens[k]?.value === "(") continue;
+            if (tokens[k]?.kind === "ident") {
+              rowIdent = tokens[k]!.value;
+            }
+            break;
+          }
+        }
+        if (!rowIdent || lastArrow === -1) {
+          return { opaque: true, fields: [] };
+        }
+        const readSet = new Set<string>();
+        let sawOpaque = false;
+        for (let k = lastArrow + 1; k < vEnd; k++) {
+          if (tokens[k]?.kind === "ident" && tokens[k]!.value === rowIdent) {
+            const next = tokens[k + 1]?.value;
+            const prev = tokens[k - 1]?.value;
+            if (prev === "...") {
+              sawOpaque = true;
+              break;
+            }
+            if (next === "." && tokens[k + 2]?.kind === "ident") {
+              readSet.add(tokens[k + 2]!.value);
+            } else if (next === "?.") {
+              if (tokens[k + 2]?.kind === "ident") readSet.add(tokens[k + 2]!.value);
+            } else if (next === "[") {
+              sawOpaque = true;
+              break;
+            } else if (prev === "(" || prev === ",") {
+              sawOpaque = true;
+              break;
+            }
+          }
+        }
+        return { opaque: sawOpaque || readSet.size === 0, fields: uniqueSorted(readSet) };
+      };
 
       if (callee === "tableFromDrizzle") {
         sourceTableRef = args[0] ? readIdent(tokens, args[0].start, args[0].end) : undefined;
@@ -2779,8 +2924,20 @@ function extractModuleDeclarations(
           if (oc !== -1) {
             for (const p of parseObjectLiteral(tokens, args[1].start, oc)) {
               if (p.key === "name") tableName = readStringLiteral(tokens, p.valueStart, p.valueEnd) ?? tableName;
-              else if (p.key === "key") key = readStringLiteral(tokens, p.valueStart, p.valueEnd);
-              else if (p.key === "publish") publish = extractPublishSpec(mod, p.valueStart, p.valueEnd, state.modules);
+              else if (p.key === "key" || p.key === "keyColumn") key = readStringLiteral(tokens, p.valueStart, p.valueEnd);
+              else if (p.key === "versionColumn") versionColumn = readStringLiteral(tokens, p.valueStart, p.valueEnd);
+              else if (p.key === "scopeKey") scopeKey = readStringLiteral(tokens, p.valueStart, p.valueEnd);
+              else if (p.key === "authorize") {
+                hasAuthorize = true;
+                const info = inspectTableGuard("authorize", p.valueStart, p.valueEnd);
+                if (info.opaque) authorizeOpaque = true;
+                else if (info.fields.length > 0) authorizeFields = info.fields;
+              } else if (p.key === "scope") {
+                hasScope = true;
+                const info = inspectTableGuard("scope", p.valueStart, p.valueEnd);
+                if (info.opaque) scopeOpaque = true;
+                else if (info.fields.length > 0) scopeFields = info.fields;
+              } else if (p.key === "publish") publish = extractPublishSpec(mod, p.valueStart, p.valueEnd, state.modules);
               else if (p.key === "requiredContext") requiredContext = extractStringArray(tokens, p.valueStart, p.valueEnd, resolveArr);
               else if (p.key === "fields") {
                 const extra = extractFieldsSpec(mod, p.valueStart, p.valueEnd, state.modules);
@@ -2805,8 +2962,20 @@ function extractModuleDeclarations(
           if (oc !== -1) {
             for (const p of parseObjectLiteral(tokens, optArg.start, oc)) {
               if (p.key === "name") tableName = readStringLiteral(tokens, p.valueStart, p.valueEnd) ?? tableName;
-              else if (p.key === "key") key = readStringLiteral(tokens, p.valueStart, p.valueEnd);
-              else if (p.key === "fields" || p.key === "columns") {
+              else if (p.key === "key" || p.key === "keyColumn") key = readStringLiteral(tokens, p.valueStart, p.valueEnd);
+              else if (p.key === "versionColumn") versionColumn = readStringLiteral(tokens, p.valueStart, p.valueEnd);
+              else if (p.key === "scopeKey") scopeKey = readStringLiteral(tokens, p.valueStart, p.valueEnd);
+              else if (p.key === "authorize") {
+                hasAuthorize = true;
+                const info = inspectTableGuard("authorize", p.valueStart, p.valueEnd);
+                if (info.opaque) authorizeOpaque = true;
+                else if (info.fields.length > 0) authorizeFields = info.fields;
+              } else if (p.key === "scope") {
+                hasScope = true;
+                const info = inspectTableGuard("scope", p.valueStart, p.valueEnd);
+                if (info.opaque) scopeOpaque = true;
+                else if (info.fields.length > 0) scopeFields = info.fields;
+              } else if (p.key === "fields" || p.key === "columns") {
                 fields = extractFieldsSpec(mod, p.valueStart, p.valueEnd, state.modules);
               } else if (p.key === "publish") {
                 publish = extractPublishSpec(mod, p.valueStart, p.valueEnd, state.modules);
@@ -2850,6 +3019,14 @@ function extractModuleDeclarations(
           placement: "server",
           metadata: {
             key: key ?? fields.find((f) => f.primaryKey)?.name ?? "id",
+            versionColumn,
+            hasAuthorize,
+            hasScope,
+            authorizeOpaque,
+            scopeOpaque,
+            authorizeFields,
+            scopeFields,
+            scopeKey,
             sourceTable: sourceTableRef,
             fields: fields.length > 0 ? fields : undefined,
             publish,
@@ -3168,9 +3345,13 @@ function extractModuleDeclarations(
       let hasFilter = false;
       let hasMap = false;
       let wireProjection: string | undefined;
+      let viewScopeKey: string | undefined;
       let queryInfo: ExtractedQueryInfo | undefined;
       let filterSpan: SourceSpan | undefined;
       let filterBodyRange: { start: number; end: number } | undefined;
+      let mapBodyRange: { start: number; end: number } | undefined;
+      let filterSource: string | undefined;
+      let mapSource: string | undefined;
 
       for (const p of props) {
         if (p.key === "name") {
@@ -3223,10 +3404,15 @@ function extractModuleDeclarations(
           hasFilter = true;
           filterSpan = { file: mod.id, line: p.keyToken.line, column: p.keyToken.column };
           filterBodyRange = { start: p.valueStart, end: p.valueEnd };
+          filterSource = sliceRaw(mod.source, tokens, p.valueStart, p.valueEnd);
         } else if (p.key === "map") {
           hasMap = true;
+          mapBodyRange = { start: p.valueStart, end: p.valueEnd };
+          mapSource = sliceRaw(mod.source, tokens, p.valueStart, p.valueEnd);
         } else if (p.key === "wireProjection") {
           wireProjection = readStringLiteral(tokens, p.valueStart, p.valueEnd);
+        } else if (p.key === "scopeKey") {
+          viewScopeKey = readStringLiteral(tokens, p.valueStart, p.valueEnd);
         } else if (p.key === "query") {
           queryInfo = extractQueryMetadata(mod, p.valueStart, p.valueEnd);
         }
@@ -3285,7 +3471,10 @@ function extractModuleDeclarations(
             joins: queryInfo && queryInfo.joins.length > 0 ? queryInfo.joins : undefined,
             filter: hasFilter || undefined,
             map: hasMap || undefined,
+            filterSource: isDerived ? filterSource : undefined,
+            mapSource: isDerived ? mapSource : undefined,
             wireProjection,
+            scopeKey: viewScopeKey,
             _fragmentRef: queryInfo?.fragmentRef
               ? { local: queryInfo.fragmentRef, moduleId: mod.id }
               : undefined,
@@ -3300,38 +3489,38 @@ function extractModuleDeclarations(
         localName,
       );
 
-      // Scan derivedView filter callback for `row.<field>` reads against parent view projection
-      if (isDerived && filterBodyRange && fromSingleIdent) {
-        // Find first parameter name of `filter: (row, ctx) => ...`
-        let rowParam: string | undefined;
-        let arrowIdx = -1;
-        for (let k = filterBodyRange.start; k < filterBodyRange.end; k++) {
-          if (tokens[k]?.value === "=>") {
-            arrowIdx = k;
-            break;
+      // Scan derivedView filter & map callbacks for `row.<field>` reads, includes, and opaque row escapes
+      if (isDerived && fromSingleIdent && (filterBodyRange || mapBodyRange)) {
+        const readFields: Array<{ field: string; span: SourceSpan }> = [];
+        const includeReads: FieldDemandInclude[] = [];
+        let derivedOpaqueReason: string | undefined;
+
+        const scanDerivedRange = (range: { start: number; end: number }, label: "filter" | "map") => {
+          const analysis = analyzeRowCallbackTokens(mod, range.start, range.end);
+          for (const f of analysis.fields) readFields.push(f);
+          for (const inc of analysis.includeFields) includeReads.push(inc);
+          if (analysis.opaqueReason && !derivedOpaqueReason) {
+            derivedOpaqueReason = `${label}() in "${viewName}": ${analysis.opaqueReason}`;
           }
-          if (!rowParam && tokens[k]?.kind === "ident") {
-            rowParam = tokens[k]!.value;
+          return analysis;
+        };
+
+        if (filterBodyRange) scanDerivedRange(filterBodyRange, "filter");
+        if (mapBodyRange) {
+          const mapAnalysis = scanDerivedRange(mapBodyRange, "map");
+          if (!mapAnalysis.opaqueReason && (mapAnalysis.fields.length > 0 || mapAnalysis.includeFields.length > 0)) {
+            node.metadata.derivedMapAnalyzed = true;
           }
         }
-        if (rowParam && arrowIdx !== -1) {
-          const readFields: Array<{ field: string; span: SourceSpan }> = [];
-          for (let k = arrowIdx + 1; k < filterBodyRange.end - 2; k++) {
-            if (
-              tokens[k]?.kind === "ident" &&
-              tokens[k]!.value === rowParam &&
-              tokens[k + 1]?.value === "." &&
-              tokens[k + 2]?.kind === "ident"
-            ) {
-              readFields.push({
-                field: tokens[k + 2]!.value,
-                span: { file: mod.id, line: tokens[k + 2]!.line, column: tokens[k + 2]!.column },
-              });
-            }
-          }
-          if (readFields.length > 0) {
-            node.metadata._derivedRowFieldReads = readFields;
-          }
+        if (readFields.length > 0) {
+          node.metadata._derivedRowFieldReads = readFields;
+          node.metadata.derivedRowFieldReads = uniqueSorted(readFields.map((r) => r.field));
+        }
+        if (includeReads.length > 0) {
+          node.metadata.derivedIncludeReads = includeReads;
+        }
+        if (derivedOpaqueReason) {
+          node.metadata.derivedOpaqueReason = derivedOpaqueReason;
         }
       }
       continue;
@@ -3446,9 +3635,19 @@ function extractModuleDeclarations(
         localName,
       );
 
-      // Scan surface render body for nested relation reads (`.keys().length` vs `.body`)
+      // Scan surface render body for nested relation reads and per-view field demands
       if (args[1]) {
         scanConsumerBodyForReads(state, mod, args[1].start, args[1].end, surfaceNode.id);
+        const extractedSurfaceDemands = extractSurfaceViewDemands(
+          mod,
+          args[1].start,
+          args[1].end,
+          viewsMap,
+        );
+        if (extractedSurfaceDemands.length > 0) {
+          surfaceNode.metadata._rawSurfaceDemands = extractedSurfaceDemands;
+          surfaceNode.metadata.surfaceBodyAnalyzed = true;
+        }
       }
       continue;
     }
@@ -3677,6 +3876,449 @@ function extractModuleDeclarations(
 
   // Scan the entire module for consumer reads, uncleaned mounts, hydrate checks, and SSR browser global captures
   scanModuleRuntimePatterns(state, mod);
+}
+
+interface RowCallbackAnalysis {
+  readonly fields: Array<{ readonly field: string; readonly span: SourceSpan }>;
+  readonly includeFields: FieldDemandInclude[];
+  readonly opaqueReason?: string;
+  readonly opaqueSpan?: SourceSpan;
+}
+
+function analyzeRowCallbackTokens(
+  mod: ParsedModuleInfo,
+  start: number,
+  end: number,
+  forcedRowParam?: string,
+  forcedBodyStart?: number,
+): RowCallbackAnalysis {
+  const tokens = mod.tokens;
+  const fields: Array<{ readonly field: string; readonly span: SourceSpan }> = [];
+  const includeMap = new Map<string, { cols: Set<string> | "*" | "count-only"; hasBody: boolean }>();
+  let opaqueReason: string | undefined;
+  let opaqueSpan: SourceSpan | undefined;
+
+  let rowParam = forcedRowParam;
+  let bodyStart = forcedBodyStart ?? -1;
+
+  if (!rowParam || bodyStart === -1) {
+    let arrowIdx = -1;
+    let depth = 0;
+    for (let k = start; k < end; k++) {
+      const v = tokens[k]?.value;
+      if (v === "(" || v === "{" || v === "[") depth++;
+      else if (v === ")" || v === "}" || v === "]") depth = Math.max(0, depth - 1);
+      else if (v === "=>" && depth === 0) {
+        arrowIdx = k;
+        break;
+      }
+    }
+    if (arrowIdx === -1) return { fields, includeFields: [] };
+    bodyStart = arrowIdx + 1;
+
+    // Check destructured first param `({ id, title }) => ...` or `({ ...rest }) => ...`
+    let pStart = start;
+    if (tokens[pStart]?.value === "(") pStart++;
+    if (tokens[pStart]?.value === "{") {
+      const close = findMatchingClose(tokens, pStart);
+      if (close !== -1 && close < arrowIdx) {
+        for (let k = pStart + 1; k < close; k++) {
+          if (tokens[k]?.value === "...") {
+            opaqueReason = "Rest spread in destructured row parameter widens projection to '*'";
+            opaqueSpan = { file: mod.id, line: tokens[k]!.line, column: tokens[k]!.column };
+            return { fields, includeFields: [], opaqueReason, opaqueSpan };
+          }
+          if (tokens[k]?.kind === "ident" && tokens[k - 1]?.value !== ":") {
+            fields.push({
+              field: tokens[k]!.value,
+              span: { file: mod.id, line: tokens[k]!.line, column: tokens[k]!.column },
+            });
+          }
+        }
+        return { fields, includeFields: [] };
+      }
+    } else if (tokens[pStart]?.kind === "ident") {
+      rowParam = tokens[pStart]!.value;
+    }
+  }
+
+  if (!rowParam || bodyStart === -1) return { fields, includeFields: [] };
+
+  for (let k = bodyStart; k < end; k++) {
+    const tok = tokens[k]!;
+    if (tok.kind !== "ident" || tok.value !== rowParam) continue;
+    const prev = tokens[k - 1]?.value;
+    const next = tokens[k + 1]?.value;
+
+    // Ignore property keys `{ row: ... }` or `.row`
+    if (prev === "." || prev === "?." || (next === ":" && prev !== "?")) continue;
+
+    // Object spread `{ ...row }`
+    if (prev === "...") {
+      opaqueReason = `Object spread "...${rowParam}" requires full row`;
+      opaqueSpan = { file: mod.id, line: tok.line, column: tok.column };
+      break;
+    }
+
+    // Dynamic subscript `row[key]`
+    if (next === "[") {
+      const idxTok = tokens[k + 2];
+      if (idxTok?.kind === "string" && tokens[k + 3]?.value === "]") {
+        fields.push({
+          field: idxTok.value,
+          span: { file: mod.id, line: idxTok.line, column: idxTok.column },
+        });
+      } else {
+        opaqueReason = `Dynamic property subscript "${rowParam}[...]" requires full row`;
+        opaqueSpan = { file: mod.id, line: tok.line, column: tok.column };
+        break;
+      }
+      continue;
+    }
+
+    // Property access `row.field` or `row?.field`
+    if ((next === "." || next === "?.") && tokens[k + 2]?.kind === "ident") {
+      const fieldName = tokens[k + 2]!.value;
+      const fieldSpan: SourceSpan = {
+        file: mod.id,
+        line: tokens[k + 2]!.line,
+        column: tokens[k + 2]!.column,
+      };
+      const afterField = tokens[k + 3]?.value;
+      const afterField2 = tokens[k + 4]?.value;
+
+      // Check for count-only include patterns:
+      // `row.<inc>.keys().length`, `row.<inc>.length`, `row.<inc>.count()`
+      if (
+        (afterField === "." || afterField === "?.") &&
+        afterField2 === "keys" &&
+        tokens[k + 5]?.value === "(" &&
+        tokens[k + 6]?.value === ")" &&
+        tokens[k + 7]?.value === "." &&
+        tokens[k + 8]?.value === "length"
+      ) {
+        const cur = includeMap.get(fieldName);
+        if (!cur) includeMap.set(fieldName, { cols: "count-only", hasBody: false });
+        continue;
+      }
+      if (
+        (afterField === "." || afterField === "?.") &&
+        afterField2 === "count" &&
+        tokens[k + 5]?.value === "(" &&
+        tokens[k + 6]?.value === ")"
+      ) {
+        const cur = includeMap.get(fieldName);
+        if (!cur) includeMap.set(fieldName, { cols: "count-only", hasBody: false });
+        continue;
+      }
+      if (
+        (afterField === "." || afterField === "?.") &&
+        (afterField2 === "map" || afterField2 === "forEach" || afterField2 === "filter") &&
+        tokens[k + 5]?.value === "("
+      ) {
+        const close = findMatchingClose(tokens, k + 5);
+        if (close !== -1 && close < end) {
+          const childAnalysis = analyzeRowCallbackTokens(mod, k + 6, close);
+          if (childAnalysis.opaqueReason) {
+            includeMap.set(fieldName, { cols: "*", hasBody: true });
+          } else {
+            let cur = includeMap.get(fieldName);
+            if (!cur || cur.cols === "count-only") {
+              cur = { cols: new Set<string>(), hasBody: true };
+              includeMap.set(fieldName, cur);
+            }
+            cur.hasBody = true;
+            if (cur.cols !== "*" && cur.cols !== "count-only") {
+              for (const cf of childAnalysis.fields) cur.cols.add(cf.field);
+            }
+          }
+          continue;
+        }
+      }
+
+      fields.push({ field: fieldName, span: fieldSpan });
+      continue;
+    }
+
+    // Passing `row` directly as an argument to an opaque function `fn(row)` or `JSON.stringify(row)`
+    if ((prev === "(" || prev === ",") && (next === ")" || next === ",")) {
+      opaqueReason = `Row "${rowParam}" escapes to an opaque function call`;
+      opaqueSpan = { file: mod.id, line: tok.line, column: tok.column };
+      break;
+    }
+  }
+
+  const includeFields: FieldDemandInclude[] = [];
+  for (const [field, info] of [...includeMap.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    includeFields.push({
+      field,
+      columns:
+        info.cols === "*"
+          ? "*"
+          : info.cols === "count-only"
+            ? "count-only"
+            : uniqueSorted(info.cols),
+    });
+  }
+
+  return { fields, includeFields, opaqueReason, opaqueSpan };
+}
+
+interface RawSurfaceDemand {
+  readonly viewAlias: string;
+  readonly viewLocal: string;
+  readonly columns: readonly string[] | "*";
+  readonly includeFields?: readonly FieldDemandInclude[];
+  readonly wideningReason?: string;
+  readonly sourceSpan?: SourceSpan;
+}
+
+function extractSurfaceViewDemands(
+  mod: ParsedModuleInfo,
+  start: number,
+  end: number,
+  viewsMap: readonly { readonly alias: string; readonly local: string }[],
+): RawSurfaceDemand[] {
+  if (viewsMap.length === 0) return [];
+  const tokens = mod.tokens;
+  const aliasToLocal = new Map(viewsMap.map((v) => [v.alias, v.local]));
+  const agg = new Map<
+    string,
+    {
+      columns: Set<string>;
+      includeFields: Map<string, Set<string> | "*" | "count-only">;
+      widened: boolean;
+      wideningReason?: string;
+      sourceSpan?: SourceSpan;
+    }
+  >();
+
+  const ensureEntry = (alias: string) => {
+    let e = agg.get(alias);
+    if (!e) {
+      e = { columns: new Set(), includeFields: new Map(), widened: false };
+      agg.set(alias, e);
+    }
+    return e;
+  };
+
+  const mergeAnalysis = (alias: string, analysis: RowCallbackAnalysis) => {
+    const e = ensureEntry(alias);
+    if (analysis.opaqueReason) {
+      e.widened = true;
+      e.wideningReason = e.wideningReason ?? analysis.opaqueReason;
+      e.sourceSpan = e.sourceSpan ?? analysis.opaqueSpan;
+    }
+    for (const f of analysis.fields) {
+      e.columns.add(f.field);
+      e.sourceSpan = e.sourceSpan ?? f.span;
+    }
+    for (const inc of analysis.includeFields) {
+      const prev = e.includeFields.get(inc.field);
+      if (!prev) {
+        e.includeFields.set(
+          inc.field,
+          inc.columns === "*"
+            ? "*"
+            : inc.columns === "count-only"
+              ? "count-only"
+              : new Set(inc.columns),
+        );
+      } else if (inc.columns === "*") {
+        e.includeFields.set(inc.field, "*");
+      } else if (inc.columns !== "count-only" && prev !== "*") {
+        const nextSet = prev === "count-only" ? new Set<string>() : prev;
+        for (const c of inc.columns) nextSet.add(c);
+        e.includeFields.set(inc.field, nextSet);
+      }
+    }
+  };
+
+  // Track local variable aliases bound to `req.views.<alias>` or `views.<alias>`
+  const localVarToViewAlias = new Map<string, string>();
+  // Also handle destructuring in surface callback header: `({ views: { issues } }) => ...`
+  let arrowIdx = -1;
+  let hdrDepth = 0;
+  for (let i = start; i < end; i++) {
+    const v = tokens[i]?.value;
+    if (v === "(" || v === "{" || v === "[") hdrDepth++;
+    else if (v === ")" || v === "}" || v === "]") hdrDepth = Math.max(0, hdrDepth - 1);
+    else if (v === "=>" && hdrDepth === 0) {
+      arrowIdx = i;
+      break;
+    }
+  }
+  if (arrowIdx !== -1) {
+    for (let i = start; i < arrowIdx; i++) {
+      if (tokens[i]?.kind === "ident" && aliasToLocal.has(tokens[i]!.value)) {
+        const alias = tokens[i]!.value;
+        if (tokens[i + 1]?.value === ":" && tokens[i + 2]?.kind === "ident") {
+          localVarToViewAlias.set(tokens[i + 2]!.value, alias);
+        } else {
+          localVarToViewAlias.set(alias, alias);
+        }
+      }
+    }
+  }
+
+  for (let i = start; i < end; i++) {
+    const tok = tokens[i]!;
+
+    // Detect `const foo = req.views.<alias>` or `const foo = views.<alias>`
+    if (
+      (tok.value === "const" || tok.value === "let") &&
+      tokens[i + 1]?.kind === "ident" &&
+      tokens[i + 2]?.value === "="
+    ) {
+      const varName = tokens[i + 1]!.value;
+      // Match `req.views.<alias>` or `views.<alias>`
+      if (
+        tokens[i + 3]?.kind === "ident" &&
+        tokens[i + 4]?.value === "." &&
+        tokens[i + 5]?.value === "views" &&
+        tokens[i + 6]?.value === "." &&
+        tokens[i + 7]?.kind === "ident" &&
+        aliasToLocal.has(tokens[i + 7]!.value)
+      ) {
+        localVarToViewAlias.set(varName, tokens[i + 7]!.value);
+      } else if (
+        tokens[i + 3]?.value === "views" &&
+        tokens[i + 4]?.value === "." &&
+        tokens[i + 5]?.kind === "ident" &&
+        aliasToLocal.has(tokens[i + 5]!.value)
+      ) {
+        localVarToViewAlias.set(varName, tokens[i + 5]!.value);
+      }
+    }
+
+    // Identify any token sequence ending at index `aliasIdx` referencing a declared surface view alias
+    let matchedAlias: string | undefined;
+    let afterIdx = -1;
+    if (
+      tok.kind === "ident" &&
+      aliasToLocal.has(tok.value) &&
+      tokens[i - 1]?.value === "." &&
+      tokens[i - 2]?.value === "views"
+    ) {
+      matchedAlias = tok.value;
+      afterIdx = i + 1;
+    } else if (
+      tok.kind === "ident" &&
+      localVarToViewAlias.has(tok.value) &&
+      tokens[i - 1]?.value !== "." &&
+      tokens[i - 1]?.value !== ":" &&
+      i > arrowIdx
+    ) {
+      matchedAlias = localVarToViewAlias.get(tok.value);
+      afterIdx = i + 1;
+    }
+
+    if (!matchedAlias || afterIdx === -1) continue;
+
+    // Optional `.values()` or `.rows` intermediate chain
+    let cur = afterIdx;
+    if (tokens[cur]?.value === "." && tokens[cur + 1]?.value === "rows") cur += 2;
+    if (
+      tokens[cur]?.value === "." &&
+      tokens[cur + 1]?.value === "values" &&
+      tokens[cur + 2]?.value === "(" &&
+      tokens[cur + 3]?.value === ")"
+    ) {
+      cur += 4;
+    }
+
+    // Pattern A: `<view>.map((item) => ...)` / `.forEach(...)` / `.filter(...)`
+    if (
+      tokens[cur]?.value === "." &&
+      (tokens[cur + 1]?.value === "map" ||
+        tokens[cur + 1]?.value === "forEach" ||
+        tokens[cur + 1]?.value === "filter") &&
+      tokens[cur + 2]?.value === "("
+    ) {
+      const close = findMatchingClose(tokens, cur + 2);
+      if (close !== -1 && close < end) {
+        const analysis = analyzeRowCallbackTokens(mod, cur + 3, close);
+        mergeAnalysis(matchedAlias, analysis);
+      }
+      continue;
+    }
+
+    // Pattern B: `<view>.first()?.field` or `<view>.value(id)?.field`
+    if (
+      tokens[cur]?.value === "." &&
+      (tokens[cur + 1]?.value === "first" || tokens[cur + 1]?.value === "value") &&
+      tokens[cur + 2]?.value === "("
+    ) {
+      const close = findMatchingClose(tokens, cur + 2);
+      if (
+        close !== -1 &&
+        (tokens[close + 1]?.value === "." || tokens[close + 1]?.value === "?.") &&
+        tokens[close + 2]?.kind === "ident"
+      ) {
+        const e = ensureEntry(matchedAlias);
+        e.columns.add(tokens[close + 2]!.value);
+        e.sourceSpan = e.sourceSpan ?? {
+          file: mod.id,
+          line: tokens[close + 2]!.line,
+          column: tokens[close + 2]!.column,
+        };
+      }
+      continue;
+    }
+
+    // Pattern C: `h.for(() => <view>, (item) => ...)` or `h.list(<view>, (item) => ...)`
+    // Look backward for `(` of h.for/h.list call
+    if (tokens[cur]?.value === ",") {
+      const nextCallArgStart = cur + 1;
+      // Find matching closing paren of enclosing call
+      let openParen = -1;
+      let d = 0;
+      for (let back = i - 1; back >= start; back--) {
+        const bv = tokens[back]?.value;
+        if (bv === ")") d++;
+        else if (bv === "(") {
+          if (d === 0) {
+            openParen = back;
+            break;
+          }
+          d--;
+        }
+      }
+      if (openParen !== -1) {
+        const closeParen = findMatchingClose(tokens, openParen);
+        if (closeParen !== -1 && nextCallArgStart < closeParen) {
+          const analysis = analyzeRowCallbackTokens(mod, nextCallArgStart, closeParen);
+          if (analysis.fields.length > 0 || analysis.includeFields.length > 0 || analysis.opaqueReason) {
+            mergeAnalysis(matchedAlias, analysis);
+          }
+        }
+      }
+    }
+  }
+
+  const out: RawSurfaceDemand[] = [];
+  for (const [alias, info] of [...agg.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const viewLocal = aliasToLocal.get(alias)!;
+    const incList: FieldDemandInclude[] = [];
+    for (const [field, cols] of [...info.includeFields.entries()].sort(([a], [b]) =>
+      a < b ? -1 : 1,
+    )) {
+      incList.push({
+        field,
+        columns:
+          cols === "*" ? "*" : cols === "count-only" ? "count-only" : uniqueSorted(cols),
+      });
+    }
+    out.push({
+      viewAlias: alias,
+      viewLocal,
+      columns: info.widened ? "*" : uniqueSorted(info.columns),
+      ...(incList.length > 0 ? { includeFields: incList } : {}),
+      ...(info.wideningReason ? { wideningReason: info.wideningReason } : {}),
+      ...(info.sourceSpan ? { sourceSpan: info.sourceSpan } : {}),
+    });
+  }
+  return out;
 }
 
 function scanConsumerBodyForReads(
@@ -4198,14 +4840,28 @@ function linkGraphAndComputeMetadata(state: InternalAnalysisState): void {
     const viewRefs =
       (node.metadata._viewRefs as Array<{ alias: string; local: string; moduleId: string }> | undefined) ?? [];
     const resolvedViews: string[] = [];
+    const aliasToResolvedView = new Map<string, string>();
     for (const vr of viewRefs) {
       const target = findNodeByLocalRef(state, vr.moduleId, vr.local);
       if (target) {
         resolvedViews.push(target.name);
+        aliasToResolvedView.set(vr.alias, target.name);
+        aliasToResolvedView.set(vr.local, target.name);
         addEdge(state, "reads", node.id, target.id, "declared", vr.alias, node.sourceSpan);
       }
     }
     if (resolvedViews.length > 0) node.metadata.views = uniqueSorted(resolvedViews);
+
+    const rawSurfaceDemands = node.metadata._rawSurfaceDemands as readonly RawSurfaceDemand[] | undefined;
+    if (rawSurfaceDemands && rawSurfaceDemands.length > 0) {
+      node.metadata.surfaceDemands = rawSurfaceDemands.map((rd) => ({
+        viewName: aliasToResolvedView.get(rd.viewAlias) ?? aliasToResolvedView.get(rd.viewLocal) ?? rd.viewLocal,
+        columns: rd.columns,
+        ...(rd.includeFields ? { includeFields: rd.includeFields } : {}),
+        ...(rd.wideningReason ? { wideningReason: rd.wideningReason } : {}),
+        ...(rd.sourceSpan ? { sourceSpan: rd.sourceSpan } : {}),
+      }));
+    }
 
     const writeRefs = (node.metadata._writeRefs as Array<{ local: string; moduleId: string }> | undefined) ?? [];
     for (const wr of writeRefs) {
@@ -4341,7 +4997,14 @@ function computeNodeFingerprint(node: MutableNode): string {
   const cleanMeta: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(node.metadata)) {
     if (!k.startsWith("_") && v !== undefined) {
-      cleanMeta[k] = v;
+      if (k === "surfaceDemands" && Array.isArray(v)) {
+        cleanMeta[k] = v.map((d: Record<string, unknown>) => {
+          const { sourceSpan: _ignored, ...rest } = d;
+          return rest;
+        });
+      } else {
+        cleanMeta[k] = v;
+      }
     }
   }
   return shortHash({
@@ -5974,6 +6637,20 @@ export function compileApplication(
   const routesDts = `export declare const routes: Readonly<Record<string, unknown>>;\n`;
 
   // 5. virtual:uivm/plans
+  let optimization: OptimizeApplicationResult | undefined;
+  let emittedBundle: CompiledPlanBundle | undefined;
+  if (options.optimize) {
+    const optOpts =
+      typeof options.optimize === "object" ? options.optimize : {};
+    optimization = optimizeApplication({
+      ...optOpts,
+      graph,
+    });
+    emittedBundle = isClient
+      ? stripClientCompiledPlanBundle(optimization.bundle, graph)
+      : optimization.bundle;
+  }
+
   const plansEntries: Record<string, unknown> = {};
   for (const v of views) {
     const exp = explainView(graph, v.name);
@@ -5992,19 +6669,29 @@ export function compileApplication(
       })),
     });
   }
-  const plansCode = [
+  const plansCodeLines = [
     `// Generated by @doeixd/uivm/compiler (target=${options.target}, version=${COMPILER_PROTOCOL_VERSION})`,
     `export const protocolVersion = ${COMPILER_PROTOCOL_VERSION} as const;`,
     `export const graphFingerprint = ${JSON.stringify(graph.fingerprint)} as const;`,
     `export const plans = ${JSON.stringify(canonicalize(plansEntries), null, 2)} as const;`,
-    "",
-  ].join("\n");
-  const plansDts = [
+  ];
+  const plansDtsLines = [
     `export declare const protocolVersion: ${COMPILER_PROTOCOL_VERSION};`,
     `export declare const graphFingerprint: string;`,
     `export declare const plans: Readonly<Record<string, unknown>>;`,
-    "",
-  ].join("\n");
+  ];
+  if (emittedBundle) {
+    plansCodeLines.push(
+      `export const compiledPlans = ${JSON.stringify(canonicalize(emittedBundle), null, 2)} as const;`,
+    );
+    plansDtsLines.push(
+      `export declare const compiledPlans: Readonly<Record<string, unknown>>;`,
+    );
+  }
+  plansCodeLines.push("");
+  plansDtsLines.push("");
+  const plansCode = plansCodeLines.join("\n");
+  const plansDts = plansDtsLines.join("\n");
 
   const modules: Record<VirtualModuleName, CompiledVirtualModule> = {
     schema: buildVirtualModule("schema", schemaCode, schemaDts),
@@ -6039,6 +6726,7 @@ export function compileApplication(
     fingerprint,
     modules,
     files,
+    ...(optimization ? { optimization } : {}),
   };
 }
 
@@ -6362,14 +7050,15 @@ export function runUivmCli(
         "Usage: uivm <command> [options]",
         "",
         "Commands:",
-        "  inspect [--json] [--entry <path>]               Inspect analyzed application graph",
-        "  explain <view> [--json] [--entry <path>]        Explain view execution stages & placement",
-        "  routes [--json] [--entry <path>]                List routes, layouts, owned & unused views",
-        "  schema [--json] [--entry <path>]                List tables, local state, columns & codecs",
-        "  generate [--check] [--target client|server]     Generate or check deterministic virtual modules",
-        "  check [--strict] [--json] [--entry <path>]      Run static diagnostics (UIVM101-UIVM301)",
-        "  analyze [--json] [--entry <path>]               Full static analysis report",
-        "  profile --trace <file> [--json]                 Analyze a redacted UIVM trace JSON file",
+        "  inspect [--json] [--entry <path>]                           Inspect analyzed application graph",
+        "  explain <view> [--optimized] [--trace <file>] [--json]      Explain view execution stages & optimized plan",
+        "  optimize [--entry <path>] [--trace <file>] [--json]         Run whole-app query optimizer & print savings",
+        "  routes [--json] [--entry <path>]                            List routes, layouts, owned & unused views",
+        "  schema [--json] [--entry <path>]                            List tables, local state, columns & codecs",
+        "  generate [--check] [--target client|server]                 Generate or check deterministic virtual modules",
+        "  check [--strict] [--json] [--entry <path>]                  Run static diagnostics (UIVM101-UIVM302)",
+        "  analyze [--json] [--entry <path>]                           Full static analysis report",
+        "  profile --trace <file> [--json]                             Analyze a redacted UIVM trace JSON file",
       ].join("\n"),
       stderr: "",
     };
@@ -6465,12 +7154,140 @@ export function runUivmCli(
     return { exitCode: 0, stdout: lines.join("\n"), stderr: "" };
   }
 
+  const loadOptionalTrace = (): { readonly ok: true; readonly trace?: unknown } | { readonly ok: false; readonly error: string } => {
+    const traceFile = typeof flags.trace === "string" ? flags.trace : undefined;
+    if (!traceFile) return { ok: true, trace: undefined };
+    let rawText: string | undefined;
+    const normalizedTraceKey = toPosixPath(traceFile).replace(/^\/+/, "");
+    if (options?.files) {
+      for (const [k, v] of Object.entries(options.files)) {
+        if (toPosixPath(k).replace(/^\/+/, "") === normalizedTraceKey || k === traceFile) {
+          rawText = v;
+          break;
+        }
+      }
+    }
+    if (rawText === undefined) {
+      const resolved = path.isAbsolute(traceFile)
+        ? traceFile
+        : path.resolve(options?.cwd ?? process.cwd(), traceFile);
+      try {
+        rawText = fs.readFileSync(resolved, "utf8");
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Unable to read trace file "${traceFile}": ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    try {
+      return { ok: true, trace: JSON.parse(rawText) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Invalid JSON in trace file "${traceFile}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  };
+
+  if (command === "optimize") {
+    const loaded = loadOptionalTrace();
+    if (!loaded.ok) {
+      return { exitCode: 1, stdout: "", stderr: loaded.error };
+    }
+    const opt = optimizeApplication({
+      graph,
+      ...(loaded.trace !== undefined
+        ? { trace: loaded.trace as OptimizeApplicationOptions["trace"] }
+        : {}),
+    });
+    if (asJson) {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify(
+          canonicalize({
+            version: COMPILER_PROTOCOL_VERSION,
+            report: opt.report,
+            bundle: opt.bundle,
+            diagnostics: opt.diagnostics,
+          }),
+          null,
+          2,
+        ),
+        stderr: "",
+      };
+    }
+    const r = opt.report;
+    const lines = [
+      `UIVM Whole-App Query Optimizer (v${r.protocolVersion})`,
+      `Graph Fingerprint: ${r.graphFingerprint}`,
+      `Bundle Fingerprint: ${opt.bundle.bundleFingerprint}`,
+      `Views: ${r.totalViews} | Minimal Projections: ${r.minimalProjectionViews} | Widened: ${r.widenedViews}`,
+      `Pruned Columns: ${r.totalPrunedColumns} | Pruned Includes: ${r.totalPrunedIncludes} | relCount Rewrites: ${r.totalRelCountRewrites}`,
+      `Merged Cuts: ${r.totalMergedCuts} (saved ${r.totalSavedSubscriptions} subscription(s)) | Pushdowns: ${r.totalPushedPredicates} pushed / ${r.totalClientKeptPredicates} client-kept`,
+      `Estimated Wire Savings: ~${Math.round(r.estimatedWireSavingsRatio * 100)}%`,
+    ];
+    for (const mc of r.mergedCuts) {
+      lines.push(
+        `  [merge] ${mc.physicalCutName} <= [${mc.subsumedViews.join(", ")}] on routes [${mc.routeIds.join(", ")}]`,
+      );
+    }
+    for (const rc of r.relCountRewrites) {
+      lines.push(
+        `  [relCount] ${rc.viewName}.${rc.includeField} -> ${rc.synthesizedViewName} (pruned: [${rc.prunedChildColumns.join(", ")}])`,
+      );
+    }
+    for (const pd of r.pushdownRewrites) {
+      lines.push(`  [pushdown:${pd.status}] ${pd.derivedViewName} -> ${pd.parentViewName}: ${pd.reason}`);
+    }
+    for (const pgo of r.pgoRecommendations) {
+      lines.push(`  [pgo:${pgo.kind}] ${pgo.viewName}: ${pgo.message}`);
+    }
+    if (opt.diagnostics.length > 0) {
+      lines.push(`Diagnostics:`, ...opt.diagnostics.map((d) => `  ${formatDiagnosticLine(d)}`));
+    }
+    return { exitCode: 0, stdout: lines.join("\n"), stderr: "" };
+  }
+
   if (command === "explain") {
     const viewName = positional[0];
     if (!viewName) {
       return { exitCode: 1, stdout: "", stderr: "Missing <view> argument for `uivm explain <view>`." };
     }
     try {
+      if (flags.optimized) {
+        const loaded = loadOptionalTrace();
+        if (!loaded.ok) {
+          return { exitCode: 1, stdout: "", stderr: loaded.error };
+        }
+        const opt = optimizeApplication({
+          graph,
+          ...(loaded.trace !== undefined
+            ? { trace: loaded.trace as OptimizeApplicationOptions["trace"] }
+            : {}),
+        });
+        const optExp = opt.explainOptimizedView(viewName);
+        if (asJson) {
+          return { exitCode: 0, stdout: JSON.stringify(canonicalize(optExp), null, 2), stderr: "" };
+        }
+        const lines = [
+          `Optimized View: ${optExp.viewName} (${optExp.kind})`,
+          `Plan Fingerprint: ${optExp.after.planFingerprint}`,
+          `Before: wireProjection=${optExp.before.wireProjection} fields=[${optExp.before.selectedFields.join(", ") || "*"}] includes=[${optExp.before.includes.join(", ")}]`,
+          `After:  wireProjection=${optExp.after.wireProjection} prunedCols=${optExp.after.prunedColumnCount} wireSavings=~${Math.round(optExp.after.estimatedWireSavingsRatio * 100)}%`,
+          `Summary: ${optExp.summary}`,
+        ];
+        if (optExp.after.projectedColumns) {
+          for (const [tName, cols] of Object.entries(optExp.after.projectedColumns)) {
+            lines.push(`  SQL/Wire Projection (${tName}): [${cols.join(", ")}]`);
+          }
+        }
+        if (optExp.diagnostics.length > 0) {
+          lines.push(`Diagnostics:`, ...optExp.diagnostics.map((d) => `  ${formatDiagnosticLine(d)}`));
+        }
+        return { exitCode: 0, stdout: lines.join("\n"), stderr: "" };
+      }
+
       const explanation = explainView(graph, viewName);
       if (asJson) {
         return { exitCode: 0, stdout: JSON.stringify(canonicalize(explanation), null, 2), stderr: "" };

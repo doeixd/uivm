@@ -22,7 +22,7 @@ const targets = [
     name: "@doeixd/uivm/dom (own code)",
     entry: fromRoot("packages/dom/dist/index.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 33,
+    maxGzipKb: 34,
   },
   {
     name: "@doeixd/uivm/dom (tree-shaken)",
@@ -34,13 +34,13 @@ const targets = [
     name: "@doeixd/uivm/client (full barrel)",
     entry: fromRoot("packages/planner/dist/client-entry.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 75,
+    maxGzipKb: 90,
   },
   {
     name: "@doeixd/uivm/client (tree-shaken)",
     virtualCode: `export { table, defineView, createClient } from ${JSON.stringify(fromRoot("packages/planner/dist/client-entry.js"))};`,
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 30,
+    maxGzipKb: 45,
   },
   {
     name: "@doeixd/uivm/rpc (own code)",
@@ -52,13 +52,13 @@ const targets = [
     name: "@doeixd/uivm/devtools (own code)",
     entry: fromRoot("packages/dom/dist/devtools.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 19,
+    maxGzipKb: 21,
   },
   {
     name: "@doeixd/uivm/router (full barrel)",
     entry: fromRoot("packages/planner/dist/router.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 26,
+    maxGzipKb: 34,
   },
   {
     name: "@doeixd/uivm/router (tree-shaken)",

@@ -170,7 +170,36 @@ export const clientRouterDef = sharedRouterDef.withSurfaces(
 - **Route fault isolation:** Declare `errorSurface` on any route (or `errorFallback` on `routerOutlet`) to wrap surfaces in `h.catchError` and disable BFCache parking (`parkMs: 0`) for errored layers.
 - **Route `head`:** Declare static or param-driven `head: ({ params }) => ({ titleTemplate: "%s — Pulse" })` on `defineRoute`; merged across matched layers on `router.head()` and `routerDef.resolve()`.
 - **Stale-while-revalidate loader refresh:** `await router.invalidateLoader(routeId?)` keeps active `loader()` data visible with `waiting: true` while re-fetching in parallel, and evicts inactive cached loaders.
-- **Held navigation transitions:** Pass `transitionHoldMs: 120` to `routerOutlet(router, { transitionHoldMs: 120 })` to keep the previous route mounted briefly while cold cuts/loaders settle (0ms synchronous swap on warm/BFCache hits; auto-disposes superseded navigations cleanly).
+- **Progressive transitions (`transition` policy, `outlet.transition()`, `createTransitionCoordinator`, `createManagedSkeleton`):**
+  Configure layered transition timing on `routerOutlet(router, { transition })`, on individual routes (`defineRoute({ transition })` / `route(path).transition(...)`), or per-navigation overrides (precedence: `override > route > parent > outlet > legacy > default` via `resolveTransitionPolicy`):
+  ```ts
+  import { routerOutlet, createManagedSkeleton, createTransitionCoordinator } from "@doeixd/uivm/router";
+
+  const outlet = routerOutlet(router, {
+    services,
+    transition: {
+      holdMs: 120,              // retain previous eligible screen briefly while required cuts/loaders settle (0 = immediate swap)
+      indicatorDelayMs: 150,    // show persistent shell pending indicator only after this delay
+      minimumIndicatorMs: 250,  // decorative minimum visible duration (NEVER delays commit or foreground lease release!)
+      minimumSkeletonMs: 200,   // opt-in minimum for actually displayed managed skeletons (bypasses immediately on error/redirect/404)
+      waitFor: ["issues"],      // explicit presentation blockers (`[]` commits immediately; omitted waits for all entering required views)
+      fallback: () => h.div("Loading route…"),
+      indicator: () => h.div({ class: "top-progress" }),
+    },
+  });
+
+  // Reactive TransitionSnapshot (`navigationId`, `from`, `to`, `phase`: "idle"|"holding"|"fallback"|"committed",
+  // `indicatorVisible`, `pendingRequired`, `pendingDeferred`, `holdRemainingMs`, `policySource`):
+  h.show(() => outlet.transition().indicatorVisible, () => h.span("Loading…"));
+  // Passive DevTools Navigation lane records:
+  outlet.getTransitionHistory();
+
+  // Opt-in managed placeholder region (starts timer only on actual `show()`, never stacks, bypasses on error/redirect):
+  const skel = createManagedSkeleton(200);
+  // Framework-neutral coordinator for custom adapters/tests:
+  const coordinator = createTransitionCoordinator({ maxHistory: 50 });
+  ```
+  (Legacy flat `transitionHoldMs` and `loadingFallback` remain supported as aliases for `transition.holdMs` and `transition.fallback`.)
 
 ### Live BFCache (`client.park()`)
 - When a route surface unmounts in `mountRouterOutlet`, its cuts park via `client.park(mounted, { ttlMs: parkMs, maxParked })` BEFORE `routeTable` changes (`onBeforeCommit`) so parked cuts retain their original params and keep receiving live `DeltaFrame`s!
@@ -205,6 +234,12 @@ export const IssuesRoute = route("/projects/:projectId/issues")
   }))
   .state({ filters })
   .actions({ complete: commands.issues.complete })
+  .transition({ holdMs: 120, indicatorDelayMs: 150, waitFor: ["project", "issues"] })
+  // Speculative background prefetches evaluated ONLY on the client after foreground guards pass
+  // (excluded from SSR `dehydrate`, required views, and blocking loaders):
+  .prefetch(({ params }) => [
+    { view: nextPageView, params: { projectId: params.projectId }, priority: "background", strategy: "expand", chunkSize: 25 },
+  ])
   .head(({ params }) => ({ title: `Issues · ${params.projectId}` }));
 
 // Attach a DOM `h` surface immutably on the client (original contract stays browser-free):

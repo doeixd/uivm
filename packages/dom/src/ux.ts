@@ -157,22 +157,9 @@ export function createTxState(options: TxStateOptions = {}): TxState {
   const [errorMessage, setErrorMessage] = createSignal<string | undefined>(undefined);
   const [fieldErrors, setFieldErrors] = createSignal<Readonly<Record<string, string>>>({}, { equals: false });
   const [conflict, setConflict] = createSignal<ConflictDetails | undefined>(undefined, { equals: false });
-
-  const safeWrite = (fn: () => void) => {
-    runWithOwner(null, fn);
-    if (getOwner() === null) flush();
-  };
-
-  const clear = () => {
-    safeWrite(() => {
-      setError(undefined);
-      setErrorMessage(undefined);
-      setFieldErrors({});
-      setConflict(undefined);
-      if (pendingCount() === 0) setStatus("idle");
-    });
-  };
-
+  const safeWrite = (fn: () => void) => { runWithOwner(null, fn); if (getOwner() === null) flush(); };
+  const resetErrs = () => (setError(undefined), setErrorMessage(undefined), setFieldErrors({}), setConflict(undefined));
+  const clear = () => safeWrite(() => { resetErrs(); if (pendingCount() === 0) setStatus("idle"); });
   const setValidationIssues = (issues: readonly ValidationIssue[], message?: string) => {
     const map = issuesToFieldMap(issues);
     const summary = message ?? issues.map((i) => i.message).join("; ");
@@ -180,23 +167,12 @@ export function createTxState(options: TxStateOptions = {}): TxState {
       setError(undefined);
       setErrorMessage(summary || undefined);
       setFieldErrors(map);
-      setStatus(issues.length > 0 ? "error" : pendingCount() > 0 ? "pending" : "idle");
+      setStatus(issues.length ? "error" : pendingCount() > 0 ? "pending" : "idle");
     });
   };
-
-  const track = <T extends { readonly settled: Promise<unknown> }>(
-    tx: T,
-    meta?: { readonly label?: string },
-  ): T => {
-    safeWrite(() => {
-      setPendingCount((n) => n + 1);
-      setStatus("pending");
-      setError(undefined);
-      setErrorMessage(undefined);
-      setFieldErrors({});
-      setConflict(undefined);
-    });
-    tx.settled.then(
+  const track = <T extends { readonly settled: Promise<unknown> }>(txObj: T, meta?: { readonly label?: string }): T => {
+    safeWrite(() => (setPendingCount((n) => n + 1), setStatus("pending"), resetErrs()));
+    txObj.settled.then(
       () => {
         safeWrite(() => {
           const next = Math.max(0, pendingCount() - 1);
@@ -205,156 +181,71 @@ export function createTxState(options: TxStateOptions = {}): TxState {
         });
         options.onSuccess?.(meta?.label);
       },
-      (err: unknown) => {
-        const details = extractErrorDetails(err);
-        const conflictDetails: ConflictDetails | undefined = isIvmConflictError(err)
+      (err: any) => {
+        const d = extractErrorDetails(err);
+        const cd: ConflictDetails | undefined = isIvmConflictError(err)
           ? {
               message: err.message,
               ...(err.table !== undefined ? { table: err.table } : {}),
               ...(err.key !== undefined ? { key: err.key } : {}),
-              ...((err as any).expectedVersion !== undefined
-                ? { expectedVersion: (err as any).expectedVersion }
-                : {}),
-              ...((err as any).actualVersion !== undefined
-                ? { actualVersion: (err as any).actualVersion }
-                : {}),
-              ...((err as any).currentRow !== undefined
-                ? { currentRow: (err as any).currentRow }
-                : {}),
+              ...(err.expectedVersion !== undefined ? { expectedVersion: err.expectedVersion } : {}),
+              ...(err.actualVersion !== undefined ? { actualVersion: err.actualVersion } : {}),
+              ...(err.currentRow !== undefined ? { currentRow: err.currentRow } : {}),
             }
           : undefined;
         safeWrite(() => {
-          const next = Math.max(0, pendingCount() - 1);
-          setPendingCount(next);
+          setPendingCount((n) => Math.max(0, n - 1));
           setError(err);
-          setErrorMessage(details.message);
-          setFieldErrors(details.fieldErrors);
-          setConflict(conflictDetails);
+          setErrorMessage(d.message);
+          setFieldErrors(d.fieldErrors);
+          setConflict(cd);
           setStatus("error");
         });
-        options.onError?.(err, details.message, meta?.label);
+        options.onError?.(err, d.message, meta?.label);
       },
     );
-    return tx;
+    return txObj;
   };
-
   const tx: TxState = {
     pending: () => pendingCount() > 0,
-    pendingCount,
-    status,
-    error,
-    errorMessage,
-    fieldErrors,
-    conflict,
-    resolveConflict<Row extends object, T extends { readonly settled: Promise<unknown> }>(
-      strategy:
-        | "takeTheirs"
-        | {
-            readonly target: BoundWriteHandleLike<Row, T>;
-            readonly key: string;
-            readonly merge: Partial<Row>;
-            readonly label?: string;
-          },
-    ): T | undefined {
-      if (strategy === "takeTheirs") {
-        clear();
-        return undefined;
-      }
+    pendingCount, status, error, errorMessage, fieldErrors, conflict,
+    resolveConflict(s) {
       clear();
-      return track(
-        strategy.target.patch(strategy.key, strategy.merge),
-        strategy.label ? { label: strategy.label } : undefined,
-      );
+      return s === "takeTheirs" ? undefined : track(s.target.patch(s.key, s.merge), s.label ? { label: s.label } : undefined);
     },
-    fieldError: (path: string) => fieldErrors()[path],
-    setValidationIssues,
-    clear,
-    track,
-    insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
-      target: BoundWriteHandleLike<Row, T>,
-      row: Partial<Row>,
-      meta?: { readonly label?: string },
-    ): T | undefined {
-      const defaulted = applyStructuralTableDefaults(target.table, row as Record<string, unknown>);
-      const check = runStructuralTableValidation(target.table, defaulted);
-      if (!check.ok) {
-        setValidationIssues(check.issues, check.message);
-        return undefined;
-      }
+    fieldError: (p) => fieldErrors()[p],
+    setValidationIssues, clear, track,
+    insert(target, row, meta) {
+      const c = runStructuralTableValidation(target.table, applyStructuralTableDefaults(target.table, row as Record<string, unknown>));
+      if (!c.ok) return (setValidationIssues(c.issues, c.message), undefined);
       clear();
-      return track(target.insert(check.value), meta);
+      return track(target.insert(c.value), meta);
     },
-    patch<Row extends object, T extends { readonly settled: Promise<unknown> }>(
-      target: BoundWriteHandleLike<Row, T>,
-      currentRow: Readonly<Row>,
-      partial: Partial<Row>,
-      meta?: { readonly label?: string; readonly key?: string },
-    ): T | undefined {
-      const merged = { ...currentRow, ...partial } as Record<string, unknown>;
-      const check = runStructuralTableValidation(target.table, merged);
-      if (!check.ok) {
-        setValidationIssues(check.issues, check.message);
-        return undefined;
-      }
+    patch(target, cur, partial, meta) {
+      const c = runStructuralTableValidation(target.table, { ...cur, ...partial } as Record<string, unknown>);
+      if (!c.ok) return (setValidationIssues(c.issues, c.message), undefined);
       clear();
-      const key =
-        meta?.key ??
-        (target.table.__ivmTable.getKey
-          ? String(target.table.__ivmTable.getKey(currentRow as Row))
-          : String((currentRow as { id?: unknown }).id ?? ""));
+      const key = meta?.key ?? (target.table.__ivmTable.getKey ? String(target.table.__ivmTable.getKey(cur)) : String((cur as any).id ?? ""));
       return track(target.patch(key, partial), meta?.label ? { label: meta.label } : undefined);
     },
-    field<Row extends Record<string, any>, K extends keyof Row & string>(
-      handle: BoundWriteHandleLike<Row>,
-      row: () => Row,
-      fieldName: K,
-      opts?: TxFieldOptions<Row[K]>,
-    ): AttrDescriptor[] {
+    field(handle, row, fieldName, opts) {
       const ms = opts?.debounceMs ?? 0;
       const live = (opts?.on ?? (ms > 0 ? "input" : "change")) === "input";
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const clearTimer = () => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-      };
-      if (live && ms > 0 && getOwner()) onCleanup(clearTimer);
-
+      const clearT = () => (clearTimeout(timer), (timer = undefined));
+      if (live && ms > 0 && getOwner()) onCleanup(clearT);
       const commit = (raw: unknown) => {
         let val: any = String(raw ?? "");
         if (opts?.trim) val = val.trim();
         if (opts?.parse) val = opts.parse(val);
         const cur = untrack(row);
-        if (!Object.is(val, cur[fieldName])) {
-          tx.patch(
-            handle,
-            cur,
-            { [fieldName]: val } as unknown as Partial<Row>,
-            opts?.label ? { label: opts.label } : undefined,
-          );
-        }
+        if (!Object.is(val, cur[fieldName])) tx.patch(handle, cur, { [fieldName]: val } as any, opts?.label ? { label: opts.label } : undefined);
       };
-
       return [
         h.Name(fieldName),
         h.Value(() => String(row()[fieldName] ?? "")),
-        ...(opts?.ariaInvalid !== false
-          ? [h.Attr("aria-invalid", () => (tx.fieldError(fieldName) ? "true" : null))]
-          : []),
-        live
-          ? h.OnInput((raw) => {
-              if (ms > 0) {
-                clearTimer();
-                timer = setTimeout(() => {
-                  timer = undefined;
-                  commit(raw);
-                }, ms);
-              } else {
-                commit(raw);
-              }
-            })
-          : h.OnChange(commit),
+        ...(opts?.ariaInvalid !== false ? [h.Attr("aria-invalid", () => (tx.fieldError(fieldName) ? "true" : null))] : []),
+        live ? h.OnInput((raw) => (ms > 0 ? (clearT(), (timer = setTimeout(() => ((timer = undefined), commit(raw)), ms))) : commit(raw))) : h.OnChange(commit),
       ];
     },
   };
@@ -455,37 +346,22 @@ function applyStructuralTableDefaults<Row extends object>(
 ): Record<string, unknown> {
   const meta = table.__ivmTable;
   const keyColumn = meta.keyColumn ?? "id";
-  const callerPartial: Record<string, unknown> = {};
-  if (partial && typeof partial === "object" && !Array.isArray(partial)) {
-    for (const [k, v] of Object.entries(partial)) {
-      if (!FORBIDDEN_KEYS.has(k) && !k.startsWith("$") && v !== undefined) callerPartial[k] = v;
+  const copyClean = (src: unknown, dst: Record<string, unknown>) => {
+    if (!src || typeof src !== "object" || Array.isArray(src)) return;
+    for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+      if (!FORBIDDEN_KEYS.has(k) && !k.startsWith("$") && v !== undefined) dst[k] = v;
     }
-  }
+  };
+  const callerPartial: Record<string, unknown> = {};
+  copyClean(partial, callerPartial);
   const out: Record<string, unknown> = {};
   if (meta.defaults !== undefined) {
-    const base =
-      typeof meta.defaults === "function"
-        ? meta.defaults(callerPartial as Readonly<Partial<Row>>)
-        : meta.defaults;
-    if (base && typeof base === "object" && !Array.isArray(base)) {
-      for (const [k, v] of Object.entries(base as Record<string, unknown>)) {
-        if (!FORBIDDEN_KEYS.has(k) && !k.startsWith("$") && v !== undefined) out[k] = v;
-      }
-    }
+    copyClean(typeof meta.defaults === "function" ? meta.defaults(callerPartial as any) : meta.defaults, out);
   }
   Object.assign(out, callerPartial);
-  const existingKey = out[keyColumn];
-  if ((existingKey === undefined || existingKey === null || existingKey === "") && meta.defaultId) {
-    out[keyColumn] = meta.defaultId();
-  }
-  if (meta.versionColumn && out[meta.versionColumn] === undefined) {
-    out[meta.versionColumn] = 1;
-  }
-  Object.defineProperty(out, DEFAULTS_APPLIED, {
-    value: meta.name,
-    enumerable: false,
-    configurable: true,
-  });
+  if ((out[keyColumn] == null || out[keyColumn] === "") && meta.defaultId) out[keyColumn] = meta.defaultId();
+  if (meta.versionColumn && out[meta.versionColumn] === undefined) out[meta.versionColumn] = 1;
+  Object.defineProperty(out, DEFAULTS_APPLIED, { value: meta.name, enumerable: false, configurable: true });
   return out;
 }
 
@@ -498,103 +374,54 @@ function runStructuralTableValidation<Row extends object>(
   const issues: ValidationIssue[] = [];
   const schemaFailedFields = new Set<string>();
   let schemaFailed = false;
+  const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-  const standard = (meta.schema as { "~standard"?: { validate(v: unknown): any } } | undefined)?.[
-    "~standard"
-  ];
+  const standard = (meta.schema as { "~standard"?: { validate(v: unknown): any } } | undefined)?.["~standard"];
   if (standard) {
     try {
       const res = standard.validate(working);
-      if (res && "issues" in res && res.issues) {
+      if (res?.issues) {
         schemaFailed = true;
-        const raw = Array.isArray(res.issues) ? res.issues : [res.issues];
-        for (const issue of raw) {
-          const message = issue && typeof issue.message === "string" ? issue.message : String(issue);
+        for (const issue of Array.isArray(res.issues) ? res.issues : [res.issues]) {
+          const message = typeof issue?.message === "string" ? issue.message : String(issue);
           const path = Array.isArray(issue?.path)
-            ? issue.path
-                .map((seg: any) =>
-                  seg && typeof seg === "object" && "key" in seg ? String(seg.key) : String(seg),
-                )
-                .filter(Boolean)
-                .join(".")
+            ? issue.path.map((s: any) => String(s && typeof s === "object" && "key" in s ? s.key : s)).filter(Boolean).join(".")
             : undefined;
-          if (path) {
-            schemaFailedFields.add(path);
-            issues.push({ path, message });
-          } else {
-            issues.push({ message });
-          }
+          if (path) (schemaFailedFields.add(path), issues.push({ path, message }));
+          else issues.push({ message });
         }
-      } else if (res && res.value && typeof res.value === "object") {
-        working = res.value;
-      }
-    } catch (error) {
-      schemaFailed = true;
-      issues.push({ message: error instanceof Error ? error.message : String(error) });
-    }
+      } else if (res?.value && typeof res.value === "object") working = res.value;
+    } catch (e) { ((schemaFailed = true), issues.push({ message: errMsg(e) })); }
   }
 
   if (meta.rules) {
-    const rec =
-      working && typeof working === "object" && !Array.isArray(working)
-        ? (working as Record<string, unknown>)
-        : {};
-    for (const [fieldName, rule] of Object.entries(meta.rules)) {
+    const rec = working && typeof working === "object" && !Array.isArray(working) ? (working as Record<string, unknown>) : {};
+    for (const [k, rule] of Object.entries(meta.rules)) {
       if (typeof rule !== "function") continue;
       try {
-        const res = rule(rec[fieldName], working as Readonly<Row>);
-        if (typeof res === "string" && res.trim().length > 0) {
-          issues.push({ path: fieldName, message: res });
-        }
-      } catch (error) {
-        if (!schemaFailedFields.has(fieldName) && !schemaFailed) {
-          issues.push({
-            path: fieldName,
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
+        const res = rule(rec[k], working as Readonly<Row>);
+        if (typeof res === "string" && res.trim()) issues.push({ path: k, message: res });
+      } catch (e) { if (!schemaFailedFields.has(k) && !schemaFailed) issues.push({ path: k, message: errMsg(e) }); }
     }
   }
 
   if (meta.validate) {
     try {
-      const outcome = meta.validate(working as Row);
-      if (outcome === false) {
-        issues.push({ message: `Invalid row for table ${meta.name}` });
-      } else if (typeof outcome === "string" && outcome.trim().length > 0) {
-        issues.push({ message: outcome });
-      } else if (Array.isArray(outcome) && outcome.length > 0) {
-        for (const i of outcome as any[]) {
-          if (typeof i === "string") issues.push({ message: i });
-          else if (i.path) issues.push({ path: String(i.path), message: String(i.message) });
-          else issues.push({ message: String(i.message) });
+      const out = meta.validate(working as Row);
+      if (out === false) issues.push({ message: `Invalid row for table ${meta.name}` });
+      else if (typeof out === "string" && out.trim()) issues.push({ message: out });
+      else if (Array.isArray(out)) {
+        for (const i of out as any[]) {
+          issues.push(typeof i === "string" ? { message: i } : i.path ? { path: String(i.path), message: String(i.message) } : { message: String(i.message) });
         }
       }
-    } catch (error) {
-      if (!schemaFailed) {
-        issues.push({ message: error instanceof Error ? error.message : String(error) });
-      }
-    }
+    } catch (e) { if (!schemaFailed) issues.push({ message: errMsg(e) }); }
   }
 
-  if (issues.length > 0) {
-    return { ok: false, issues, message: issues.map((i) => i.message).join("; ") };
+  if (issues.length) return { ok: false, issues, message: issues.map((i) => i.message).join("; ") };
+  if (working && typeof working === "object" && (candidate as any)[DEFAULTS_APPLIED] === meta.name && (working as any)[DEFAULTS_APPLIED] !== meta.name) {
+    Object.defineProperty(working, DEFAULTS_APPLIED, { value: meta.name, enumerable: false, configurable: true });
   }
-
-  if (
-    working &&
-    typeof working === "object" &&
-    (candidate as Record<PropertyKey, unknown>)[DEFAULTS_APPLIED] === meta.name &&
-    (working as Record<PropertyKey, unknown>)[DEFAULTS_APPLIED] !== meta.name
-  ) {
-    Object.defineProperty(working, DEFAULTS_APPLIED, {
-      value: meta.name,
-      enumerable: false,
-      configurable: true,
-    });
-  }
-
   return { ok: true, value: working as Row };
 }
 
@@ -648,57 +475,34 @@ export function createDraft<State extends object>(
     setValidationIssues: tx.setValidationIssues,
     clearErrors: tx.clear,
     field<K extends keyof State & string>(name: K): readonly AttrDescriptor[] {
+      const set = (v: unknown) => { singleton.set({ [name]: v } as any); if (tx.errorMessage()) tx.clear(); };
       return [
         h.Name(name),
         h.Attr("aria-invalid", () => (tx.fieldError(name) ? "true" : "false")),
-        ...h.bindInput(
-          () => (singleton() as Record<string, unknown>)[name] as string | number | null | undefined,
-          (val) => {
-            singleton.set({ [name]: val } as unknown as Partial<State>);
-            if (tx.errorMessage()) tx.clear();
-          },
-        ),
+        ...h.bindInput(() => (singleton() as any)[name], set),
       ];
     },
     select<K extends keyof State & string>(name: K): readonly AttrDescriptor[] {
-      return [
-        h.Name(name),
-        ...h.bindSelect(
-          () => String((singleton() as Record<string, unknown>)[name] ?? ""),
-          (val) => {
-            singleton.set({ [name]: val } as unknown as Partial<State>);
-            if (tx.errorMessage()) tx.clear();
-          },
-        ),
-      ];
+      const set = (v: unknown) => { singleton.set({ [name]: v } as any); if (tx.errorMessage()) tx.clear(); };
+      return [h.Name(name), ...h.bindSelect(() => String((singleton() as any)[name] ?? ""), set)];
     },
     formAttrs(actionUrl: string, onSubmit: (event: SubmitEvent) => void): readonly AttrDescriptor[] {
       return [
-        h.Method("post"),
-        h.Action(actionUrl),
-        h.Novalidate(true),
+        h.Method("post"), h.Action(actionUrl), h.Novalidate(true),
         h.OnSubmit((e) => {
           e.preventDefault();
-          const form = (e.currentTarget ?? e.target) as { readonly elements?: ArrayLike<any> } | null;
-          if (form?.elements) {
+          const els = ((e.currentTarget ?? e.target) as any)?.elements as ArrayLike<any> | undefined;
+          if (els) {
             const cur = singleton.get() as Record<string, unknown>;
             const patch: Record<string, unknown> = {};
             let changed = false;
-            for (let i = 0; i < form.elements.length; i++) {
-              const el = form.elements[i] as { name?: string; type?: string; value?: unknown } | undefined;
-              const name = el?.name;
-              if (!name || !Object.prototype.hasOwnProperty.call(cur, name)) continue;
-              if (el.type === "checkbox" || el.type === "radio") continue;
-              const val = typeof el.value === "string" ? el.value : undefined;
-              if (val !== undefined && cur[name] !== val) {
-                patch[name] = val;
-                changed = true;
-              }
+            for (let i = 0; i < els.length; i++) {
+              const el = els[i];
+              const n = el?.name;
+              if (!n || !Object.prototype.hasOwnProperty.call(cur, n) || el.type === "checkbox" || el.type === "radio") continue;
+              if (typeof el.value === "string" && cur[n] !== el.value) ((patch[n] = el.value), (changed = true));
             }
-            if (changed) {
-              singleton.set(patch as Partial<State>);
-              flush();
-            }
+            if (changed) (singleton.set(patch as Partial<State>), flush());
           }
           onSubmit(e);
         }),
@@ -710,21 +514,12 @@ export function createDraft<State extends object>(
       commit: (valid: Row) => T,
       meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
     ): T | undefined {
-      const defaulted = applyStructuralTableDefaults(table, candidate as Record<string, unknown>);
-      const check = runStructuralTableValidation(table, defaulted);
-      if (!check.ok) {
-        tx.setValidationIssues(check.issues, check.message);
-        return undefined;
-      }
+      const check = runStructuralTableValidation(table, applyStructuralTableDefaults(table, candidate as Record<string, unknown>));
+      if (!check.ok) return (tx.setValidationIssues(check.issues, check.message), undefined);
       tx.clear();
       const result = tx.track(commit(check.value), meta?.label ? { label: meta.label } : undefined);
-      if (meta?.reset === true) {
-        reset();
-        if (getOwner() === null) flush();
-      } else if (meta?.reset && typeof meta.reset === "object") {
-        singleton.set(meta.reset);
-        if (getOwner() === null) flush();
-      }
+      if (meta?.reset === true) { reset(); if (getOwner() === null) flush(); }
+      else if (meta?.reset && typeof meta.reset === "object") { singleton.set(meta.reset); if (getOwner() === null) flush(); }
       return result;
     },
     insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
@@ -732,28 +527,7 @@ export function createDraft<State extends object>(
       candidate: Partial<Row>,
       meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
     ): T | undefined {
-      const defaulted = applyStructuralTableDefaults(
-        target.table,
-        candidate as Record<string, unknown>,
-      );
-      const check = runStructuralTableValidation(target.table, defaulted);
-      if (!check.ok) {
-        tx.setValidationIssues(check.issues, check.message);
-        return undefined;
-      }
-      tx.clear();
-      const result = tx.track(
-        target.insert(check.value),
-        meta?.label ? { label: meta.label } : undefined,
-      );
-      if (meta?.reset === true) {
-        reset();
-        if (getOwner() === null) flush();
-      } else if (meta?.reset && typeof meta.reset === "object") {
-        singleton.set(meta.reset);
-        if (getOwner() === null) flush();
-      }
-      return result;
+      return (this as DraftHandle<State>).submit(target.table, candidate, (v) => target.insert(v), meta);
     },
   }) as DraftHandle<State>;
 }
@@ -786,136 +560,76 @@ export interface SurfaceOutletHandle {
 export function createSurfaceOutlet<Route>(
   container: Element,
   route: Accessor<Route>,
-  resolveSurface: (
-    current: Route,
-  ) => { readonly surface: SurfaceLike<any, any>; readonly props?: unknown } | undefined,
+  resolveSurface: (current: Route) => { readonly surface: SurfaceLike<any, any>; readonly props?: unknown } | undefined,
   client: unknown,
   options: SurfaceOutletOptions<Route> = {},
 ): SurfaceOutletHandle {
   const owner = getOwner();
   const [isTransitioning, setTransitioning] = createSignal(false);
   let activeHandle: SurfaceMountHandle<any> | undefined;
-  let activeViewUnsubs: Array<() => void> = [];
+  const unsubs: Array<() => void> = [];
   let disposed = false;
+  const detach = () => { for (const u of unsubs.splice(0)) try { u(); } catch {} };
 
-  const detachViewWatchers = () => {
-    for (const unsub of activeViewUnsubs.splice(0)) {
-      try {
-        unsub();
-      } catch {
-        /* ignore */
-      }
-    }
-  };
-
-  const watchSurfaceViews = (req: unknown) => {
-    detachViewWatchers();
-    const views = (req as {
-      views?: Record<
-        string,
-        {
-          rows?: {
-            keys(): readonly string[];
-            get(k: string): { waiting?: boolean } | undefined;
-            subscribe(fn: () => void): () => void;
-          };
-        }
-      >;
-    } | undefined)?.views;
-    if (!views) {
-      runWithOwner(null, () => setTransitioning(false));
-      return;
-    }
-    const streams = Object.values(views)
-      .map((v) => v?.rows)
-      .filter((s): s is NonNullable<typeof s> => Boolean(s && typeof s.subscribe === "function"));
-    let flushScheduled = false;
-    const recompute = (shouldScheduleFlush: boolean) => {
+  const watch = (req: any) => {
+    detach();
+    const views = req?.views;
+    if (!views) return runWithOwner(null, () => setTransitioning(false));
+    const streams = Object.values(views).map((v: any) => v?.rows).filter((s: any) => typeof s?.subscribe === "function");
+    let sched = false;
+    const recompute = (schedFlush: boolean) => {
       if (disposed) return;
-      let waiting = false;
-      for (const stream of streams) {
-        for (const k of stream.keys()) {
-          if (stream.get(k)?.waiting) {
-            waiting = true;
-            break;
-          }
-        }
-        if (waiting) break;
-      }
+      const waiting = streams.some((s: any) => s.keys().some((k: string) => Boolean(s.get(k)?.waiting)));
       runWithOwner(null, () => setTransitioning(waiting));
-      if (shouldScheduleFlush && !flushScheduled) {
-        flushScheduled = true;
-        queueMicrotask(() => {
-          flushScheduled = false;
-          if (!disposed) flush();
-        });
+      if (schedFlush && !sched) {
+        sched = true;
+        queueMicrotask(() => ((sched = false), !disposed && flush()));
       }
     };
-    for (const stream of streams) {
-      activeViewUnsubs.push(stream.subscribe(() => recompute(true)));
-    }
+    for (const s of streams) unsubs.push(s.subscribe(() => recompute(true)));
     recompute(false);
   };
 
-  const routeKey = () => {
-    const r = route();
-    return options.key ? options.key(r) : String(r);
-  };
-
-  let lastRouteValue: Route | undefined;
-
+  let lastRoute: Route | undefined;
   runDomEffect(
-    () => {
-      lastRouteValue = route();
-      return routeKey();
-    },
+    () => ((lastRoute = route()), options.key ? options.key(lastRoute) : String(lastRoute)),
     () => {
       if (disposed) return;
-      const resolvedSpec = resolveSurface(lastRouteValue as Route);
-      const prevHandle = activeHandle;
+      const spec = resolveSurface(lastRoute as Route);
+      const prev = activeHandle;
       activeHandle = undefined;
-      detachViewWatchers();
-
-      if (!resolvedSpec) {
-        prevHandle?.unmount();
+      detach();
+      if (!spec) {
+        prev?.unmount();
         container.textContent = "";
         runWithOwner(null, () => setTransitioning(false));
         return;
       }
-
-      // 1. Mount into an off-DOM staging container while old DOM remains painted
       const stage = document.createElement("div");
-      const nextHandle = runWithOwner(owner, () =>
-        mountSurface(stage, resolvedSpec.surface, client, {
-          ...(resolvedSpec.props !== undefined ? { props: resolvedSpec.props } : {}),
+      const next = runWithOwner(owner, () =>
+        mountSurface(stage, spec.surface, client, {
+          ...(spec.props !== undefined ? { props: spec.props } : {}),
           ...(options.services !== undefined ? { services: options.services } : {}),
         }),
       );
-      activeHandle = nextHandle;
-
-      // 2. Atomically swap DOM nodes in one synchronous pass (zero blank frame!)
-      const fragment = document.createDocumentFragment();
-      while (stage.firstChild) fragment.appendChild(stage.firstChild);
-
-      prevHandle?.unmount();
+      activeHandle = next;
+      const frag = document.createDocumentFragment();
+      while (stage.firstChild) frag.appendChild(stage.firstChild);
+      prev?.unmount();
       while (container.firstChild) container.removeChild(container.firstChild);
-      container.appendChild(fragment);
-
-      watchSurfaceViews(nextHandle.req);
-      if (options.resetScroll && typeof window !== "undefined") {
-        window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
-      }
+      container.appendChild(frag);
+      watch(next.req);
+      if (options.resetScroll && typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
     },
   );
 
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    detachViewWatchers();
+    detach();
     activeHandle?.unmount();
     activeHandle = undefined;
   };
   if (owner) onCleanup(dispose);
-
   return { isTransitioning, dispose };
 }

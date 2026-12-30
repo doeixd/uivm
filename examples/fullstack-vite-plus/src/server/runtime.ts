@@ -13,7 +13,7 @@ import {
 } from "@doeixd/uivm/server";
 import { createSsrRenderer, type SsrRenderer } from "@doeixd/uivm/ssr";
 import { openPulseSqlite, type PulseSqliteRepo } from "../db/sqlite.js";
-import { switchRoleAction } from "../shared/actions.js";
+import { setApiDelayAction, switchRoleAction } from "../shared/actions.js";
 import { pulseRouterDef } from "../shared/routes.js";
 import { comments, issues, pulseDb } from "../shared/tables.js";
 import { createPulseApp } from "../client/App.js";
@@ -26,6 +26,7 @@ import {
 export type DemoRole = "admin" | "member";
 export interface PulseSsrExtra {
   readonly role?: DemoRole;
+  readonly apiDelayMs?: number;
 }
 
 export interface PulseServerRuntime {
@@ -35,13 +36,24 @@ export interface PulseServerRuntime {
   readonly ssr: SsrRenderer<PulseSsrExtra>;
   getRole(): DemoRole;
   setRole(role: DemoRole): void;
+  getDelayMs(): number;
+  setDelayMs(ms: number): void;
   close(): void;
 }
 
 const NOOP_CONTROLS: AppControls = {
   setOnline() {},
   async setRole() {},
+  async setApiDelay() {},
 };
+
+const clampDelayMs = (value: unknown): number => {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(5000, Math.round(n));
+};
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const issuesRedirect = (fields: Readonly<Record<string, string | readonly string[]>>) =>
   `/projects/${encodeURIComponent(String(fields.projectId ?? "p-core").trim() || "p-core")}/issues`;
@@ -54,9 +66,11 @@ const seeOther = (location: string) => new Response(null, { status: 303, headers
 export function createPulseRuntime(options?: {
   readonly dbPath?: string;
   readonly initialRole?: DemoRole;
+  readonly initialDelayMs?: number;
 }): PulseServerRuntime {
   const repo = openPulseSqlite(options?.dbPath ?? "./data/pulse.db");
   let currentRole: DemoRole = options?.initialRole ?? "admin";
+  let currentDelayMs = clampDelayMs(options?.initialDelayMs ?? 0);
 
   const server = createServer({
     views: pulseRouterDef.views,
@@ -68,6 +82,12 @@ export function createPulseRuntime(options?: {
         handler: ({ input }) => {
           currentRole = input.role;
           return { role: currentRole };
+        },
+      }),
+      implementAction(setApiDelayAction, {
+        handler: ({ input }) => {
+          currentDelayMs = clampDelayMs(input.delayMs);
+          return { delayMs: currentDelayMs };
         },
       }),
     ],
@@ -84,11 +104,14 @@ export function createPulseRuntime(options?: {
     router: pulseClientRouterDef,
     renderApp: ({ client, router }) => createPulseApp(client, router, NOOP_CONTROLS),
     onClient: ({ client, extra }) => {
-      if (extra?.role) client.db.runtime.set({ role: extra.role });
+      client.db.runtime.set({
+        ...(extra?.role ? { role: extra.role } : {}),
+        ...(typeof extra?.apiDelayMs === "number" ? { apiDelayMs: extra.apiDelayMs } : {}),
+      });
     },
   });
 
-  const handler = createUivmHandler({
+  const baseHandler = createUivmHandler({
     server,
     sse: { heartbeatMs: 25_000 },
     cors: true,
@@ -118,11 +141,65 @@ export function createPulseRuntime(options?: {
               return Response.json({ ok: false }, { status: 400 });
             }
           }
-          return Response.json({ role: currentRole, sqlite: repo.counts() });
+          return Response.json({ role: currentRole, apiDelayMs: currentDelayMs, sqlite: repo.counts() });
+        },
+      },
+      {
+        method: ["GET", "POST"],
+        path: /^\/api\/(?:uivm|pulse)\/delay$/,
+        handle: async (req) => {
+          if (req.method === "POST") {
+            try {
+              const body = (await req.json()) as { delayMs?: unknown };
+              currentDelayMs = clampDelayMs(body.delayMs);
+            } catch {
+              return Response.json({ ok: false }, { status: 400 });
+            }
+          }
+          return Response.json({ delayMs: currentDelayMs });
         },
       },
     ],
   });
+
+  // Wrap handler to inject configurable artificial API latency on control, SSR, and form calls
+  // (skipping `demo.setApiDelay` itself so turning latency off is always instantaneous).
+  const handler: UivmHandler = {
+    ...baseHandler,
+    async handle(req: Request): Promise<Response> {
+      const delay = currentDelayMs;
+      if (delay > 0 && req.method !== "OPTIONS") {
+        const url = new URL(req.url, "http://localhost");
+        const pathname = url.pathname;
+        const isDelayable =
+          pathname.endsWith("/control") ||
+          pathname.endsWith("/ssr") ||
+          pathname.includes("/form/");
+        if (isDelayable) {
+          let skipDelay = false;
+          if (pathname.endsWith("/control") && req.method === "POST") {
+            try {
+              const preview = (await req.clone().json()) as {
+                readonly type?: string;
+                readonly name?: string;
+                readonly action?: string;
+              };
+              if (preview?.name === "demo.setApiDelay" || preview?.action === "demo.setApiDelay") {
+                skipDelay = true;
+              }
+            } catch {
+              /* ignore malformed body; baseHandler will validate */
+            }
+          }
+          if (!skipDelay) await sleep(delay);
+        }
+      }
+      return baseHandler.handle(req);
+    },
+    close() {
+      baseHandler.close();
+    },
+  };
 
   return {
     repo,
@@ -132,6 +209,10 @@ export function createPulseRuntime(options?: {
     getRole: () => currentRole,
     setRole: (role) => {
       currentRole = role;
+    },
+    getDelayMs: () => currentDelayMs,
+    setDelayMs: (ms) => {
+      currentDelayMs = clampDelayMs(ms);
     },
     close() {
       handler.close();

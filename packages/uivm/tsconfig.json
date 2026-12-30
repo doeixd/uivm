@@ -7,7 +7,8 @@
   "references": [
     { "path": "../core" },
     { "path": "../planner" },
-    { "path": "../dom" }
+    { "path": "../dom" },
+    { "path": "../solid-compiler" }
   ],
   "include": ["src"]
 }

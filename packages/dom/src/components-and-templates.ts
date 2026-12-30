@@ -11,22 +11,78 @@ import {
   createRoot,
   getOwner,
   onCleanup as solidOnCleanup,
+  untrack,
+  type Accessor,
   type Owner,
 } from "solid-js";
 import {
   h,
+  hasAccessor,
+  hasHMethod,
   isAttrDescriptor,
+  isPropsObject,
+  isShowTruthy,
+  mountChildAtAnchor,
+  mountShowAtAnchor,
+  mountTemplateForAnchor,
   normalizeAttrsInput,
   onCleanup,
   runDomEffect,
+  serializeTemplateForSsr,
+  type TemplateForAnchorOptions,
+  type TemplateHydrationRange,
 } from "./index.js";
+import {
+  adoptTemplateRoot,
+  applyAttrValue,
+  applyClassString,
+  applyPropValue,
+  applyStyleObject,
+  BOOLEAN_ATTRS,
+  camelToKebab,
+  classValueToString,
+  createHtmlTemplate,
+  createSsrHtmlChunk,
+  delegateEvent,
+  desiredAttrValue,
+  escapeHtmlAttr,
+  escapeHtmlText,
+  FORBIDDEN_PROPS,
+  formatText,
+  getHydrationCursor,
+  getTemplateGeneration,
+  invalidateTemplateCache,
+  isBooleanDomProp,
+  isDomNode,
+  isFn,
+  isOnProp,
+  isSsrEnv,
+  primText,
+  PROP_PROP_NAMES,
+  serializeSsrChild,
+  SSR_FLAG,
+  SSR_HYDRATION_MARKERS,
+  SSR_STRING_MODE,
+  SVG_TAGS,
+  VOID_ELEMENTS,
+  WALK_CAPTURE,
+  WALK_FIRST,
+  WALK_NEXT,
+  WALK_PARENT,
+  walkTemplateNodes,
+  warnHydrationMismatch,
+} from "./template-runtime.js";
 import {
   ATTR_BRAND,
   type AttrDescriptor,
+  type BaseStreamOrView,
   type ClassValue,
+  type CollectionLike,
   type DomChild,
   type Html,
   type StyleObject,
+  type SvgOnlyTagName,
+  type Truthy,
 } from "./types.js";
 import {
   getDirectNodeAttribution,
@@ -39,225 +95,105 @@ import {
 export {
   getDirectNodeAttribution,
   getNodeAttribution,
+  getTemplateGeneration,
+  invalidateTemplateCache,
   type DomBindingAttribution,
   type DomBindingKind,
   type SourceSpan,
 };
 
-const SSR_FLAG = Symbol.for("uivm.ssr.active");
 const DEVTOOLS_SCOPE_SYMBOL = Symbol("uivm.dom.devtoolsScope");
 const UNSET = Symbol("uivm.dom.unset");
 
-// ---------------------------------------------------------------------------
-// Shared DOM formatting / normalization helpers (mirroring index.ts semantics)
-// ---------------------------------------------------------------------------
-
-const SVG_TAGS = new Set([
-  "svg",
-  "g",
-  "defs",
-  "symbol",
-  "use",
-  "path",
-  "circle",
-  "ellipse",
-  "line",
-  "polygon",
-  "polyline",
-  "rect",
-  "text",
-  "tspan",
-  "linearGradient",
-  "radialGradient",
-  "stop",
-  "clipPath",
-  "mask",
-  "pattern",
-  "filter",
-  "feGaussianBlur",
-  "marker",
-  "foreignObject",
-]);
-
-const PROP_PROP_NAMES: Record<string, string> = {
-  value: "value",
-  checked: "checked",
-  selected: "selected",
-  indeterminate: "indeterminate",
-  disabled: "disabled",
-  readonly: "readOnly",
-  readOnly: "readOnly",
-};
-
-const BOOLEAN_DOM_PROPS = new Set([
-  "checked",
-  "selected",
-  "indeterminate",
-  "disabled",
-  "readOnly",
-]);
-
-const camelToKebab = (name: string): string =>
-  name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
-
-const isDomNode = (value: unknown): value is Node =>
-  value !== null &&
-  typeof value === "object" &&
-  typeof (value as { nodeType?: unknown }).nodeType === "number";
-
-const isPlainObject = (value: unknown): value is Record<string, unknown> => {
-  if (value === null || typeof value !== "object") return false;
-  if (Array.isArray(value)) return false;
-  if (isAttrDescriptor(value)) return false;
-  if (isDomNode(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-};
-
-const hasAccessor = (value: unknown): boolean => {
-  if (typeof value === "function") return true;
-  if (Array.isArray(value)) return value.some((item) => hasAccessor(item));
-  if (value && typeof value === "object" && !isDomNode(value)) {
-    return Object.values(value as Record<string, unknown>).some(
-      (v) => typeof v === "function",
-    );
-  }
-  return false;
-};
-
-function formatText(value: unknown): string {
-  return value === null || value === undefined ? "" : String(value);
+interface ActiveDevtoolsTemplateScope {
+  attach(node: Node, templateName: string | undefined, tag: string): void;
 }
-
-function classValueToString(value: unknown): string {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const addTokenString = (str: string): void => {
-    for (const token of str.split(/\s+/)) {
-      if (token && !seen.has(token)) {
-        seen.add(token);
-        out.push(token);
-      }
-    }
-  };
-  const add = (v: unknown): void => {
-    if (v === null || v === undefined || v === false) return;
-    if (typeof v === "function") {
-      add((v as () => unknown)());
-      return;
-    }
-    if (typeof v === "string") {
-      addTokenString(v);
-      return;
-    }
-    if (Array.isArray(v)) {
-      for (const item of v) add(item);
-      return;
-    }
-    if (typeof v === "object") {
-      for (const [key, on] of Object.entries(v as Record<string, unknown>)) {
-        const enabled = typeof on === "function" ? (on as () => unknown)() : on;
-        if (enabled) addTokenString(key);
-      }
-    }
-  };
-  add(value);
-  return out.join(" ");
-}
-
-function applyClassString(el: Element, next: string): void {
-  if (next) {
-    if (el.getAttribute("class") !== next) el.setAttribute("class", next);
-  } else if (el.hasAttribute("class")) {
-    el.removeAttribute("class");
-  }
-}
-
-function desiredAttrValue(name: string, value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  const ariaOrData = name.startsWith("aria-") || name.startsWith("data-");
-  if (value === false) return ariaOrData ? "false" : null;
-  if (value === true) {
-    if (ariaOrData || name === "contenteditable") return "true";
-    return "";
-  }
-  return String(value);
-}
-
-function applyAttrValue(el: Element, name: string, value: unknown): void {
-  const desired = desiredAttrValue(name, value);
-  if (desired === null) {
-    if (el.hasAttribute(name)) el.removeAttribute(name);
-    return;
-  }
-  if (el.getAttribute(name) !== desired) el.setAttribute(name, desired);
-}
+let activeDevtoolsTemplateScope: ActiveDevtoolsTemplateScope | undefined;
 
 function normalizePropValue(name: string, value: unknown): unknown {
-  if (BOOLEAN_DOM_PROPS.has(name)) return Boolean(value);
-  if (name === "value") return value === null || value === undefined ? "" : String(value);
-  return value;
-}
-
-function applyPropValue(el: Element, name: string, value: unknown): void {
-  const next = normalizePropValue(name, value);
-  const target = el as unknown as Record<string, unknown>;
-  if (name === "readOnly" && (globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-    applyAttrValue(el, "readonly", next);
-    return;
-  }
-  try {
-    if (target[name] !== next) target[name] = next;
-  } catch {
-    applyAttrValue(el, name, next);
-  }
-}
-
-function applyStaticStyleObject(el: Element, styleObj: StyleObject | null | undefined): void {
-  const style = (el as { style?: CSSStyleDeclaration }).style;
-  if (!style || !styleObj) return;
-  for (const [key, value] of Object.entries(styleObj as Record<string, unknown>)) {
-    if (value === null || value === undefined) continue;
-    const cssKey = key.startsWith("--") ? key : camelToKebab(key);
-    style.setProperty(cssKey, String(value));
-  }
+  return isBooleanDomProp(name) ? Boolean(value) : name === "value" ? formatText(value) : value;
 }
 
 function normalizeStyleSnapshot(style: unknown): string {
   if (!style || typeof style !== "object") return "";
-  const entries: Array<[string, string]> = [];
-  for (const [key, value] of Object.entries(style as Record<string, unknown>)) {
-    if (value === null || value === undefined) continue;
-    const cssKey = key.startsWith("--") ? key : camelToKebab(key);
-    entries.push([cssKey, String(value)]);
-  }
-  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  return entries.map(([k, v]) => `${k}:${v}`).join(";");
+  return Object.entries(style as Record<string, unknown>)
+    .filter(([, v]) => v != null)
+    .map(([k, v]) => `${camelToKebab(k)}:${v}`)
+    .sort()
+    .join(";");
 }
 
 // ---------------------------------------------------------------------------
-// 1. Higher-order `defineComponent` (lexical builder injection, zero global)
+// 1. Higher-order `defineComponent` + Effect-style `Component` companion
 // ---------------------------------------------------------------------------
 
 export type ComponentBody<P, B = Html, R = Node> = (builder: B, props: P) => R;
 
-type PropsArgs<P> = [P] extends [void] ? [props?: P] : [props: P];
+type PropsArgs<P> = [P] extends [void] ? [props?: P] : [{}] extends [P] ? [props?: P] : [props: P];
 
 export interface DefinedComponent<P, B = Html, R = Node> {
   (...args: PropsArgs<P>): R;
+  readonly __ivmComponent: true;
   readonly componentName?: string;
   with(builder: B, ...args: PropsArgs<P>): R;
   with<N = R>(builder: Record<string, any>, ...args: PropsArgs<P>): N;
 }
 
+export interface ComponentClassInstance<P, B = Html, R = DomChild> {
+  readonly Props: P;
+  render(h: B, props: P): R;
+}
+
+export type ComponentClassBase<
+  P = Record<string, never>,
+  B = Html,
+  R = DomChild,
+> = (abstract new () => ComponentClassInstance<P, B, R>) & {
+  readonly __ivmComponent: true;
+  readonly componentName: string;
+  render<T extends ComponentClassInstance<P, B, R>>(
+    this: new () => T,
+    ...args: PropsArgs<P>
+  ): ReturnType<T["render"]>;
+  with<T extends ComponentClassInstance<P, B, R>>(
+    this: new () => T,
+    builder: B,
+    ...args: PropsArgs<P>
+  ): ReturnType<T["render"]>;
+  with<N = R>(builder: Record<string, any>, ...args: PropsArgs<P>): N;
+};
+
+export interface ComponentNamespace {
+  make<P = void, B = Html, R = DomChild>(
+    fn: ComponentBody<P, B, R>,
+  ): DefinedComponent<P, B, R>;
+  make<P = void, B = Html, R = DomChild>(
+    name: string,
+    fn: ComponentBody<P, B, R>,
+  ): DefinedComponent<P, B, R>;
+  make<P = Record<string, never>, B = Html, R = DomChild>(
+    name: string,
+  ): ComponentClassBase<P, B, R>;
+  Class<P = Record<string, never>, B = Html, R = DomChild>(
+    name: string,
+  ): ComponentClassBase<P, B, R>;
+  is(
+    value: unknown,
+  ): value is DefinedComponent<any, any, any> | ComponentClassBase<any, any, any>;
+}
+
+function invokeScoped<N>(
+  builder: any,
+  componentName: string | undefined,
+  fn: (scopedBuilder: any) => N,
+): N {
+  const scopeFn = builder && typeof builder === "object" ? builder[DEVTOOLS_SCOPE_SYMBOL] : undefined;
+  return isFn(scopeFn) ? scopeFn(componentName, fn) : fn(builder);
+}
+
 /**
  * Defines a reusable higher-order DOM component with strictly lexical builder
  * injection (zero mutable process-wide renderer global).
- *
- * - Call `Comp(props)` directly to render with the default DOM `h` builder.
- * - Call `Comp.with(builder, props)` to execute with a decorated (`withDevtools`),
- *   server HTML, or isolated test builder; nested `Child.with(h, childProps)`
- *   calls automatically inherit the exact same interpreter.
  */
 export function defineComponent<P = void, B = Html, R = Node>(
   body: ComponentBody<P, B, R>,
@@ -272,35 +208,44 @@ export function defineComponent<P = void, B = Html, R = Node>(
 ): DefinedComponent<P, B, R> {
   const isNamed = typeof nameOrBody === "string";
   const body = (isNamed ? maybeBody : nameOrBody) as ComponentBody<P, B, R>;
-  if (typeof body !== "function") {
-    throw new TypeError("defineComponent() requires a component body function.");
-  }
+  if (!isFn(body)) throw new TypeError("defineComponent() requires a component body function.");
   const componentName = isNamed ? nameOrBody : body.name || undefined;
 
-  const invokeWith = <N>(builder: any, props: P): N => {
-    const scopeFn =
-      builder !== null && typeof builder === "object"
-        ? (builder as Record<PropertyKey, unknown>)[DEVTOOLS_SCOPE_SYMBOL]
-        : undefined;
-    if (typeof scopeFn === "function") {
-      return (
-        scopeFn as (name: string | undefined, fn: (scopedBuilder: any) => N) => N
-      )(componentName, (scopedBuilder) => body(scopedBuilder, props) as unknown as N);
-    }
-    return body(builder, props) as unknown as N;
-  };
-
-  const render = (props?: P): R => body(h as unknown as B, props as P);
-
-  const defined = Object.assign(render, {
-    ...(componentName !== undefined ? { componentName } : {}),
-    with<N = R>(builder: any, props?: P): N {
-      return invokeWith<N>(builder, props as P);
-    },
-  });
-
-  return defined as unknown as DefinedComponent<P, B, R>;
+  const fn: any = (props?: P): R => body(h as unknown as B, props as P);
+  fn.__ivmComponent = true;
+  if (componentName !== undefined) fn.componentName = componentName;
+  fn.with = <N = R>(builder: any, props?: P): N =>
+    invokeScoped<N>(builder, componentName, (b) => body(b, props as P) as unknown as N);
+  return fn as DefinedComponent<P, B, R>;
 }
+
+function makeComponentClass<P = Record<string, never>, B = Html, R = DomChild>(
+  name: string,
+): ComponentClassBase<P, B, R> {
+  abstract class Base {
+    static readonly __ivmComponent = true as const;
+    static readonly componentName = name;
+    readonly Props!: P;
+    abstract render(h: B, props: P): R;
+    static render(this: any, p?: P): R { return this.with(h, p); }
+    static with<N = R>(this: any, b: any, p?: P): N { return invokeScoped<N>(b, this.componentName, (s) => new this().render(s, p)); }
+  }
+  return Base as unknown as ComponentClassBase<P, B, R>;
+}
+
+/**
+ * Effect-style companion namespace for DOM components:
+ * - `Component.make(name, fn)` / `Component.make(fn)` — functional `defineComponent` alias
+ * - `Component.make<Props>(name)` / `Component.Class<Props>(name)` — class-tag base constructor
+ * - `Component.is(value)` — runtime guard matching both functional & class components
+ */
+export const Component: ComponentNamespace = {
+  make: ((a: any, b?: any) =>
+    typeof a === "string" && b === undefined ? makeComponentClass(a) : defineComponent(a, b)) as ComponentNamespace["make"],
+  Class: makeComponentClass,
+  is: (v: unknown): v is DefinedComponent<any, any, any> | ComponentClassBase<any, any, any> =>
+    isFn(v) && (v as any).__ivmComponent === true,
+};
 
 // ---------------------------------------------------------------------------
 // 2. Passive DOM tracing decorator (`withDevtools`) & `trackFieldReads`
@@ -369,9 +314,7 @@ const descriptorBindingMap = new WeakMap<AttrDescriptor, DomBindingAttribution>(
  * structural parent->child edges, compute/write counters, and field dependency
  * sets with ZERO strong DOM node references and ZERO captured row values.
  */
-export function createDevtoolsRecorder(
-  options?: DevtoolsRecorderOptions,
-): DevtoolsRecorder {
+export function createDevtoolsRecorder(options?: DevtoolsRecorderOptions): DevtoolsRecorder {
   const maxEvents = Math.max(0, options?.maxEvents ?? 500);
   const bindingsMap = new Map<string, DomBindingAttribution>();
   const ownerBindingsMap = new Map<string, Set<string>>();
@@ -383,175 +326,75 @@ export function createDevtoolsRecorder(
   const eventList: DevtoolsTraceEvent[] = [];
   const listeners = new Set<(event: DevtoolsTraceEvent) => void>();
 
-  const pushEvent = (event: DevtoolsTraceEvent): void => {
-    if (maxEvents > 0) {
-      eventList.push(event);
-      if (eventList.length > maxEvents) {
-        eventList.splice(0, eventList.length - maxEvents);
-      }
-    }
-    for (const listener of [...listeners]) {
-      try {
-        listener(event);
-      } catch {
-        /* ignore listener errors */
-      }
-    }
+  const addSet = (m: Map<string, Set<string>>, k: string, v: string) => {
+    let s = m.get(k);
+    if (!s) m.set(k, (s = new Set()));
+    s.add(v);
   };
+  const pushEvent = (e: DevtoolsTraceEvent): void => {
+    if (maxEvents > 0) {
+      eventList.push(e);
+      if (eventList.length > maxEvents) eventList.splice(0, eventList.length - maxEvents);
+    }
+    for (const l of [...listeners]) try { l(e); } catch {}
+  };
+  const emitAttr = (type: DevtoolsTraceEvent["type"], a: DomBindingAttribution, extra?: Partial<DevtoolsTraceEvent>) =>
+    pushEvent({ type, bindingId: a.bindingId, ownerId: a.ownerId, componentName: a.componentName, kind: a.kind, timestamp: Date.now(), ...extra });
 
   return {
-    get bindings(): ReadonlyMap<string, DomBindingAttribution> {
-      return bindingsMap;
+    get bindings() { return bindingsMap; },
+    get edges() { return edgeList; },
+    get events() { return eventList; },
+    get activeOwners() { return activeOwnersSet; },
+    recordBinding(a) {
+      bindingsMap.set(a.bindingId, a);
+      activeOwnersSet.add(a.ownerId);
+      addSet(ownerBindingsMap, a.ownerId, a.bindingId);
+      emitAttr("mount", a);
     },
-    get edges(): readonly StructuralEdge[] {
-      return edgeList;
+    recordEdge(p, c) {
+      if (p === c) return;
+      const k = `${p}\0${c}`;
+      if (edgeKeys.has(k)) return;
+      edgeKeys.add(k);
+      edgeList.push({ parentBindingId: p, childBindingId: c });
+      addSet(parentToChildren, p, c);
+      childToParent.set(c, p);
+      const child = bindingsMap.get(c);
+      if (child && child.parentBindingId === undefined) child.parentBindingId = p;
+      pushEvent({ type: "edge", bindingId: c, ownerId: child?.ownerId ?? bindingsMap.get(p)?.ownerId ?? "unknown", parentBindingId: p, childBindingId: c, timestamp: Date.now() });
     },
-    get events(): readonly DevtoolsTraceEvent[] {
-      return eventList;
-    },
-    get activeOwners(): ReadonlySet<string> {
-      return activeOwnersSet;
-    },
-    recordBinding(attribution: DomBindingAttribution): void {
-      bindingsMap.set(attribution.bindingId, attribution);
-      activeOwnersSet.add(attribution.ownerId);
-      let set = ownerBindingsMap.get(attribution.ownerId);
-      if (!set) {
-        set = new Set<string>();
-        ownerBindingsMap.set(attribution.ownerId, set);
-      }
-      set.add(attribution.bindingId);
-      pushEvent({
-        type: "mount",
-        bindingId: attribution.bindingId,
-        ownerId: attribution.ownerId,
-        componentName: attribution.componentName,
-        kind: attribution.kind,
-        timestamp: Date.now(),
-      });
-    },
-    recordEdge(parentBindingId: string, childBindingId: string): void {
-      if (parentBindingId === childBindingId) return;
-      const key = `${parentBindingId}\0${childBindingId}`;
-      if (edgeKeys.has(key)) return;
-      edgeKeys.add(key);
-      edgeList.push({ parentBindingId, childBindingId });
-      let children = parentToChildren.get(parentBindingId);
-      if (!children) {
-        children = new Set<string>();
-        parentToChildren.set(parentBindingId, children);
-      }
-      children.add(childBindingId);
-      childToParent.set(childBindingId, parentBindingId);
-      const child = bindingsMap.get(childBindingId);
-      if (child && child.parentBindingId === undefined) {
-        child.parentBindingId = parentBindingId;
-      }
-      pushEvent({
-        type: "edge",
-        bindingId: childBindingId,
-        ownerId: child?.ownerId ?? bindingsMap.get(parentBindingId)?.ownerId ?? "unknown",
-        parentBindingId,
-        childBindingId,
-        timestamp: Date.now(),
-      });
-    },
-    recordCompute(
-      attribution: DomBindingAttribution,
-      changed: boolean,
-      deps: readonly string[],
-    ): void {
-      pushEvent({
-        type: "compute",
-        bindingId: attribution.bindingId,
-        ownerId: attribution.ownerId,
-        componentName: attribution.componentName,
-        kind: attribution.kind,
-        changed,
-        deps,
-        timestamp: Date.now(),
-      });
-    },
-    recordDomWrite(attribution: DomBindingAttribution): void {
-      pushEvent({
-        type: "dom-write",
-        bindingId: attribution.bindingId,
-        ownerId: attribution.ownerId,
-        componentName: attribution.componentName,
-        kind: attribution.kind,
-        changed: true,
-        timestamp: Date.now(),
-      });
-    },
-    disposeOwner(ownerId: string): void {
+    recordCompute(a, changed, deps) { emitAttr("compute", a, { changed, deps }); },
+    recordDomWrite(a) { emitAttr("dom-write", a, { changed: true }); },
+    disposeOwner(ownerId) {
       activeOwnersSet.delete(ownerId);
-      const ownedIds = ownerBindingsMap.get(ownerId);
-      if (!ownedIds) return;
+      const ids = ownerBindingsMap.get(ownerId);
+      if (!ids) return;
       ownerBindingsMap.delete(ownerId);
-      for (const id of ownedIds) {
-        const attr = bindingsMap.get(id);
+      for (const id of ids) {
+        const a = bindingsMap.get(id);
         bindingsMap.delete(id);
         parentToChildren.delete(id);
-        const parent = childToParent.get(id);
-        if (parent !== undefined) {
-          parentToChildren.get(parent)?.delete(id);
-          childToParent.delete(id);
-        }
-        pushEvent({
-          type: "dispose",
-          bindingId: id,
-          ownerId,
-          componentName: attr?.componentName,
-          kind: attr?.kind,
-          timestamp: Date.now(),
-        });
+        const p = childToParent.get(id);
+        if (p !== undefined) (parentToChildren.get(p)?.delete(id), childToParent.delete(id));
+        a ? emitAttr("dispose", a) : pushEvent({ type: "dispose", bindingId: id, ownerId, timestamp: Date.now() });
       }
-      if (edgeList.length > 0) {
+      if (edgeList.length) {
         edgeList = edgeList.filter((e) => {
-          const drop = ownedIds.has(e.parentBindingId) || ownedIds.has(e.childBindingId);
+          const drop = ids.has(e.parentBindingId) || ids.has(e.childBindingId);
           if (drop) edgeKeys.delete(`${e.parentBindingId}\0${e.childBindingId}`);
           return !drop;
         });
       }
     },
-    getBindingsByComponent(componentName: string): DomBindingAttribution[] {
-      const out: DomBindingAttribution[] = [];
-      for (const b of bindingsMap.values()) {
-        if (b.componentName === componentName) out.push(b);
-      }
-      return out;
-    },
-    getBindingsByOwner(ownerId: string): DomBindingAttribution[] {
-      const ids = ownerBindingsMap.get(ownerId);
-      if (!ids) return [];
-      const out: DomBindingAttribution[] = [];
-      for (const id of ids) {
-        const b = bindingsMap.get(id);
-        if (b) out.push(b);
-      }
-      return out;
-    },
-    getChildrenOf(parentBindingId: string): string[] {
-      const set = parentToChildren.get(parentBindingId);
-      return set ? [...set] : [];
-    },
-    getParentOf(childBindingId: string): string | undefined {
-      return childToParent.get(childBindingId);
-    },
-    subscribe(listener: (event: DevtoolsTraceEvent) => void): () => void {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    reset(): void {
-      bindingsMap.clear();
-      ownerBindingsMap.clear();
-      activeOwnersSet.clear();
+    getBindingsByComponent: (n) => [...bindingsMap.values()].filter((b) => b.componentName === n),
+    getBindingsByOwner: (o) => [...(ownerBindingsMap.get(o) ?? [])].map((id) => bindingsMap.get(id)!).filter(Boolean),
+    getChildrenOf: (p) => [...(parentToChildren.get(p) ?? [])],
+    getParentOf: (c) => childToParent.get(c),
+    subscribe: (l) => (listeners.add(l), () => { listeners.delete(l); }),
+    reset() {
+      for (const c of [bindingsMap, ownerBindingsMap, activeOwnersSet, edgeKeys, parentToChildren, childToParent]) c.clear();
       edgeList = [];
-      edgeKeys.clear();
-      parentToChildren.clear();
-      childToParent.clear();
       eventList.length = 0;
     },
   };
@@ -575,33 +418,18 @@ interface ComputeReadFrame {
 
 let activeComputeFrame: ComputeReadFrame | undefined;
 
-function finalizeComputeFrame(frame: ComputeReadFrame): {
-  readonly deps: readonly string[];
-  readonly readCount: number;
-  readonly sawTrackedRead: boolean;
-} {
-  for (const branch of frame.pendingBranches) {
-    if (!branch.descended) {
-      frame.deps.add(branch.path);
-      frame.readCount++;
-    }
-  }
-  return {
-    deps: [...frame.deps],
-    readCount: frame.readCount,
-    sawTrackedRead: frame.sawTrackedRead,
-  };
-}
+const isTrackableObject = (v: unknown): v is object =>
+  v !== null &&
+  typeof v === "object" &&
+  !isDomNode(v) &&
+  !(v instanceof Date || v instanceof RegExp || v instanceof Error || (typeof Promise !== "undefined" && v instanceof Promise));
 
-const isTrackableObject = (value: unknown): value is object => {
-  if (value === null || typeof value !== "object") return false;
-  if (isDomNode(value)) return false;
-  if (value instanceof Date || value instanceof RegExp || value instanceof Error) {
-    return false;
-  }
-  if (typeof Promise !== "undefined" && value instanceof Promise) return false;
-  return true;
-};
+const shadowDesc = (d: PropertyDescriptor): PropertyDescriptor => ({
+  enumerable: d.enumerable,
+  configurable: true,
+  writable: true,
+  value: "value" in d ? d.value : undefined,
+});
 
 function makeProxyTarget<T extends object>(target: T): T {
   if (
@@ -618,14 +446,7 @@ function makeProxyTarget<T extends object>(target: T): T {
   for (const k of Reflect.ownKeys(target)) {
     if (isArr && (k === "length" || (typeof k === "string" && Number.isInteger(+k) && +k >= 0 && +k < shadow.length))) continue;
     const d = Object.getOwnPropertyDescriptor(target, k);
-    if (d) {
-      Object.defineProperty(shadow, k, {
-        enumerable: d.enumerable,
-        configurable: true,
-        writable: true,
-        value: "value" in d ? d.value : undefined,
-      });
-    }
+    if (d) Object.defineProperty(shadow, k, shadowDesc(d));
   }
   return shadow as T;
 }
@@ -639,85 +460,44 @@ function wrapTrackedObject<T extends object>(
 ): T {
   const proxyTarget = makeProxyTarget(target);
   const usingShadow = proxyTarget !== target;
+  const finish = (val: unknown, path: string): unknown => {
+    if (frame) {
+      frame.sawTrackedRead = true;
+      if (isTrackableObject(val)) {
+        const b: PendingBranchRead = { path, descended: false };
+        frame.pendingBranches.push(b);
+        return wrapTrackedObject(val, path, onFieldRead, b, frame);
+      }
+      frame.deps.add(path);
+      frame.readCount++;
+      return val;
+    }
+    return isTrackableObject(val) ? wrapTrackedObject(val, path, onFieldRead, undefined, undefined) : val;
+  };
   return new Proxy(proxyTarget, {
     get(_obj, prop) {
-      if (typeof prop === "symbol") {
-        const symVal = Reflect.get(target, prop);
-        return typeof symVal === "function" ? symVal.bind(target) : symVal;
-      }
-
       const raw = Reflect.get(target, prop);
-
-      // Method access on a nested object (e.g. `issue().comments.keys()`)
+      if (typeof prop === "symbol") return typeof raw === "function" ? raw.bind(target) : raw;
       if (typeof raw === "function") {
-        // Ignore standard JS prototype coercion helpers unless explicitly invoked
-        if (
-          prop === "toString" ||
-          prop === "valueOf" ||
-          prop === "toJSON" ||
-          prop === "constructor"
-        ) {
-          return raw.bind(target);
-        }
+        if (prop === "toString" || prop === "valueOf" || prop === "toJSON" || prop === "constructor") return raw.bind(target);
         const callPath = prefix ? `${prefix}.${prop}()` : `${prop}()`;
-        return (...args: unknown[]): unknown => {
+        return (...args: unknown[]) => {
           if (parentBranch) parentBranch.descended = true;
-          const result = Reflect.apply(raw, target, args);
+          const res = Reflect.apply(raw, target, args);
           onFieldRead?.(callPath);
-          if (frame) {
-            frame.sawTrackedRead = true;
-            if (isTrackableObject(result)) {
-              const branch: PendingBranchRead = { path: callPath, descended: false };
-              frame.pendingBranches.push(branch);
-              return wrapTrackedObject(result, callPath, onFieldRead, branch, frame);
-            }
-            frame.deps.add(callPath);
-            frame.readCount++;
-            return result;
-          }
-          if (isTrackableObject(result)) {
-            return wrapTrackedObject(result, callPath, onFieldRead, undefined, undefined);
-          }
-          return result;
+          return finish(res, callPath);
         };
       }
-
       const fieldPath = prefix ? `${prefix}.${prop}` : prop;
       if (parentBranch) parentBranch.descended = true;
       onFieldRead?.(fieldPath);
-
-      if (frame) {
-        frame.sawTrackedRead = true;
-        if (isTrackableObject(raw)) {
-          const branch: PendingBranchRead = { path: fieldPath, descended: false };
-          frame.pendingBranches.push(branch);
-          return wrapTrackedObject(raw, fieldPath, onFieldRead, branch, frame);
-        }
-        frame.deps.add(fieldPath);
-        frame.readCount++;
-        return raw;
-      }
-
-      if (isTrackableObject(raw)) {
-        return wrapTrackedObject(raw, fieldPath, onFieldRead, undefined, undefined);
-      }
-      return raw;
+      return finish(raw, fieldPath);
     },
-    has(_obj, prop) {
-      return Reflect.has(target, prop);
-    },
-    ownKeys() {
-      return Reflect.ownKeys(target);
-    },
-    getOwnPropertyDescriptor(_obj, prop) {
-      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
-      if (!desc || !usingShadow) return desc;
-      return {
-        enumerable: desc.enumerable,
-        configurable: true,
-        writable: true,
-        value: "value" in desc ? desc.value : undefined,
-      };
+    has: (_o, p) => Reflect.has(target, p),
+    ownKeys: () => Reflect.ownKeys(target),
+    getOwnPropertyDescriptor(_o, p) {
+      const d = Reflect.getOwnPropertyDescriptor(target, p);
+      return !d || !usingShadow ? d : shadowDesc(d);
     },
   });
 }
@@ -756,90 +536,24 @@ interface OwnerTrackState {
   disposed: boolean;
 }
 
-const LIST_HELPER_NAMES = new Set(["list", "keyedList"]);
-const BRANCH_HELPER_NAMES = new Set([
-  "matchEntry",
-  "matchOne",
-  "when",
-  "show",
-  "switch",
-  "matchTag",
-  "for",
-  "repeat",
-  "portal",
-  "catchError",
-]);
-const PASSTHROUGH_HELPER_NAMES = new Set([
-  "match",
-  "matchError",
-  "intersect",
-  "ref",
-  "bindInput",
-  "bindCheckbox",
-  "bindSelect",
-  "dialog",
-  "formFor",
-  "field",
-  "submit",
-  "filterBar",
-  "search",
-  "selectField",
-  "resetFilters",
-  "template",
-]);
-
-function isAttrsArgLike(value: unknown): boolean {
-  if (value === null || value === undefined || value === false) return true;
-  if (isAttrDescriptor(value)) return true;
-  if (Array.isArray(value)) {
-    return value.every((item) => isAttrsArgLike(item));
-  }
-  return false;
-}
-
-function collectDescriptorBindings(
-  input: unknown,
-  out: DomBindingAttribution[],
-): void {
-  if (input === null || input === undefined || input === false) return;
-  if (Array.isArray(input)) {
-    for (const item of input) collectDescriptorBindings(item, out);
-    return;
-  }
-  if (isAttrDescriptor(input)) {
-    const b = descriptorBindingMap.get(input);
-    if (b) out.push(b);
-  }
-}
-
-function collectChildNodes(input: unknown, out: Node[]): void {
-  if (input === null || input === undefined || typeof input === "boolean") return;
-  if (isDomNode(input)) {
-    out.push(input);
-    return;
-  }
-  if (Array.isArray(input)) {
-    for (const item of input) collectChildNodes(item, out);
-  }
-}
-
-/**
- * Decorates a DOM builder (typically `h`) for passive, single-pass DevTools
- * observation.
- *
- * - Reuses ONE lightweight proxy per component scope/owner (never per DOM node).
- * - Never invokes any user accessor a second time for inspection.
- * - Counts `computeCount` and `domWriteCount` (incrementing `domWriteCount`
- *   only when the DOM-observable output changes via `!Object.is(prev, next)`).
- * - Records structural parent->child binding edges and WeakMap node attribution
- *   that clears cleanly on owner disposal with zero strong DOM node leaks.
- * - Captures NO row values by default.
- */
 export function withDevtools<B extends Record<string, any> = Html>(
   baseBuilder: B,
   recorder: DevtoolsRecorderLike,
   options?: DevtoolsBuilderOptions,
 ): B {
+  const DEVTOOLS_LIST_HELPERS = new Set("list keyedList".split(" "));
+  const DEVTOOLS_BRANCH_HELPERS = new Set("matchEntry matchOne when show switch matchTag for repeat portal catchError".split(" "));
+  const DEVTOOLS_PASSTHROUGH_HELPERS = new Set("match matchError intersect ref bindInput bindCheckbox bindSelect dialog formFor field submit filterBar search selectField resetFilters".split(" "));
+  const isAttrsArgLike = (v: unknown): boolean =>
+    v == null || v === false || isAttrDescriptor(v) || (Array.isArray(v) && v.every(isAttrsArgLike));
+  const collectDescriptorBindings = (v: unknown, out: DomBindingAttribution[]): void => {
+    if (Array.isArray(v)) for (const x of v) collectDescriptorBindings(x, out);
+    else if (isAttrDescriptor(v)) { const b = descriptorBindingMap.get(v); if (b) out.push(b); }
+  };
+  const collectChildNodes = (v: unknown, out: Node[]): void => {
+    if (isDomNode(v)) out.push(v);
+    else if (Array.isArray(v)) for (const x of v) collectChildNodes(x, out);
+  };
   const idPrefix = options?.idPrefix ?? "b";
   let nextBindingSeq = 1;
   let nextOwnerSeq = 1;
@@ -892,20 +606,20 @@ export function withDevtools<B extends Record<string, any> = Html>(
     ownerState: OwnerTrackState,
     extra?: { readonly tag?: string; readonly attrName?: string },
   ): DomBindingAttribution => {
-    const binding: DomBindingAttribution = {
+    const binding: any = {
       componentName,
       bindingId: `${idPrefix}:${nextBindingSeq++}`,
       kind,
-      ...(extra?.tag !== undefined ? { tag: extra.tag } : {}),
-      ...(extra?.attrName !== undefined ? { attrName: extra.attrName } : {}),
       ownerId: ownerState.ownerId,
-      ...(options?.definitionId !== undefined ? { definitionId: options.definitionId } : {}),
-      ...(options?.sourceSpan !== undefined ? { sourceSpan: options.sourceSpan } : {}),
       readCount: 0,
       computeCount: 0,
       domWriteCount: 0,
       deps: [],
     };
+    if (extra?.tag !== undefined) binding.tag = extra.tag;
+    if (extra?.attrName !== undefined) binding.attrName = extra.attrName;
+    if (options?.definitionId !== undefined) binding.definitionId = options.definitionId;
+    if (options?.sourceSpan !== undefined) binding.sourceSpan = options.sourceSpan;
     recorder.recordBinding(binding);
     return binding;
   };
@@ -932,22 +646,18 @@ export function withDevtools<B extends Record<string, any> = Html>(
       activeComputeFrame = prevFrame;
     }
     if (succeeded) {
-      const summary = finalizeComputeFrame(frame);
+      for (const b of frame.pendingBranches) if (!b.descended) (frame.deps.add(b.path), frame.readCount++);
       binding.computeCount++;
-      if (summary.sawTrackedRead) {
-        binding.readCount += summary.readCount;
-        // Replace observed dependency set on successful run so stale conditional edges vanish.
-        binding.deps = summary.deps;
-      } else if (binding.deps.length > 0) {
-        // Branch switched to a path that performed zero tracked field reads.
-        binding.deps = [];
-      }
+      if (frame.sawTrackedRead) {
+        binding.readCount += frame.readCount;
+        binding.deps = [...frame.deps];
+      } else if (binding.deps.length > 0) binding.deps = [];
       const changed = evaluateChange(result);
       if (changed) {
         binding.domWriteCount++;
         recorder.recordDomWrite?.(binding);
       }
-      recorder.recordCompute?.(binding, changed, binding.deps, summary.readCount);
+      recorder.recordCompute?.(binding, changed, binding.deps, frame.readCount);
     }
     return result;
   };
@@ -971,34 +681,51 @@ export function withDevtools<B extends Record<string, any> = Html>(
       const fn = child as () => DomChild;
       const binding = createBinding(componentName, "child", ownerState);
       createdBindings.push(binding);
-      let prevKind: "unset" | "primitive" | "node" = "unset";
+      let prevKind: 0 | 1 | 2 = 0; // 0=unset, 1=primitive, 2=node
       let prevValue: unknown = "";
       return () =>
-        executeTrackedCompute(binding, fn, (result) => {
-          const isPrim =
-            result === null ||
-            result === undefined ||
-            typeof result === "boolean" ||
-            typeof result === "string" ||
-            typeof result === "number" ||
-            typeof result === "bigint";
-          if (isPrim) {
-            const formatted =
-              result === null || result === undefined || typeof result === "boolean"
-                ? ""
-                : String(result);
-            const didChange = prevKind === "node" || !Object.is(prevValue, formatted);
-            prevKind = "primitive";
-            prevValue = formatted;
-            return didChange;
-          }
-          const didChange = prevKind !== "node" || !Object.is(prevValue, result);
-          prevKind = "node";
-          prevValue = result;
+        executeTrackedCompute(binding, fn, (r) => {
+          const p = primText(r);
+          const isPrim = p !== undefined;
+          const next = isPrim ? p : r;
+          const didChange = (isPrim ? prevKind === 2 : prevKind !== 2) || !Object.is(prevValue, next);
+          prevKind = isPrim ? 1 : 2;
+          prevValue = next;
           return didChange;
         });
     }
     return child;
+  };
+
+  const wrapTrackedPropFn = (
+    kind: "class" | "style" | "prop" | "attr",
+    name: string,
+    fn: () => unknown,
+    componentName: string | undefined,
+    ownerState: OwnerTrackState,
+  ): { readonly binding: DomBindingAttribution; readonly wrapped: () => unknown } => {
+    const binding = createBinding(componentName, kind, ownerState, { attrName: name });
+    let prev: unknown =
+      kind === "prop"
+        ? isBooleanDomProp(name) ? false : name === "value" ? "" : UNSET
+        : kind === "attr"
+          ? null
+          : "";
+    const wrapped = () =>
+      executeTrackedCompute(binding, fn, (raw) => {
+        const next =
+          kind === "class"
+            ? raw
+            : kind === "style"
+              ? normalizeStyleSnapshot(raw)
+              : kind === "prop"
+                ? normalizePropValue(name, raw)
+                : desiredAttrValue(name, raw);
+        const changed = !Object.is(prev, next);
+        prev = next;
+        return changed;
+      });
+    return { binding, wrapped };
   };
 
   const wrapDescriptorValue = (
@@ -1006,106 +733,17 @@ export function withDevtools<B extends Record<string, any> = Html>(
     componentName: string | undefined,
     ownerState: OwnerTrackState,
   ): AttrDescriptor => {
-    if (desc.kind === "event" || desc.kind === "ref" || desc.kind === "key") {
-      return desc;
-    }
-    if (desc.kind === "class") {
-      if (!hasAccessor(desc.value)) return desc;
-      const rawValue = desc.value;
-      const binding = createBinding(componentName, "class", ownerState, {
-        attrName: "class",
-      });
-      let prevClass = "";
-      const wrappedFn = () =>
-        executeTrackedCompute(
-          binding,
-          () => classValueToString(rawValue),
-          (nextClass) => {
-            const changed = !Object.is(prevClass, nextClass);
-            prevClass = nextClass;
-            return changed;
-          },
-        );
-      const wrappedDesc: AttrDescriptor = {
-        [ATTR_BRAND]: true,
-        kind: "class",
-        value: wrappedFn,
-      };
-      descriptorBindingMap.set(wrappedDesc, binding);
-      return wrappedDesc;
-    }
-    if (typeof desc.value !== "function") return desc;
-
-    const fn = desc.value as () => unknown;
-    if (desc.kind === "style") {
-      const binding = createBinding(componentName, "style", ownerState, {
-        attrName: "style",
-      });
-      let prevSnap = "";
-      const wrappedFn = () =>
-        executeTrackedCompute(binding, fn, (nextStyle) => {
-          const nextSnap = normalizeStyleSnapshot(nextStyle);
-          const changed = !Object.is(prevSnap, nextSnap);
-          prevSnap = nextSnap;
-          return changed;
-        });
-      const wrappedDesc: AttrDescriptor = {
-        [ATTR_BRAND]: true,
-        kind: "style",
-        value: wrappedFn,
-      };
-      descriptorBindingMap.set(wrappedDesc, binding);
-      return wrappedDesc;
-    }
-
-    if (desc.kind === "prop") {
-      const propName = desc.name ?? "";
-      const binding = createBinding(componentName, "prop", ownerState, {
-        attrName: propName,
-      });
-      let prevVal: unknown = BOOLEAN_DOM_PROPS.has(propName)
-        ? false
-        : propName === "value"
-          ? ""
-          : UNSET;
-      const wrappedFn = () =>
-        executeTrackedCompute(binding, fn, (nextRaw) => {
-          const nextNorm = normalizePropValue(propName, nextRaw);
-          const changed = !Object.is(prevVal, nextNorm);
-          prevVal = nextNorm;
-          return changed;
-        });
-      const wrappedDesc: AttrDescriptor = {
-        [ATTR_BRAND]: true,
-        kind: "prop",
-        name: propName,
-        value: wrappedFn,
-      };
-      descriptorBindingMap.set(wrappedDesc, binding);
-      return wrappedDesc;
-    }
-
-    // attr descriptor
-    const attrName = desc.name ?? "";
-    const binding = createBinding(componentName, "attr", ownerState, {
-      attrName,
-    });
-    let prevDesired: string | null = null;
-    const wrappedFn = () =>
-      executeTrackedCompute(binding, fn, (nextRaw) => {
-        const nextDesired = desiredAttrValue(attrName, nextRaw);
-        const changed = !Object.is(prevDesired, nextDesired);
-        prevDesired = nextDesired;
-        return changed;
-      });
-    const wrappedDesc: AttrDescriptor = {
-      [ATTR_BRAND]: true,
-      kind: "attr",
-      name: attrName,
-      value: wrappedFn,
-    };
-    descriptorBindingMap.set(wrappedDesc, binding);
-    return wrappedDesc;
+    const k = desc.kind;
+    if (k === "event" || k === "ref" || k === "key") return desc;
+    const isCls = k === "class";
+    if (isCls ? !hasAccessor(desc.value) : typeof desc.value !== "function") return desc;
+    const name = isCls || k === "style" ? k : (desc.name ?? "");
+    const raw = desc.value;
+    const { binding, wrapped } = wrapTrackedPropFn(k, name, isCls ? () => classValueToString(raw) : (raw as () => unknown), componentName, ownerState);
+    const out: any = { [ATTR_BRAND]: true, kind: k, value: wrapped };
+    if (!isCls && k !== "style") out.name = name;
+    descriptorBindingMap.set(out, binding);
+    return out;
   };
 
   const wrapPlainPropsObject = (
@@ -1115,103 +753,29 @@ export function withDevtools<B extends Record<string, any> = Html>(
     createdBindings: DomBindingAttribution[],
   ): Record<string, unknown> => {
     let cloned: Record<string, unknown> | undefined;
-    const ensureCloned = (): Record<string, unknown> => {
+    const setCloned = (k: string, v: unknown) => {
       if (!cloned) cloned = { ...propsObj };
-      return cloned;
+      cloned[k] = v;
     };
-
-    if (propsObj.attrs !== undefined) {
-      collectDescriptorBindings(propsObj.attrs, createdBindings);
-    }
+    if (propsObj.attrs !== undefined) collectDescriptorBindings(propsObj.attrs, createdBindings);
 
     for (const [key, value] of Object.entries(propsObj)) {
-      if (
-        key === "attrs" ||
-        key === "bind" ||
-        key === "ref" ||
-        key === "key" ||
-        value === undefined
-      ) {
-        continue;
-      }
-      // Event handlers are NEVER treated as reactive accessors.
-      if (
-        key.length > 2 &&
-        key.startsWith("on") &&
-        key.charCodeAt(2) >= 65 &&
-        key.charCodeAt(2) <= 90
-      ) {
-        continue;
-      }
+      if (key === "attrs" || key === "bind" || key === "ref" || key === "key" || value === undefined || isOnProp(key)) continue;
       if (key === "class") {
         if (hasAccessor(value)) {
-          const binding = createBinding(componentName, "class", ownerState, {
-            attrName: "class",
-          });
+          const { binding, wrapped } = wrapTrackedPropFn("class", "class", () => classValueToString(value), componentName, ownerState);
           createdBindings.push(binding);
-          let prevClass = "";
-          ensureCloned()[key] = () =>
-            executeTrackedCompute(
-              binding,
-              () => classValueToString(value),
-              (nextClass) => {
-                const changed = !Object.is(prevClass, nextClass);
-                prevClass = nextClass;
-                return changed;
-              },
-            );
+          setCloned(key, wrapped);
         }
         continue;
       }
       if (typeof value !== "function") continue;
-      const fn = value as () => unknown;
-      if (key === "style") {
-        const binding = createBinding(componentName, "style", ownerState, {
-          attrName: "style",
-        });
-        createdBindings.push(binding);
-        let prevSnap = "";
-        ensureCloned()[key] = () =>
-          executeTrackedCompute(binding, fn, (nextStyle) => {
-            const nextSnap = normalizeStyleSnapshot(nextStyle);
-            const changed = !Object.is(prevSnap, nextSnap);
-            prevSnap = nextSnap;
-            return changed;
-          });
-      } else if (key in PROP_PROP_NAMES) {
-        const propName = PROP_PROP_NAMES[key]!;
-        const binding = createBinding(componentName, "prop", ownerState, {
-          attrName: propName,
-        });
-        createdBindings.push(binding);
-        let prevVal: unknown = BOOLEAN_DOM_PROPS.has(propName)
-          ? false
-          : propName === "value"
-            ? ""
-            : UNSET;
-        ensureCloned()[key] = () =>
-          executeTrackedCompute(binding, fn, (nextRaw) => {
-            const nextNorm = normalizePropValue(propName, nextRaw);
-            const changed = !Object.is(prevVal, nextNorm);
-            prevVal = nextNorm;
-            return changed;
-          });
-      } else {
-        const binding = createBinding(componentName, "attr", ownerState, {
-          attrName: key,
-        });
-        createdBindings.push(binding);
-        let prevDesired: string | null = null;
-        ensureCloned()[key] = () =>
-          executeTrackedCompute(binding, fn, (nextRaw) => {
-            const nextDesired = desiredAttrValue(key, nextRaw);
-            const changed = !Object.is(prevDesired, nextDesired);
-            prevDesired = nextDesired;
-            return changed;
-          });
-      }
+      const kind = key === "style" ? "style" : key in PROP_PROP_NAMES ? "prop" : "attr";
+      const name = kind === "prop" ? PROP_PROP_NAMES[key]! : key;
+      const { binding, wrapped } = wrapTrackedPropFn(kind, name, value as () => unknown, componentName, ownerState);
+      createdBindings.push(binding);
+      setCloned(key, wrapped);
     }
-
     return cloned ?? propsObj;
   };
 
@@ -1223,6 +787,14 @@ export function withDevtools<B extends Record<string, any> = Html>(
     // Cache wrapped tag & helper functions per scoped proxy (never per DOM node!)
     const memberCache = new Map<string, unknown>();
 
+    const makeTemplateScope = (name: string | undefined): ActiveDevtoolsTemplateScope => ({
+      attach(node, tplName, tag) {
+        const ownerState = getOwnerState();
+        const binding = createBinding(tplName ?? name, "component", ownerState, { tag });
+        attachNodeAttribution(node, binding, ownerState);
+      },
+    });
+
     const scopedProxy = new Proxy(baseBuilder, {
       get(target, prop, receiver) {
         if (prop === DEVTOOLS_SCOPE_SYMBOL) {
@@ -1231,7 +803,13 @@ export function withDevtools<B extends Record<string, any> = Html>(
             fn: (scoped: B) => N,
           ): N => {
             const effectiveName = childComponentName ?? componentName;
-            return fn(makeScopedBuilder(effectiveName));
+            const prevScope = activeDevtoolsTemplateScope;
+            activeDevtoolsTemplateScope = makeTemplateScope(effectiveName);
+            try {
+              return fn(makeScopedBuilder(effectiveName));
+            } finally {
+              activeDevtoolsTemplateScope = prevScope;
+            }
           };
         }
 
@@ -1248,197 +826,122 @@ export function withDevtools<B extends Record<string, any> = Html>(
           return original;
         }
 
-        // 1. `h.text(value)`
+        const cache = (fn: unknown) => (memberCache.set(prop, fn), fn);
+
+        if (prop === "template") {
+          return cache((...args: unknown[]) => {
+            const compiled = original.apply(target, args) as CompiledTemplate<any, any>;
+            const scope = makeTemplateScope(componentName);
+            return Object.assign((props: any) => {
+              const prev = activeDevtoolsTemplateScope;
+              activeDevtoolsTemplateScope = scope;
+              try { return compiled(props); } finally { activeDevtoolsTemplateScope = prev; }
+            }, compiled);
+          });
+        }
+
         if (prop === "text") {
-          const wrappedText = (value: unknown): Node => {
+          return cache((value: unknown): Node => {
             const ownerState = getOwnerState();
             const binding = createBinding(componentName, "text", ownerState);
             let node: Node;
             if (typeof value === "function") {
-              const fn = value as () => unknown;
-              let prevFormatted = "";
-              const instrumented = () =>
-                executeTrackedCompute(binding, fn, (raw) => {
-                  const nextFormatted = formatText(raw);
-                  const changed = !Object.is(prevFormatted, nextFormatted);
-                  prevFormatted = nextFormatted;
-                  return changed;
-                });
-              node = original.call(target, instrumented) as Node;
+              let prev = "";
+              node = original.call(target, () =>
+                executeTrackedCompute(binding, value as () => unknown, (raw) => {
+                  const next = formatText(raw);
+                  const ch = !Object.is(prev, next);
+                  prev = next;
+                  return ch;
+                }),
+              ) as Node;
             } else {
               binding.computeCount = 1;
-              const formatted = formatText(value);
-              if (formatted !== "") binding.domWriteCount = 1;
+              if (formatText(value) !== "") binding.domWriteCount = 1;
               node = original.call(target, value) as Node;
             }
-            if (isDomNode(node)) {
-              attachNodeAttribution(node, binding, ownerState);
-            }
+            if (isDomNode(node)) attachNodeAttribution(node, binding, ownerState);
             return node;
-          };
-          memberCache.set(prop, wrappedText);
-          return wrappedText;
+          });
         }
 
-        // 2. Uppercase attribute helper (`h.Class`, `h.Attr`, `h.Title`, `h.OnClick`, etc.)
         if (/^[A-Z]/.test(prop)) {
-          const wrappedHelper = (...args: unknown[]): unknown => {
-            const result = original.apply(target, args);
-            if (isAttrDescriptor(result)) {
-              const ownerState = getOwnerState();
-              return wrapDescriptorValue(result, componentName, ownerState);
-            }
-            return result;
-          };
-          memberCache.set(prop, wrappedHelper);
-          return wrappedHelper;
+          return cache((...args: unknown[]) => {
+            const r = original.apply(target, args);
+            return isAttrDescriptor(r) ? wrapDescriptorValue(r, componentName, getOwnerState()) : r;
+          });
         }
 
-        // 3. Lists (`h.list`, `h.keyedList`)
-        if (LIST_HELPER_NAMES.has(prop)) {
-          const wrappedList = (...args: unknown[]): unknown => {
+        if (DEVTOOLS_LIST_HELPERS.has(prop)) {
+          return cache((...args: unknown[]) => {
             const ownerState = getOwnerState();
             const result = original.apply(target, args);
             if (isDomNode(result)) {
-              const binding = createBinding(componentName, "list", ownerState, {
-                tag: (result as Element).localName ?? prop,
-              });
+              const binding = createBinding(componentName, "list", ownerState, { tag: (result as Element).localName ?? prop });
               attachNodeAttribution(result, binding, ownerState);
-              const opts = args[1] as { readonly attrs?: unknown } | undefined;
-              if (opts && opts.attrs !== undefined) {
-                const descBindings: DomBindingAttribution[] = [];
-                collectDescriptorBindings(opts.attrs, descBindings);
-                for (const b of descBindings) {
-                  recorder.recordEdge(binding.bindingId, b.bindingId);
-                }
+              const attrs = (args[1] as { readonly attrs?: unknown } | undefined)?.attrs;
+              if (attrs !== undefined) {
+                const bs: DomBindingAttribution[] = [];
+                collectDescriptorBindings(attrs, bs);
+                for (const b of bs) recorder.recordEdge(binding.bindingId, b.bindingId);
               }
             }
             return result;
-          };
-          memberCache.set(prop, wrappedList);
-          return wrappedList;
+          });
         }
 
-        // 4. Reactive branches & control flow (`h.matchEntry`, `h.show`, `h.when`, etc.)
-        if (BRANCH_HELPER_NAMES.has(prop)) {
-          const wrappedBranch = (...args: unknown[]): unknown => {
+        if (DEVTOOLS_BRANCH_HELPERS.has(prop)) {
+          return cache((...args: unknown[]) => {
             const ownerState = getOwnerState();
             const result = original.apply(target, args);
-            if (isDomNode(result)) {
-              const binding = createBinding(componentName, "branch", ownerState, {
-                tag: prop,
-              });
-              attachNodeAttribution(result, binding, ownerState);
-            }
+            if (isDomNode(result)) attachNodeAttribution(result, createBinding(componentName, "branch", ownerState, { tag: prop }), ownerState);
             return result;
-          };
-          memberCache.set(prop, wrappedBranch);
-          return wrappedBranch;
+          });
         }
 
-        // 5. Known non-tag helper functions
-        if (PASSTHROUGH_HELPER_NAMES.has(prop)) {
-          const passthrough = (...args: unknown[]): unknown =>
-            original.apply(target, args);
-          memberCache.set(prop, passthrough);
-          return passthrough;
+        if (DEVTOOLS_PASSTHROUGH_HELPERS.has(prop)) {
+          return cache((...args: unknown[]) => original.apply(target, args));
         }
 
-        // 6. Element tag builders (`h.article`, `h.div`, `h.span`, `h.h3`, `h.input`, etc.)
-        const wrappedTag = (...args: unknown[]): unknown => {
+        return cache((...args: unknown[]) => {
           const ownerState = getOwnerState();
-          const attrBindings: DomBindingAttribution[] = [];
-          const childBindings: DomBindingAttribution[] = [];
-          const explicitChildNodes: Node[] = [];
-          const len = args.length;
+          const attrB: DomBindingAttribution[] = [];
+          const childB: DomBindingAttribution[] = [];
+          const explicit: Node[] = [];
+          const wrapRest = (list: unknown[]) =>
+            list.map((c) => (collectChildNodes(c, explicit), wrapReactiveChildArg(c, componentName, ownerState, childB)));
           let callArgs = args;
-
-          if (len > 0) {
+          if (args.length) {
             const first = args[0];
             if (isAttrsArgLike(first)) {
-              collectDescriptorBindings(first, attrBindings);
-              if (len > 1) {
-                const wrappedRest = args
-                  .slice(1)
-                  .map((c) => {
-                    collectChildNodes(c, explicitChildNodes);
-                    return wrapReactiveChildArg(c, componentName, ownerState, childBindings);
-                  });
-                callArgs = [first, ...wrappedRest];
-              }
-            } else if (isPlainObject(first)) {
-              const wrappedProps = wrapPlainPropsObject(
-                first,
-                componentName,
-                ownerState,
-                attrBindings,
-              );
-              const wrappedRest =
-                len > 1
-                  ? args.slice(1).map((c) => {
-                      collectChildNodes(c, explicitChildNodes);
-                      return wrapReactiveChildArg(c, componentName, ownerState, childBindings);
-                    })
-                  : [];
-              callArgs = len > 1 ? [wrappedProps, ...wrappedRest] : [wrappedProps];
+              collectDescriptorBindings(first, attrB);
+              if (args.length > 1) callArgs = [first, ...wrapRest(args.slice(1))];
+            } else if (isPropsObject(first)) {
+              const wp = wrapPlainPropsObject(first, componentName, ownerState, attrB);
+              callArgs = args.length > 1 ? [wp, ...wrapRest(args.slice(1))] : [wp];
             } else {
-              callArgs = args.map((c) => {
-                collectChildNodes(c, explicitChildNodes);
-                return wrapReactiveChildArg(c, componentName, ownerState, childBindings);
-              });
+              callArgs = wrapRest(args);
             }
           }
-
           const node = original.apply(target, callArgs);
           if (isDomNode(node)) {
-            const elBinding = createBinding(componentName, "element", ownerState, {
-              tag: prop,
-            });
-            attachNodeAttribution(node, elBinding, ownerState);
-
-            for (const b of attrBindings) {
-              recorder.recordEdge(elBinding.bindingId, b.bindingId);
-            }
-            for (const b of childBindings) {
-              recorder.recordEdge(elBinding.bindingId, b.bindingId);
-            }
-
-            // Link child nodes evaluated before the parent element was constructed.
+            const elB = createBinding(componentName, "element", ownerState, { tag: prop });
+            attachNodeAttribution(node, elB, ownerState);
+            for (const b of attrB) recorder.recordEdge(elB.bindingId, b.bindingId);
+            for (const b of childB) recorder.recordEdge(elB.bindingId, b.bindingId);
             const linked = new Set<string>();
-            for (const childNode of explicitChildNodes) {
-              const childAttr = nodeAttributionMap.get(childNode);
-              if (
-                childAttr &&
-                childAttr.bindingId !== elBinding.bindingId &&
-                childAttr.parentBindingId === undefined &&
-                !linked.has(childAttr.bindingId)
-              ) {
-                linked.add(childAttr.bindingId);
-                recorder.recordEdge(elBinding.bindingId, childAttr.bindingId);
+            const linkNode = (cn: Node) => {
+              const ca = nodeAttributionMap.get(cn);
+              if (ca && ca.bindingId !== elB.bindingId && ca.parentBindingId === undefined && !linked.has(ca.bindingId)) {
+                linked.add(ca.bindingId);
+                recorder.recordEdge(elB.bindingId, ca.bindingId);
               }
-            }
-            const domChildren = node.childNodes;
-            if (domChildren) {
-              for (let i = 0; i < domChildren.length; i++) {
-                const childNode = domChildren[i]!;
-                const childAttr = nodeAttributionMap.get(childNode);
-                if (
-                  childAttr &&
-                  childAttr.bindingId !== elBinding.bindingId &&
-                  childAttr.parentBindingId === undefined &&
-                  !linked.has(childAttr.bindingId)
-                ) {
-                  linked.add(childAttr.bindingId);
-                  recorder.recordEdge(elBinding.bindingId, childAttr.bindingId);
-                }
-              }
-            }
+            };
+            for (const cn of explicit) linkNode(cn);
+            if (node.childNodes) for (let i = 0; i < node.childNodes.length; i++) linkNode(node.childNodes[i]!);
           }
           return node;
-        };
-
-        memberCache.set(prop, wrappedTag);
-        return wrappedTag;
+        });
       },
     });
 
@@ -1450,7 +953,7 @@ export function withDevtools<B extends Record<string, any> = Html>(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Experimental slot-based static template reuse (`createTemplate` / `h.template`)
+// 3. Template Engine v2 (`createTemplate` / `h.template`)
 // ---------------------------------------------------------------------------
 
 const TEMPLATE_NODE_BRAND = Symbol("uivm.template.node");
@@ -1462,14 +965,77 @@ export interface TemplateTextSlot<P> {
   readonly accessor: (props: P) => string | number | bigint | null | undefined;
 }
 
-export interface TemplateAttrSlot<P> {
-  readonly [TEMPLATE_SLOT_BRAND]: "attr" | "class" | "style" | "prop" | "event";
+export interface TemplateAttrSlot<P, El extends Element = Element> {
+  readonly [TEMPLATE_SLOT_BRAND]: "attr" | "class" | "style" | "prop" | "event" | "ref";
   readonly name?: string;
   readonly accessor?: (props: P) => unknown;
   readonly handler?: (props: P, event: any) => void;
+  readonly refCallback?: (el: El, props: P) => void | (() => void);
 }
 
-export type TemplateSlot<P> = TemplateTextSlot<P> | TemplateAttrSlot<P>;
+export interface TemplateChildSlot<P> {
+  readonly [TEMPLATE_SLOT_BRAND]: "child";
+  readonly accessor: (props: P) => DomChild;
+}
+
+export interface TemplateShowSlot<P, V = any> {
+  readonly [TEMPLATE_SLOT_BRAND]: "show";
+  readonly when: (props: P) => V;
+  readonly render: (value: () => Truthy<V>, props: P) => DomChild;
+  readonly fallback?: (props: P) => DomChild;
+}
+
+export interface TemplateForSlotOptions<Item, P> {
+  readonly render:
+    | ((item: Accessor<Item>, keyOrIndex: any, props: P) => DomChild)
+    | CompiledTemplate<any, any>;
+  readonly mapProps?: (item: any, keyOrIndex: any, props: P) => any;
+  readonly empty?: (props: P) => DomChild;
+  readonly loading?: (props: P) => DomChild;
+  readonly keyed?: ((item: Item) => string | number) | boolean;
+  readonly disposeStream?: boolean;
+}
+
+export type TemplateForItem<S> =
+  S extends CollectionLike<infer Item, any>
+    ? Item
+    : S extends BaseStreamOrView<infer Item, any>
+      ? Item
+      : S extends readonly (infer Item)[] | null | undefined | false
+        ? Item
+        : any;
+
+export type TemplateForKey<S, K> =
+  S extends CollectionLike<any, infer TKey>
+    ? TKey
+    : S extends BaseStreamOrView<any, any>
+      ? string
+      : [K] extends [false]
+        ? number
+        : Accessor<number>;
+
+export type TemplateForRenderItem<S, K> =
+  S extends CollectionLike<infer Item, any> | BaseStreamOrView<infer Item, any>
+    ? Accessor<Item>
+    : [K] extends [false]
+      ? Accessor<TemplateForItem<S>>
+      : TemplateForItem<S>;
+
+export interface TemplateForSlot<P, Item = any> {
+  readonly [TEMPLATE_SLOT_BRAND]: "for";
+  readonly source: (props: P) => any;
+  readonly options: TemplateForSlotOptions<Item, P>;
+}
+
+export type TemplateStructuralSlot<P> =
+  | TemplateChildSlot<P>
+  | TemplateShowSlot<P, any>
+  | TemplateForSlot<P, any>;
+
+export type TemplateSlot<P> =
+  | TemplateTextSlot<P>
+  | TemplateAttrSlot<P, any>
+  | TemplateStructuralSlot<P>;
 
 export interface TemplateSlots<P> {
   text(
@@ -1482,31 +1048,92 @@ export interface TemplateSlots<P> {
   class(accessor: (props: P) => ClassValue): TemplateAttrSlot<P>;
   style(accessor: (props: P) => StyleObject | null | undefined): TemplateAttrSlot<P>;
   prop(name: string, accessor: (props: P) => unknown): TemplateAttrSlot<P>;
+  on<K extends keyof HTMLElementEventMap>(
+    event: K,
+    handler: (props: P, event: HTMLElementEventMap[K]) => void,
+  ): TemplateAttrSlot<P>;
   on<E extends Event = Event>(
     event: string,
     handler: (props: P, event: E) => void,
   ): TemplateAttrSlot<P>;
+  ref<El extends Element = Element>(
+    callback: (el: El, props: P) => void | (() => void),
+  ): TemplateAttrSlot<P, El>;
+  child(accessor: (props: P) => DomChild): TemplateChildSlot<P>;
+  show<V>(
+    when: (props: P) => V,
+    render: (value: () => Truthy<V>, props: P) => DomChild,
+    fallback?: (props: P) => DomChild,
+  ): TemplateShowSlot<P, V>;
+  for<S, TP = Accessor<TemplateForItem<S>>>(
+    source: (props: P) => S,
+    opts: {
+      readonly keyed: (item: TemplateForItem<S>) => string | number;
+      readonly render:
+        | ((
+            item: Accessor<TemplateForItem<S>>,
+            index: Accessor<number>,
+            props: P,
+          ) => DomChild)
+        | CompiledTemplate<TP, any>;
+      readonly mapProps?: (
+        item: Accessor<TemplateForItem<S>>,
+        index: Accessor<number>,
+        props: P,
+      ) => TP;
+      readonly empty?: (props: P) => DomChild;
+    },
+  ): TemplateForSlot<P, TemplateForItem<S>>;
+  for<S, K extends boolean = true, TP = TemplateForRenderItem<S, K>>(
+    source: (props: P) => S,
+    opts: {
+      readonly keyed?: K;
+      readonly render:
+        | ((
+            item: TemplateForRenderItem<S, K>,
+            keyOrIndex: TemplateForKey<S, K>,
+            props: P,
+          ) => DomChild)
+        | CompiledTemplate<TP, any>;
+      readonly mapProps?: (
+        item: TemplateForRenderItem<S, K>,
+        keyOrIndex: TemplateForKey<S, K>,
+        props: P,
+      ) => TP;
+      readonly empty?: (props: P) => DomChild;
+      readonly loading?: (props: P) => DomChild;
+      readonly disposeStream?: boolean;
+    },
+  ): TemplateForSlot<P, TemplateForItem<S>>;
 }
 
 interface BlueprintTextNode {
   readonly [TEMPLATE_TEXT_BRAND]: true;
-  readonly kind: "text";
-  readonly staticText: string;
-  readonly slot?: TemplateTextSlot<any>;
+  readonly k: 1;
+  readonly t: string;
+  readonly s?: TemplateTextSlot<any>;
+  i?: number;
+}
+
+interface BlueprintAnchorNode {
+  readonly k: 2;
+  readonly s: TemplateStructuralSlot<any>;
+  i?: number;
 }
 
 interface BlueprintElementNode {
   readonly [TEMPLATE_NODE_BRAND]: true;
-  readonly kind: "element";
+  readonly k: 0;
   readonly tag: string;
-  readonly namespace?: string;
-  readonly staticDescriptors: readonly AttrDescriptor[];
-  readonly staticClasses: readonly string[];
-  readonly attrSlots: readonly TemplateAttrSlot<any>[];
-  readonly children: readonly BlueprintChildNode[];
+  readonly ns?: 1;
+  readonly sd: readonly AttrDescriptor[];
+  readonly sc: readonly string[];
+  readonly as: readonly TemplateAttrSlot<any>[];
+  readonly ch: readonly BlueprintChildNode[];
+  i?: number;
 }
 
-type BlueprintChildNode = BlueprintElementNode | BlueprintTextNode;
+type BlueprintChildNode = BlueprintElementNode | BlueprintTextNode | BlueprintAnchorNode;
 
 export interface TemplateElementNode<P = any> {
   readonly [TEMPLATE_NODE_BRAND]: true;
@@ -1518,6 +1145,7 @@ export interface TemplateElementNode<P = any> {
 export type TemplateChild<P> =
   | TemplateElementNode<P>
   | TemplateTextSlot<P>
+  | TemplateStructuralSlot<P>
   | string
   | number
   | bigint
@@ -1526,14 +1154,14 @@ export type TemplateChild<P> =
   | undefined
   | readonly TemplateChild<P>[];
 
-export type TemplateAttrValue<P> =
-  | TemplateAttrSlot<P>
+export type TemplateAttrValue<P, El extends Element = Element> =
+  | TemplateAttrSlot<P, El>
   | AttrDescriptor
   | TemplateStaticProps
   | false
   | null
   | undefined
-  | readonly TemplateAttrValue<P>[];
+  | readonly TemplateAttrValue<P, El>[];
 
 export type TemplateStaticProps = {
   readonly class?: ClassValue;
@@ -1542,11 +1170,11 @@ export type TemplateStaticProps = {
   readonly [key: string]: unknown;
 };
 
-export type TemplateAttrsInput<P> = TemplateAttrValue<P>;
+export type TemplateAttrsInput<P, El extends Element = Element> = TemplateAttrValue<P, El>;
 
-export type TemplateTagBuilder<P> = {
+export type TemplateTagBuilder<P, El extends Element = Element> = {
   (): TemplateElementNode<P>;
-  (attrs: TemplateAttrsInput<P>, ...children: readonly TemplateChild<P>[]): TemplateElementNode<P>;
+  (attrs: TemplateAttrsInput<P, El>, ...children: readonly TemplateChild<P>[]): TemplateElementNode<P>;
   (...children: readonly TemplateChild<P>[]): TemplateElementNode<P>;
 };
 
@@ -1585,7 +1213,9 @@ type TemplateStaticAttrHelpers = {
 };
 
 export type TemplateBuilder<P> = {
-  readonly [K in keyof HTMLElementTagNameMap | keyof SVGElementTagNameMap]: TemplateTagBuilder<P>;
+  readonly [K in keyof HTMLElementTagNameMap]: TemplateTagBuilder<P, HTMLElementTagNameMap[K]>;
+} & {
+  readonly [K in SvgOnlyTagName]: TemplateTagBuilder<P, SVGElementTagNameMap[K]>;
 } & TemplateStaticAttrHelpers & {
   text(value: string | number | bigint | null | undefined): TemplateElementNode<P> | TemplateChild<P>;
 };
@@ -1600,717 +1230,543 @@ export interface CompiledTemplate<P, R = Node> {
   readonly isTemplate: true;
   readonly slotCount: number;
   readonly templateName?: string;
+  readonly html: string;
+  readonly walkOps: readonly number[];
+  readonly hasStructuralSlots: boolean;
 }
 
-type SlotInstruction<P> =
+type CompiledInstruction<P> =
   | {
       readonly kind: "text";
-      readonly path: readonly number[];
+      readonly targetIndex: number;
       readonly accessor: (props: P) => string | number | bigint | null | undefined;
     }
   | {
       readonly kind: "attr";
-      readonly path: readonly number[];
+      readonly targetIndex: number;
       readonly name: string;
       readonly accessor: (props: P) => unknown;
     }
   | {
       readonly kind: "class";
-      readonly path: readonly number[];
+      readonly targetIndex: number;
       readonly staticClass: string;
       readonly accessors: readonly ((props: P) => ClassValue)[];
     }
   | {
       readonly kind: "style";
-      readonly path: readonly number[];
+      readonly targetIndex: number;
       readonly staticStyleEntries: readonly (readonly [string, string])[];
       readonly accessors: readonly ((props: P) => StyleObject | null | undefined)[];
     }
   | {
       readonly kind: "static-prop";
-      readonly path: readonly number[];
+      readonly targetIndex: number;
       readonly name: string;
       readonly value: unknown;
     }
   | {
       readonly kind: "prop";
-      readonly path: readonly number[];
+      readonly targetIndex: number;
       readonly name: string;
       readonly accessor: (props: P) => unknown;
     }
   | {
       readonly kind: "event";
-      readonly path: readonly number[];
+      readonly targetIndex: number;
       readonly event: string;
       readonly handler: (props: P, event: any) => void;
+    }
+  | {
+      readonly kind: "ref";
+      readonly targetIndex: number;
+      readonly refCallback: (el: Element, props: P) => void | (() => void);
+    }
+  | {
+      readonly kind: "child";
+      readonly targetIndex: number;
+      readonly accessor: (props: P) => DomChild;
+    }
+  | {
+      readonly kind: "show";
+      readonly targetIndex: number;
+      readonly when: (props: P) => any;
+      readonly render: (value: () => any, props: P) => DomChild;
+      readonly fallback?: (props: P) => DomChild;
+    }
+  | {
+      readonly kind: "for";
+      readonly targetIndex: number;
+      readonly source: (props: P) => any;
+      readonly options: TemplateForAnchorOptions;
     };
 
-const FORBIDDEN_TEMPLATE_METHODS = new Set([
-  "list",
-  "keyedList",
-  "for",
-  "repeat",
-  "matchEntry",
-  "matchOne",
-  "matchError",
-  "matchTag",
-  "switch",
-  "match",
-  "when",
-  "show",
-  "portal",
-  "dialog",
-  "catchError",
-  "intersect",
-  "ref",
-  "Ref",
-  "bindInput",
-  "bindCheckbox",
-  "bindSelect",
-  "formFor",
-  "field",
-  "submit",
-  "filterBar",
-  "search",
-  "selectField",
-  "resetFilters",
-  "template",
-]);
+type SsrSlotOp<P> =
+  | { readonly kind: "text"; readonly accessor: (props: P) => unknown }
+  | { readonly kind: "text-sep" }
+  | { readonly kind: "attr"; readonly name: string; readonly accessor: (props: P) => unknown }
+  | {
+      readonly kind: "class";
+      readonly staticClass: string;
+      readonly accessors: readonly ((props: P) => ClassValue)[];
+    }
+  | {
+      readonly kind: "style";
+      readonly staticStyleEntries: readonly (readonly [string, string])[];
+      readonly accessors: readonly ((props: P) => StyleObject | null | undefined)[];
+    }
+  | {
+      readonly kind: "prop";
+      readonly tag: string;
+      readonly name: string;
+      readonly accessor: (props: P) => unknown;
+    }
+  | { readonly kind: "textarea-value"; readonly accessor: (props: P) => unknown }
+  | { readonly kind: "child"; readonly accessor: (props: P) => DomChild }
+  | {
+      readonly kind: "show";
+      readonly when: (props: P) => any;
+      readonly render: (value: () => any, props: P) => DomChild;
+      readonly fallback?: (props: P) => DomChild;
+    }
+  | {
+      readonly kind: "for";
+      readonly source: (props: P) => any;
+      readonly options: TemplateForAnchorOptions;
+    };
 
-const FORBIDDEN_TEMPLATE_ATTR_NAMES = new Set([
-  "innerHTML",
-  "outerHTML",
-  "dangerouslySetInnerHTML",
-  "children",
-]);
+const slotKind = (v: unknown): string | undefined =>
+  v && typeof v === "object" ? (v as Record<PropertyKey, any>)[TEMPLATE_SLOT_BRAND] : undefined;
+const isBp = (v: unknown, k: 0 | 1): boolean =>
+  Boolean(v && typeof v === "object" && (v as any).k === k && (k === 0 ? (v as any)[TEMPLATE_NODE_BRAND] : (v as any)[TEMPLATE_TEXT_BRAND]));
+const isBlueprintElement = (v: unknown): v is BlueprintElementNode => isBp(v, 0);
+const isStructSlot = (v: unknown): v is TemplateStructuralSlot<any> => {
+  const k = slotKind(v);
+  return k === "child" || k === "show" || k === "for";
+};
+const isAttrSlot = (v: unknown): v is TemplateAttrSlot<any> => {
+  const k = slotKind(v);
+  return Boolean(k && k !== "text" && k !== "child" && k !== "show" && k !== "for");
+};
+const isStaticProps = (v: unknown): v is Record<string, unknown> =>
+  isPropsObject(v) && !isBp(v, 0) && !isBp(v, 1) && !slotKind(v);
+const isTemplateAttrsArg = (v: unknown): boolean =>
+  v == null || v === false || isAttrSlot(v) || isAttrDescriptor(v) || isStaticProps(v) ||
+  (Array.isArray(v) && v.every(isTemplateAttrsArg));
+const containsAnyTemplateAttr = (v: unknown): boolean =>
+  isAttrSlot(v) || isAttrDescriptor(v) || isStaticProps(v) || (Array.isArray(v) && v.some(containsAnyTemplateAttr));
 
-let globalTemplateGeneration = 1;
-
-/** Returns the current global template skeleton cache generation. */
-export function getTemplateGeneration(): number {
-  return globalTemplateGeneration;
-}
-
-/**
- * Bumps the global template cache generation (e.g. on HMR / test reset) so
- * cached inert DOM skeletons are lazily rebuilt on the next instantiation.
- */
-export function invalidateTemplateCache(): number {
-  return ++globalTemplateGeneration;
-}
-
-const isBlueprintElement = (value: unknown): value is BlueprintElementNode =>
-  value !== null &&
-  typeof value === "object" &&
-  (value as Record<PropertyKey, unknown>)[TEMPLATE_NODE_BRAND] === true;
-
-const isBlueprintText = (value: unknown): value is BlueprintTextNode =>
-  value !== null &&
-  typeof value === "object" &&
-  (value as Record<PropertyKey, unknown>)[TEMPLATE_TEXT_BRAND] === true;
-
-const isTemplateSlot = (value: unknown): value is TemplateSlot<any> =>
-  value !== null &&
-  typeof value === "object" &&
-  TEMPLATE_SLOT_BRAND in (value as object);
-
-const isTemplateAttrSlot = (value: unknown): value is TemplateAttrSlot<any> =>
-  isTemplateSlot(value) && value[TEMPLATE_SLOT_BRAND] !== "text";
-
-const isTemplateTextSlot = (value: unknown): value is TemplateTextSlot<any> =>
-  isTemplateSlot(value) && value[TEMPLATE_SLOT_BRAND] === "text";
-
-const isTemplateAttrsArg = (value: unknown): boolean => {
-  if (value === null || value === undefined || value === false) return true;
-  if (isTemplateAttrSlot(value) || isAttrDescriptor(value) || isTemplateStaticPropsObj(value)) {
-    return true;
-  }
-  if (Array.isArray(value)) {
-    return value.every((item) => isTemplateAttrsArg(item));
-  }
-  return false;
+const assertFn = (v: unknown, name: string) => { if (typeof v !== "function") throw new TypeError(`${name} requires fn`); };
+const assertName = (n: unknown, label: string, chk = false) => {
+  if (typeof n !== "string" || !n) throw new TypeError(`${label} requires name`);
+  if (chk && FORBIDDEN_PROPS.has(n)) throw new Error(`Forbidden "${n}"`);
 };
 
-const containsAnyTemplateAttr = (value: unknown): boolean => {
-  if (isTemplateAttrSlot(value) || isAttrDescriptor(value) || isTemplateStaticPropsObj(value)) {
-    return true;
-  }
-  if (Array.isArray(value)) {
-    return value.some((item) => containsAnyTemplateAttr(item));
-  }
-  return false;
-};
-
-const isTemplateStaticPropsObj = (value: unknown): value is Record<string, unknown> => {
-  if (!isPlainObject(value)) return false;
-  if (isBlueprintElement(value) || isBlueprintText(value) || isTemplateSlot(value)) return false;
-  return true;
-};
+const mkSlot = <T extends string>(k: T, extra: Record<string, unknown>) => ({ [TEMPLATE_SLOT_BRAND]: k, ...extra }) as any;
 
 function createTemplateSlots<P>(): TemplateSlots<P> {
+  const fn = (k: string, key: string, a: unknown, extra?: Record<string, unknown>) => (assertFn(a, `slot.${k}`), mkSlot(k, { [key]: a, ...extra }));
   return {
-    text(accessor) {
-      if (typeof accessor !== "function") {
-        throw new TypeError("slot.text() requires an accessor function (props) => value.");
-      }
-      return {
-        [TEMPLATE_SLOT_BRAND]: "text",
-        accessor,
-      };
-    },
-    attr(name, accessor) {
-      if (typeof name !== "string" || name.length === 0) {
-        throw new TypeError("slot.attr() requires a non-empty attribute name.");
-      }
-      if (FORBIDDEN_TEMPLATE_ATTR_NAMES.has(name)) {
-        throw new Error(
-          `createTemplate(): forbidden attribute "${name}" is not allowed in slot.attr().`,
-        );
-      }
-      if (typeof accessor !== "function") {
-        throw new TypeError(
-          `slot.attr("${name}") requires an accessor function (props) => value.`,
-        );
-      }
-      return {
-        [TEMPLATE_SLOT_BRAND]: "attr",
-        name,
-        accessor,
-      };
-    },
-    class(accessor) {
-      if (typeof accessor !== "function") {
-        throw new TypeError("slot.class() requires an accessor function (props) => ClassValue.");
-      }
-      return {
-        [TEMPLATE_SLOT_BRAND]: "class",
-        accessor,
-      };
-    },
-    style(accessor) {
-      if (typeof accessor !== "function") {
-        throw new TypeError("slot.style() requires an accessor function (props) => StyleObject.");
-      }
-      return {
-        [TEMPLATE_SLOT_BRAND]: "style",
-        accessor,
-      };
-    },
-    prop(name, accessor) {
-      if (typeof name !== "string" || name.length === 0) {
-        throw new TypeError("slot.prop() requires a non-empty property name.");
-      }
-      if (FORBIDDEN_TEMPLATE_ATTR_NAMES.has(name)) {
-        throw new Error(
-          `createTemplate(): forbidden property "${name}" is not allowed in slot.prop().`,
-        );
-      }
-      if (typeof accessor !== "function") {
-        throw new TypeError(
-          `slot.prop("${name}") requires an accessor function (props) => value.`,
-        );
-      }
-      const normalizedName = PROP_PROP_NAMES[name] ?? name;
-      return {
-        [TEMPLATE_SLOT_BRAND]: "prop",
-        name: normalizedName,
-        accessor,
-      };
-    },
-    on(event, handler) {
-      if (typeof event !== "string" || event.length === 0) {
-        throw new TypeError("slot.on() requires a non-empty event name.");
-      }
-      if (typeof handler !== "function") {
-        throw new TypeError(
-          `slot.on("${event}") requires a handler function (props, event) => void.`,
-        );
-      }
-      return {
-        [TEMPLATE_SLOT_BRAND]: "event",
-        name: event.toLowerCase(),
-        handler,
-      };
-    },
+    text: (a) => fn("text", "accessor", a),
+    attr: (n, a) => (assertName(n, "slot.attr", true), fn("attr", "accessor", a, { name: n })),
+    class: (a) => fn("class", "accessor", a),
+    style: (a) => fn("style", "accessor", a),
+    prop: (n, a) => (assertName(n, "slot.prop", true), fn("prop", "accessor", a, { name: PROP_PROP_NAMES[n] ?? n })),
+    on: (ev: string, h: any) => (assertName(ev, "slot.on"), fn("event", "handler", h, { name: ev.toLowerCase() })),
+    ref: (cb) => fn("ref", "refCallback", cb),
+    child: (a) => fn("child", "accessor", a),
+    show: (w, r, f) => (assertFn(w, "slot.show"), assertFn(r, "slot.show"), mkSlot("show", { when: w, render: r, fallback: f })),
+    for: (s: any, o: any) => (assertFn(s, "slot.for"), assertFn(o?.render, "slot.for"), mkSlot("for", { source: s, options: o })),
   };
 }
 
-function validateStaticAttrDescriptor(tag: string, d: AttrDescriptor): void {
-  if (d.kind === "event") {
-    throw new Error(
-      `createTemplate(): event descriptor "${d.name}" on <${tag}> cannot be captured in a static skeleton; use slot.on("${d.name}", (props, event) => ...) instead.`,
-    );
-  }
-  if (d.kind === "ref") {
-    throw new Error(
-      `createTemplate(): ref descriptors on <${tag}> are not supported in static templates; use defineComponent() instead.`,
-    );
-  }
-  if (d.kind === "class" ? hasAccessor(d.value) : typeof d.value === "function") {
-    const slotSuggestion =
-      d.kind === "class"
-        ? "class"
-        : d.kind === "style"
-          ? "style"
-          : d.kind === "prop"
-            ? "prop"
-            : "attr";
-    throw new Error(
-      `createTemplate(): dynamic function value for "${d.name ?? d.kind}" on <${tag}> is not allowed in a static skeleton; use slot.${slotSuggestion}() instead.`,
-    );
-  }
+function validateStaticAttrDescriptor(d: AttrDescriptor): void {
+  if (d.kind === "event") throw new Error("Use slot.on()");
+  if (d.kind === "ref") throw new Error("Use slot.ref() or defineComponent()");
+  if (d.kind === "class" ? hasAccessor(d.value) : typeof d.value === "function") throw new Error(`Use slot.${d.kind}()`);
 }
 
-function parseTemplateAttrs<P>(
-  tag: string,
-  input: unknown,
-): {
-  readonly staticDescriptors: AttrDescriptor[];
-  readonly staticClasses: string[];
-  readonly attrSlots: TemplateAttrSlot<P>[];
-} {
-  const staticDescriptors: AttrDescriptor[] = [];
-  const staticClasses: string[] = [];
-  const attrSlots: TemplateAttrSlot<P>[] = [];
-
-  if (input === null || input === undefined || input === false) {
-    return { staticDescriptors, staticClasses, attrSlots };
-  }
-
-  if (isTemplateStaticPropsObj(input)) {
-    for (const [key, value] of Object.entries(input)) {
-      if (value === undefined) continue;
-      if (key === "bind") {
-        throw new Error(
-          `createTemplate(): "bind" on <${tag}> is not supported in static templates; use slot.prop() + slot.on() or defineComponent().`,
-        );
-      }
-      if (key === "ref") {
-        throw new Error(
-          `createTemplate(): "ref" on <${tag}> is not supported in static templates; use defineComponent().`,
-        );
-      }
-      if (
-        key.length > 2 &&
-        key.startsWith("on") &&
-        key.charCodeAt(2) >= 65 &&
-        key.charCodeAt(2) <= 90
-      ) {
-        throw new Error(
-          `createTemplate(): inline event handler "${key}" on <${tag}> is not allowed in a static skeleton; use slot.on("${key.slice(2).toLowerCase()}", (props, event) => ...) instead.`,
-        );
-      }
-      if (key === "attrs") {
-        const nested = parseTemplateAttrs<P>(tag, value);
-        staticDescriptors.push(...nested.staticDescriptors);
-        staticClasses.push(...nested.staticClasses);
-        attrSlots.push(...nested.attrSlots);
-        continue;
-      }
-      if (isTemplateSlot(value)) {
-        throw new Error(
-          `createTemplate(): pass slot helpers in the attributes array (e.g. t.${tag}([slot.attr(...)])) rather than inside a static props object.`,
-        );
-      }
-      if (key === "class" ? hasAccessor(value) : typeof value === "function") {
-        throw new Error(
-          `createTemplate(): dynamic function prop "${key}" on <${tag}> is not allowed in a static skeleton; use slot.${key === "class" ? "class" : "attr"}/${"prop"}() instead.`,
-        );
-      }
-    }
-
-    const staticOnlyObj: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(input)) {
-      if (key === "attrs") continue;
-      staticOnlyObj[key] = value;
-    }
-    const normalized = normalizeAttrsInput(tag, staticOnlyObj);
-    for (const d of normalized) {
-      validateStaticAttrDescriptor(tag, d);
-      if (d.kind === "class") {
-        const cls = classValueToString(d.value);
-        if (cls) staticClasses.push(cls);
-      } else {
-        staticDescriptors.push(d);
-      }
-    }
-    return { staticDescriptors, staticClasses, attrSlots };
-  }
-
+function parseTemplateAttrs<P>(tag: string, input: unknown): [AttrDescriptor[], string[], TemplateAttrSlot<P>[]] {
+  const sd: AttrDescriptor[] = [];
+  const sc: string[] = [];
+  const as: TemplateAttrSlot<P>[] = [];
+  const pushDesc = (d: AttrDescriptor) => {
+    validateStaticAttrDescriptor(d);
+    if (d.kind === "class") { const c = classValueToString(d.value); if (c) sc.push(c); }
+    else sd.push(d);
+  };
   const visit = (item: unknown): void => {
-    if (item === null || item === undefined || item === false) return;
-    if (Array.isArray(item)) {
-      for (const entry of item) visit(entry);
-      return;
-    }
-    if (isTemplateTextSlot(item)) {
-      throw new Error(
-        `createTemplate(): slot.text() on <${tag}> must be passed as a child, not in attributes.`,
-      );
-    }
-    if (isTemplateAttrSlot(item)) {
-      attrSlots.push(item as TemplateAttrSlot<P>);
-      return;
-    }
-    if (isAttrDescriptor(item)) {
-      validateStaticAttrDescriptor(tag, item);
-      if (item.kind === "class") {
-        const cls = classValueToString(item.value);
-        if (cls) staticClasses.push(cls);
-      } else {
-        staticDescriptors.push(item);
+    if (item == null || item === false) return;
+    if (Array.isArray(item)) { for (const e of item) visit(e); return; }
+    const sk = slotKind(item);
+    if (sk === "text" || isStructSlot(item)) throw new Error(`slot.${sk}() must be passed as a child`);
+    if (sk) { as.push(item as TemplateAttrSlot<P>); return; }
+    if (isAttrDescriptor(item)) { pushDesc(item); return; }
+    if (isStaticProps(item)) {
+      const staticOnly: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(item)) {
+        if (v === undefined) continue;
+        if (k === "bind" || k === "ref") throw new Error(`"${k}": use defineComponent()`);
+        if (isOnProp(k)) throw new Error("Use slot.on()");
+        if (k === "attrs") { visit(v); continue; }
+        if (slotKind(v)) throw new Error("Pass slot in attrs array");
+        if (k === "class" ? hasAccessor(v) : typeof v === "function") throw new Error(`Use slot.${k === "class" ? "class" : "attr"}()`);
+        staticOnly[k] = v;
       }
+      for (const d of normalizeAttrsInput(tag, staticOnly)) pushDesc(d);
       return;
     }
-    if (isTemplateStaticPropsObj(item)) {
-      const nested = parseTemplateAttrs<P>(tag, item);
-      staticDescriptors.push(...nested.staticDescriptors);
-      staticClasses.push(...nested.staticClasses);
-      attrSlots.push(...nested.attrSlots);
-      return;
-    }
-    throw new Error(
-      `createTemplate(): unsupported attribute value on <${tag}>; pass static descriptors, static props, or slot.attr/class/prop/on.`,
-    );
+    throw new Error("Unsupported attr");
   };
-
   visit(input);
-
-  // Preserve `type` before `value`/`checked` for static descriptors
-  if (staticDescriptors.length > 1) {
-    const typeFirst: AttrDescriptor[] = [];
-    const rest: AttrDescriptor[] = [];
-    for (const d of staticDescriptors) {
-      if (d.kind === "attr" && d.name === "type") typeFirst.push(d);
-      else rest.push(d);
-    }
-    if (typeFirst.length > 0) {
-      staticDescriptors.length = 0;
-      staticDescriptors.push(...typeFirst, ...rest);
-    }
-  }
-
-  return { staticDescriptors, staticClasses, attrSlots };
+  if (sd.length > 1) sd.sort((a, b) => (a.kind === "attr" && a.name === "type" ? 0 : 1) - (b.kind === "attr" && b.name === "type" ? 0 : 1));
+  return [sd, sc, as];
 }
 
-function parseTemplateChildren(tag: string, input: unknown, out: BlueprintChildNode[]): void {
-  if (input === null || input === undefined || typeof input === "boolean") return;
-  if (Array.isArray(input)) {
-    for (const item of input) parseTemplateChildren(tag, item, out);
-    return;
-  }
+function parseTemplateChildren(input: unknown, out: BlueprintChildNode[]): void {
+  if (input == null || typeof input === "boolean") return;
+  if (Array.isArray(input)) { for (const c of input) parseTemplateChildren(c, out); return; }
   if (typeof input === "string" || typeof input === "number" || typeof input === "bigint") {
-    out.push({ [TEMPLATE_TEXT_BRAND]: true, kind: "text", staticText: String(input) });
-    return;
-  }
-  if (isTemplateTextSlot(input)) {
-    out.push({ [TEMPLATE_TEXT_BRAND]: true, kind: "text", staticText: "", slot: input });
-    return;
-  }
-  if (isBlueprintText(input)) {
-    out.push(input);
-    return;
-  }
-  if (isBlueprintElement(input)) {
-    out.push(input);
-    return;
-  }
-  if (isTemplateAttrSlot(input) || isAttrDescriptor(input)) {
-    throw new Error(
-      `createTemplate(): attribute/slot descriptor on <${tag}> must be passed as the first (attributes) argument, not as a child.`,
-    );
-  }
-  if (typeof input === "function") {
-    throw new Error(
-      `createTemplate(): dynamic function child inside <${tag}> is not supported in a static template skeleton; use slot.text(props => ...) for reactive text or defineComponent() for dynamic subtrees.`,
-    );
-  }
-  if (isDomNode(input)) {
-    throw new Error(
-      `createTemplate(): live DOM Node inside <${tag}> is not allowed in a static template skeleton; build structure exclusively with builder t or use defineComponent().`,
-    );
-  }
-  throw new Error(
-    `createTemplate(): unsupported child value of type "${typeof input}" inside <${tag}>.`,
-  );
+    out.push({ [TEMPLATE_TEXT_BRAND]: true, k: 1, t: String(input) });
+  } else if (slotKind(input) === "text") {
+    out.push({ [TEMPLATE_TEXT_BRAND]: true, k: 1, t: "", s: input as TemplateTextSlot<any> });
+  } else if (isStructSlot(input)) {
+    out.push({ k: 2, s: input });
+  } else if (isBp(input, 1) || isBp(input, 0)) {
+    out.push(input as BlueprintChildNode);
+  } else if (isAttrSlot(input) || isAttrDescriptor(input)) {
+    throw new Error("Must be in the first (attributes) argument");
+  } else if (typeof input === "function") {
+    throw new Error("Use slot.text() or slot.child()");
+  } else if (isDomNode(input)) {
+    throw new Error("Live DOM Node: use defineComponent()");
+  } else throw new Error("Unsupported child");
 }
 
 function createTemplateStructureBuilder<P>(): TemplateBuilder<P> {
   const tagCache = new Map<string, (...args: unknown[]) => BlueprintElementNode>();
-
-  const makeTemplateTag = (tag: string) => {
-    if (tag.includes("-")) {
-      throw new Error(
-        `createTemplate(): custom element <${tag}> is not supported in static templates; use defineComponent().`,
-      );
-    }
+  const makeTag = (tag: string) => {
+    if (tag.includes("-")) throw new Error("Custom element: use defineComponent()");
     let fn = tagCache.get(tag);
     if (!fn) {
       fn = (...args: unknown[]): BlueprintElementNode => {
-        let attrsArg: unknown = undefined;
-        let childArgs: unknown[] = [];
-        const len = args.length;
-        if (len > 0) {
-          const first = args[0];
-          if (len === 1 && Array.isArray(first) && first.length === 0) {
-            attrsArg = undefined;
-            childArgs = [];
-          } else if (
-            isTemplateAttrsArg(first) ||
-            (Array.isArray(first) && containsAnyTemplateAttr(first))
-          ) {
-            attrsArg = first;
-            childArgs = len > 1 ? args.slice(1) : [];
-          } else if (isTemplateStaticPropsObj(first)) {
-            attrsArg = first;
-            childArgs = len > 1 ? args.slice(1) : [];
-          } else {
-            childArgs = args;
-          }
-        }
-
-        const { staticDescriptors, staticClasses, attrSlots } = parseTemplateAttrs<P>(
-          tag,
-          attrsArg,
-        );
-        const children: BlueprintChildNode[] = [];
-        for (const c of childArgs) {
-          parseTemplateChildren(tag, c, children);
-        }
-
-        return {
-          [TEMPLATE_NODE_BRAND]: true,
-          kind: "element",
-          tag,
-          ...(SVG_TAGS.has(tag) ? { namespace: "http://www.w3.org/2000/svg" } : {}),
-          staticDescriptors,
-          staticClasses,
-          attrSlots,
-          children,
-        };
+        const first = args[0];
+        const hasAttrs =
+          args.length > 0 &&
+          !(args.length === 1 && Array.isArray(first) && !first.length) &&
+          (isTemplateAttrsArg(first) || (Array.isArray(first) && containsAnyTemplateAttr(first)) || isStaticProps(first));
+        const [sd, sc, as] = parseTemplateAttrs<P>(tag, hasAttrs ? first : undefined);
+        const ch: BlueprintChildNode[] = [];
+        for (let i = hasAttrs ? 1 : 0; i < args.length; i++) parseTemplateChildren(args[i], ch);
+        return { [TEMPLATE_NODE_BRAND]: true, k: 0, tag, ...(SVG_TAGS.has(tag) ? { ns: 1 as const } : {}), sd, sc, as, ch };
       };
       tagCache.set(tag, fn);
     }
     return fn;
   };
-
   return new Proxy({} as Record<string, unknown>, {
-    get(_target, prop) {
+    get(_t, prop) {
       if (typeof prop !== "string") return undefined;
-
       if (prop === "text") {
-        return (value: unknown): BlueprintTextNode => {
-          if (typeof value === "function") {
-            throw new Error(
-              "createTemplate(): t.text() only accepts static values; use slot.text(props => ...) for dynamic text.",
-            );
-          }
-          if (isTemplateTextSlot(value)) {
-            return { [TEMPLATE_TEXT_BRAND]: true, kind: "text", staticText: "", slot: value };
-          }
-          if (isDomNode(value)) {
-            throw new Error(
-              "createTemplate(): t.text() cannot wrap a live DOM Node.",
-            );
-          }
-          return { [TEMPLATE_TEXT_BRAND]: true, kind: "text", staticText: formatText(value) };
+        return (v: unknown): BlueprintTextNode => {
+          if (typeof v === "function") throw new Error("Use slot.text()");
+          if (slotKind(v) === "text") return { [TEMPLATE_TEXT_BRAND]: true, k: 1, t: "", s: v as TemplateTextSlot<any> };
+          if (isDomNode(v)) throw new Error("Live DOM Node");
+          return { [TEMPLATE_TEXT_BRAND]: true, k: 1, t: formatText(v) };
         };
       }
-
-      if (FORBIDDEN_TEMPLATE_METHODS.has(prop)) {
-        throw new Error(
-          `createTemplate(): "t.${prop}" is not supported inside a static template skeleton; use defineComponent() for dynamic branches, lists, portals, refs, or forms.`,
-        );
-      }
-
-      // Uppercase static attribute helpers (forbid On* event helpers and Ref)
+      if (hasHMethod(prop) || prop === "Ref") throw new Error("Use defineComponent()");
       if (/^[A-Z]/.test(prop)) {
-        if (prop.startsWith("On") && prop.length > 2) {
-          throw new Error(
-            `createTemplate(): "t.${prop}" is not supported in a static skeleton; use slot.on("${prop.slice(2).toLowerCase()}", (props, event) => ...) instead.`,
-          );
-        }
-        return (...args: unknown[]): AttrDescriptor => {
-          const desc = (h as unknown as Record<string, (...a: unknown[]) => AttrDescriptor>)[
-            prop
-          ]!(...args);
-          validateStaticAttrDescriptor(prop, desc);
-          return desc;
+        if (prop.startsWith("On") && prop.length > 2) throw new Error("Use slot.on()");
+        return (...a: unknown[]) => {
+          const d = (h as unknown as Record<string, (...x: unknown[]) => AttrDescriptor>)[prop]!(...a);
+          validateStaticAttrDescriptor(d);
+          return d;
         };
       }
-
-      return makeTemplateTag(prop);
+      return makeTag(prop);
     },
   }) as unknown as TemplateBuilder<P>;
 }
 
-function compileBlueprintInstructions<P>(
-  root: BlueprintElementNode,
-): SlotInstruction<P>[] {
-  const instructions: SlotInstruction<P>[] = [];
+// ---------------------------------------------------------------------------
+// Unified Blueprint Compiler: HTML skeleton + linear walker + SSR string chunks
+// ---------------------------------------------------------------------------
 
-  const walk = (node: BlueprintChildNode, path: readonly number[]): void => {
-    if (node.kind === "text") {
-      if (node.slot) {
-        instructions.push({
-          kind: "text",
-          path,
-          accessor: node.slot.accessor,
-        });
-      }
+function formatAttrHtml(name: string, val: unknown): string {
+  const d = desiredAttrValue(name, val);
+  return d === null ? "" : BOOLEAN_ATTRS.has(name.toLowerCase()) && d === "" ? ` ${name}` : ` ${name}="${escapeHtmlAttr(d)}"`;
+}
+
+function formatPropAttrHtml(tag: string, name: string, val: unknown): string {
+  if (name === "indeterminate") return "";
+  if (isBooleanDomProp(name)) return val ? ` ${name === "readOnly" ? "readonly" : name}` : "";
+  return name === "value" && (tag === "input" || tag === "option") ? ` value="${escapeHtmlAttr(formatText(val))}"` : "";
+}
+
+function extractStaticStyleEntries(descriptors: readonly AttrDescriptor[]): Array<readonly [string, string]> {
+  const out: Array<readonly [string, string]> = [];
+  for (const d of descriptors) {
+    if (d.kind === "style" && d.value && typeof d.value === "object") {
+      for (const [k, v] of Object.entries(d.value as Record<string, unknown>)) if (v != null) out.push([camelToKebab(k), String(v)]);
+    }
+  }
+  return out;
+}
+
+function collectStyleObj<P>(
+  staticEntries: readonly (readonly [string, string])[],
+  accessors: readonly ((props: P) => StyleObject | null | undefined)[],
+  props: P,
+  useUntrack: boolean,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of staticEntries) out[k] = v;
+  for (const a of accessors) {
+    const obj = useUntrack ? untrack(() => a(props)) : a(props);
+    if (obj && typeof obj === "object") {
+      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) if (v != null) out[camelToKebab(k)] = String(v);
+    }
+  }
+  return out;
+}
+
+const fmtStyle = (entries: readonly (readonly [string, string])[]): string =>
+  entries.map(([k, v]) => `${k}:${v}`).join(";");
+
+function compileBlueprint<P>(root: BlueprintElementNode) {
+  const walkOps: number[] = [];
+  const txtIdx: number[] = [];
+  const instrs: any[] = [];
+  const chunks: string[] = [""];
+  const ssrOps: any[] = [];
+  let nextT = 0;
+  let hasStruct = false;
+  let lastCap = 0;
+
+  const pushS = (s: string) => { chunks[chunks.length - 1] += s; };
+  const pushOp = (op: any) => (ssrOps.push(op), chunks.push(""));
+  const cap = (idx: number) => (walkOps.push(WALK_CAPTURE, idx), (lastCap = walkOps.length));
+
+  const hasWork = (n: BlueprintChildNode): boolean =>
+    n.k === 2 ? true : n.k === 1 ? Boolean(n.s) || !n.t : n.as.length > 0 || n.sd.some((d) => d.kind === "prop" && d.name === "indeterminate") || n.ch.some(hasWork);
+
+  const visit = (node: BlueprintChildNode, inWalk: boolean): void => {
+    if (node.k === 2) {
+      const idx = nextT++;
+      node.i = idx;
+      hasStruct = true;
+      if (inWalk) cap(idx);
+      const instr = { ...node.s, k: node.s[TEMPLATE_SLOT_BRAND], i: idx };
+      instrs.push(instr);
+      pushOp(instr);
       return;
     }
 
-    const classAccessors: Array<(props: P) => ClassValue> = [];
-    const styleAccessors: Array<(props: P) => StyleObject | null | undefined> = [];
-    for (const slot of node.attrSlots) {
-      const slotKind = slot[TEMPLATE_SLOT_BRAND];
-      if (slotKind === "class") {
-        classAccessors.push(slot.accessor as (props: P) => ClassValue);
-      } else if (slotKind === "style") {
-        styleAccessors.push(slot.accessor as (props: P) => StyleObject | null | undefined);
-      } else if (slotKind === "attr") {
-        instructions.push({
-          kind: "attr",
-          path,
-          name: slot.name!,
-          accessor: slot.accessor!,
-        });
-      } else if (slotKind === "prop") {
-        instructions.push({
-          kind: "prop",
-          path,
-          name: slot.name!,
-          accessor: slot.accessor!,
-        });
-      } else if (slotKind === "event") {
-        instructions.push({
-          kind: "event",
-          path,
-          event: slot.name!,
-          handler: slot.handler!,
-        });
+    if (node.k === 1) {
+      if (node.s || !node.t) {
+        const idx = nextT++;
+        node.i = idx;
+        txtIdx.push(idx);
+        if (inWalk) cap(idx);
+        if (node.s) {
+          const instr = { k: "text", i: idx, accessor: node.s.accessor };
+          instrs.push(instr);
+          pushOp(instr);
+        } else pushOp({ k: "et" });
+      } else pushS(escapeHtmlText(node.t));
+      return;
+    }
+
+    const classAcc = node.as.filter((s) => s[TEMPLATE_SLOT_BRAND] === "class").map((s) => s.accessor as (p: P) => ClassValue);
+    const styleAcc = node.as.filter((s) => s[TEMPLATE_SLOT_BRAND] === "style").map((s) => s.accessor as (p: P) => StyleObject | null | undefined);
+    const staticStyle = extractStaticStyleEntries(node.sd);
+
+    let attrsHtml = "";
+    let staticTa: string | undefined;
+    let hasIndet = false;
+    for (const d of node.sd) {
+      if (d.kind === "attr") attrsHtml += formatAttrHtml(d.name!, d.value);
+      else if (d.kind === "prop") {
+        if (d.name === "indeterminate") hasIndet = true;
+        else if (d.name === "value" && node.tag === "textarea") staticTa = formatText(d.value);
+        else attrsHtml += formatPropAttrHtml(node.tag, d.name!, d.value);
       }
     }
+    if (staticStyle.length && !styleAcc.length) attrsHtml += ` style="${escapeHtmlAttr(fmtStyle(staticStyle))}"`;
+    const staticClass = node.sc.length ? classValueToString(node.sc) : "";
+    if (staticClass && !classAcc.length) attrsHtml += ` class="${escapeHtmlAttr(staticClass)}"`;
+    pushS(`<${node.tag}${attrsHtml}`);
 
-    if (classAccessors.length > 0) {
-      const staticClass =
-        node.staticClasses.length > 0 ? classValueToString(node.staticClasses) : "";
-      instructions.push({
-        kind: "class",
-        path,
-        staticClass,
-        accessors: classAccessors,
-      });
-    }
-
-    if (styleAccessors.length > 0) {
-      const staticStyleEntries: Array<readonly [string, string]> = [];
-      for (const d of node.staticDescriptors) {
-        if (d.kind === "style" && d.value && typeof d.value === "object") {
-          for (const [k, v] of Object.entries(d.value as Record<string, unknown>)) {
-            if (v != null) staticStyleEntries.push([k.startsWith("--") ? k : camelToKebab(k), String(v)]);
+    let taDyn: ((p: P) => unknown) | undefined;
+    if (node.as.length || hasIndet) {
+      const idx = nextT++;
+      node.i = idx;
+      if (inWalk) cap(idx);
+      let didC = false;
+      let didS = false;
+      for (const s of node.as) {
+        const sk = s[TEMPLATE_SLOT_BRAND];
+        if (sk === "class") {
+          if (didC) continue;
+          didC = true;
+          const instr = { k: sk, i: idx, sc: staticClass, as: classAcc };
+          instrs.push(instr);
+          pushOp(instr);
+        } else if (sk === "style") {
+          if (didS) continue;
+          didS = true;
+          const instr = { k: sk, i: idx, ss: staticStyle, as: styleAcc };
+          instrs.push(instr);
+          pushOp(instr);
+        } else {
+          const instr = { ...s, k: sk, i: idx };
+          instrs.push(instr);
+          if (sk === "attr") pushOp(instr);
+          else if (sk === "prop") {
+            if (node.tag === "textarea" && s.name === "value") taDyn = s.accessor!;
+            else pushOp({ k: "sp", tag: node.tag, name: s.name!, accessor: s.accessor! });
           }
         }
       }
-      instructions.push({ kind: "style", path, staticStyleEntries, accessors: styleAccessors });
-    }
-
-    for (const d of node.staticDescriptors) {
-      if (d.kind === "prop" && d.name === "indeterminate") {
-        instructions.push({ kind: "static-prop", path, name: d.name, value: d.value });
+      if (hasIndet) {
+        for (const d of node.sd) {
+          if (d.kind === "prop" && d.name === "indeterminate") instrs.push({ k: "st", i: idx, name: d.name, v: d.value });
+        }
       }
     }
 
-    for (let i = 0; i < node.children.length; i++) {
-      walk(node.children[i]!, [...path, i]);
+    pushS(">");
+    if (!node.ns && VOID_ELEMENTS.has(node.tag)) return;
+
+    if (node.tag === "textarea" && !node.ch.length) {
+      if (taDyn) pushOp({ k: "ta", accessor: taDyn });
+      else if (staticTa !== undefined) pushS(escapeHtmlText(staticTa));
+    } else {
+      let lastWork = -1;
+      if (inWalk) for (let i = node.ch.length - 1; i >= 0; i--) if (hasWork(node.ch[i]!)) { lastWork = i; break; }
+      if (lastWork >= 0) walkOps.push(WALK_FIRST);
+      for (let i = 0; i < node.ch.length; i++) {
+        const ch = node.ch[i]!;
+        if (i > 0 && ch.k === 1 && node.ch[i - 1]!.k === 1 && (ch.s || (node.ch[i - 1] as BlueprintTextNode).s)) pushOp({ k: "ts" });
+        const walkCh = lastWork >= 0 && i <= lastWork;
+        if (walkCh && i > 0) walkOps.push(WALK_NEXT);
+        visit(ch, walkCh && hasWork(ch));
+      }
+      if (lastWork >= 0) walkOps.push(WALK_PARENT);
     }
+    pushS(`</${node.tag}>`);
   };
 
-  walk(root, []);
-  return instructions;
+  visit(root, true);
+  walkOps.length = lastCap;
+  let html = chunks[0]!;
+  for (let i = 0; i < ssrOps.length; i++) {
+    const k = ssrOps[i]!.k;
+    html += (k === "text" || k === "et" || k === "child" || k === "show" || k === "for" ? "<!---->" : "") + chunks[i + 1]!;
+  }
+  return [html, walkOps, nextT, txtIdx, instrs, hasStruct, chunks, ssrOps] as const;
 }
 
-function materializeBlueprintNode(
+function renderSsrTemplateString<P>(chunks: readonly string[], ops: readonly any[], props: P): string {
+  const emitM = Boolean((globalThis as Record<PropertyKey, unknown>)[SSR_HYDRATION_MARKERS]);
+  let out = chunks[0] ?? "";
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]!;
+    const k = op.k;
+    if (k === "text" || k === "ta") out += escapeHtmlText(formatText(untrack(() => op.accessor(props))));
+    else if (k === "ts") { if (emitM) out += "<!---->"; }
+    else if (k === "attr") out += formatAttrHtml(op.name, untrack(() => op.accessor(props)));
+    else if (k === "class") {
+      const cls = classValueToString([op.sc, ...op.as.map((a: any) => untrack(() => a(props)))]);
+      if (cls) out += ` class="${escapeHtmlAttr(cls)}"`;
+    } else if (k === "style") {
+      const entries = Object.entries(collectStyleObj(op.ss, op.as, props, true));
+      if (entries.length) out += ` style="${escapeHtmlAttr(fmtStyle(entries))}"`;
+    } else if (k === "sp") out += formatPropAttrHtml(op.tag, op.name, untrack(() => op.accessor(props)));
+    else if (k === "child" || k === "show" || k === "for") {
+      const body =
+        k === "child"
+          ? serializeSsrChild(untrack(() => op.accessor(props)))
+          : k === "for"
+            ? serializeTemplateForSsr(untrack(() => op.source(props)), op.options, props)
+            : (() => {
+                const v = untrack(() => op.when(props));
+                return isShowTruthy(v) ? serializeSsrChild(untrack(() => op.render(() => v, props))) : op.fallback ? serializeSsrChild(untrack(() => op.fallback(props))) : "";
+              })();
+      out += `<!--$-->${body}<!--/-->`;
+    }
+    out += chunks[i + 1] ?? "";
+  }
+  return out;
+}
+
+function hydrateWalkElement<P>(
+  el: Element,
+  bp: BlueprintElementNode,
+  props: P,
+  targets: Node[],
+  ranges: Map<number, TemplateHydrationRange>,
   doc: Document,
-  node: BlueprintChildNode,
-): Node {
-  if (node.kind === "text") {
-    return doc.createTextNode(node.staticText);
-  }
-
-  const el = node.namespace
-    ? doc.createElementNS(node.namespace, node.tag)
-    : doc.createElement(node.tag);
-
-  // Build children FIRST (preserves <select> <option> before value application).
-  for (let i = 0; i < node.children.length; i++) {
-    el.appendChild(materializeBlueprintNode(doc, node.children[i]!));
-  }
-
-  // Apply static attributes/props/styles/classes on the inert skeleton.
-  const hasDynamicStyle = node.attrSlots.some(
-    (s) => s[TEMPLATE_SLOT_BRAND] === "style",
-  );
-  for (const d of node.staticDescriptors) {
-    if (d.kind === "attr") {
-      applyAttrValue(el, d.name!, d.value);
-    } else if (d.kind === "prop") {
-      applyPropValue(el, d.name!, d.value);
-    } else if (d.kind === "style" && !hasDynamicStyle) {
-      applyStaticStyleObject(el, d.value as StyleObject | null | undefined);
+): boolean {
+  if (el.nodeType !== 1 || (el.localName || el.tagName).toLowerCase() !== bp.tag.toLowerCase()) return false;
+  if (bp.i !== undefined) targets[bp.i] = el;
+  let dom: Node | null = el.firstChild;
+  const ch = bp.ch;
+  for (let i = 0; i < ch.length; ) {
+    const c = ch[i]!;
+    if (c.k === 0) {
+      if (!dom || !hydrateWalkElement(dom as Element, c, props, targets, ranges, doc)) return false;
+      dom = dom.nextSibling;
+      i++;
+    } else if (c.k === 2) {
+      if (dom?.nodeType !== 8) return false;
+      const start = dom as Comment;
+      targets[c.i!] = start;
+      let end: Comment | null = null;
+      if (start.data === "$") {
+        let d = 1;
+        for (let s = start.nextSibling; s; s = s.nextSibling) {
+          if (s.nodeType === 8 && ((s as Comment).data === "$" ? ++d : (s as Comment).data === "/" && --d === 0)) { end = s as Comment; break; }
+        }
+        if (!end) return false;
+      }
+      ranges.set(c.i!, { start, end });
+      dom = (end ?? start).nextSibling;
+      i++;
+    } else {
+      let j = i + 1;
+      while (j < ch.length && ch[j]!.k === 1) j++;
+      const multi = j > i + 1;
+      for (let k = i; k < j; k++) {
+        const tb = ch[k] as BlueprintTextNode;
+        if (multi && dom?.nodeType === 8 && !(dom as Comment).data) dom = dom.nextSibling;
+        if (!multi && !tb.s && tb.t) {
+          if (dom?.nodeType !== 3) return false;
+          dom = dom.nextSibling;
+          continue;
+        }
+        const exp = multi ? (tb.s ? formatText(untrack(() => tb.s!.accessor(props))) : tb.t) : "";
+        let tn: Text;
+        if (dom?.nodeType === 3) {
+          tn = dom as Text;
+          if (multi && k < j - 1 && !exp) el.insertBefore((tn = doc.createTextNode("")), dom);
+          else if (multi && k < j - 1 && tn.data.length > exp.length && tn.data.startsWith(exp)) dom = tn.splitText(exp.length);
+          else dom = tn.nextSibling;
+        } else el.insertBefore((tn = doc.createTextNode("")), dom);
+        if (tb.i !== undefined) targets[tb.i] = tn;
+      }
+      i = j;
     }
   }
-
-  const hasDynamicClass = node.attrSlots.some(
-    (s) => s[TEMPLATE_SLOT_BRAND] === "class",
-  );
-  if (node.staticClasses.length > 0 && !hasDynamicClass) {
-    applyClassString(el, classValueToString(node.staticClasses));
-  }
-
-  return el;
+  return true;
 }
 
-function resolveNodeByPath(root: Node, path: readonly number[]): Node {
-  let current: Node = root;
-  for (let i = 0; i < path.length; i++) {
-    const next = current.childNodes[path[i]!];
-    if (!next) {
-      throw new Error(
-        `createTemplate(): failed to locate slot target at child path [${path.join(", ")}].`,
-      );
-    }
-    current = next;
-  }
-  return current;
+function bindTemplateEffect<T>(compute: () => T, apply: (next: T) => void): void {
+  if (getOwner()) runDomEffect(compute, apply);
+  else createRoot(() => runDomEffect(compute, apply));
 }
 
-function bindTemplateEffect<T>(
-  compute: () => T,
-  apply: (next: T) => void,
-): void {
-  if (getOwner()) {
-    runDomEffect(compute, apply);
-    return;
-  }
-  createRoot(() => {
-    runDomEffect(compute, apply);
-  });
-}
-
-/**
- * Experimental slot-based static template compiler (`h.template`).
- *
- * - Compiles a pure static blueprint + integer child-index slot instructions
- *   ONCE without ever receiving a live row.
- * - Lazily builds and caches an inert DOM skeleton per `(template, document, generation)`.
- * - On each invocation `Template(props)`, clones the skeleton via `cloneNode(true)`
- *   (or materializes fresh under SSR `SSR_FLAG` with zero cross-request shared state),
- *   locates slot targets by integer child-index paths (preserving empty & adjacent
- *   text nodes), and installs managed Solid reactive effects & event listeners
- *   strictly on the clone under the active owner.
- */
 export function createTemplate<P, R extends Node = HTMLElement>(
   definition: TemplateDefinition<P>,
 ): CompiledTemplate<P, R>;
@@ -2324,169 +1780,107 @@ export function createTemplate<P, R extends Node = HTMLElement>(
 ): CompiledTemplate<P, R> {
   const isNamed = typeof nameOrDefinition === "string";
   const definition = (isNamed ? maybeDefinition : nameOrDefinition) as TemplateDefinition<P>;
-  if (typeof definition !== "function") {
-    throw new TypeError("createTemplate() requires a template definition function (t, slot) => ...");
-  }
+  if (typeof definition !== "function") throw new TypeError("createTemplate() requires a definition function.");
   const templateName = isNamed ? nameOrDefinition : definition.name || undefined;
+  const rootBlueprint = definition(createTemplateStructureBuilder<P>(), createTemplateSlots<P>()) as unknown;
+  if (!isBlueprintElement(rootBlueprint)) throw new Error("createTemplate() must return a static element.");
 
-  // Build pure document-independent blueprint ONCE without any live row.
-  const tBuilder = createTemplateStructureBuilder<P>();
-  const slots = createTemplateSlots<P>();
-  const rootBlueprint = definition(tBuilder, slots) as unknown;
-
-  if (!isBlueprintElement(rootBlueprint)) {
-    throw new Error(
-      "createTemplate(): template definition must return a static element created with builder t (e.g. t.article([...])).",
-    );
-  }
-
-  const instructions = compileBlueprintInstructions<P>(rootBlueprint);
-
-  // Lazily cached inert DOM skeleton per (document, generation). NEVER holds owners/rows/requests.
-  const skeletonByDoc = new WeakMap<
-    object,
-    { readonly generation: number; readonly skeleton: Node }
-  >();
+  const [html, walkOps, targetCount, textTargetIndices, instructions, hasStructuralSlots, staticChunks, ssrOps] =
+    compileBlueprint<P>(rootBlueprint);
+  const cloneSkeleton = createHtmlTemplate(
+    html,
+    rootBlueprint.ns ? { svg: true } : undefined,
+    textTargetIndices.length
+      ? (s, doc) => {
+          const init = walkTemplateNodes(s, walkOps, targetCount);
+          for (const idx of textTargetIndices) {
+            const m = init[idx]!;
+            if (m.nodeType === 8 && m.parentNode) m.parentNode.replaceChild(doc.createTextNode(""), m);
+          }
+        }
+      : undefined,
+  );
 
   const instantiate = (props: P): R => {
-    const doc = document;
-    const isSsr = Boolean((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]);
+    const isSsr = isSsrEnv();
+    if (isSsr && (globalThis as Record<PropertyKey, unknown>)[SSR_STRING_MODE]) return createSsrHtmlChunk(renderSsrTemplateString(staticChunks, ssrOps, props)) as unknown as R;
 
+    const doc = document;
     let rootNode: Node;
-    if (isSsr) {
-      // Fresh tree per SSR render: zero shared mutable state across concurrent SSR requests.
-      rootNode = materializeBlueprintNode(doc, rootBlueprint);
-    } else {
-      const gen = globalTemplateGeneration;
-      let cached = skeletonByDoc.get(doc as unknown as object);
-      if (!cached || cached.generation !== gen) {
-        const skeleton = materializeBlueprintNode(doc, rootBlueprint);
-        cached = { generation: gen, skeleton };
-        skeletonByDoc.set(doc as unknown as object, cached);
+    let targets: Node[];
+    let hydrationRanges: Map<number, TemplateHydrationRange> | undefined;
+
+    const cursor = isSsr ? undefined : getHydrationCursor();
+    const adopted = cursor ? adoptTemplateRoot(rootBlueprint.tag, templateName) : null;
+    if (adopted) {
+      const hydTargets: Node[] = targetCount > 0 ? new Array(targetCount) : [];
+      const ranges = hasStructuralSlots ? new Map<number, TemplateHydrationRange>() : undefined;
+      if (hydrateWalkElement(adopted, rootBlueprint, props, hydTargets, ranges ?? new Map(), doc)) {
+        rootNode = adopted;
+        targets = hydTargets;
+        hydrationRanges = ranges;
+      } else {
+        warnHydrationMismatch(templateName, "child mismatch");
+        if (cursor) cursor.mismatched = true;
+        rootNode = cloneSkeleton(doc);
+        targets = targetCount > 0 ? walkTemplateNodes(rootNode, walkOps, targetCount) : [];
+        adopted.parentNode?.replaceChild(rootNode, adopted);
       }
-      rootNode = cached.skeleton.cloneNode(true);
+    } else {
+      rootNode = cloneSkeleton(doc);
+      targets = targetCount > 0 ? walkTemplateNodes(rootNode, walkOps, targetCount) : [];
     }
 
-    // Install reactive bindings & event listeners strictly on this clone under the current owner.
     for (let i = 0; i < instructions.length; i++) {
       const instr = instructions[i]!;
-      const target = resolveNodeByPath(rootNode, instr.path);
+      const target = targets[instr.i]!;
+      const k = instr.k;
+      const bind = <T>(c: () => T, a: (v: T) => void) => bindTemplateEffect(c, a);
+      if (k === "text") {
+        const tn = target as Text;
+        bind(() => instr.accessor(props), (v) => { const s = formatText(v); if (tn.data !== s) tn.data = s; });
+      } else if (k === "attr") bind(() => instr.accessor(props), (v) => applyAttrValue(target as Element, instr.name, v));
+      else if (k === "class") bind(() => classValueToString([instr.sc, ...instr.as.map((a: any) => a(props))]), (s) => applyClassString(target as Element, s));
+      else if (k === "style") {
+        let prev = new Set<string>();
+        bind(() => collectStyleObj(instr.ss, instr.as, props, false), (n) => { prev = applyStyleObject(target as Element, prev, n); });
+      } else if (k === "st") applyPropValue(target as Element, instr.name, instr.v);
+      else if (k === "prop") bind(() => instr.accessor(props), (v) => applyPropValue(target as Element, instr.name, v));
+      else if (k === "event") { if (!isSsr) delegateEvent(target as Element, instr.name, (ev) => instr.handler(props, ev)); }
+      else if (k === "ref") { if (!isSsr) { const c = instr.refCallback(target as Element, props); if (typeof c === "function") onCleanup(c); } }
+      else if (k === "child") mountChildAtAnchor(target as Comment, () => instr.accessor(props), hydrationRanges?.get(instr.i));
+      else if (k === "show") mountShowAtAnchor(target as Comment, () => instr.when(props), (v) => instr.render(v, props), instr.fallback ? () => instr.fallback!(props) : undefined, false, hydrationRanges?.get(instr.i));
+      else if (k === "for") mountTemplateForAnchor(target as Comment, () => instr.source(props), instr.options, props, hydrationRanges?.get(instr.i));
+    }
 
-      switch (instr.kind) {
-        case "text": {
-          const textNode = target as Text;
-          const accessor = instr.accessor;
-          bindTemplateEffect(
-            () => accessor(props),
-            (next) => {
-              const formatted = formatText(next);
-              if (textNode.data !== formatted) textNode.data = formatted;
-            },
-          );
-          break;
-        }
-        case "attr": {
-          const el = target as Element;
-          const attrName = instr.name;
-          const accessor = instr.accessor;
-          bindTemplateEffect(
-            () => accessor(props),
-            (next) => applyAttrValue(el, attrName, next),
-          );
-          break;
-        }
-        case "class": {
-          const el = target as Element;
-          const staticClass = instr.staticClass;
-          const accessors = instr.accessors;
-          bindTemplateEffect(
-            () => {
-              const parts: unknown[] = staticClass ? [staticClass] : [];
-              for (let j = 0; j < accessors.length; j++) {
-                parts.push(accessors[j]!(props));
-              }
-              return classValueToString(parts);
-            },
-            (next) => applyClassString(el, next),
-          );
-          break;
-        }
-        case "style": {
-          const style = (target as { style?: CSSStyleDeclaration }).style;
-          const { staticStyleEntries, accessors } = instr;
-          let prevMap = new Map<string, string>();
-          bindTemplateEffect(
-            () => {
-              const nextMap = new Map<string, string>(staticStyleEntries);
-              for (const acc of accessors) {
-                const obj = acc(props);
-                if (obj && typeof obj === "object") {
-                  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-                    if (v != null) nextMap.set(k.startsWith("--") ? k : camelToKebab(k), String(v));
-                  }
-                }
-              }
-              return nextMap;
-            },
-            (nextMap) => {
-              if (!style) return;
-              for (const k of prevMap.keys()) {
-                if (!nextMap.has(k)) style.removeProperty(k);
-              }
-              for (const [k, v] of nextMap) {
-                if (prevMap.get(k) !== v) style.setProperty(k, v);
-              }
-              prevMap = nextMap;
-            },
-          );
-          break;
-        }
-        case "static-prop": {
-          applyPropValue(target as Element, instr.name, instr.value);
-          break;
-        }
-        case "prop": {
-          const el = target as Element;
-          const propName = instr.name;
-          const accessor = instr.accessor;
-          bindTemplateEffect(
-            () => accessor(props),
-            (next) => applyPropValue(el, propName, next),
-          );
-          break;
-        }
-        case "event": {
-          if (isSsr) break;
-          const el = target as Element;
-          const eventName = instr.event;
-          const handler = instr.handler;
-          const listener = (event: Event): void => {
-            handler(props, event);
-          };
-          el.addEventListener(eventName, listener);
-          onCleanup(() => {
-            try {
-              el.removeEventListener(eventName, listener);
-            } catch {
-              /* ignore */
-            }
-          });
-          break;
-        }
-      }
+    if (activeDevtoolsTemplateScope !== undefined && !isSsr) {
+      activeDevtoolsTemplateScope.attach(rootNode, templateName, rootBlueprint.tag);
     }
 
     return rootNode as R;
   };
 
-  const userSlotCount = instructions.reduce(
-    (acc, instr) => acc + (instr.kind === "static-prop" ? 0 : 1),
-    0,
-  );
+  const userSlotCount = instructions.reduce((acc, instr) => acc + (instr.k === "st" ? 0 : 1), 0);
 
-  return Object.assign(instantiate, {
-    isTemplate: true as const,
-    slotCount: userSlotCount,
-    ...(templateName !== undefined ? { templateName } : {}),
-  });
+  const compiled: any = instantiate;
+  compiled.isTemplate = true;
+  compiled.slotCount = userSlotCount;
+  compiled.html = html;
+  compiled.walkOps = walkOps;
+  compiled.hasStructuralSlots = hasStructuralSlots;
+  if (templateName !== undefined) compiled.templateName = templateName;
+  return compiled as CompiledTemplate<P, R>;
 }
+
+/**
+ * Effect-style companion namespace for compiled DOM templates:
+ * - `Template.make` — alias for `createTemplate` (named & anonymous overloads)
+ * - `Template.is(value)` — type guard checking `value?.isTemplate === true`
+ * - `Template.invalidate` — alias for `invalidateTemplateCache`
+ */
+export const Template = {
+  make: createTemplate,
+  is: (value: unknown): value is CompiledTemplate<any, any> =>
+    isFn(value) && (value as any).isTemplate === true,
+  invalidate: invalidateTemplateCache,
+} as const;

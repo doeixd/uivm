@@ -7,11 +7,16 @@ export * from "./pagination.js";
 export * from "./commands-and-tracking.js";
 export * from "./route-contract.js";
 export {
+  Action,
   defineAction,
   isActionDef,
+  type ActionAuthorizeContext,
   type ActionDef,
+  type ActionHandlerContext,
+  type ActionImpl,
   type ActionSchemaInput,
   type DefineActionConfig,
+  type ImplementActionOptions,
 } from "./action.js";
 export * from "./fragment.js";
 export {
@@ -46,6 +51,7 @@ export {
   type Transport,
   type TransportStatus,
 } from "./transport.js";
+export * from "./scheduler.js";
 export * from "./client.js";
 export * from "./db.js";
 export * from "./derived.js";
@@ -62,3 +68,11 @@ export {
   type SsrPayload,
 } from "./hydrate.js";
 export * from "./browser.js";
+export type {
+  CompiledPlanBundle,
+  CompiledViewPlan,
+  MergedCutClientRefinement,
+  MergedCutPlan,
+  PushdownPredicateIr,
+  RouteSsrPlan,
+} from "./optimizer.js";

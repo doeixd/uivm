@@ -578,6 +578,7 @@ export function mountDerivedView<BaseRow, OutRow>(
     updateParams: (p) => parent.updateParams(p),
     loadMore: (d) => parent.loadMore(d),
     windowLimit: () => parent.windowLimit(),
+    coverage: () => parent.coverage(),
     dispose: () => disposeSelf(),
     stats: (): MountStats => ({
       ...parent.stats(),

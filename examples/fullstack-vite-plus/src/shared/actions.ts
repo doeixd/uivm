@@ -14,3 +14,17 @@ export const switchRoleAction = defineAction({
     role: Schema.Literals(["admin", "member"]),
   }),
 });
+
+/**
+ * Toggle artificial server-side API latency (ms) to observe UIVM progressive
+ * transitions, skeletons, optimistic writes, and paginated `loadMore` streaming.
+ */
+export const setApiDelayAction = defineAction({
+  name: "demo.setApiDelay",
+  input: Schema.Struct({
+    delayMs: Schema.Number,
+  }),
+  output: Schema.Struct({
+    delayMs: Schema.Number,
+  }),
+});

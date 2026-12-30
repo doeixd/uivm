@@ -19,7 +19,7 @@ import {
   type IvmAuthError,
 } from "@doeixd/uivm-core";
 import { isActionDef, type ActionDef } from "./action.js";
-import type { ActionResult, IvmClient, MountedView } from "./client.js";
+import type { ActionResult, IvmClient, MountedView, PreloadHandle, PreloadOptions } from "./client.js";
 import {
   bindCommand,
   commandFromAction,
@@ -42,12 +42,15 @@ import {
   defineRouter,
   isRouteNotFound,
   isRouteRedirect,
+  validateRouteTransitionPolicy,
   type ExtractPathParams,
   type HeadDescriptor,
   type RouteDef,
   type RouteGuardContext,
   type RouteNotFound,
+  type RoutePrefetchSpec,
   type RouteRedirect,
+  type RouteTransitionPolicy,
   type RouterConfig,
   type RouterDefinition,
 } from "./router.js";
@@ -1129,6 +1132,16 @@ interface RouteContractInternal {
   )[];
   readonly beforeEnter?: RouteDef["beforeEnter"];
   readonly head?: RouteDef["head"];
+  readonly transition?: RouteTransitionPolicy;
+  readonly prefetchFn?: (ctx: {
+    readonly params: Readonly<Record<string, string>>;
+    readonly query: Readonly<Record<string, unknown>>;
+    readonly views: Readonly<Record<string, MountedView<any>>>;
+    readonly resolved: Readonly<Record<string, unknown>>;
+    readonly client: IvmClient;
+    readonly recent: readonly string[];
+    readonly signal: AbortSignal;
+  }) => readonly RoutePrefetchSpec[] | void;
   readonly children: readonly AnyRouteContract[];
   readonly renderFn?: RouteSurfaceRenderFn<any, any, any, any, any, any>;
 }
@@ -1249,6 +1262,27 @@ export interface RouteContract<
         }) => HeadDescriptor),
   ): RouteContract<Id, Path, TParams, TViews, TState, TActions, TResolved, Out>;
 
+  /** Declare progressive transition hold/indicator/waitFor policy for this route. */
+  transition(
+    policy: RouteTransitionPolicy,
+  ): RouteContract<Id, Path, TParams, TViews, TState, TActions, TResolved, Out>;
+
+  /**
+   * Declare speculative background prefetches evaluated ONLY on the client after
+   * foreground guards pass. Excluded from SSR `dehydrate`, required views, and loaders.
+   */
+  prefetch(
+    fn: (ctx: {
+      readonly params: TParams;
+      readonly query: Readonly<Record<string, unknown>>;
+      readonly views: ResolvedPageViews<TViews>;
+      readonly resolved: TResolved;
+      readonly client: IvmClient;
+      readonly recent: readonly string[];
+      readonly signal: AbortSignal;
+    }) => readonly RoutePrefetchSpec[] | void,
+  ): RouteContract<Id, Path, TParams, TViews, TState, TActions, TResolved, Out>;
+
   children(
     children: readonly AnyRouteContract[],
   ): RouteContract<Id, Path, TParams, TViews, TState, TActions, TResolved, Out>;
@@ -1333,6 +1367,7 @@ function dryRunValidateContract(internal: RouteContractInternal): {
   const actionOwners = new Map<string, string>();
   const actionsSeen: Record<string, RouteActionInput> = {};
 
+  let anyDynamicViewsSkipped = false;
   const tryEval = <T>(fn: () => T): T | undefined => {
     try {
       return fn();
@@ -1340,6 +1375,7 @@ function dryRunValidateContract(internal: RouteContractInternal): {
       // ALWAYS propagate RouteContractError (contradictory modifiers, alias conflict, cycle!)
       if (err instanceof RouteContractError) throw err;
       // Ignore runtime errors caused by missing async `resolved` / `deps` during static dry-run
+      anyDynamicViewsSkipped = true;
       return undefined;
     }
   };
@@ -1395,6 +1431,27 @@ function dryRunValidateContract(internal: RouteContractInternal): {
       typeof own.source === "function" ? tryEval(() => (own.source as Function)(dummyCtx)) : own.source;
     if (evaluated) {
       mergeNoAliasConflict("action", actionsSeen, actionOwners, evaluated, own.owner);
+    }
+  }
+
+  if (internal.transition) {
+    try {
+      validateRouteTransitionPolicy(internal.transition, internal.id);
+    } catch (err) {
+      throw new RouteContractError(
+        "INVALID_MODIFIER",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    if (!anyDynamicViewsSkipped && internal.transition.waitFor) {
+      for (const ref of internal.transition.waitFor) {
+        if (typeof ref === "string" && !(ref in viewsSeen)) {
+          throw new RouteContractError(
+            "INVALID_MODIFIER",
+            `Route "${internal.id}": transition.waitFor references unknown view alias "${ref}".`,
+          );
+        }
+      }
     }
   }
 
@@ -1861,10 +1918,65 @@ function makeRouteContract(internal: RouteContractInternal): AnyRouteContract {
 
     const rendered = internal.renderFn ? internal.renderFn(ctx) : undefined;
 
+    // Launch optional route `.prefetch(...)` entries strictly as speculative leases
+    // (never fail mount, cancelled cleanly on route leave / dispose!)
+    const prefetchController = new AbortController();
+    const speculativeCancels: Array<() => void> = [];
+    if (internal.prefetchFn && !signal.aborted) {
+      try {
+        const specs = internal.prefetchFn({
+          params: matched.params,
+          query: matched.query,
+          views: mountedViews,
+          resolved: resolvedContract.resolved,
+          client,
+          recent: [],
+          signal: prefetchController.signal,
+        });
+        if (Array.isArray(specs)) {
+          for (const spec of specs.slice(0, 16)) {
+            if (!spec || !spec.view) continue;
+            try {
+              const opts: PreloadOptions = {
+                priority: spec.priority ?? "background",
+                ...(spec.strategy !== undefined ? { strategy: spec.strategy } : {}),
+                ...(spec.chunkSize !== undefined ? { chunkSize: spec.chunkSize } : {}),
+                ...(spec.maxRows !== undefined ? { maxRows: spec.maxRows } : {}),
+                ...(spec.ttlMs !== undefined ? { ttlMs: spec.ttlMs } : {}),
+                ...(spec.deadlineMs !== undefined ? { deadlineMs: spec.deadlineMs } : {}),
+                ...(spec.fallback !== undefined ? { fallback: spec.fallback } : {}),
+                signal: prefetchController.signal,
+              };
+              const res = client.preload(spec.view, spec.params, opts);
+              if (typeof res === "function") {
+                speculativeCancels.push(() => res());
+                const maybeHandle = res as PreloadHandle;
+                if (maybeHandle.done && typeof maybeHandle.done.then === "function") {
+                  maybeHandle.done.catch(() => {});
+                }
+              }
+            } catch {
+              /* speculation failure must never fail route mount */
+            }
+          }
+        }
+      } catch {
+        /* speculation failure must never fail route mount */
+      }
+    }
+
     let disposed = false;
     const dispose = () => {
       if (disposed) return;
       disposed = true;
+      prefetchController.abort();
+      for (const c of speculativeCancels) {
+        try {
+          c();
+        } catch {
+          /* ignore */
+        }
+      }
       for (const u of staticUnsubs) u();
       for (const c of preloadCancels) c();
       for (const item of ownedMounts) {
@@ -1969,6 +2081,21 @@ function makeRouteContract(internal: RouteContractInternal): AnyRouteContract {
       ...(internal.queryCodecs ? { query: internal.queryCodecs } : {}),
       ...(surfaceObj ? { surface: surfaceObj } : {}),
       ...(staticViewDefs.length > 0 ? { views: staticViewDefs } : {}),
+      ...(internal.transition ? { transition: internal.transition } : {}),
+      ...(internal.prefetchFn
+        ? {
+            prefetch: (ctx: any) =>
+              internal.prefetchFn!({
+                params: ctx.params,
+                query: ctx.query,
+                views: ctx.views,
+                resolved: {},
+                client: ctx.client,
+                recent: ctx.recent,
+                signal: ctx.signal,
+              }),
+          }
+        : {}),
       ...(internal.beforeEnter ? { beforeEnter: internal.beforeEnter } : {}),
       ...(internal.head ? { head: internal.head } : {}),
       ...(childDefs ? { children: childDefs } : {}),
@@ -2034,6 +2161,18 @@ function makeRouteContract(internal: RouteContractInternal): AnyRouteContract {
       makeRouteContract({
         ...internal,
         head,
+      }),
+
+    transition: (policy: RouteTransitionPolicy) =>
+      makeRouteContract({
+        ...internal,
+        transition: policy,
+      }),
+
+    prefetch: (fn: any) =>
+      makeRouteContract({
+        ...internal,
+        prefetchFn: fn,
       }),
 
     children: (children: readonly AnyRouteContract[]) =>

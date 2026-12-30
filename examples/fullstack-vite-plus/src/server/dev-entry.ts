@@ -10,6 +10,6 @@ const runtime = createPulseRuntime({
 export default {
   handler: runtime.handler,
   ssr: runtime.ssr,
-  getExtra: () => ({ role: runtime.getRole() }),
+  getExtra: () => ({ role: runtime.getRole(), apiDelayMs: runtime.getDelayMs() }),
   dispose: () => runtime.close(),
 };

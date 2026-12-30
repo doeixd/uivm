@@ -112,6 +112,18 @@ export function isActionDef(value: unknown): value is ActionDef<any, any> {
 }
 
 /**
+ * Effect-style companion namespace for typed server actions:
+ * - `Action.make`: alias for `defineAction`
+ * - `Action.implement`: alias for `implementAction`
+ * - `Action.is`: type guard alias for `isActionDef`
+ */
+export const Action = {
+  make: defineAction,
+  implement: implementAction,
+  is: isActionDef,
+} as const;
+
+/**
  * Validates `value` against a Standard Schema v1 (or Effect Schema) and throws
  * a structured `IvmValidationError` (with `issues`) on failure.
  */

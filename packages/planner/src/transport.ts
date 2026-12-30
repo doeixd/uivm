@@ -1,4 +1,12 @@
-import { decodeDeltaFrame, parseDeltaFrame, stringifyDeltaFrame, type DeltaFrame } from "@doeixd/uivm-core";
+import {
+  decodeDeltaFrame,
+  parseDeltaFrame,
+  stringifyDeltaFrame,
+  type DeltaFrame,
+  type Priority,
+} from "@doeixd/uivm-core";
+
+export type { Priority };
 
 export interface BatchMutationOp {
   readonly table: string;
@@ -17,6 +25,12 @@ export type ClientMessage =
       readonly view: string;
       readonly params: Record<string, readonly unknown[]>;
       readonly paramEpoch?: number;
+      readonly planFingerprint?: string;
+      readonly priority?: Priority;
+      readonly window?: {
+        readonly requestId: number;
+        readonly limit: number;
+      };
     }
   | {
       readonly type: "updateParams";
@@ -28,6 +42,15 @@ export type ClientMessage =
       readonly type: "setLimit";
       readonly cutId: string;
       readonly limit: number;
+      readonly paramEpoch?: number;
+      readonly requestId?: number;
+      readonly priority?: Priority;
+    }
+  | {
+      readonly type: "setPriority";
+      readonly cutId: string;
+      readonly paramEpoch?: number;
+      readonly priority: Priority;
     }
   | { readonly type: "unsubscribe"; readonly cutId: string }
   | {
@@ -586,6 +609,7 @@ export function createSseTransportHandler(
       t === "subscribe" ||
       t === "updateParams" ||
       t === "setLimit" ||
+      t === "setPriority" ||
       t === "unsubscribe" ||
       t === "mutate" ||
       t === "mutateBatch" ||

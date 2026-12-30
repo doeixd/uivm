@@ -65,7 +65,7 @@ export const activeProjectView = view("activeProject", {
       .select(({ projects: proj }) => ProjectCardFragment.select(q, proj, t)),
 });
 
-/** Parameterized cut: lean issues for the active `:projectId` (comment bodies/authors stay off the wire!). */
+/** Parameterized cut: lean issues for the active `:projectId` (newest first, paginated in 25-row windows!). */
 export const projectIssuesView = view("projectIssues", {
   from: { issues },
   params: { projectId: param.string("p-core") },
@@ -74,8 +74,8 @@ export const projectIssuesView = view("projectIssues", {
       .from({ issues: t.issues })
       .where(({ issues: i }) => eq(i.projectId, p.projectId))
       .select(({ issues: i }) => IssueRowFragment.select(q, i, t))
-      .orderBy(({ issues: i }) => i.id)
-      .limit(100),
+      .orderBy(({ issues: i }) => i.createdAt, "desc")
+      .limit(25),
 });
 
 /** Live grouped aggregate: comment count per issueId (pure-server aggregate; full comments never cross the wire for list views!). */

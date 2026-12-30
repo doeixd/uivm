@@ -62,8 +62,70 @@ import {
   type TagBuilder,
   type WritableField,
 } from "./types.js";
+import {
+  applyAttrValue,
+  applyClassString,
+  applyPropValue,
+  applyStyleObject,
+  camelToKebab,
+  classValueToString,
+  cleanupDetachedDelegationRoot,
+  FORBIDDEN_PROPS,
+  formatText,
+  getHydrationCursor,
+  isDomNode,
+  isFn,
+  isOnProp,
+  isSsrEnv,
+  primText,
+  PROP_PROP_NAMES,
+  serializeSsrChild,
+  SSR_FLAG,
+  SVG_TAGS,
+  withDetachedDelegationRoot,
+  withHydrationCursor,
+  withSuspendedHydrationCursor,
+} from "./template-runtime.js";
 
 export * from "./types.js";
+export {
+  _$delegateEvent,
+  _$escape,
+  _$escapeAttr,
+  _$hydrateAdopt,
+  _$insert,
+  _$setAttr,
+  _$setClass,
+  _$setProp,
+  _$setStyle,
+  _$setText,
+  _$spread,
+  _$ssr,
+  _$template,
+  _$walk,
+  adoptTemplateRoot,
+  createHtmlTemplate,
+  createSsrHtmlChunk,
+  delegateEvent,
+  escapeHtmlAttr,
+  escapeHtmlText,
+  getHydrationCursor,
+  getTemplateGeneration,
+  invalidateTemplateCache,
+  isSsrHtmlChunk,
+  SSR_TEMPLATE_BRAND,
+  WALK_CAPTURE,
+  WALK_FIRST,
+  WALK_NEXT,
+  WALK_PARENT,
+  walkTemplateNodes,
+  withHydrationCursor,
+  type HtmlTemplateFactory,
+  type HtmlTemplateOptions,
+  type HtmlTemplateWrapper,
+  type HydrationCursor,
+  type SsrHtmlNode,
+} from "./template-runtime.js";
 export * from "./ux.js";
 export * from "./head.js";
 export * from "./hotkeys.js";
@@ -73,6 +135,9 @@ export { createDialog } from "./dialog.js";
 export { flush, untrack };
 
 export type Html = BaseHtml;
+
+const OWNED = { ownedWrite: true } as any;
+const OWNED_RAW = { equals: false, ownedWrite: true } as any;
 
 /** Registers a cleanup callback on the active Solid owner (no-op if called outside an owner). */
 export function onCleanup(fn: () => void): void {
@@ -97,271 +162,50 @@ export const isAttrDescriptor = (value: unknown): value is AttrDescriptor =>
   value !== null &&
   (value as { [ATTR_BRAND]?: unknown })[ATTR_BRAND] === true;
 
-const camelToKebab = (name: string): string =>
-  name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
-
-const EVENT_NAMES: Record<string, string> = {
-  DoubleClick: "dblclick",
-  Dblclick: "dblclick",
-};
-
-const PROP_NAMES: Record<string, string> = {
-  Value: "value",
-  Checked: "checked",
-  Selected: "selected",
-  Indeterminate: "indeterminate",
-  Disabled: "disabled",
-  Readonly: "readOnly",
-};
-
-const ATTR_NAMES: Record<string, string> = {
-  Type: "type",
-  Id: "id",
-  Name: "name",
-  Title: "title",
-  Placeholder: "placeholder",
-  Href: "href",
-  Src: "src",
-  Alt: "alt",
-  Role: "role",
-  Rel: "rel",
-  Target: "target",
-  HtmlFor: "for",
-  For: "for",
-  Lang: "lang",
-  Dir: "dir",
-  Action: "action",
-  Method: "method",
-  Autocomplete: "autocomplete",
-  Tabindex: "tabindex",
-  Colspan: "colspan",
-  Rowspan: "rowspan",
-  Rows: "rows",
-  Cols: "cols",
-  Min: "min",
-  Max: "max",
-  Step: "step",
-  Width: "width",
-  Height: "height",
-  Required: "required",
-  Hidden: "hidden",
-  Multiple: "multiple",
-  Autofocus: "autofocus",
-  Novalidate: "novalidate",
-  Contenteditable: "contenteditable",
-};
+const EVENT_NAMES: Record<string, string> = { DoubleClick: "dblclick", Dblclick: "dblclick" };
 
 function helperDescriptor(name: string, args: ReadonlyArray<unknown>): AttrDescriptor {
-  if (name === "Class") {
-    const value = args.length <= 1 ? args[0] : args;
-    return descriptor("class", value);
-  }
-  if (name === "Style") return descriptor("style", args[0]);
-  if (name === "Key") return descriptor("key", args[0]);
-  if (name === "Ref") return descriptor("ref", args[0]);
+  if (name === "Class") return descriptor("class", args.length <= 1 ? args[0] : args);
+  if (name === "Style" || name === "Key" || name === "Ref") return descriptor(name.toLowerCase() as any, args[0]);
   if (name === "Attr") return descriptor("attr", args[1], String(args[0] ?? ""));
   if (name.startsWith("On") && name.length > 2) {
     const rest = name.slice(2);
-    const eventName = EVENT_NAMES[rest] ?? rest.toLowerCase();
-    return descriptor("event", args[0], eventName);
+    return descriptor("event", args[0], EVENT_NAMES[rest] ?? rest.toLowerCase());
   }
-  if (name.startsWith("Aria") && name.length > 4) {
-    return descriptor("attr", args[0], `aria-${name.slice(4).toLowerCase()}`);
-  }
-  if (name.startsWith("Data") && name.length > 4) {
-    return descriptor("attr", args[0], `data-${camelToKebab(name.slice(4))}`);
-  }
-  if (name in PROP_NAMES) return descriptor("prop", args[0], PROP_NAMES[name]);
-  if (name in ATTR_NAMES) return descriptor("attr", args[0], ATTR_NAMES[name]);
-  return descriptor("attr", args[0], camelToKebab(name));
+  if (name.startsWith("Aria") && name.length > 4) return descriptor("attr", args[0], `aria-${name.slice(4).toLowerCase()}`);
+  if (name.startsWith("Data") && name.length > 4) return descriptor("attr", args[0], `data-${camelToKebab(name.slice(4))}`);
+  const pn = PROP_PROP_NAMES[name.toLowerCase()];
+  if (pn) return descriptor("prop", args[0], pn);
+  return descriptor("attr", args[0], name === "HtmlFor" ? "for" : camelToKebab(name));
 }
 
-const PROP_PROP_NAMES: Record<string, string> = {
-  value: "value",
-  checked: "checked",
-  selected: "selected",
-  indeterminate: "indeterminate",
-  disabled: "disabled",
-  readonly: "readOnly",
-  readOnly: "readOnly",
-};
-
-const HTML_PROP_ATTR_ALIASES: Record<string, string> = {
+const SPECIAL_PROP_ATTRS: Record<string, string> = {
   htmlFor: "for",
-  tabIndex: "tabindex",
-  autoComplete: "autocomplete",
-  autoFocus: "autofocus",
-  autoPlay: "autoplay",
-  colSpan: "colspan",
-  rowSpan: "rowspan",
-  contentEditable: "contenteditable",
-  crossOrigin: "crossorigin",
-  dateTime: "datetime",
-  encType: "enctype",
-  enterKeyHint: "enterkeyhint",
-  fetchPriority: "fetchpriority",
-  formAction: "formaction",
-  formMethod: "formmethod",
-  formNoValidate: "formnovalidate",
-  formTarget: "formtarget",
-  hrefLang: "hreflang",
   httpEquiv: "http-equiv",
-  inputMode: "inputmode",
-  isMap: "ismap",
-  maxLength: "maxlength",
-  minLength: "minlength",
-  noModule: "nomodule",
-  noValidate: "novalidate",
-  playsInline: "playsinline",
-  popoverTarget: "popovertarget",
-  popoverTargetAction: "popovertargetaction",
-  referrerPolicy: "referrerpolicy",
-  spellCheck: "spellcheck",
-  srcDoc: "srcdoc",
-  srcLang: "srclang",
-  srcSet: "srcset",
-  useMap: "usemap",
-  charSet: "charset",
-  allowFullScreen: "allowfullscreen",
   acceptCharset: "accept-charset",
-};
-
-const SVG_HYPHEN_ATTR_ALIASES: Record<string, string> = {
-  strokeWidth: "stroke-width",
-  strokeLinecap: "stroke-linecap",
-  strokeLinejoin: "stroke-linejoin",
-  strokeDasharray: "stroke-dasharray",
-  strokeDashoffset: "stroke-dashoffset",
-  strokeOpacity: "stroke-opacity",
-  strokeMiterlimit: "stroke-miterlimit",
-  fillOpacity: "fill-opacity",
-  fillRule: "fill-rule",
-  clipPath: "clip-path",
-  clipRule: "clip-rule",
-  stopColor: "stop-color",
-  stopOpacity: "stop-opacity",
-  textAnchor: "text-anchor",
-  dominantBaseline: "dominant-baseline",
-  fontSize: "font-size",
-  fontWeight: "font-weight",
-  fontFamily: "font-family",
-  letterSpacing: "letter-spacing",
-  vectorEffect: "vector-effect",
-  paintOrder: "paint-order",
-  shapeRendering: "shape-rendering",
   xlinkHref: "xlink:href",
 };
-
-const SVG_CASE_SENSITIVE_ATTRS = new Set([
-  "viewBox",
-  "preserveAspectRatio",
-  "gradientUnits",
-  "gradientTransform",
-  "patternUnits",
-  "patternTransform",
-  "patternContentUnits",
-  "clipPathUnits",
-  "filterUnits",
-  "primitiveUnits",
-  "maskUnits",
-  "maskContentUnits",
-  "markerUnits",
-  "markerWidth",
-  "markerHeight",
-  "refX",
-  "refY",
-  "stdDeviation",
-  "pathLength",
-  "spreadMethod",
-  "startOffset",
-  "textLength",
-  "lengthAdjust",
-  "baseFrequency",
-  "numOctaves",
-  "stitchTiles",
-  "surfaceScale",
-  "specularConstant",
-  "specularExponent",
-  "diffuseConstant",
-  "kernelMatrix",
-  "kernelUnitLength",
-  "targetX",
-  "targetY",
-  "edgeMode",
-  "tableValues",
-  "xChannelSelector",
-  "yChannelSelector",
-  "calcMode",
-  "keyTimes",
-  "keySplines",
-  "repeatCount",
-  "repeatDur",
-  "attributeName",
-  "attributeType",
-  "zoomAndPan",
-  "contentScriptType",
-  "contentStyleType",
-  "systemLanguage",
-  "requiredExtensions",
-  "requiredFeatures",
-]);
-
-const FORBIDDEN_PROPS = new Set([
-  "innerHTML",
-  "outerHTML",
-  "dangerouslySetInnerHTML",
-  "children",
-]);
+const KEBAB_SVG_RE = /^(stroke[A-Z]\w*|fill(Opacity|Rule)|clip(Path|Rule)|stop(Color|Opacity)|font(Size|Weight|Family)|textAnchor|dominantBaseline|letterSpacing|vectorEffect|paintOrder|shapeRendering)$/;
 
 function flattenAttrs(attrs: AttrsInput | undefined, out: AttrDescriptor[]): void {
-  if (attrs === null || attrs === undefined || attrs === false) return;
-  if (Array.isArray(attrs)) {
-    for (const item of attrs) flattenAttrs(item as AttrsInput, out);
-    return;
-  }
-  if (isAttrDescriptor(attrs)) out.push(attrs);
+  if (!attrs) return;
+  if (Array.isArray(attrs)) for (const item of attrs) flattenAttrs(item as AttrsInput, out);
+  else if (isAttrDescriptor(attrs)) out.push(attrs);
 }
 
-const isPropsObject = (value: unknown): value is Record<string, unknown> => {
-  if (value === null || typeof value !== "object") return false;
-  if (Array.isArray(value)) return false;
-  if (isAttrDescriptor(value)) return false;
-  if (isDomNode(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+export const isPropsObject = (v: unknown): v is Record<string, unknown> => {
+  if (!v || typeof v !== "object" || Array.isArray(v) || isAttrDescriptor(v) || isDomNode(v)) return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
 };
 
-function descriptorTier(d: AttrDescriptor): number {
-  if (d.kind === "attr") {
-    if (d.name === "type") return 0;
-    if (d.name === "min" || d.name === "max" || d.name === "step") return 1;
-    return 2;
-  }
-  if (d.kind === "class" || d.kind === "style" || d.kind === "key") return 2;
-  if (d.kind === "prop") return 3;
-  if (d.kind === "event") return 4;
-  return 5; // ref
-}
+const descriptorTier = (d: AttrDescriptor): number =>
+  d.kind === "attr"
+    ? d.name === "type" ? 0 : d.name === "min" || d.name === "max" || d.name === "step" ? 1 : 2
+    : d.kind === "prop" ? 3 : d.kind === "event" ? 4 : d.kind === "ref" ? 5 : 2;
 
-function orderDescriptors(descriptors: AttrDescriptor[]): AttrDescriptor[] {
-  if (descriptors.length <= 1) return descriptors;
-  const buckets: [
-    AttrDescriptor[],
-    AttrDescriptor[],
-    AttrDescriptor[],
-    AttrDescriptor[],
-    AttrDescriptor[],
-    AttrDescriptor[],
-  ] = [[], [], [], [], [], []];
-  for (const d of descriptors) {
-    buckets[descriptorTier(d)]!.push(d);
-  }
-  const out: AttrDescriptor[] = [];
-  for (const bucket of buckets) {
-    for (const d of bucket) out.push(d);
-  }
-  return out;
-}
+const orderDescriptors = (d: AttrDescriptor[]): AttrDescriptor[] =>
+  d.length <= 1 ? d : d.sort((a, b) => descriptorTier(a) - descriptorTier(b));
 
 /**
  * Normalizes either a descriptor `AttrsInput` or a typed plain props object into
@@ -373,177 +217,85 @@ export function normalizeAttrsInput(
   tag: string,
   input: TagAttrsInput<any> | Record<string, unknown> | undefined,
 ): AttrDescriptor[] {
-  if (input === null || input === undefined || input === false) return [];
-
-  // Existing descriptor / descriptor-array path: preserve descriptor-only semantics,
-  // while still ensuring `type` precedes dependent properties like `value`/`checked`.
+  if (input == null || input === false) return [];
   if (!isPropsObject(input)) {
     const out: AttrDescriptor[] = [];
     flattenAttrs(input as AttrsInput, out);
-    if (out.length <= 1) return out;
-    const typeFirst: AttrDescriptor[] = [];
-    const rest: AttrDescriptor[] = [];
-    for (const d of out) {
-      if (d.kind === "attr" && d.name === "type") typeFirst.push(d);
-      else rest.push(d);
-    }
-    return typeFirst.length > 0 ? [...typeFirst, ...rest] : out;
+    return out.length > 1 ? orderDescriptors(out) : out;
   }
 
   const raw: AttrDescriptor[] = [];
   const owners = new Map<string, string>();
-  const claim = (slot: string, displayKey: string, source: string): void => {
-    const prev = owners.get(slot);
-    if (prev !== undefined) {
-      throw new Error(
-        `Conflicting "${displayKey}" on <${tag}>: cannot be owned by both ${prev} and ${source}.`,
-      );
-    }
-    owners.set(slot, source);
-  };
-  const registerDescriptor = (
-    d: AttrDescriptor,
-    source: string,
-    displayKey?: string,
-  ): void => {
-    if (d.kind === "prop") {
-      claim(`prop:${d.name}`, displayKey ?? d.name!, source);
-    } else if (d.kind === "attr") {
-      claim(`attr:${d.name}`, displayKey ?? d.name!, source);
-    } else if (d.kind === "event") {
-      claim(`event:${d.name}`, displayKey ?? d.name!, source);
-    } else if (d.kind === "style") {
-      claim("style", "style", source);
+  const reg = (d: AttrDescriptor, src: string, disp?: string) => {
+    const k = d.kind;
+    if (k === "prop" || k === "attr" || k === "event" || k === "style") {
+      const slot = k === "style" ? k : `${k}:${d.name}`;
+      const prev = owners.get(slot);
+      if (prev) throw new Error(`Conflicting "${disp ?? d.name ?? k}" on <${tag}>: both ${prev} and ${src}.`);
+      owners.set(slot, src);
     }
     raw.push(d);
   };
 
-  // 1. Descriptor bundle bridge (`attrs`) — flattened first, never emitted as an HTML attribute.
-  let bundleTypeValue: unknown = undefined;
-  const bundleInput = input.attrs;
-  if (bundleInput !== null && bundleInput !== undefined && bundleInput !== false) {
-    const bundleDescriptors: AttrDescriptor[] = [];
-    flattenAttrs(bundleInput as AttrsInput, bundleDescriptors);
-    for (const d of bundleDescriptors) {
-      if (d.kind === "attr" && d.name === "type") bundleTypeValue = d.value;
-      registerDescriptor(d, "attrs");
+  let bundleType: unknown;
+  if (input.attrs != null && input.attrs !== false) {
+    const b: AttrDescriptor[] = [];
+    flattenAttrs(input.attrs as AttrsInput, b);
+    for (const d of b) {
+      if (d.kind === "attr" && d.name === "type") bundleType = d.value;
+      reg(d, "attrs");
     }
   }
 
-  // 2. Direct object props.
   for (const [key, value] of Object.entries(input)) {
     if (key === "attrs" || key === "bind") continue;
     if (FORBIDDEN_PROPS.has(key)) {
-      if (key === "children") {
-        throw new Error(
-          `Invalid prop "children" on <${tag}>: pass children as arguments after the props object.`,
-        );
-      }
       throw new Error(
-        `Forbidden prop "${key}" on <${tag}>: raw HTML props are not supported.`,
+        key === "children"
+          ? `Invalid prop "children" on <${tag}>: pass children as arguments.`
+          : `Forbidden prop "${key}" on <${tag}>: raw HTML props are not supported.`,
       );
     }
     if (value === undefined) continue;
-
-    if (key === "class") {
-      raw.push(descriptor("class", value));
-      continue;
-    }
-    if (key === "style") {
-      registerDescriptor(descriptor("style", value), 'prop "style"', "style");
-      continue;
-    }
-    if (key === "ref") {
-      if (typeof value !== "function") {
-        throw new TypeError(`Invalid "ref" prop on <${tag}>: expected a function.`);
-      }
+    if (key === "class" || key === "key") {
+      raw.push(descriptor(key, value));
+    } else if (key === "style") {
+      reg(descriptor("style", value), 'prop "style"', "style");
+    } else if (key === "ref") {
+      if (!isFn(value)) throw new TypeError(`Invalid "ref" on <${tag}>.`);
       raw.push(descriptor("ref", value));
-      continue;
-    }
-    if (key === "key") {
-      raw.push(descriptor("key", value));
-      continue;
-    }
-    if (
-      key.length > 2 &&
-      key.startsWith("on") &&
-      key.charCodeAt(2) >= 65 &&
-      key.charCodeAt(2) <= 90
-    ) {
-      if (typeof value !== "function") {
-        throw new TypeError(
-          `Invalid event handler "${key}" on <${tag}>: expected a function.`,
-        );
-      }
+    } else if (isOnProp(key)) {
+      if (!isFn(value)) throw new TypeError(`Invalid handler "${key}" on <${tag}>.`);
       const rest = key.slice(2);
-      const eventName = EVENT_NAMES[rest] ?? rest.toLowerCase();
-      registerDescriptor(
-        descriptor("event", value, eventName),
-        `prop "${key}"`,
-        `${eventName} (${key})`,
-      );
-      continue;
-    }
-    if (key in PROP_PROP_NAMES) {
-      const propName = PROP_PROP_NAMES[key]!;
-      registerDescriptor(descriptor("prop", value, propName), `prop "${key}"`, propName);
-      continue;
-    }
-    const attrName =
-      key.startsWith("aria-") || key.startsWith("data-")
-        ? key
-        : SVG_CASE_SENSITIVE_ATTRS.has(key)
+      const ev = EVENT_NAMES[rest] ?? rest.toLowerCase();
+      reg(descriptor("event", value, ev), `prop "${key}"`, `${ev} (${key})`);
+    } else if (key in PROP_PROP_NAMES) {
+      const pn = PROP_PROP_NAMES[key]!;
+      reg(descriptor("prop", value, pn), `prop "${key}"`, pn);
+    } else {
+      const an =
+        key.startsWith("aria-") || key.startsWith("data-")
           ? key
-          : key in HTML_PROP_ATTR_ALIASES
-            ? HTML_PROP_ATTR_ALIASES[key]!
-            : key in SVG_HYPHEN_ATTR_ALIASES
-              ? SVG_HYPHEN_ATTR_ALIASES[key]!
-              : key;
-    registerDescriptor(descriptor("attr", value, attrName), `prop "${key}"`, attrName);
+          : SPECIAL_PROP_ATTRS[key] ?? (!SVG_TAGS.has(tag) ? key.toLowerCase() : key === "tabIndex" ? "tabindex" : KEBAB_SVG_RE.test(key) ? camelToKebab(key) : key);
+      reg(descriptor("attr", value, an), `prop "${key}"`, an);
+    }
   }
 
-  // 3. Optional writable lens binding (`bind`) — lowered to existing binders, never an HTML attribute.
   const bindVal = input.bind;
   if (bindVal !== undefined) {
-    if (!isWritableField(bindVal)) {
-      throw new TypeError(
-        `Invalid "bind" prop on <${tag}>: expected a WritableField ({ get, set }).`,
-      );
-    }
-    let bindDescriptors: readonly AttrDescriptor[];
-    if (tag === "select") {
-      bindDescriptors = bindSelect(bindVal as WritableField<string>);
-    } else if (tag === "textarea") {
-      bindDescriptors = bindInput(bindVal as WritableField<string>);
-    } else if (tag === "input") {
-      const rawType = input.type !== undefined ? input.type : bundleTypeValue;
-      if (typeof rawType === "function") {
-        throw new Error(
-          'Cannot use "bind" on <input> with a dynamic "type"; pass an explicit binder via "attrs".',
-        );
-      }
-      if (rawType === "checkbox") {
-        const cbField = bindVal as WritableField<boolean>;
-        // `type="checkbox"` is already declared on the element (via `type` prop or `attrs`).
-        bindDescriptors = [
-          descriptor("prop", () => cbField.get(), "checked"),
-          descriptor("event", (v: unknown) => cbField.set(Boolean(v)), "change"),
-        ];
-      } else if (rawType === "radio") {
-        throw new Error(
-          'Cannot use "bind" on <input type="radio">; use "checked" and "onChange" instead.',
-        );
-      } else {
-        bindDescriptors = bindInput(bindVal as WritableField<string>);
-      }
-    } else {
-      throw new Error(
-        `"bind" prop is only supported on <input>, <textarea>, and <select>, not <${tag}>.`,
-      );
-    }
-    for (const d of bindDescriptors) {
-      registerDescriptor(d, "bind");
-    }
+    if (!isWritableField(bindVal)) throw new TypeError(`Invalid "bind" on <${tag}>: expected WritableField.`);
+    let bd: readonly AttrDescriptor[];
+    if (tag === "select") bd = bindSelect(bindVal as WritableField<string>);
+    else if (tag === "textarea") bd = bindInput(bindVal as WritableField<string>);
+    else if (tag === "input") {
+      const t = input.type !== undefined ? input.type : bundleType;
+      if (typeof t === "function") throw new Error('Cannot use "bind" on <input> with dynamic "type".');
+      if (t === "radio") throw new Error('Cannot use "bind" on <input type="radio">.');
+      bd = t === "checkbox"
+        ? [descriptor("prop", () => (bindVal as WritableField<boolean>).get(), "checked"), descriptor("event", (v: unknown) => (bindVal as WritableField<boolean>).set(Boolean(v)), "change")]
+        : bindInput(bindVal as WritableField<string>);
+    } else throw new Error(`"bind" not supported on <${tag}>.`);
+    for (const d of bd) reg(d, "bind");
   }
 
   return orderDescriptors(raw);
@@ -561,7 +313,6 @@ function registerUnownedDisposer(node: Node, dispose: () => void): void {
   else unownedDisposers.set(node, [dispose]);
 }
 
-const SSR_FLAG = Symbol.for("uivm.ssr.active");
 const CAUGHT_ERROR_SENTINEL = Symbol("uivm.caughtError");
 let activeErrorHandler: ((err: unknown) => void) | undefined;
 
@@ -602,7 +353,7 @@ export function runDomEffect<T>(
         }
       }
     : apply;
-  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
+  if (isSsrEnv()) {
     createRenderEffect(wrappedCompute as any, wrappedApply as any);
   } else {
     createEffect(wrappedCompute as any, wrappedApply as any);
@@ -617,68 +368,35 @@ export function runDomEffect<T>(
  * execution during Node SSR.
  */
 export function effect(fn: () => void | (() => void)): () => void {
-  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) return () => {};
+  if (isSsrEnv()) return () => {};
   let userCleanup: (() => void) | undefined;
   let disposed = false;
-
   const runCleanup = () => {
     const c = userCleanup;
     userCleanup = undefined;
-    if (typeof c === "function") {
-      try {
-        c();
-      } catch {
-        /* ignore */
-      }
-    }
+    if (isFn(c)) try { c(); } catch {}
   };
-
   const attach = () => {
     const handler = activeErrorHandler;
-    solidOnCleanup(() => {
-      disposed = true;
-      runCleanup();
-    });
+    solidOnCleanup(() => ((disposed = true), runCleanup()));
     createEffect(
       () => {
         runCleanup();
         if (disposed) return undefined;
         if (!handler) return fn();
-        try {
-          return withErrorHandler(handler, fn);
-        } catch (err) {
-          handler(err);
-          return undefined;
-        }
+        try { return withErrorHandler(handler, fn); } catch (err) { handler(err); return undefined; }
       },
-      (cleanup) => {
-        if (disposed) {
-          if (typeof cleanup === "function") {
-            try {
-              cleanup();
-            } catch {
-              /* ignore */
-            }
-          }
-          return;
-        }
-        userCleanup = typeof cleanup === "function" ? cleanup : undefined;
+      (c) => {
+        if (disposed) { if (isFn(c)) try { c(); } catch {} return; }
+        userCleanup = isFn(c) ? c : undefined;
       },
     );
   };
-
   if (getOwner()) {
     attach();
-    return () => {
-      disposed = true;
-      runCleanup();
-    };
+    return () => ((disposed = true), runCleanup());
   }
-
-  const disposeRoot = createRoot((dispose) => {
-    attach();
-    return dispose;
-  });
+  const disposeRoot = createRoot((d) => (attach(), d));
   flush();
   return () => {
     if (disposed) return;
@@ -714,169 +432,35 @@ function bindReactive<T>(
   });
 }
 
-const isDomNode = (value: unknown): value is Node =>
-  value !== null &&
-  typeof value === "object" &&
-  typeof (value as { nodeType?: unknown }).nodeType === "number";
-
-const hasAccessor = (value: unknown): boolean => {
-  if (typeof value === "function") return true;
-  if (Array.isArray(value)) return value.some((item) => hasAccessor(item));
-  if (value && typeof value === "object" && !isDomNode(value)) {
-    // Object maps in ClassValue only contain boolean values; still be safe.
-    return Object.values(value as Record<string, unknown>).some((v) => typeof v === "function");
-  }
-  return false;
-};
+export const hasAccessor = (value: unknown): boolean =>
+  isFn(value)
+    ? true
+    : Array.isArray(value)
+      ? value.some(hasAccessor)
+      : Boolean(value && typeof value === "object" && !isDomNode(value) && Object.values(value as Record<string, unknown>).some(isFn));
 
 // ---------------------------------------------------------------------------
 // Attribute application
 // ---------------------------------------------------------------------------
 
-function classValueToString(value: unknown): string {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const addTokenString = (str: string): void => {
-    for (const token of str.split(/\s+/)) {
-      if (token && !seen.has(token)) {
-        seen.add(token);
-        out.push(token);
-      }
-    }
-  };
-  const add = (v: unknown): void => {
-    if (v === null || v === undefined || v === false) return;
-    if (typeof v === "function") {
-      add((v as () => unknown)());
-      return;
-    }
-    if (typeof v === "string") {
-      addTokenString(v);
-      return;
-    }
-    if (Array.isArray(v)) {
-      for (const item of v) add(item);
-      return;
-    }
-    if (typeof v === "object") {
-      for (const [key, on] of Object.entries(v as Record<string, unknown>)) {
-        const enabled = typeof on === "function" ? (on as () => unknown)() : on;
-        if (enabled) addTokenString(key);
-      }
-    }
-  };
-  add(value);
-  return out.join(" ");
-}
+const regCleanup = (node: Node, fn: () => void) => (getOwner() ? solidOnCleanup(fn) : registerUnownedDisposer(node, fn));
 
-function applyClassString(el: Element, next: string): void {
-  if (next) {
-    if (el.getAttribute("class") !== next) el.setAttribute("class", next);
-  } else if (el.hasAttribute("class")) {
-    el.removeAttribute("class");
-  }
-}
-
-function applyStyleObject(
-  el: Element,
-  previous: Set<string>,
-  next: StyleObject | null | undefined,
-): Set<string> {
-  const style = (el as { style?: CSSStyleDeclaration }).style;
-  const nextKeys = new Set<string>();
-  if (!style) return nextKeys;
-  if (next) {
-    for (const [key, value] of Object.entries(next as Record<string, unknown>)) {
-      if (value === null || value === undefined) continue;
-      const cssKey = key.startsWith("--") ? key : camelToKebab(key);
-      const stringValue = String(value);
-      if (style.getPropertyValue(cssKey) !== stringValue) {
-        style.setProperty(cssKey, stringValue);
-      }
-      nextKeys.add(cssKey);
-    }
-  }
-  for (const key of previous) {
-    if (!nextKeys.has(key)) style.removeProperty(key);
-  }
-  return nextKeys;
-}
-
-function desiredAttrValue(name: string, value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  const ariaOrData = name.startsWith("aria-") || name.startsWith("data-");
-  if (value === false) return ariaOrData ? "false" : null;
-  if (value === true) {
-    if (ariaOrData || name === "contenteditable") return "true";
-    return "";
-  }
-  return String(value);
-}
-
-function applyAttrValue(el: Element, name: string, value: unknown): void {
-  const desired = desiredAttrValue(name, value);
-  if (desired === null) {
-    if (el.hasAttribute(name)) el.removeAttribute(name);
-    return;
-  }
-  if (el.getAttribute(name) !== desired) el.setAttribute(name, desired);
-}
-
-function applyPropValue(el: Element, name: string, value: unknown): void {
-  const isBoolean =
-    name === "checked" ||
-    name === "selected" ||
-    name === "indeterminate" ||
-    name === "disabled" ||
-    name === "readOnly";
-  const isValue = name === "value";
-  const next = isBoolean
-    ? Boolean(value)
-    : isValue
-      ? value === null || value === undefined
-        ? ""
-        : String(value)
-      : value;
-  const target = el as unknown as Record<string, unknown>;
-  if (name === "readOnly" && (globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-    applyAttrValue(el, "readonly", next);
-    return;
-  }
-  try {
-    if (target[name] !== next) target[name] = next;
-  } catch {
-    applyAttrValue(el, name, next);
-  }
+function teardownNodes(dispose: () => void, nodes: readonly Node[]): void {
+  const expanded = collectExpandedNodes(nodes);
+  try { dispose(); } catch {}
+  for (const n of expanded) try { n.parentNode?.removeChild(n); } catch {}
 }
 
 function applyEvent(el: Element, eventName: string, handler: unknown): void {
-  if (typeof handler !== "function") return;
-  const fn = handler as (...args: any[]) => void;
-  const wrapped = (event: Event): void => {
+  if (!isFn(handler)) return;
+  const wrapped = (event: Event) => {
     if (eventName === "input" || eventName === "change") {
-      const target = (event.target ?? event.currentTarget) as any;
-      const value =
-        target && (target.type === "checkbox" || target.type === "radio")
-          ? Boolean(target.checked)
-          : target?.value;
-      fn(value, event);
-    } else {
-      fn(event);
-    }
+      const t = (event.target ?? event.currentTarget) as any;
+      handler(t && (t.type === "checkbox" || t.type === "radio") ? Boolean(t.checked) : t?.value, event);
+    } else handler(event);
   };
   el.addEventListener(eventName, wrapped);
-  const remove = () => {
-    try {
-      el.removeEventListener(eventName, wrapped);
-    } catch {
-      /* ignore */
-    }
-  };
-  if (getOwner()) {
-    onCleanup(remove);
-  } else {
-    registerUnownedDisposer(el, remove);
-  }
+  regCleanup(el, () => { try { el.removeEventListener(eventName, wrapped); } catch {} });
 }
 
 function applyAttrs(
@@ -885,81 +469,34 @@ function applyAttrs(
   tag?: string,
 ): void {
   const descriptors = normalizeAttrsInput(tag ?? el.localName ?? el.tagName.toLowerCase(), attrs);
-  if (descriptors.length === 0) return;
+  if (!descriptors.length) return;
+  const classVals: unknown[] = [];
+  let classReactive = false;
+  const bindOrApply = (v: unknown, fn: (x: any) => void) =>
+    isFn(v) ? bindReactive(el, v as () => any, fn) : fn(v);
 
-  const classDescriptors: AttrDescriptor[] = [];
   for (const d of descriptors) {
-    switch (d.kind) {
-      case "class":
-        classDescriptors.push(d);
-        break;
-      case "style": {
-        const styleValue = d.value;
-        if (typeof styleValue === "function") {
-          let previous = new Set<string>();
-          bindReactive(el, () => (styleValue as () => StyleObject | null | undefined)(), (next) => {
-            previous = applyStyleObject(el, previous, next);
-          });
-        } else {
-          applyStyleObject(el, new Set(), styleValue as StyleObject | null | undefined);
-        }
-        break;
-      }
-      case "key":
-        // Keyed lists track identity by stream key; avoid polluting HTML with a non-standard `key` attribute.
-        break;
-      case "prop": {
-        const name = d.name!;
-        const propValue = d.value;
-        if (typeof propValue === "function") {
-          bindReactive(el, () => (propValue as () => unknown)(), (next) =>
-            applyPropValue(el, name, next),
-          );
-        } else {
-          applyPropValue(el, name, propValue);
-        }
-        break;
-      }
-      case "attr": {
-        const name = d.name!;
-        const attrValue = d.value;
-        if (typeof attrValue === "function") {
-          bindReactive(el, () => (attrValue as () => unknown)(), (next) =>
-            applyAttrValue(el, name, next),
-          );
-        } else {
-          applyAttrValue(el, name, attrValue);
-        }
-        break;
-      }
-      case "event":
-        applyEvent(el, d.name!, d.value);
-        break;
-      case "ref": {
-        if (typeof d.value === "function") {
-          const cleanup = (d.value as (node: Element) => void | (() => void))(el);
-          if (typeof cleanup === "function") {
-            if (getOwner()) onCleanup(cleanup);
-            else registerUnownedDisposer(el, cleanup);
-          }
-        }
-        break;
-      }
+    const k = d.kind;
+    if (k === "class") {
+      classVals.push(d.value);
+      if (hasAccessor(d.value)) classReactive = true;
+    } else if (k === "style") {
+      let prev = new Set<string>();
+      bindOrApply(d.value, (next) => { prev = applyStyleObject(el, prev, next); });
+    } else if (k === "prop") {
+      bindOrApply(d.value, (next) => applyPropValue(el, d.name!, next));
+    } else if (k === "attr") {
+      bindOrApply(d.value, (next) => applyAttrValue(el, d.name!, next));
+    } else if (k === "event") {
+      applyEvent(el, d.name!, d.value);
+    } else if (k === "ref" && isFn(d.value)) {
+      const c = d.value(el);
+      if (isFn(c)) regCleanup(el, c);
     }
   }
-
-  if (classDescriptors.length > 0) {
-    const values = classDescriptors.map((d) => d.value);
-    const reactive = classDescriptors.some((d) => hasAccessor(d.value));
-    if (reactive) {
-      bindReactive(
-        el,
-        () => classValueToString(values),
-        (next) => applyClassString(el, next),
-      );
-    } else {
-      applyClassString(el, classValueToString(values));
-    }
+  if (classVals.length) {
+    if (classReactive) bindReactive(el, () => classValueToString(classVals), (s) => applyClassString(el, s));
+    else applyClassString(el, classValueToString(classVals));
   }
 }
 
@@ -996,107 +533,84 @@ function mountBranch(
   anchor: Node,
   owner: Owner | null,
   build: () => DomChild,
+  hydrationRange?: TemplateHydrationRange,
 ): () => void {
   let nodes: Node[] = [];
+  let adopted = false;
   const handler = activeErrorHandler;
+  const parentEl = hydrationRange && anchor.parentNode?.nodeType === 1 ? (anchor.parentNode as Element) : null;
   const disposeBranch = runWithOwner(owner, () =>
     createRoot((disposeRoot) => {
-      nodes = materializeNodes(withErrorHandler(handler, build));
+      if (hydrationRange && parentEl) {
+        withHydrationCursor(
+          parentEl,
+          (c) => {
+            const built = withErrorHandler(handler, build);
+            if (isDomNode(built) && built.parentNode === parentEl && !c.mismatched) {
+              nodes = [built];
+              adopted = true;
+            } else {
+              nodes = materializeNodes(built);
+            }
+          },
+          hydrationRange.start.nextSibling,
+          hydrationRange.end,
+        );
+      } else {
+        nodes = materializeNodes(withErrorHandler(handler, build));
+      }
       return disposeRoot;
     }),
   );
+  if (hydrationRange) {
+    clearHydrationRange(hydrationRange, adopted ? new Set(nodes) : undefined);
+  }
   anchorOwnedNodes.set(anchor, nodes);
-  insertAfterAnchor(anchor, nodes);
+  if (!adopted) insertAfterAnchor(anchor, nodes);
   return () => {
-    if (anchorOwnedNodes.get(anchor) === nodes) {
-      anchorOwnedNodes.delete(anchor);
-    }
-    try {
-      disposeBranch();
-    } catch {
-      /* ignore */
-    }
-    for (const node of nodes) {
-      try {
-        node.parentNode?.removeChild(node);
-      } catch {
-        /* ignore */
-      }
-    }
+    if (anchorOwnedNodes.get(anchor) === nodes) anchorOwnedNodes.delete(anchor);
+    teardownNodes(disposeBranch, nodes);
     nodes = [];
   };
 }
 
 function appendDomChild(parent: Node, child: DomChild): void {
-  if (child === null || child === undefined || typeof child === "boolean") return;
+  if (child == null || typeof child === "boolean") return;
   if (typeof child === "string" || typeof child === "number" || typeof child === "bigint") {
     parent.appendChild(document.createTextNode(String(child)));
-    return;
-  }
-  if (isDomNode(child)) {
+  } else if (isDomNode(child)) {
     parent.appendChild(child);
     const owned = anchorOwnedNodes.get(child);
-    if (owned && owned.length > 0) {
-      for (const node of collectExpandedNodes(owned)) {
-        if (isDetachedNode(node)) parent.appendChild(node);
-      }
-    }
-    return;
-  }
-  if (Array.isArray(child)) {
+    if (owned?.length) for (const n of collectExpandedNodes(owned)) if (isDetachedNode(n)) parent.appendChild(n);
+  } else if (Array.isArray(child)) {
     for (const item of child) appendDomChild(parent, item as DomChild);
-    return;
-  }
-  if (typeof child === "function") {
+  } else if (isFn(child)) {
     const fn = child as () => DomChild;
     const textNode = document.createTextNode("");
     parent.appendChild(textNode);
     const owner = getOwner();
-    let mode: "text" | "branch" = "text";
     let anchor: Comment | undefined;
-    let lastBranchCleanup: (() => void) | undefined;
-    createManagedEffect(
-      textNode,
-      () => fn(),
-      (next: DomChild) => {
-        const primitive =
-          next === null || next === undefined || typeof next === "boolean"
-            ? ""
-            : typeof next === "string" ||
-                typeof next === "number" ||
-                typeof next === "bigint"
-              ? String(next)
-              : undefined;
-        if (primitive !== undefined && mode === "text") {
-          if (textNode.data !== primitive) textNode.data = primitive;
-          return;
+    let lastClean: (() => void) | undefined;
+    createManagedEffect(textNode, fn, (next: DomChild) => {
+      const prim = primText(next);
+      if (prim !== undefined && !anchor) {
+        if (textNode.data !== prim) textNode.data = prim;
+        return;
+      }
+      if (!anchor) {
+        anchor = document.createComment("");
+        const disps = unownedDisposers.get(textNode);
+        if (disps) {
+          unownedDisposers.delete(textNode);
+          for (const d of disps) registerUnownedDisposer(anchor, d);
         }
-        if (mode === "text") {
-          const comment = document.createComment("");
-          const disps = unownedDisposers.get(textNode);
-          if (disps) {
-            unownedDisposers.delete(textNode);
-            for (const d of disps) registerUnownedDisposer(comment, d);
-          }
-          const textParent = textNode.parentNode;
-          if (textParent) {
-            textParent.insertBefore(comment, textNode);
-            textParent.removeChild(textNode);
-          } else {
-            parent.appendChild(comment);
-          }
-          anchor = comment;
-          mode = "branch";
-        }
-        lastBranchCleanup?.();
-        lastBranchCleanup = mountBranch(anchor!, owner, () => next);
-        return () => {
-          lastBranchCleanup?.();
-          lastBranchCleanup = undefined;
-        };
-      },
-    );
-    return;
+        if (textNode.parentNode) (textNode.parentNode.insertBefore(anchor, textNode), textNode.parentNode.removeChild(textNode));
+        else parent.appendChild(anchor);
+      }
+      lastClean?.();
+      lastClean = mountBranch(anchor, owner, () => next);
+      return () => (lastClean?.(), (lastClean = undefined));
+    });
   }
 }
 
@@ -1110,33 +624,6 @@ function materializeNodes(child: DomChild): Node[] {
 // Element builders
 // ---------------------------------------------------------------------------
 
-const SVG_TAGS = new Set([
-  "svg",
-  "g",
-  "defs",
-  "symbol",
-  "use",
-  "path",
-  "circle",
-  "ellipse",
-  "line",
-  "polygon",
-  "polyline",
-  "rect",
-  "text",
-  "tspan",
-  "linearGradient",
-  "radialGradient",
-  "stop",
-  "clipPath",
-  "mask",
-  "pattern",
-  "filter",
-  "feGaussianBlur",
-  "marker",
-  "foreignObject",
-]);
-
 function createElementForTag(tag: string): Element {
   if (SVG_TAGS.has(tag)) {
     return document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -1149,10 +636,12 @@ function buildElement(
   attrs: TagAttrsInput<any> | Record<string, unknown> | undefined,
   children: DomChild,
 ): Element {
-  const el = createElementForTag(tag);
-  appendDomChild(el, children);
-  applyAttrs(el, attrs, tag);
-  return el;
+  return withSuspendedHydrationCursor(() => {
+    const el = createElementForTag(tag);
+    appendDomChild(el, children);
+    applyAttrs(el, attrs, tag);
+    return el;
+  });
 }
 
 const isAttrsArg = (value: unknown): boolean => {
@@ -1204,309 +693,182 @@ interface Slot<A, E> {
   readonly nodes: Node[];
 }
 
-const mountedLists = new WeakMap<Element, KeyedListMount<any, any>>();
-const activeLists = new Set<KeyedListMount<any, any>>();
-
-const sameKeyOrder = (a: readonly string[], b: readonly string[]): boolean => {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-};
-
-class KeyedListMount<A, E> {
+interface KeyedListHandle {
   readonly el: HTMLElement;
-  private readonly slots = new Map<string, Slot<A, E>>();
-  private readonly stream: LiveStream<A, E>;
-  private options: KeyedListOptions<A, E, any>;
-  private readonly owner: Owner | null;
-  private unsubscribe: (() => void) | undefined;
-  private disposed = false;
-  private owned = false;
-  private lastOrder: string[] = [];
-  private lastOrderVer: number | undefined;
-  private emptyCleanup: (() => void) | undefined;
-  private emptyMode: "none" | "loading" | "empty" = "none";
-  private readonly loadingSource?: LiveValueLike<boolean>;
-  private readonly errorHandler: ((err: unknown) => void) | undefined;
-  private unsubLoading: (() => void) | undefined;
+  readonly slotCount: number;
+  readonly isDisposed: boolean;
+  attachOwner(): void;
+  dispose(): void;
+}
 
-  constructor(
-    el: HTMLElement,
-    stream: LiveStream<A, E>,
-    options: KeyedListOptions<A, E, any>,
-    loadingSource?: LiveValueLike<boolean>,
-  ) {
-    this.el = el;
-    this.stream = stream;
-    this.options = options;
-    this.loadingSource = loadingSource;
-    this.errorHandler = activeErrorHandler;
-    this.owner = getOwner();
-    mountedLists.set(el, this);
-    activeLists.add(this);
-    if (this.owner) {
-      this.owned = true;
-      onCleanup(() => this.dispose());
-    }
-    try {
-      this.unsubscribe = stream.subscribe((deltas) => this.onDeltas(deltas));
-      if (this.loadingSource && this.options.loading) {
-        this.unsubLoading = this.loadingSource.subscribe(() => {
-          if (this.disposed) return;
-          this.syncEmpty();
-          if (unmountDepth === 0 && getOwner() === null) flush();
-        });
-      }
-      untrack(() => {
-        for (const key of stream.keys()) {
-          const entry = stream.get(key);
-          if (entry !== undefined) this.createSlot(key, entry);
-        }
-        this.lastOrderVer = (stream as { orderVersion?: () => number }).orderVersion?.();
-        this.syncOrder(this.desiredKeys());
-        this.syncEmpty();
-      });
-    } catch (err) {
-      this.dispose();
-      throw err;
-    }
+const mountedLists = new WeakMap<Element, KeyedListHandle>();
+const activeLists = new Set<KeyedListHandle>();
+
+function reduceDeltas<A, E>(deltas: readonly Delta<A, E>[]) {
+  const ops = new Map<string, { weight: number; entry?: Entry<A, E> }>();
+  for (const d of deltas) {
+    const key = String(d.path[d.path.length - 1]);
+    let op = ops.get(key);
+    if (!op) ops.set(key, (op = { weight: 0 }));
+    op.weight += d.weight;
+    if (d.weight === 1) op.entry = d.value as Entry<A, E>;
   }
+  return ops;
+}
 
-  attachOwner(): void {
-    if (this.owned) return;
-    const owner = getOwner();
-    if (!owner) return;
-    this.owned = true;
-    onCleanup(() => this.dispose());
-  }
+const sameKeyOrder = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((k, i) => k === b[i]);
 
-  get slotCount(): number {
-    return this.slots.size;
-  }
+function mountKeyedList<A, E>(
+  el: HTMLElement,
+  stream: LiveStream<A, E>,
+  options: KeyedListOptions<A, E, any>,
+  loadingSource?: LiveValueLike<boolean>,
+  anchor?: Comment,
+): KeyedListHandle {
+  const slots = new Map<string, Slot<A, E>>();
+  const owner = getOwner();
+  const errorHandler = activeErrorHandler;
+  let unsub: (() => void) | undefined;
+  let unsubLoad: (() => void) | undefined;
+  let disposed = false;
+  let owned = false;
+  let lastOrder: string[] = [];
+  let lastVer: number | undefined;
+  let emptyClean: (() => void) | undefined;
+  let emptyMode = 0;
 
-  get isDisposed(): boolean {
-    return this.disposed;
-  }
-
-  private createSlot(key: string, initialEntry: Entry<A, E>): void {
+  const createSlot = (key: string, init: Entry<A, E>) => {
     let setEntry!: Setter<Entry<A, E>>;
     let nodes: Node[] = [];
-    const dispose = runWithOwner(this.owner, () =>
-      createRoot((disposeRoot) => {
-        const [entry, setter] = createSignal<Entry<A, E>>(initialEntry, { equals: false });
+    const disposeSlot = runWithOwner(owner, () =>
+      createRoot((d) => {
+        const [entry, setter] = createSignal<Entry<A, E>>(init, { equals: false });
         setEntry = setter;
-        nodes = materializeNodes(
-          withErrorHandler(this.errorHandler, () => this.options.render(entry, key)),
-        );
-        return disposeRoot;
+        const built = withErrorHandler(errorHandler, () => options.render(entry, key));
+        nodes = isDomNode(built) && built.parentNode === el ? [built] : materializeNodes(built);
+        return d;
       }),
     );
-    this.slots.set(key, { key, setEntry, dispose, nodes });
-  }
+    slots.set(key, { key, setEntry, dispose: disposeSlot, nodes });
+  };
 
-  private removeSlot(key: string): void {
-    const slot = this.slots.get(key);
-    if (!slot) return;
-    this.slots.delete(key);
-    const expanded = collectExpandedNodes(slot.nodes);
-    try {
-      slot.dispose();
-    } catch {
-      /* ignore */
-    }
-    for (const node of expanded) {
-      try {
-        node.parentNode?.removeChild(node);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-
-  private onDeltas(deltas: readonly Delta<A, E>[]): void {
-    if (this.disposed) return;
-    // Accumulate Z-set multiset weights so `[+1, -1]` and `[-1, +1]` in the same
-    // batch behave identically and commutatively.
-    const ops = new Map<string, { weight: number; entry?: Entry<A, E> }>();
-    for (const delta of deltas) {
-      const path = delta.path;
-      const key = String(path[path.length - 1]);
-      let op = ops.get(key);
-      if (!op) ops.set(key, (op = { weight: 0 }));
-      op.weight += delta.weight;
-      if (delta.weight === 1) {
-        op.entry = delta.value as Entry<A, E>;
-      }
-    }
-
-    let structureChanged = false;
-    for (const [key, op] of ops) {
-      const existing = this.slots.get(key);
-      if (op.weight >= 0 && op.entry !== undefined) {
-        if (existing) {
-          const nextEntry = op.entry;
-          runWithOwner(null, () => {
-            existing.setEntry(() => nextEntry);
-          });
-        } else {
-          structureChanged = true;
-          this.createSlot(key, op.entry);
-        }
-      } else if (op.weight < 0 && existing) {
-        structureChanged = true;
-        this.removeSlot(key);
-      }
-    }
-
-    // Clear empty fallback BEFORE syncing slot DOM order so empty nodes never interleave
-    this.syncEmpty();
-    const orderVersionFn = (this.stream as { orderVersion?: () => number }).orderVersion;
-    const nextVer = orderVersionFn?.();
-    if (
-      !structureChanged &&
-      nextVer !== undefined &&
-      nextVer === this.lastOrderVer
-    ) {
-      // O(1) fast path: in-place update with unchanged sort order skips stream.keys() completely!
-      flush();
-      return;
-    }
-    this.lastOrderVer = nextVer;
-    const nextKeys = this.desiredKeys();
-    if (structureChanged || !sameKeyOrder(this.lastOrder, nextKeys)) {
-      this.syncOrder(nextKeys);
-    } else {
-      this.lastOrder = nextKeys;
-    }
-    flush();
-  }
-
-  private syncEmpty(): void {
-    if (this.disposed || (!this.options.empty && !this.options.loading)) return;
-    const isLoading = Boolean(
-      this.options.loading && this.loadingSource && untrack(() => this.loadingSource!.get()),
-    );
-    const desiredMode: "none" | "loading" | "empty" =
-      this.slots.size > 0
-        ? "none"
-        : isLoading
-          ? "loading"
-          : this.options.empty
-            ? "empty"
-            : "none";
-    if (desiredMode === this.emptyMode) return;
-    if (this.emptyCleanup) {
-      const cleanup = this.emptyCleanup;
-      this.emptyCleanup = undefined;
-      cleanup();
-    }
-    this.emptyMode = desiredMode;
-    if (desiredMode === "none") return;
-    const renderFallback = desiredMode === "loading" ? this.options.loading! : this.options.empty!;
+  const syncEmpty = () => {
+    if (disposed || (!options.empty && !options.loading)) return;
+    const mode = slots.size > 0 ? 0 : options.loading && loadingSource && untrack(() => loadingSource.get()) ? 1 : options.empty ? 2 : 0;
+    if (mode === emptyMode) return;
+    const prev = emptyClean;
+    emptyClean = undefined;
+    prev?.();
+    emptyMode = mode;
+    if (!mode) return;
+    const fb = mode === 1 ? options.loading! : options.empty!;
+    if (anchor) { emptyClean = mountBranch(anchor, owner, fb); return; }
     let nodes: Node[] = [];
-    const disposeFallback = runWithOwner(this.owner, () =>
-      createRoot((disposeRoot) => {
-        nodes = materializeNodes(renderFallback());
-        return disposeRoot;
-      }),
-    );
-    for (const node of nodes) this.el.appendChild(node);
-    this.emptyCleanup = () => {
-      try {
-        disposeFallback();
-      } catch {
-        /* ignore */
-      }
-      for (const node of collectExpandedNodes(nodes)) {
-        try {
-          node.parentNode?.removeChild(node);
-        } catch {
-          /* ignore */
-        }
-      }
-      nodes = [];
-    };
-  }
+    const d = runWithOwner(owner, () => createRoot((dr) => ((nodes = materializeNodes(fb())), dr)));
+    for (const n of nodes) el.appendChild(n);
+    emptyClean = () => (teardownNodes(d, nodes), (nodes = []));
+  };
 
-  private desiredKeys(): string[] {
-    const keys = [...this.stream.keys()];
+  const desiredKeys = (): string[] => {
+    const keys = [...stream.keys()];
     const seen = new Set(keys);
-    for (const key of this.slots.keys()) {
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
-    }
+    for (const k of slots.keys()) if (!seen.has(k)) (seen.add(k), keys.push(k));
     return keys;
-  }
+  };
 
-  private syncOrder(keys: string[]): void {
-    if (this.disposed) return;
-    this.lastOrder = keys;
-    let cursor: Node | null = this.el.firstChild;
-    for (const key of keys) {
-      const slot = this.slots.get(key);
-      if (!slot) continue;
-      for (const node of collectExpandedNodes(slot.nodes)) {
-        if (node === cursor) {
-          cursor = cursor.nextSibling;
-        } else {
-          this.el.insertBefore(node, cursor);
+  const syncOrder = (keys: string[]) => {
+    if (disposed) return;
+    lastOrder = keys;
+    if (anchor) {
+      const list: RangeSlot[] = [];
+      for (const k of keys) { const s = slots.get(k); if (s) list.push(s); }
+      return syncRangeOrder(anchor, list);
+    }
+    let cursor: Node | null = el.firstChild;
+    for (const k of keys) {
+      const s = slots.get(k);
+      if (!s) continue;
+      for (const n of collectExpandedNodes(s.nodes)) {
+        if (n === cursor) cursor = cursor.nextSibling;
+        else el.insertBefore(n, cursor);
+      }
+    }
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    if (anchor) anchorOwnedNodes.delete(anchor);
+    else (mountedLists.delete(el), activeLists.delete(handle));
+    tryCall(unsub);
+    tryCall(unsubLoad);
+    unsub = unsubLoad = undefined;
+    emptyMode = 0;
+    const ec = emptyClean;
+    emptyClean = undefined;
+    ec?.();
+    const list = [...slots.values()];
+    slots.clear();
+    for (const s of list) teardownNodes(s.dispose, s.nodes);
+    if (options.disposeStream !== false) tryCall(() => stream.dispose?.());
+  };
+
+  const handle: KeyedListHandle = {
+    el,
+    get slotCount() { return slots.size; },
+    get isDisposed() { return disposed; },
+    attachOwner() { if (!owned && getOwner()) ((owned = true), onCleanup(dispose)); },
+    dispose,
+  };
+
+  if (!anchor) (mountedLists.set(el, handle), activeLists.add(handle));
+  if (owner) ((owned = true), onCleanup(dispose));
+  try {
+    unsub = stream.subscribe((deltas) => {
+      if (disposed) return;
+      let changed = false;
+      for (const [k, op] of reduceDeltas(deltas)) {
+        const ex = slots.get(k);
+        if (op.weight >= 0 && op.entry !== undefined) {
+          if (ex) runWithOwner(null, () => ex.setEntry(() => op.entry!));
+          else ((changed = true), createSlot(k, op.entry));
+        } else if (op.weight < 0 && ex) {
+          changed = true;
+          slots.delete(k);
+          teardownNodes(ex.dispose, ex.nodes);
         }
       }
+      syncEmpty();
+      const ver = (stream as { orderVersion?: () => number }).orderVersion?.();
+      if (!changed && ver !== undefined && ver === lastVer) return flush();
+      lastVer = ver;
+      const nextKeys = desiredKeys();
+      if (changed || !sameKeyOrder(lastOrder, nextKeys)) syncOrder(nextKeys);
+      else lastOrder = nextKeys;
+      flush();
+    });
+    if (loadingSource && options.loading) {
+      unsubLoad = loadingSource.subscribe(() => {
+        if (disposed) return;
+        syncEmpty();
+        if (unmountDepth === 0 && getOwner() === null) flush();
+      });
     }
+    untrack(() => {
+      for (const k of stream.keys()) {
+        const e = stream.get(k);
+        if (e !== undefined) createSlot(k, e);
+      }
+      lastVer = (stream as { orderVersion?: () => number }).orderVersion?.();
+      syncOrder(desiredKeys());
+      syncEmpty();
+    });
+  } catch (err) {
+    dispose();
+    throw err;
   }
-
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    mountedLists.delete(this.el);
-    activeLists.delete(this);
-    try {
-      this.unsubscribe?.();
-    } catch {
-      /* ignore */
-    }
-    this.unsubscribe = undefined;
-    try {
-      this.unsubLoading?.();
-    } catch {
-      /* ignore */
-    }
-    this.unsubLoading = undefined;
-    this.emptyMode = "none";
-    if (this.emptyCleanup) {
-      const cleanup = this.emptyCleanup;
-      this.emptyCleanup = undefined;
-      cleanup();
-    }
-    const slots = [...this.slots.values()];
-    this.slots.clear();
-    for (const slot of slots) {
-      const expanded = collectExpandedNodes(slot.nodes);
-      try {
-        slot.dispose();
-      } catch {
-        /* ignore */
-      }
-      for (const node of expanded) {
-        try {
-          node.parentNode?.removeChild(node);
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    if (this.options.disposeStream !== false) {
-      try {
-        this.stream.dispose?.();
-      } catch {
-        /* ignore */
-      }
-    }
-  }
+  return handle;
 }
 
 // Direct TanStack DB Collection read adapter (zero @tanstack/db runtime dep)
@@ -1525,15 +887,10 @@ const cleanCollRow = <T>(r: T): T => {
 };
 const isCollOpts = (v: unknown): boolean => v !== null && typeof v === "object" && COLL_OPTS_BRAND in (v as object);
 const isCollLike = (v: unknown): v is CollectionLike<any, any> =>
-  v !== null &&
-  typeof v === "object" &&
-  typeof (v as any).subscribeChanges === "function" &&
-  typeof (v as any).entries === "function" &&
-  typeof (v as any).keys === "function" &&
-  typeof (v as any).get === "function";
+  Boolean(v && typeof v === "object" && isFn((v as any).subscribeChanges) && isFn((v as any).entries) && isFn((v as any).keys) && isFn((v as any).get));
 const unsubSub = (s: unknown) => {
   try {
-    if (typeof s === "function") (s as () => void)();
+    if (isFn(s)) s();
     else (s as { unsubscribe?: () => void } | undefined)?.unsubscribe?.();
   } catch { /* ignore */ }
 };
@@ -1572,52 +929,31 @@ function getCollAdapter<A>(c: CollectionLike<A, any>): CollAdapter<A> {
     for (const ls of a!.rL.values()) for (const l of [...ls]) l();
   };
   a = {
-    sL: new Set(),
-    lL: new Set(),
-    rL: new Map(),
-    ver: 0,
-    loading: collLoading(c),
-    subC: undefined,
-    subS: undefined,
+    sL: new Set(), lL: new Set(), rL: new Map(), ver: 0, loading: collLoading(c), subC: undefined, subS: undefined,
     on() {
       if (this.subC) return;
       if (c.status === "idle") c.startSyncImmediate?.();
       this.loading = collLoading(c);
-      this.subC = c.subscribeChanges(
-        (changes) => {
-          fireLoading();
-          if (!changes.length) return;
-          const deltas: Delta<A, unknown>[] = [];
-          const keys = new Set<string>();
-          for (const ch of changes) {
-            const k = encKey(ch.key as string | number);
-            keys.add(k);
-            if (ch.type === "delete") {
-              this.ver++;
-              deltas.push({ path: [k], value: AsyncResult.initial(false) as Entry<A, unknown>, weight: -1, clock: ZERO_CLK });
-            } else {
-              if (ch.type === "insert" || ordered) this.ver++;
-              const raw = ch.value !== undefined ? ch.value : c.get(ch.key);
-              if (raw !== undefined) {
-                deltas.push({
-                  path: [k],
-                  value: AsyncResult.success(cleanCollRow(raw), { waiting: false }) as Entry<A, unknown>,
-                  weight: 1,
-                  clock: ZERO_CLK,
-                });
-              }
-            }
+      this.subC = c.subscribeChanges((changes) => {
+        fireLoading();
+        if (!changes.length) return;
+        const deltas: Delta<A, unknown>[] = [];
+        const keys = new Set<string>();
+        for (const ch of changes) {
+          const k = encKey(ch.key as string | number);
+          keys.add(k);
+          if (ch.type === "delete") {
+            this.ver++;
+            deltas.push({ path: [k], value: AsyncResult.initial(false) as Entry<A, unknown>, weight: -1, clock: ZERO_CLK });
+          } else {
+            if (ch.type === "insert" || ordered) this.ver++;
+            const raw = ch.value !== undefined ? ch.value : c.get(ch.key);
+            if (raw !== undefined) deltas.push({ path: [k], value: AsyncResult.success(cleanCollRow(raw), { waiting: false }) as Entry<A, unknown>, weight: 1, clock: ZERO_CLK });
           }
-          if (deltas.length && this.sL.size) for (const l of [...this.sL]) l(deltas);
-          if (this.rL.size) {
-            for (const k of keys) {
-              const ls = this.rL.get(k);
-              if (ls) for (const l of [...ls]) l();
-            }
-          }
-        },
-        { includeInitialState: false },
-      );
+        }
+        if (deltas.length && this.sL.size) for (const l of [...this.sL]) l(deltas);
+        if (this.rL.size) for (const k of keys) { const ls = this.rL.get(k); if (ls) for (const l of [...ls]) l(); }
+      }, { includeInitialState: false });
       if (typeof c.on === "function") this.subS = c.on("status:change", fireLoading);
     },
     off() {
@@ -1634,46 +970,30 @@ function getCollAdapter<A>(c: CollectionLike<A, any>): CollAdapter<A> {
 
 function adaptCollStream<A>(c: CollectionLike<A, any>): LiveStream<A, unknown> {
   const a = getCollAdapter(c);
-  const toEntry = (raw: A) => AsyncResult.success(cleanCollRow(raw), { waiting: false }) as Entry<A, unknown>;
+  const toE = (r: A) => AsyncResult.success(cleanCollRow(r), { waiting: false }) as Entry<A, unknown>;
   return {
     keys: () => [...c.keys()].map((k) => encKey(k as string | number)),
-    get(k) {
-      const r = c.get(decKey(k));
-      return r === undefined ? undefined : toEntry(r);
-    },
-    entries() {
-      const m = new Map<string, Entry<A, unknown>>();
-      for (const [k, r] of c.entries()) m.set(encKey(k as string | number), toEntry(r));
-      return m;
-    },
-    subscribe(l) {
-      a.sL.add(l);
-      a.on();
-      return () => {
-        a.sL.delete(l);
-        a.off();
-      };
-    },
+    get: (k) => { const r = c.get(decKey(k)); return r === undefined ? undefined : toE(r); },
+    entries: () => new Map([...c.entries()].map(([k, r]) => [encKey(k as string | number), toE(r)])),
+    subscribe: (l) => (a.sL.add(l), a.on(), () => (a.sL.delete(l), a.off())),
     orderVersion: () => a.ver,
     dispose() {},
   } as LiveStream<A, unknown>;
 }
 
 function resolveStream<A, E>(source: StreamOrView<A, E>): LiveStream<A, E> {
-  const u = typeof source === "function" ? untrack(source) : source;
+  const u = isFn(source) ? untrack(source) : source;
   if (isCollOpts(u)) throw new Error("Pass a resolved Collection, not a CollectionOptions descriptor.");
-  if ("rows" in u && u.rows && typeof u.rows.subscribe === "function") return u.rows;
-  if ("stream" in u && u.stream && typeof u.stream.subscribe === "function") return u.stream;
+  if ("rows" in u && isFn(u.rows?.subscribe)) return u.rows;
+  if ("stream" in u && isFn(u.stream?.subscribe)) return u.stream;
   if (isCollLike(u)) return adaptCollStream(u) as LiveStream<A, E>;
   return u as LiveStream<A, E>;
 }
 
 function resolveLoadingSource<A, E>(source: StreamOrView<A, E>): LiveValueLike<boolean> | undefined {
-  const u = typeof source === "function" ? untrack(source) : source;
-  const c = (u as { loading?: unknown } | undefined)?.loading;
-  if (c && (typeof c === "object" || typeof c === "function") && typeof (c as any).get === "function" && typeof (c as any).subscribe === "function") {
-    return c as LiveValueLike<boolean>;
-  }
+  const u = isFn(source) ? untrack(source) : source;
+  const c = (u as { loading?: unknown } | undefined)?.loading as any;
+  if (c && isFn(c.get) && isFn(c.subscribe)) return c as LiveValueLike<boolean>;
   if (isCollLike(u)) {
     const a = getCollAdapter(u);
     return {
@@ -1709,147 +1029,68 @@ export function row<A, TKey extends string | number = string | number>(
   source: CollectionLike<A, TKey> | StreamOrView<A, any>,
   keyOrAccessor: TKey | undefined | Accessor<TKey | undefined>,
 ): RowLens<A, any> {
-  if (isCollOpts(source)) throw new Error("row(): pass a resolved Collection, not a CollectionOptions descriptor.");
+  if (isCollOpts(source)) throw new Error("row(): pass a resolved Collection, not CollectionOptions.");
   const readKey: Accessor<TKey | undefined> =
     typeof keyOrAccessor === "function" ? (keyOrAccessor as Accessor<TKey | undefined>) : () => keyOrAccessor;
   const [rev, setRev] = createSignal(0);
   let disposed = false;
+  let activeKey: string | undefined;
+  let detachKey: (() => void) | undefined;
 
   const bump = () => {
     if (disposed) return;
     if (unmountDepth > 0) scheduleBridgeWrite(() => !disposed && setRev((n) => n + 1));
-    else {
-      runWithOwner(null, () => setRev((n) => n + 1));
-      flush();
-    }
+    else (runWithOwner(null, () => setRev((n) => n + 1)), flush());
   };
 
-  // Branch A: Native TanStack DB Collection (shared per-key listener map!)
-  if (isCollLike(source)) {
-    const a = getCollAdapter(source);
-    let activeKey: string | undefined;
-    const detach = () => {
-      if (activeKey === undefined) return;
-      const ls = a.rL.get(activeKey);
-      if (ls) {
-        ls.delete(bump);
-        if (!ls.size) a.rL.delete(activeKey);
-      }
-      activeKey = undefined;
-      a.off();
-    };
-    const attach = (k: TKey | undefined) => {
-      const enc = k === undefined || k === null ? undefined : encKey(k);
-      if (enc === activeKey) return;
-      detach();
-      if (enc === undefined || disposed) return;
-      activeKey = enc;
-      let ls = a.rL.get(enc);
-      if (!ls) a.rL.set(enc, (ls = new Set()));
-      ls.add(bump);
-      a.on();
-    };
-    let effDispose: (() => void) | undefined;
-    const dispose = () => {
-      if (disposed) return;
-      disposed = true;
-      detach();
-      effDispose?.();
-      effDispose = undefined;
-    };
-    if (!(globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-      if (typeof keyOrAccessor === "function") {
-        attach(untrack(readKey));
-        if (getOwner()) {
-          runDomEffect(readKey, attach);
-          solidOnCleanup(dispose);
-        } else {
-          effDispose = createRoot((d) => {
-            runDomEffect(readKey, attach);
-            return d;
-          });
-        }
-      } else {
-        attach(keyOrAccessor);
-        if (getOwner()) solidOnCleanup(dispose);
-      }
-    }
-    const readVal = (): A | undefined => {
-      rev();
-      const k = readKey();
-      if (k === undefined || k === null) return undefined;
-      const r = source.get(k);
-      return r === undefined ? undefined : cleanCollRow(r);
-    };
-    return Object.assign(readVal, {
-      value: readVal,
-      entry: (): Entry<A, unknown> | undefined => {
-        rev();
-        const k = readKey();
-        if (k === undefined || k === null) return undefined;
-        const r = source.get(k);
-        if (r !== undefined) return AsyncResult.success(cleanCollRow(r), { waiting: false }) as Entry<A, unknown>;
-        return collLoading(source) ? (AsyncResult.initial(true) as Entry<A, unknown>) : undefined;
-      },
-      exists: () => readVal() !== undefined,
-      loading: () => {
-        rev();
-        return collLoading(source);
-      },
-      dispose,
-    }) as RowLens<A, unknown>;
-  }
+  const isColl = isCollLike(source);
+  const collAdapter = isColl ? getCollAdapter(source) : undefined;
+  const stream = isColl ? undefined : resolveStream(source as StreamOrView<A, any>);
+  const loadingSource = isColl ? undefined : resolveLoadingSource(source as StreamOrView<A, any>);
 
-  // Branch B: UIVM MountedView / LiveStream
-  const stream = resolveStream(source as StreamOrView<A, any>);
-  const loadingSource = resolveLoadingSource(source as StreamOrView<A, any>);
-  let activeKey: string | undefined;
-  let unsubStream: (() => void) | undefined;
-  let unsubLoad: (() => void) | undefined;
-
-  const detach = () => {
-    unsubStream?.();
-    unsubLoad?.();
-    unsubStream = unsubLoad = undefined;
-    activeKey = undefined;
-  };
   const attach = (k: TKey | undefined) => {
-    const strKey = k === undefined || k === null ? undefined : String(k);
-    if (strKey === activeKey) return;
-    detach();
-    if (strKey === undefined || disposed) return;
-    activeKey = strKey;
-    unsubStream = stream.subscribe((deltas) => {
-      for (const d of deltas) {
-        if (d.path[d.path.length - 1] === activeKey) {
-          bump();
-          return;
-        }
-      }
-    });
-    if (loadingSource) unsubLoad = loadingSource.subscribe(bump);
+    const nextKey = k == null ? undefined : isColl ? encKey(k) : String(k);
+    if (nextKey === activeKey) return;
+    detachKey?.();
+    detachKey = undefined;
+    activeKey = undefined;
+    if (nextKey === undefined || disposed) return;
+    activeKey = nextKey;
+    if (collAdapter) {
+      let ls = collAdapter.rL.get(nextKey);
+      if (!ls) collAdapter.rL.set(nextKey, (ls = new Set()));
+      ls.add(bump);
+      collAdapter.on();
+      detachKey = () => {
+        ls!.delete(bump);
+        if (!ls!.size) collAdapter.rL.delete(nextKey);
+        collAdapter.off();
+      };
+    } else {
+      const u1 = stream!.subscribe((deltas) => {
+        for (const d of deltas) if (d.path[d.path.length - 1] === nextKey) return bump();
+      });
+      const u2 = loadingSource?.subscribe(bump);
+      detachKey = () => (u1(), u2?.());
+    }
   };
 
   let effDispose: (() => void) | undefined;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    detach();
+    detachKey?.();
+    detachKey = undefined;
+    activeKey = undefined;
     effDispose?.();
     effDispose = undefined;
   };
-  if (!(globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-    if (typeof keyOrAccessor === "function") {
+
+  if (!isSsrEnv()) {
+    if (isFn(keyOrAccessor)) {
       attach(untrack(readKey));
-      if (getOwner()) {
-        runDomEffect(readKey, attach);
-        solidOnCleanup(dispose);
-      } else {
-        effDispose = createRoot((d) => {
-          runDomEffect(readKey, attach);
-          return d;
-        });
-      }
+      if (getOwner()) (runDomEffect(readKey, attach), solidOnCleanup(dispose));
+      else effDispose = createRoot((d) => (runDomEffect(readKey, attach), d));
     } else {
       attach(keyOrAccessor);
       if (getOwner()) solidOnCleanup(dispose);
@@ -1859,11 +1100,14 @@ export function row<A, TKey extends string | number = string | number>(
   const readEntry = (): Entry<A, any> | undefined => {
     rev();
     const k = readKey();
-    if (k === undefined || k === null) return undefined;
-    const found = stream.get(String(k));
-    if (found !== undefined) return found;
-    if (loadingSource?.get()) return AsyncResult.initial(true) as Entry<A, any>;
-    return undefined;
+    if (k == null) return undefined;
+    if (isColl) {
+      const r = source.get(k);
+      if (r !== undefined) return AsyncResult.success(cleanCollRow(r), { waiting: false }) as Entry<A, any>;
+      return collLoading(source) ? (AsyncResult.initial(true) as Entry<A, any>) : undefined;
+    }
+    const found = stream!.get(String(k));
+    return found !== undefined ? found : loadingSource?.get() ? (AsyncResult.initial(true) as Entry<A, any>) : undefined;
   };
   const readVal = (): A | undefined => {
     const e = readEntry();
@@ -1873,10 +1117,7 @@ export function row<A, TKey extends string | number = string | number>(
     value: readVal,
     entry: readEntry,
     exists: () => readVal() !== undefined,
-    loading: () => {
-      rev();
-      return Boolean(loadingSource?.get());
-    },
+    loading: () => (rev(), isColl ? collLoading(source) : Boolean(loadingSource?.get())),
     dispose,
   }) as RowLens<A, any>;
 }
@@ -1886,22 +1127,23 @@ function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">
   options: KeyedListOptions<A, E, TTag>,
 ): HTMLElementTagNameMap[TTag] {
   const tag = (options.tag ?? "div") as string;
-  const el = document.createElement(tag) as HTMLElementTagNameMap[TTag] & HTMLElement;
-  applyAttrs(el, options.attrs, tag);
-  new KeyedListMount(
-    el,
-    resolveStream(stream),
-    options as KeyedListOptions<A, E, any>,
-    resolveLoadingSource(stream),
-  );
+  const c = getHydrationCursor();
+  const n = c?.next;
+  const adopted = Boolean(n && n !== c!.endBoundary && n.nodeType === 1 && ((n as Element).localName || (n as Element).tagName).toLowerCase() === tag.toLowerCase());
+  const el = (adopted ? ((c!.next = n!.nextSibling), (c!.adoptedAny = true), n) : document.createElement(tag)) as HTMLElementTagNameMap[TTag] & HTMLElement;
+  withSuspendedHydrationCursor(() => applyAttrs(el, options.attrs, tag));
+  const mountList = () => mountKeyedList(el, resolveStream(stream), options as KeyedListOptions<A, E, any>, resolveLoadingSource(stream));
+  if (adopted) {
+    withHydrationCursor(el, (cc) => {
+      mountList();
+      for (let rem = cc.next; rem && rem !== cc.endBoundary; ) {
+        const next = rem.nextSibling;
+        if (!mountedLists.has(rem as Element) && rem.parentNode === el) el.removeChild(rem);
+        rem = next;
+      }
+    });
+  } else withSuspendedHydrationCursor(mountList);
   return el;
-}
-
-function createList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">(
-  source: StreamOrView<A, E>,
-  options: KeyedListOptions<A, E, TTag>,
-): HTMLElementTagNameMap[TTag] {
-  return createKeyedList(source, options);
 }
 
 // ---------------------------------------------------------------------------
@@ -1925,10 +1167,7 @@ function createBranchEffect(
 }
 
 const isLiveStreamLike = (v: unknown): boolean =>
-  v !== null &&
-  typeof v === "object" &&
-  typeof (v as { subscribe?: unknown }).subscribe === "function" &&
-  typeof (v as { keys?: unknown }).keys === "function";
+  Boolean(v && typeof v === "object" && isFn((v as any).subscribe) && isFn((v as any).keys));
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => {
   if (v === null || typeof v !== "object") return false;
@@ -1951,6 +1190,36 @@ function shallowSeedRecord(obj: Record<string, unknown>): Record<string, unknown
   return out;
 }
 
+function makeRecordProjection<T>(
+  initial: Record<string, unknown>,
+  readNext: () => unknown,
+): Accessor<T> {
+  const store = createProjection<Record<string, unknown>>((draft) => {
+    const next = readNext();
+    if (!isPlainRecord(next)) return;
+    for (const k of Object.keys(draft)) if (!(k in next)) delete draft[k];
+    for (const [k, v] of Object.entries(next)) {
+      const s = sanitizeRowField(v);
+      if (!Object.is(draft[k], s)) draft[k] = s;
+    }
+  }, shallowSeedRecord(initial));
+  return () => store as unknown as T;
+}
+
+function createSuccessAccessor<A, E>(entry: Accessor<Entry<A, E>>): Accessor<A> {
+  const initial = untrack(() => (entry() as { value: A }).value);
+  if (isPlainRecord(initial)) {
+    return makeRecordProjection<A>(initial, () => {
+      const c = entry();
+      return c._tag === "Success" ? (c as { value: unknown }).value : undefined;
+    });
+  }
+  return createMemo<A>((prev) => {
+    const current = entry();
+    return current._tag === "Success" ? (current as { value: A }).value : (prev as A);
+  });
+}
+
 function matchEntry<A, E>(entry: Accessor<Entry<A, E>>, options: MatchEntryOptions<A, E>): Node {
   const anchor = document.createComment("");
   const tag = createMemo(() => entry()?._tag);
@@ -1960,37 +1229,7 @@ function matchEntry<A, E>(entry: Accessor<Entry<A, E>>, options: MatchEntryOptio
     (nextTag) => {
       if (!nextTag) return undefined;
       if (nextTag === "Success") {
-        const initial = untrack(() => (entry() as { value: A }).value);
-        if (isPlainRecord(initial)) {
-          // Column-granular Solid 2.0 projection store: updating one field (e.g. `done`)
-          // only re-runs reactive bindings that read that field, leaving unrelated
-          // columns (`title`, `assignee`, etc.) at 0 compute executions.
-          const rowStore = createProjection<Record<string, unknown>>(
-            (draft) => {
-              const current = entry();
-              if (current._tag !== "Success") return;
-              const next = (current as { value: unknown }).value;
-              if (!isPlainRecord(next)) return;
-              for (const k of Object.keys(draft)) {
-                if (!(k in next)) delete draft[k];
-              }
-              for (const [k, v] of Object.entries(next)) {
-                const sanitized = sanitizeRowField(v);
-                if (!Object.is(draft[k], sanitized)) {
-                  draft[k] = sanitized;
-                }
-              }
-            },
-            shallowSeedRecord(initial),
-          );
-          const value: Accessor<A> = () => rowStore as unknown as A;
-          return options.onSuccess(value, entry);
-        }
-        const memoValue = createMemo<A>((prev) => {
-          const current = entry();
-          return current._tag === "Success" ? (current as { value: A }).value : (prev as A);
-        });
-        return options.onSuccess(memoValue, entry);
+        return options.onSuccess(createSuccessAccessor(entry), entry);
       }
       if (nextTag === "Initial") {
         return options.onInitial ? options.onInitial(entry) : undefined;
@@ -2023,14 +1262,103 @@ function when<T>(
   return anchor;
 }
 
-const isShowTruthy = <T>(v: T | null | undefined | false | ""): v is NonNullable<T> =>
-  v !== null && v !== undefined && v !== false && v !== "";
+export const isShowTruthy = <T>(v: T | null | undefined | false | ""): v is NonNullable<T> =>
+  v != null && v !== false && v !== "";
+
+export function mountChildAtAnchor(
+  anchor: Comment,
+  read: () => DomChild,
+  hydrationRange?: TemplateHydrationRange,
+): void {
+  let pending = hydrationRange;
+  attachOwned(anchor, () => {
+    const owner = getOwner();
+    let clean: (() => void) | undefined;
+    let dead = false;
+    solidOnCleanup(() => ((dead = true), clean?.(), (clean = undefined)));
+    runDomEffect(
+      () => {
+        const r = pending;
+        pending = undefined;
+        let val!: DomChild;
+        if (r && anchor.parentNode?.nodeType === 1) {
+          withHydrationCursor(anchor.parentNode as Element, () => { val = read(); }, r.start.nextSibling, r.end);
+        } else {
+          val = read();
+        }
+        return { val, r };
+      },
+      ({ val, r }) => {
+        if (dead) return;
+        clean?.();
+        clean = mountBranch(anchor, owner, () => val, r);
+      },
+    );
+  });
+}
+
+function mountSsrBranch(anchor: Comment, build: () => DomChild): Comment {
+  regCleanup(anchor, mountBranch(anchor, getOwner(), build));
+  return anchor;
+}
+
+function writeLiveSig<T>(set: Setter<T>, val: T, isDead: () => boolean): void {
+  if (unmountDepth > 0) scheduleBridgeWrite(() => !isDead() && set((() => val) as any));
+  else runWithOwner(null, () => !isDead() && set((() => val) as any));
+}
+
+export function mountShowAtAnchor<T>(
+  anchor: Comment,
+  condition: Accessor<T | null | undefined | false | "">,
+  render: (value: any) => DomChild,
+  fallback?: () => DomChild,
+  keyed = false,
+  hydrationRange?: TemplateHydrationRange,
+): void {
+  attachOwned(anchor, () => {
+    const owner = getOwner();
+    const init = untrack(condition);
+    const [cur, setCur] = createSignal<any>(isShowTruthy(init) ? init : undefined, { equals: Object.is, ownedWrite: true } as any);
+    let mode = 0; // 0=none, 1=truthy, 2=fallback
+    let lastKeyed: unknown;
+    let clean: (() => void) | undefined;
+    let dead = false;
+    let pending = hydrationRange;
+    const clear = () => (clean?.(), (clean = undefined));
+    solidOnCleanup(() => ((dead = true), clear()));
+
+    runDomEffect(condition, (next) => {
+      if (dead) return;
+      const r = pending;
+      pending = undefined;
+      if (isShowTruthy(next)) {
+        if (keyed) {
+          if (mode === 1 && Object.is(lastKeyed, next)) return;
+          lastKeyed = next;
+          clear();
+          mode = 1;
+          clean = mountBranch(anchor, owner, () => render(next), r);
+          return;
+        }
+        writeLiveSig(setCur, next, () => dead);
+        if (mode === 1) return;
+        clear();
+        mode = 1;
+        clean = mountBranch(anchor, owner, () => render(cur), r);
+      } else if (mode !== 2) {
+        lastKeyed = undefined;
+        clear();
+        mode = 2;
+        clean = fallback
+          ? mountBranch(anchor, owner, fallback, r)
+          : (r && clearHydrationRange(r), undefined);
+      }
+    });
+  });
+}
 
 function show<T>(
-  conditionOrOpts:
-    | Accessor<T | null | undefined | false | "">
-    | ShowKeyedOptions<T>
-    | ShowRetainedOptions<T>,
+  conditionOrOpts: Accessor<T | null | undefined | false | ""> | ShowKeyedOptions<T> | ShowRetainedOptions<T>,
   maybeRender?: (value: Accessor<NonNullable<T>>) => DomChild,
   maybeFallback?: () => DomChild,
 ): Comment {
@@ -2039,103 +1367,13 @@ function show<T>(
   const keyed = isObj && conditionOrOpts.keyed === true;
   const render = (isObj ? conditionOrOpts.render : maybeRender!) as (v: any) => DomChild;
   const fallback = isObj ? conditionOrOpts.fallback : maybeFallback;
-
   const anchor = document.createComment("");
-  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-    const initial = untrack(() => condition());
-    const owner = getOwner();
-    if (isShowTruthy(initial)) {
-      const arg = keyed ? initial : (() => initial);
-      const cleanup = mountBranch(anchor, owner, () => render(arg));
-      if (owner) onCleanup(cleanup);
-      else registerUnownedDisposer(anchor, cleanup);
-    } else if (fallback) {
-      const cleanup = mountBranch(anchor, owner, () => fallback());
-      if (owner) onCleanup(cleanup);
-      else registerUnownedDisposer(anchor, cleanup);
-    }
-    return anchor;
+  if (isSsrEnv()) {
+    const init = untrack(condition);
+    if (isShowTruthy(init)) return mountSsrBranch(anchor, () => render(keyed ? init : () => init));
+    return fallback ? mountSsrBranch(anchor, fallback) : anchor;
   }
-
-  const attach = () => {
-    const owner = getOwner();
-    const initial = untrack(() => condition());
-    const [current, setCurrent] = createSignal<NonNullable<T>>(
-      (isShowTruthy(initial) ? initial : undefined) as Exclude<NonNullable<T>, Function>,
-      { equals: Object.is, ownedWrite: true } as any,
-    );
-
-    let mode: "none" | "truthy" | "fallback" = "none";
-    let lastKeyedVal: unknown = undefined;
-    let branchCleanup: (() => void) | undefined;
-    let disposed = false;
-
-    const disposeBranch = () => {
-      const c = branchCleanup;
-      branchCleanup = undefined;
-      if (c) c();
-    };
-
-    solidOnCleanup(() => {
-      disposed = true;
-      disposeBranch();
-    });
-
-    const writeCurrent = (next: NonNullable<T>) => {
-      if (unmountDepth > 0) {
-        scheduleBridgeWrite(() => {
-          if (!disposed) setCurrent((() => next) as any);
-        });
-      } else {
-        runWithOwner(null, () => {
-          if (!disposed) setCurrent((() => next) as any);
-        });
-      }
-    };
-
-    runDomEffect(
-      () => condition(),
-      (next) => {
-        if (disposed) return;
-        if (isShowTruthy(next)) {
-          if (keyed) {
-            if (mode === "truthy" && Object.is(lastKeyedVal, next)) return;
-            lastKeyedVal = next;
-            disposeBranch();
-            mode = "truthy";
-            branchCleanup = mountBranch(anchor, owner, () => render(next));
-            return;
-          }
-          if (mode === "truthy") {
-            writeCurrent(next);
-            return;
-          }
-          writeCurrent(next);
-          disposeBranch();
-          mode = "truthy";
-          branchCleanup = mountBranch(anchor, owner, () => render(current));
-          return;
-        }
-        if (mode === "fallback") return;
-        lastKeyedVal = undefined;
-        disposeBranch();
-        mode = "fallback";
-        if (fallback) {
-          branchCleanup = mountBranch(anchor, owner, () => fallback());
-        }
-      },
-    );
-  };
-
-  if (getOwner()) {
-    attach();
-  } else {
-    const dispose = createRoot((d) => {
-      attach();
-      return d;
-    });
-    registerUnownedDisposer(anchor, dispose);
-  }
+  mountShowAtAnchor(anchor, condition, render, fallback, keyed);
   return anchor;
 }
 
@@ -2152,15 +1390,7 @@ interface RangeSlot {
 }
 
 function disposeRangeSlot(slot: RangeSlot): void {
-  const expanded = collectExpandedNodes(slot.nodes);
-  try {
-    slot.dispose();
-  } catch { /* ignore */ }
-  for (const n of expanded) {
-    try {
-      n.parentNode?.removeChild(n);
-    } catch { /* ignore */ }
-  }
+  teardownNodes(slot.dispose, slot.nodes);
 }
 
 function attachOwned(anchor: Comment, fn: () => void): void {
@@ -2177,20 +1407,11 @@ function syncRangeOrder(anchor: Comment, slots: readonly RangeSlot[]): void {
   const focused = typeof document !== "undefined" ? document.activeElement : null;
   let prev: Node = anchor;
   for (const node of flat) {
-    if (prev.nextSibling !== node) {
-      parent.insertBefore(node, prev.nextSibling);
-    }
+    if (prev.nextSibling !== node) parent.insertBefore(node, prev.nextSibling);
     prev = node;
   }
-  if (
-    focused &&
-    typeof (focused as HTMLElement).focus === "function" &&
-    focused !== document.activeElement &&
-    parent.contains(focused)
-  ) {
-    try {
-      (focused as HTMLElement).focus();
-    } catch { /* ignore */ }
+  if (focused && typeof (focused as HTMLElement).focus === "function" && focused !== document.activeElement && parent.contains(focused)) {
+    try { (focused as HTMLElement).focus(); } catch {}
   }
 }
 
@@ -2206,310 +1427,232 @@ function isLiveSourceFor(source: unknown): boolean {
   );
 }
 
+const isCompiledTemplateFn = (v: unknown): v is ((props: any) => Node) & { readonly isTemplate: true } =>
+  isFn(v) && (v as { isTemplate?: unknown }).isTemplate === true;
+
+const resolveArrayMode = (keyed: unknown): "value" | "custom" | "index" =>
+  keyed === false ? "index" : isFn(keyed) ? "custom" : "value";
+
+const resolveTpl = (v: any): (((p: any) => Node) & { readonly isTemplate: true }) | undefined =>
+  isCompiledTemplateFn(v) ? v : isCompiledTemplateFn(v?.template) ? v.template : isCompiledTemplateFn(v?.render) ? v.render : undefined;
+
+const invokeEntryRender = (
+  entry: Accessor<Entry<any, any>>,
+  onSuccess: (val: Accessor<any>, res: Accessor<Entry<any, any>>) => DomChild,
+  onInitial?: (res: Accessor<Entry<any, any>>) => DomChild,
+  onFailure?: (cause: Accessor<any>, res: Accessor<Entry<any, any>>) => DomChild,
+): DomChild =>
+  !onInitial && !onFailure && untrack(entry)?._tag === "Success"
+    ? onSuccess(createSuccessAccessor(entry), entry)
+    : matchEntry(entry, { onInitial, onFailure, onSuccess });
+
 function createFor(source: any, second: any): any {
-  // Live UIVM view / LiveStream / native TanStack DB Collection -> lower to keyedList + matchEntry!
-  if (isLiveSourceFor(source) || (typeof source === "function" && typeof second === "object" && second && ("itemTag" in second || "itemAttrs" in second || "onFailure" in second || "onInitial" in second || "empty" in second || "loading" in second))) {
-    const opts = second as ForLiveOptions<any, any, any, any, any>;
-    const itemTag = (opts.itemTag ?? "div") as string;
-    const isNative = isCollLike(typeof source === "function" ? untrack(source) : source);
+  const unSrc = typeof source === "function" ? untrack(source) : source;
+  const isLive =
+    isLiveSourceFor(source) ||
+    (typeof source === "function" &&
+      (isLiveSourceFor(unSrc) ||
+        (second && typeof second === "object" && ("itemTag" in second || "itemAttrs" in second || "onFailure" in second || "onInitial" in second || "empty" in second || "loading" in second))));
+
+  if (isLive) {
+    const o = second as any;
+    const isNat = isCollLike(unSrc);
+    const tpl = resolveTpl(o);
+    const itemTag = (o.itemTag ?? "div") as string;
     return createKeyedList(source, {
-      tag: opts.tag ?? "div",
-      attrs: opts.attrs,
-      loading: opts.loading,
-      empty: opts.empty,
-      disposeStream: opts.disposeStream,
-      render: (entry, encodedKey) => {
-        const publicKey = isNative ? decKey(encodedKey) : encodedKey;
-        const itemEl = document.createElement(itemTag);
-        const child = matchEntry(entry, {
-          onInitial: opts.onInitial,
-          onFailure: opts.onFailure,
-          onSuccess: (val, res) => opts.render(val, publicKey, res),
-        });
-        appendDomChild(itemEl, child);
-        if (opts.itemAttrs) applyAttrs(itemEl, opts.itemAttrs(publicKey), itemTag);
-        return itemEl;
+      tag: o.tag ?? "div",
+      attrs: o.attrs,
+      loading: o.loading,
+      empty: o.empty,
+      disposeStream: o.disposeStream,
+      render: (entry, ek) => {
+        const pk = isNat ? decKey(ek) : ek;
+        if (tpl) return invokeEntryRender(entry, (v, r) => tpl(o.mapProps ? o.mapProps(v, pk, r) : v), o.onInitial, o.onFailure);
+        const el = document.createElement(itemTag);
+        appendDomChild(el, matchEntry(entry, { onInitial: o.onInitial, onFailure: o.onFailure, onSuccess: (v, r) => o.render(v, pk, r) }));
+        if (o.itemAttrs) applyAttrs(el, o.itemAttrs(pk), itemTag);
+        return el;
       },
     });
   }
 
-  // Array iteration: value-keyed (default), custom-keyed (keyed: fn), or positional (keyed: false)
   const readItems: Accessor<readonly any[]> =
-    typeof source === "function"
-      ? () => {
-          const v = source();
-          return Array.isArray(v) ? v : [];
-        }
-      : () => (Array.isArray(source) ? source : []);
-
+    typeof source === "function" ? () => { const v = source(); return Array.isArray(v) ? v : []; } : () => (Array.isArray(source) ? source : []);
   const isFn = typeof second === "function";
-  const mode: "value" | "custom" | "index" = isFn
-    ? "value"
-    : second.keyed === false
-      ? "index"
-      : typeof second.keyed === "function"
-        ? "custom"
-        : "value";
-  const keyFn: ((item: any) => any) | undefined = !isFn && typeof second.keyed === "function" ? second.keyed : undefined;
-  const renderFn: (...args: any[]) => DomChild = isFn ? second : second.render;
+  const mode = isFn ? "value" : resolveArrayMode(second.keyed);
+  const keyFn = !isFn && typeof second.keyed === "function" ? second.keyed : undefined;
+  const tpl = resolveTpl(second);
+  const renderFn: (...args: any[]) => DomChild = tpl
+    ? (it: any, i: any) => tpl(!isFn && second.mapProps ? second.mapProps(it, i) : it)
+    : isFn ? second : second.render;
   const fallback: (() => DomChild) | undefined = isFn ? undefined : second.fallback;
 
   const anchor = document.createComment("");
-  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
+  if (isSsrEnv()) {
     const items = untrack(readItems);
-    const owner = getOwner();
-    if (items.length === 0) {
-      if (fallback) {
-        const c = mountBranch(anchor, owner, () => fallback());
-        if (owner) onCleanup(c);
-        else registerUnownedDisposer(anchor, c);
-      }
-      return anchor;
-    }
-    const allNodes: Node[] = [];
-    const cleanups: Array<() => void> = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      const idx = i;
-      const d = runWithOwner(owner, () =>
-        createRoot((disposeRoot) => {
-          const child =
-            mode === "value"
-              ? renderFn(item, () => idx)
-              : mode === "index"
-                ? renderFn(() => item, idx)
-                : renderFn(() => item, () => idx);
-          allNodes.push(...materializeNodes(child));
-          return disposeRoot;
-        }),
-      );
-      cleanups.push(d);
-    }
-    anchorOwnedNodes.set(anchor, allNodes);
-    const cleanup = () => {
-      for (const c of cleanups) c();
-    };
-    if (owner) onCleanup(cleanup);
-    else registerUnownedDisposer(anchor, cleanup);
-    return anchor;
+    return !items.length
+      ? fallback ? mountSsrBranch(anchor, fallback) : anchor
+      : mountSsrBranch(anchor, () => items.map((it, i) => renderFn(mode === "value" ? it : () => it, mode === "index" ? i : () => i)));
   }
+  attachArrayForAtAnchor(anchor, readItems, mode, keyFn, renderFn, fallback);
+  return anchor;
+}
 
-  const attach = () => {
+function attachArrayForAtAnchor(
+  anchor: Comment,
+  readItems: Accessor<readonly any[]>,
+  mode: "value" | "custom" | "index",
+  keyFn: ((item: any) => any) | undefined,
+  renderFn: (...args: any[]) => DomChild,
+  fallback?: () => DomChild,
+  hydrationRange?: TemplateHydrationRange,
+): void {
+  attachOwned(anchor, () => {
     const owner = getOwner();
     let activeSlots: RangeSlot[] = [];
-    let fallbackCleanup: (() => void) | undefined;
-    let disposed = false;
-
-    const clearFallback = () => {
-      if (!fallbackCleanup) return;
-      const c = fallbackCleanup;
-      fallbackCleanup = undefined;
-      c();
-    };
-
-    solidOnCleanup(() => {
-      disposed = true;
-      clearFallback();
+    let fbClean: (() => void) | undefined;
+    let dead = false;
+    let pendingRange = hydrationRange;
+    const clearFb = () => (fbClean?.(), (fbClean = undefined));
+    const clearSlots = () => {
       for (const s of activeSlots) disposeRangeSlot(s);
       activeSlots = [];
-    });
+      anchorOwnedNodes.delete(anchor);
+    };
+    solidOnCleanup(() => ((dead = true), clearFb(), clearSlots()));
 
     runDomEffect(readItems, (items) => {
-      if (disposed) return;
-      if (items.length === 0) {
-        for (const s of activeSlots) disposeRangeSlot(s);
-        activeSlots = [];
-        anchorOwnedNodes.delete(anchor);
-        if (fallback && !fallbackCleanup) {
-          fallbackCleanup = mountBranch(anchor, owner, () => fallback());
-        }
+      if (dead) return;
+      const range = pendingRange;
+      pendingRange = undefined;
+      if (!items.length) {
+        clearSlots();
+        if (range) clearHydrationRange(range);
+        if (fallback && !fbClean) fbClean = mountBranch(anchor, owner, fallback);
         return;
       }
-      clearFallback();
+      clearFb();
 
       const oldByKey = new Map<unknown, RangeSlot[]>();
       for (const s of activeSlots) {
-        let bucket = oldByKey.get(s.key);
-        if (!bucket) oldByKey.set(s.key, (bucket = []));
-        bucket.push(s);
+        let b = oldByKey.get(s.key);
+        if (!b) oldByKey.set(s.key, (b = []));
+        b.push(s);
       }
 
+      const parentEl = range && anchor.parentNode?.nodeType === 1 ? (anchor.parentNode as Element) : null;
+      const adopted = new Set<Node>();
       const nextSlots: RangeSlot[] = [];
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        const slotKey = mode === "index" ? i : mode === "custom" ? keyFn!(item) : item;
-        const bucket = oldByKey.get(slotKey);
-        const existing = bucket && bucket.length > 0 ? bucket.shift() : undefined;
-        if (existing) {
-          if (existing.setItem) runWithOwner(null, () => existing.setItem!(() => item));
-          if (existing.setIndex) runWithOwner(null, () => existing.setIndex!(i));
-          nextSlots.push(existing);
-        } else {
+
+      const buildAll = () => {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const slotKey = mode === "index" ? i : mode === "custom" ? keyFn!(item) : item;
+          const ex = oldByKey.get(slotKey)?.shift();
+          if (ex) {
+            if (ex.setItem) runWithOwner(null, () => ex.setItem!(() => item));
+            if (ex.setIndex) runWithOwner(null, () => ex.setIndex!(i));
+            nextSlots.push(ex);
+            continue;
+          }
           let nodes: Node[] = [];
           let setItem: Setter<any> | undefined;
           let setIndex: Setter<number> | undefined;
           const dispose = runWithOwner(owner, () =>
-            createRoot((disposeRoot) => {
-              let child: DomChild;
-              if (mode === "value") {
-                const [idxSig, setIdx] = createSignal(i, { ownedWrite: true } as any);
-                setIndex = setIdx;
-                child = untrack(() => renderFn(item, idxSig));
-              } else if (mode === "index") {
-                const [itemSig, setIt] = createSignal<any>(item, { equals: false, ownedWrite: true } as any);
-                setItem = setIt;
-                child = untrack(() => renderFn(itemSig, i));
-              } else {
-                const [itemSig, setIt] = createSignal<any>(item, { equals: false, ownedWrite: true } as any);
-                const [idxSig, setIdx] = createSignal(i, { ownedWrite: true } as any);
-                setItem = setIt;
-                setIndex = setIdx;
-                child = untrack(() => renderFn(itemSig, idxSig));
-              }
-              nodes = materializeNodes(child);
-              return disposeRoot;
+            createRoot((d) => {
+              let a0: any = item;
+              let a1: any = i;
+              if (mode !== "value") ([a0, setItem] = createSignal<any>(item, OWNED_RAW));
+              if (mode !== "index") ([a1, setIndex] = createSignal(i, OWNED));
+              const child = untrack(() => renderFn(a0, a1));
+              if (parentEl && isDomNode(child) && child.parentNode === parentEl) ((nodes = [child]), adopted.add(child));
+              else nodes = materializeNodes(child);
+              return d;
             }),
           );
           nextSlots.push({ key: slotKey, nodes, dispose, setItem, setIndex });
         }
-      }
+      };
 
-      for (const bucket of oldByKey.values()) {
-        for (const s of bucket) disposeRangeSlot(s);
-      }
-      activeSlots = nextSlots;
-      syncRangeOrder(anchor, activeSlots);
+      if (range && parentEl) {
+        withHydrationCursor(parentEl, buildAll, range.start.nextSibling, range.end);
+        clearHydrationRange(range, adopted);
+      } else buildAll();
+
+      for (const b of oldByKey.values()) for (const s of b) disposeRangeSlot(s);
+      syncRangeOrder(anchor, (activeSlots = nextSlots));
     });
-  };
-
-  attachOwned(anchor, attach);
-  return anchor;
+  });
 }
 
 function createRepeat(countOrOpts: number | Accessor<number> | RepeatOptions, maybeRender?: (i: number) => DomChild): Comment {
   const isObj = typeof countOrOpts === "object" && countOrOpts !== null && "count" in countOrOpts;
-  const rawCount = isObj ? countOrOpts.count : countOrOpts;
-  const rawFrom = isObj ? countOrOpts.from : 0;
+  const rawC = isObj ? countOrOpts.count : countOrOpts;
+  const rawF = isObj ? countOrOpts.from : 0;
   const renderFn = isObj ? countOrOpts.render : maybeRender!;
-  const fallback = isObj ? countOrOpts.fallback : undefined;
-
-  const readCount = (): number => {
-    const n = typeof rawCount === "function" ? rawCount() : rawCount;
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-  };
-  const readFrom = (): number => {
-    const f = typeof rawFrom === "function" ? rawFrom() : (rawFrom ?? 0);
-    return Number.isFinite(f) ? Math.floor(f) : 0;
-  };
-
+  const fb = isObj ? countOrOpts.fallback : undefined;
   return createFor(
     () => {
-      const c = readCount();
-      const start = readFrom();
-      const arr: number[] = new Array(c);
-      for (let i = 0; i < c; i++) arr[i] = start + i;
-      return arr;
+      const n = typeof rawC === "function" ? rawC() : rawC;
+      const c = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+      const f = typeof rawF === "function" ? rawF() : (rawF ?? 0);
+      const start = Number.isFinite(f) ? Math.floor(f) : 0;
+      return Array.from({ length: c }, (_, i) => start + i);
     },
-    {
-      render: (idx: number) => renderFn(idx),
-      ...(fallback ? { fallback } : {}),
-    },
+    { render: (idx: number) => renderFn(idx), ...(fb ? { fallback: fb } : {}) },
   );
 }
 
-function createMatch<T>(
-  whenFn: Accessor<T | false | null | undefined>,
-  render: (value: Accessor<NonNullable<T>>) => DomChild,
-): SwitchMatchBranch<T> {
-  return { __uivmMatch: true, when: whenFn, render };
+function mountReactiveKeyedBranch(
+  anchor: Comment,
+  read: () => readonly [unknown, unknown],
+  renderForKey: (key: unknown, cur: Accessor<any>) => (() => DomChild) | undefined,
+): void {
+  attachOwned(anchor, () => {
+    const owner = getOwner();
+    const [cur, setCur] = createSignal<any>(undefined, OWNED_RAW);
+    let activeKey: unknown = Symbol();
+    let clean: (() => void) | undefined;
+    let dead = false;
+    solidOnCleanup(() => ((dead = true), clean?.(), (clean = undefined)));
+    runDomEffect(read, ([k, val]) => {
+      if (dead) return;
+      writeLiveSig(setCur, val, () => dead);
+      if (Object.is(k, activeKey)) return;
+      activeKey = k;
+      clean?.();
+      const fn = renderForKey(k, cur);
+      clean = fn ? mountBranch(anchor, owner, fn) : undefined;
+    });
+  });
 }
 
 function createSwitch(first: any, second?: any, third?: any): Comment {
   const anchor = document.createComment("");
-  const isBranches = Array.isArray(first);
-
-  if (isBranches) {
+  if (Array.isArray(first)) {
     const branches = first as readonly SwitchMatchBranch<any>[];
-    const fallback = second as (() => DomChild) | undefined;
-    const findMatch = (): { readonly idx: number; readonly val: unknown } => {
-      for (let i = 0; i < branches.length; i++) {
-        const v = branches[i]!.when();
-        if (Boolean(v)) return { idx: i, val: v };
-      }
-      return { idx: -1, val: undefined };
+    const fb = second as (() => DomChild) | undefined;
+    const find = (): readonly [number, unknown] => {
+      for (let i = 0; i < branches.length; i++) { const v = branches[i]!.when(); if (Boolean(v)) return [i, v]; }
+      return [-1, undefined];
     };
-
-    if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-      const hit = untrack(findMatch);
-      const owner = getOwner();
-      const fn = hit.idx >= 0 ? () => branches[hit.idx]!.render(() => hit.val as any) : fallback;
-      if (fn) {
-        const c = mountBranch(anchor, owner, fn);
-        if (owner) onCleanup(c);
-        else registerUnownedDisposer(anchor, c);
-      }
-      return anchor;
+    if (isSsrEnv()) {
+      const [idx, val] = untrack(find);
+      const fn = idx >= 0 ? () => branches[idx]!.render(() => val as any) : fb;
+      return fn ? mountSsrBranch(anchor, fn) : anchor;
     }
-
-    const attach = () => {
-      const owner = getOwner();
-      const [currentVal, setCurrentVal] = createSignal<any>(undefined, { equals: false, ownedWrite: true } as any);
-      let activeIdx = -2;
-      let branchCleanup: (() => void) | undefined;
-      let disposed = false;
-
-      const clear = () => {
-        const c = branchCleanup;
-        branchCleanup = undefined;
-        c?.();
-      };
-      solidOnCleanup(() => {
-        disposed = true;
-        clear();
-      });
-
-      runDomEffect(findMatch, ({ idx, val }) => {
-        if (disposed) return;
-        if (idx >= 0) {
-          if (unmountDepth > 0) scheduleBridgeWrite(() => !disposed && setCurrentVal(() => val));
-          else runWithOwner(null, () => setCurrentVal(() => val));
-        }
-        if (idx === activeIdx) return;
-        activeIdx = idx;
-        clear();
-        if (idx >= 0) {
-          branchCleanup = mountBranch(anchor, owner, () => branches[idx]!.render(currentVal));
-        } else if (fallback) {
-          branchCleanup = mountBranch(anchor, owner, () => fallback());
-        }
-      });
-    };
-
-    attachOwned(anchor, attach);
+    mountReactiveKeyedBranch(anchor, find, (k, cur) => ((k as number) >= 0 ? () => branches[k as number]!.render(cur) : fb));
     return anchor;
   }
-
-  // Discriminant table form: h.switch(() => status, { backlog: ..., done: ... }, fallback?)
-  const discriminant = first as Accessor<string | number>;
+  const disc = first as Accessor<string | number>;
   const cases = second as Record<string | number, (() => DomChild) | undefined>;
-  const fallback = third as (() => DomChild) | undefined;
-
-  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-    const key = untrack(discriminant);
-    const owner = getOwner();
-    const handler = Object.prototype.hasOwnProperty.call(cases, key) ? cases[key] : fallback;
-    if (handler) {
-      const c = mountBranch(anchor, owner, () => handler());
-      if (owner) onCleanup(c);
-      else registerUnownedDisposer(anchor, c);
-    }
-    return anchor;
+  const fb = third as (() => DomChild) | undefined;
+  const pick = (k: string | number) => (Object.prototype.hasOwnProperty.call(cases, k) ? cases[k] : fb);
+  if (isSsrEnv()) {
+    const fn = pick(untrack(disc));
+    return fn ? mountSsrBranch(anchor, fn) : anchor;
   }
-
-  createBranchEffect(anchor, () => discriminant(), (key: string | number) => {
-    const handler = Object.prototype.hasOwnProperty.call(cases, key) ? cases[key] : fallback;
-    return handler ? handler() : undefined;
-  });
+  createBranchEffect(anchor, disc, (k: string | number) => pick(k)?.());
   return anchor;
 }
 
@@ -2519,65 +1662,125 @@ function createMatchTag<U extends { readonly _tag: string }>(
   fallback?: (value: Accessor<U>) => DomChild,
 ): Comment {
   const anchor = document.createComment("");
-  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-    const initial = untrack(valueAccessor);
-    const owner = getOwner();
-    const fn = initial && Object.prototype.hasOwnProperty.call(handlers, initial._tag) ? handlers[initial._tag] : fallback;
-    if (fn) {
-      const c = mountBranch(anchor, owner, () => fn(() => initial));
-      if (owner) onCleanup(c);
-      else registerUnownedDisposer(anchor, c);
-    }
-    return anchor;
-  }
-
-  const attach = () => {
-    const owner = getOwner();
+  const fb = fallback ?? handlers._;
+  const pick = (t: string | undefined) => (t && t !== "_" && Object.prototype.hasOwnProperty.call(handlers, t) ? handlers[t] : fb);
+  if (isSsrEnv()) {
     const init = untrack(valueAccessor);
-    const [current, setCurrent] = createSignal<U>(init as any, { equals: false, ownedWrite: true } as any);
-    let activeTag: string | undefined = undefined;
-    let mounted = false;
-    let branchCleanup: (() => void) | undefined;
-    let disposed = false;
-
-    const clear = () => {
-      const c = branchCleanup;
-      branchCleanup = undefined;
-      c?.();
-    };
-    solidOnCleanup(() => {
-      disposed = true;
-      clear();
-    });
-
-    runDomEffect(valueAccessor, (next) => {
-      if (disposed) return;
-      if (unmountDepth > 0) scheduleBridgeWrite(() => !disposed && setCurrent(() => next));
-      else runWithOwner(null, () => setCurrent(() => next));
-      const nextTag = next?._tag;
-      if (mounted && nextTag === activeTag) return;
-      mounted = true;
-      activeTag = nextTag;
-      clear();
-      const fn = nextTag && Object.prototype.hasOwnProperty.call(handlers, nextTag) ? handlers[nextTag] : fallback;
-      if (fn) {
-        branchCleanup = mountBranch(anchor, owner, () => fn(current));
-      }
-    });
-  };
-
-  attachOwned(anchor, attach);
+    const fn = pick(init?._tag);
+    return fn ? mountSsrBranch(anchor, () => fn(() => init)) : anchor;
+  }
+  mountReactiveKeyedBranch(
+    anchor,
+    () => { const v = valueAccessor(); return [v?._tag, v]; },
+    (t, cur) => { const fn = pick(t as string | undefined); return fn ? () => fn(cur) : undefined; },
+  );
   return anchor;
 }
 
-function formatText(value: unknown): string {
-  return value === null || value === undefined ? "" : String(value);
+// ---------------------------------------------------------------------------
+// Internal structural-anchor helpers shared with Template Engine v2
+// ---------------------------------------------------------------------------
+
+export interface TemplateHydrationRange {
+  readonly start: Comment;
+  end: Comment | null;
+}
+
+function clearHydrationRange(range: TemplateHydrationRange, keep?: ReadonlySet<Node>): void {
+  const parent = range.start.parentNode;
+  if (!parent) return;
+  let cur = range.start.nextSibling;
+  while (cur && cur !== range.end) {
+    const next = cur.nextSibling;
+    if (!keep || !keep.has(cur)) parent.removeChild(cur);
+    cur = next;
+  }
+  if (range.end && range.end.parentNode === parent) {
+    parent.removeChild(range.end);
+    range.end = null;
+  }
+}
+
+export interface TemplateForAnchorOptions {
+  readonly render: ((item: any, keyOrIndex: any, props: any) => DomChild) | ((props: any) => Node);
+  readonly mapProps?: (item: any, keyOrIndex: any, props: any) => any;
+  readonly empty?: (props: any) => DomChild;
+  readonly loading?: (props: any) => DomChild;
+  readonly keyed?: ((item: any) => string | number) | boolean;
+  readonly disposeStream?: boolean;
+}
+
+const invokeForAnchorRender = (opts: TemplateForAnchorOptions, item: any, k: any, props: any): DomChild =>
+  isCompiledTemplateFn(opts.render)
+    ? opts.render(opts.mapProps ? opts.mapProps(item, k, props) : item)
+    : (opts.render as (a: any, b: any, c: any) => DomChild)(item, k, props);
+
+export function serializeTemplateForSsr(source: unknown, opts: TemplateForAnchorOptions, props: any): string {
+  if (isLiveSourceFor(source)) {
+    const s = resolveStream(source as StreamOrView<any, any>);
+    const isNat = isCollLike(source);
+    const keys = [...s.keys()];
+    if (!keys.length) return opts.empty ? serializeSsrChild(opts.empty(props)) : "";
+    return keys.map((k) => {
+      const e = s.get(k);
+      return e && AsyncResult.isSuccess(e) ? serializeSsrChild(invokeForAnchorRender(opts, () => e.value, isNat ? decKey(k) : k, props)) : "";
+    }).join("");
+  }
+  const arr = Array.isArray(source) ? source : [];
+  if (!arr.length) return opts.empty ? serializeSsrChild(opts.empty(props)) : "";
+  const m = resolveArrayMode(opts.keyed);
+  return arr.map((it, i) =>
+    serializeSsrChild(invokeForAnchorRender(opts, m === "value" ? it : () => it, m === "index" ? i : () => i, props)),
+  ).join("");
+}
+
+export function mountTemplateForAnchor(
+  anchor: Comment,
+  sourceFn: () => any,
+  opts: TemplateForAnchorOptions,
+  props: any,
+  hydrationRange?: TemplateHydrationRange,
+): void {
+  const initSrc = untrack(sourceFn);
+  if (isLiveSourceFor(initSrc)) {
+    attachOwned(anchor, () => {
+      const isNat = isCollLike(initSrc);
+      const pEl = (anchor.parentNode?.nodeType === 1 ? anchor.parentNode : document.createElement("div")) as HTMLElement;
+      const mountLive = () =>
+        mountKeyedList(
+          pEl,
+          resolveStream(initSrc as StreamOrView<any, any>),
+          {
+            disposeStream: opts.disposeStream === true,
+            empty: opts.empty ? () => opts.empty!(props) : undefined,
+            loading: opts.loading ? () => opts.loading!(props) : undefined,
+            render: (entry, ek) => invokeEntryRender(entry, (v) => invokeForAnchorRender(opts, v, isNat ? decKey(ek) : ek, props)),
+          },
+          resolveLoadingSource(initSrc as StreamOrView<any, any>),
+          anchor,
+        );
+      if (hydrationRange && anchor.parentNode?.nodeType === 1) {
+        withHydrationCursor(pEl, mountLive, hydrationRange.start.nextSibling, hydrationRange.end);
+        clearHydrationRange(hydrationRange, new Set(anchorOwnedNodes.get(anchor) ?? []));
+      } else mountLive();
+    });
+    return;
+  }
+  attachArrayForAtAnchor(
+    anchor,
+    () => { const v = sourceFn(); return Array.isArray(v) ? v : []; },
+    resolveArrayMode(opts.keyed),
+    typeof opts.keyed === "function" ? opts.keyed : undefined,
+    (it: any, idx: any) => invokeForAnchorRender(opts, it, idx, props),
+    opts.empty ? () => opts.empty!(props) : undefined,
+    hydrationRange,
+  );
 }
 
 function createText(value: unknown): Text {
-  if (typeof value === "function") {
+  if (isFn(value)) {
     const node = document.createTextNode("");
-    bindReactive(node, () => (value as () => unknown)(), (next) => {
+    bindReactive(node, value as () => unknown, (next) => {
       const text = formatText(next);
       if (node.data !== text) node.data = text;
     });
@@ -2590,65 +1793,31 @@ function createText(value: unknown): Text {
 // h proxy
 // ---------------------------------------------------------------------------
 
-function matchOne<A, E = unknown>(
-  source: StreamOrView<A, E>,
-  options: MatchOneOptions<A, E>,
-): Node {
+function matchOne<A, E = unknown>(source: StreamOrView<A, E>, options: MatchOneOptions<A, E>): Node {
   const stream = resolveStream(source);
   const loadingSource = resolveLoadingSource(source);
   const explicitKey = options.key !== undefined ? encKey(options.key) : undefined;
   const readFirst = (): Entry<A, E> | undefined => {
-    const targetKey = explicitKey ?? stream.keys()[0];
-    const found = targetKey !== undefined ? stream.get(targetKey) : undefined;
-    if (found !== undefined) return found;
-    if (loadingSource && loadingSource.get()) {
-      return AsyncResult.initial(true) as Entry<A, E>;
-    }
-    return undefined;
+    const k = explicitKey ?? stream.keys()[0];
+    const found = k !== undefined ? stream.get(k) : undefined;
+    return found !== undefined ? found : loadingSource?.get() ? (AsyncResult.initial(true) as Entry<A, E>) : undefined;
   };
   const anchor = document.createComment("");
-  const owner = getOwner();
-  let setCurrent!: Setter<Entry<A, E> | undefined>;
-  let current!: Accessor<Entry<A, E> | undefined>;
-
-  const attach = () => {
-    const [sig, setter] = createSignal<Entry<A, E> | undefined>(readFirst(), { equals: false });
-    current = sig;
-    setCurrent = setter;
+  attachOwned(anchor, () => {
+    const [cur, setCur] = createSignal<Entry<A, E> | undefined>(readFirst(), { equals: false });
     const sync = () => {
       const next = readFirst();
-      runWithOwner(null, () => {
-        setCurrent(() => next);
-      });
+      runWithOwner(null, () => setCur(() => next));
       flush();
     };
-    const unsub = stream.subscribe(sync);
-    const unsubLoading = loadingSource ? loadingSource.subscribe(sync) : undefined;
-    onCleanup(() => {
-      unsub();
-      unsubLoading?.();
-    });
-    const hasEntry = createMemo(() => current() !== undefined);
-    createBranchEffect(
-      anchor,
-      () => hasEntry(),
-      (present: boolean) => {
-        if (!present) return options.onEmpty ? options.onEmpty() : undefined;
-        const presentEntry: Accessor<Entry<A, E>> = () => current() as Entry<A, E>;
-        return matchEntry(presentEntry, options);
-      },
+    const u1 = stream.subscribe(sync);
+    const u2 = loadingSource?.subscribe(sync);
+    onCleanup(() => (u1(), u2?.()));
+    const has = createMemo(() => cur() !== undefined);
+    createBranchEffect(anchor, has, (p: boolean) =>
+      p ? matchEntry(() => cur() as Entry<A, E>, options) : options.onEmpty?.(),
     );
-  };
-
-  if (owner) {
-    attach();
-  } else {
-    const dispose = createRoot((disposeRoot) => {
-      attach();
-      return disposeRoot;
-    });
-    registerUnownedDisposer(anchor, dispose);
-  }
+  });
   return anchor;
 }
 
@@ -2679,41 +1848,13 @@ function matchError<E = unknown>(
 
 function createPortal(target: Element | string, child: () => DomChild): Node {
   const anchor = document.createComment("");
-  const targetEl =
-    typeof target === "string" ? (document.querySelector(target) as Element | null) : target;
-  if (!targetEl) {
-    throw new Error(`Portal target not found: ${String(target)}`);
-  }
+  const targetEl = typeof target === "string" ? document.querySelector(target) : target;
+  if (!targetEl) throw new Error(`Portal target not found: ${String(target)}`);
   const owner = getOwner();
   let nodes: Node[] = [];
-  const disposePortal = runWithOwner(owner, () =>
-    createRoot((disposeRoot) => {
-      nodes = materializeNodes(child());
-      return disposeRoot;
-    }),
-  );
+  const disposePortal = runWithOwner(owner, () => createRoot((d) => ((nodes = materializeNodes(child())), d)));
   for (const node of nodes) targetEl.appendChild(node);
-  const cleanup = () => {
-    const expanded = collectExpandedNodes(nodes);
-    try {
-      disposePortal();
-    } catch {
-      /* ignore */
-    }
-    for (const node of expanded) {
-      try {
-        node.parentNode?.removeChild(node);
-      } catch {
-        /* ignore */
-      }
-    }
-    nodes = [];
-  };
-  if (owner) {
-    onCleanup(cleanup);
-  } else {
-    registerUnownedDisposer(anchor, cleanup);
-  }
+  regCleanup(anchor, () => (teardownNodes(disposePortal, nodes), (nodes = [])));
   return anchor;
 }
 
@@ -2722,116 +1863,46 @@ function createCatchError(
   fallback: (ctx: ErrorBoundaryContext) => DomChild,
 ): Node {
   const anchor = document.createComment("");
-  if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-    let nodes: Node[] = [];
-    try {
-      nodes = materializeNodes(children());
-    } catch (error) {
-      nodes = materializeNodes(fallback({ error, reset: () => {} }));
-    }
+  if (isSsrEnv()) {
+    let nodes: Node[];
+    try { nodes = materializeNodes(children()); }
+    catch (error) { nodes = materializeNodes(fallback({ error, reset: () => {} })); }
     anchorOwnedNodes.set(anchor, nodes);
     return anchor;
   }
 
   const outerHandler = activeErrorHandler;
-  const attachBoundary = () => {
+  attachOwned(anchor, () => {
     const owner = getOwner();
-    const [caught, setCaught] = createSignal<{ readonly error: unknown } | undefined>(undefined, {
-      equals: false,
-      ownedWrite: true,
-    } as any);
-    const [retry, setRetry] = createSignal(0, { ownedWrite: true } as any);
-
-    let activeCleanup: (() => void) | undefined;
+    const [caught, setCaught] = createSignal<{ readonly error: unknown } | undefined>(undefined, OWNED_RAW);
+    const [retry, setRetry] = createSignal(0, OWNED);
+    let clean: (() => void) | undefined;
     let disposed = false;
-
-    const cleanupActive = () => {
-      const c = activeCleanup;
-      activeCleanup = undefined;
-      if (c) c();
-    };
-
-    const onBoundaryError = (error: unknown) => {
-      if (disposed) return;
-      scheduleBridgeWrite(() => {
-        if (!disposed) setCaught({ error });
-      });
-    };
-
-    const reset = () => {
-      if (disposed) return;
-      scheduleBridgeWrite(() => {
-        if (!disposed) {
-          setCaught(undefined);
-          setRetry((n) => n + 1);
-        }
-      });
-    };
+    const clear = () => (clean?.(), (clean = undefined));
+    const onErr = (error: unknown) => !disposed && scheduleBridgeWrite(() => !disposed && setCaught({ error }));
+    const reset = () => !disposed && scheduleBridgeWrite(() => !disposed && (setCaught(undefined), setRetry((n) => n + 1)));
+    const mountFallback = (error: unknown) =>
+      mountBranch(anchor, owner, () => withErrorHandler(outerHandler, () => fallback({ error, reset })));
 
     const mountActive = (err: { readonly error: unknown } | undefined) => {
-      cleanupActive();
+      clear();
       if (disposed) return;
-      if (err !== undefined) {
-        activeCleanup = mountBranch(anchor, owner, () =>
-          withErrorHandler(outerHandler, () => fallback({ error: err.error, reset })),
-        );
-        return;
-      }
-      // Mount protected subtree synchronously (untracked) so initial mount / hydration /
-      // routerOutlet staging always receives real DOM nodes in the same frame!
-      let syncError: { readonly error: unknown } | undefined;
-      activeCleanup = mountBranch(anchor, owner, () =>
-        untrack(() =>
-          withErrorHandler(onBoundaryError, () => {
-            try {
-              return children();
-            } catch (e) {
-              syncError = { error: e };
-              return null;
-            }
-          }),
-        ),
+      if (err !== undefined) { clean = mountFallback(err.error); return; }
+      let syncErr: { readonly error: unknown } | undefined;
+      clean = mountBranch(anchor, owner, () =>
+        untrack(() => withErrorHandler(onErr, () => { try { return children(); } catch (e) { syncErr = { error: e }; return null; } })),
       );
-      if (syncError !== undefined) {
-        cleanupActive();
-        activeCleanup = mountBranch(anchor, owner, () =>
-          withErrorHandler(outerHandler, () => fallback({ error: syncError!.error, reset })),
-        );
-      }
+      if (syncErr !== undefined) (clear(), (clean = mountFallback(syncErr.error)));
     };
 
-    // Synchronous initial mount!
     mountActive(undefined);
-
-    solidOnCleanup(() => {
-      disposed = true;
-      cleanupActive();
+    solidOnCleanup(() => ((disposed = true), clear()));
+    let first = true;
+    createManagedEffect(anchor, () => ({ err: caught(), attempt: retry() }), ({ err }) => {
+      if (first) { first = false; if (err === undefined) return; }
+      mountActive(err);
     });
-
-    // Only re-mount when `caught` or `retry` changes after initial mount.
-    let firstRun = true;
-    createManagedEffect(
-      anchor,
-      () => ({ err: caught(), attempt: retry() }),
-      ({ err }: { err: { readonly error: unknown } | undefined; attempt: number }) => {
-        if (firstRun) {
-          firstRun = false;
-          if (err === undefined) return;
-        }
-        mountActive(err);
-      },
-    );
-  };
-
-  if (getOwner()) {
-    attachBoundary();
-  } else {
-    const dispose = createRoot((d) => {
-      attachBoundary();
-      return d;
-    });
-    registerUnownedDisposer(anchor, dispose);
-  }
+  });
   return anchor;
 }
 
@@ -2840,12 +1911,7 @@ function createIntersect(
   options?: IntersectionObserverInit,
 ): AttrDescriptor {
   return descriptor("ref", (el: Element) => {
-    if (
-      (globalThis as Record<PropertyKey, unknown>)[SSR_FLAG] ||
-      typeof IntersectionObserver === "undefined"
-    ) {
-      return;
-    }
+    if (isSsrEnv() || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver((entries) => {
       for (const entry of entries) {
         if (entry.isIntersecting) {
@@ -2859,19 +1925,8 @@ function createIntersect(
   });
 }
 
-function createRef<El extends Element = Element>(
-  callback: (el: El) => void | (() => void),
-): AttrDescriptor {
-  return descriptor("ref", callback);
-}
-
 function isWritableField(v: unknown): v is WritableField<any> {
-  return (
-    v !== null &&
-    typeof v === "object" &&
-    typeof (v as WritableField<any>).get === "function" &&
-    typeof (v as WritableField<any>).set === "function"
-  );
+  return Boolean(v && typeof v === "object" && isFn((v as any).get) && isFn((v as any).set));
 }
 
 function bindInput(
@@ -2879,93 +1934,50 @@ function bindInput(
   onInputOrOpts?: ((value: string, event: Event) => void) | BindInputOptions,
   maybeOpts?: BindInputOptions,
 ): readonly AttrDescriptor[] {
-  const isField = isWritableField(valueOrField);
-  const value: MaybeAccessor<string | number | null | undefined> = isField
-    ? () => valueOrField.get()
-    : (valueOrField as MaybeAccessor<string | number | null | undefined>);
-  const onInput: (value: string, event: Event) => void = isField
-    ? (v) => valueOrField.set(v)
-    : (onInputOrOpts as (value: string, event: Event) => void);
-  const options: BindInputOptions | undefined = isField
-    ? (onInputOrOpts as BindInputOptions | undefined)
-    : maybeOpts;
-  const debounceMs = options?.debounceMs ?? 0;
-  if (!debounceMs || debounceMs <= 0) {
-    return [descriptor("prop", value, "value"), descriptor("event", onInput, "input")];
-  }
-  const flushOnBlur = options?.flushOnBlur !== false;
+  const isF = isWritableField(valueOrField);
+  const val: MaybeAccessor<any> = isF ? () => valueOrField.get() : valueOrField;
+  const onInput: (v: string, e: Event) => void = isF ? (v) => valueOrField.set(v) : (onInputOrOpts as any);
+  const opts: BindInputOptions | undefined = isF ? (onInputOrOpts as any) : maybeOpts;
+  const ms = opts?.debounceMs ?? 0;
+  if (!(ms > 0)) return [descriptor("prop", val, "value"), descriptor("event", onInput, "input")];
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let pending: { readonly value: string; readonly event: Event } | undefined;
-  const cancel = () => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    pending = undefined;
-  };
-  const flushPending = () => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    if (!pending) return;
+  let pending: readonly [string, Event] | undefined;
+  const cancel = () => (clearTimeout(timer), (timer = undefined), (pending = undefined));
+  const flushP = () => {
+    clearTimeout(timer);
+    timer = undefined;
     const p = pending;
     pending = undefined;
-    onInput(p.value, p.event);
+    if (p) onInput(p[0], p[1]);
   };
   if (getOwner()) solidOnCleanup(cancel);
-
   const attrs: AttrDescriptor[] = [
-    descriptor("prop", value, "value"),
-    descriptor(
-      "event",
-      (nextVal: string, e: Event) => {
-        pending = { value: nextVal, event: e };
-        if (timer !== undefined) clearTimeout(timer);
-        timer = setTimeout(flushPending, debounceMs);
-      },
-      "input",
-    ),
+    descriptor("prop", val, "value"),
+    descriptor("event", (v: string, e: Event) => {
+      pending = [v, e];
+      clearTimeout(timer);
+      timer = setTimeout(flushP, ms);
+    }, "input"),
   ];
-  if (flushOnBlur) {
-    attrs.push(descriptor("event", () => flushPending(), "blur"));
-  }
+  if (opts?.flushOnBlur !== false) attrs.push(descriptor("event", flushP, "blur"));
   return attrs;
 }
 
 function bindCheckbox(
-  checkedOrField: MaybeAccessor<boolean> | WritableField<boolean>,
-  maybeOnChange?: (checked: boolean, event: Event) => void,
+  v: MaybeAccessor<boolean> | WritableField<boolean>,
+  fn?: (checked: boolean, event: Event) => void,
 ): readonly AttrDescriptor[] {
-  const isField = isWritableField(checkedOrField);
-  const checked: MaybeAccessor<boolean> = isField
-    ? () => checkedOrField.get()
-    : (checkedOrField as MaybeAccessor<boolean>);
-  const onChange: (checked: boolean, event: Event) => void = isField
-    ? (v) => checkedOrField.set(v)
-    : maybeOnChange!;
-  return [
-    descriptor("attr", "checkbox", "type"),
-    descriptor("prop", checked, "checked"),
-    descriptor("event", onChange, "change"),
-  ];
+  const isF = isWritableField(v);
+  return [descriptor("attr", "checkbox", "type"), descriptor("prop", isF ? () => v.get() : v, "checked"), descriptor("event", isF ? (x: boolean) => v.set(x) : fn!, "change")];
 }
 
 function bindSelect<V extends string = string>(
-  valueOrField: MaybeAccessor<V> | WritableField<V>,
-  maybeOnChange?: (value: V, event: Event) => void,
+  v: MaybeAccessor<V> | WritableField<V>,
+  fn?: (value: V, event: Event) => void,
 ): readonly AttrDescriptor[] {
-  const isField = isWritableField(valueOrField);
-  const value: MaybeAccessor<V> = isField
-    ? () => valueOrField.get()
-    : (valueOrField as MaybeAccessor<V>);
-  const onChange: (value: V, event: Event) => void = isField
-    ? (v) => valueOrField.set(v)
-    : maybeOnChange!;
-  return [
-    descriptor("prop", value, "value"),
-    descriptor("event", (v: unknown, e: Event) => onChange(String(v) as V, e), "change"),
-  ];
+  const isF = isWritableField(v);
+  const onChange = isF ? (x: V) => v.set(x) : fn!;
+  return [descriptor("prop", isF ? () => v.get() : v, "value"), descriptor("event", (x: unknown, e: Event) => onChange(String(x) as V, e), "change")];
 }
 
 import { createDialog } from "./dialog.js";
@@ -2982,7 +1994,7 @@ import {
 
 const hTarget: Record<string, unknown> = {
   keyedList: createKeyedList,
-  list: createList,
+  list: createKeyedList,
   for: createFor,
   repeat: createRepeat,
   matchEntry,
@@ -2990,12 +2002,15 @@ const hTarget: Record<string, unknown> = {
   matchError,
   matchTag: createMatchTag,
   switch: createSwitch,
-  match: createMatch,
+  match: (whenFn: any, render: any) => ({ __uivmMatch: true, when: whenFn, render }),
   portal: createPortal,
-  dialog: createDialog,
+  dialog: (...args: any[]) =>
+    args.length === 1 && isFn(args[0]?.content) && isFn(args[0]?.open)
+      ? createDialog(args[0])
+      : (makeTagBuilder("dialog") as any)(...args),
   catchError: createCatchError,
   intersect: createIntersect,
-  ref: createRef,
+  ref: (cb: any) => descriptor("ref", cb),
   bindInput,
   bindCheckbox,
   bindSelect,
@@ -3012,21 +2027,22 @@ const hTarget: Record<string, unknown> = {
   template: createTemplate,
 };
 
-const hProxy = new Proxy(hTarget, {
+const helperCache = /*@__PURE__*/ new Map<string, (...args: unknown[]) => AttrDescriptor>();
+
+const hProxy = /*@__PURE__*/ new Proxy(hTarget, {
   get(target, prop, receiver) {
     if (typeof prop !== "string") return Reflect.get(target, prop, receiver);
     if (prop in target) return target[prop];
     if (/^[A-Z]/.test(prop)) {
-      const helper = (...args: unknown[]): AttrDescriptor => helperDescriptor(prop, args);
-      target[prop] = helper;
-      return helper;
+      let fn = helperCache.get(prop);
+      if (!fn) helperCache.set(prop, (fn = (...args: unknown[]) => helperDescriptor(prop, args)));
+      return fn;
     }
-    const builder = makeTagBuilder(prop);
-    target[prop] = builder;
-    return builder;
+    return makeTagBuilder(prop);
   },
 });
 
+export const hasHMethod = (k: string): boolean => k in hTarget;
 export const h: Html = hProxy as unknown as Html;
 
 // ---------------------------------------------------------------------------
@@ -3060,9 +2076,7 @@ function adoptUnownedSubtree(root: Node): void {
     }
     if (node.nodeType === 1) {
       const list = mountedLists.get(node as Element);
-      if (list && !(list as any).owned) {
-        runWithOwner(owner, () => list.attachOwner());
-      }
+      if (list) runWithOwner(owner, () => list.attachOwner());
     }
     for (const child of Array.from(node.childNodes)) visit(child);
   };
@@ -3110,97 +2124,78 @@ export function mount(
   root: Node | (() => Node),
   options?: MountOptions,
 ): MountHandle {
-  const containerEl =
-    typeof container === "string"
-      ? (document.querySelector(container) as Element | null)
-      : container;
-  if (!containerEl) throw new Error(`Mount container not found: ${String(container)}`);
-
+  const el = typeof container === "string" ? document.querySelector(container) : container;
+  if (!el) throw new Error(`Mount container not found: ${String(container)}`);
+  const isHyd = Boolean((options as { readonly hydrate?: boolean } | undefined)?.hydrate);
+  const tryAdopt = isHyd && el.firstChild !== null && isFn(root);
   let rootNode!: Node;
-  let disposeRoot: (() => void) | undefined;
   let unmounted = false;
-
-  const shouldReplace =
+  let adopted = false;
+  const replace =
     options?.replace === true ||
-    (options?.replace !== false &&
-      typeof containerEl.hasAttribute === "function" &&
-      containerEl.hasAttribute("data-uivm-ssr"));
-
-  const hasOuterOwner = getOwner() !== null;
-  disposeRoot = createRoot((dispose) => {
-    rootNode = typeof root === "function" ? root() : root;
+    (options?.replace !== false && Boolean(el.hasAttribute?.("data-uivm-ssr")));
+  const hasOuter = getOwner() !== null;
+  const build = () => {
+    rootNode = isFn(root) ? root() : root;
     adoptUnownedSubtree(rootNode);
-    if (!shouldReplace) {
-      appendDomChild(containerEl, rootNode);
-    }
+  };
+  const disposeRoot = createRoot((dispose) => {
+    withDetachedDelegationRoot(el, () => {
+      if (tryAdopt) {
+        withHydrationCursor(el, (c) => {
+          build();
+          adopted = c.adoptedAny && !c.mismatched && rootNode.parentNode === el;
+        });
+      } else {
+        build();
+        if (!replace) appendDomChild(el, rootNode);
+      }
+    });
     return dispose;
   });
-
-  if (!hasOuterOwner) flush();
-
-  if (shouldReplace) {
-    // Atomic off-DOM swap: live Solid 2.0 tree is already rendered & hydrated -> zero flash!
-    while (containerEl.firstChild) containerEl.removeChild(containerEl.firstChild);
-    containerEl.removeAttribute?.("data-uivm-ssr");
-    appendDomChild(containerEl, rootNode);
-  }
-
-  const collectStats = (): MountStats => {
-    let lists = 0;
-    let slots = 0;
-    for (const list of activeLists) {
-      if (list.isDisposed) continue;
-      if (list.el === containerEl || containerEl.contains(list.el)) {
-        lists++;
-        slots += list.slotCount;
-      }
+  if (!hasOuter) flush();
+  if (tryAdopt || replace) {
+    el.removeAttribute?.("data-uivm-ssr");
+    if (!adopted) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+      appendDomChild(el, rootNode);
     }
-    return { lists, slots };
-  };
-
+  }
   return {
-    container: containerEl,
-    get root() {
-      return rootNode;
-    },
+    container: el,
+    get root() { return rootNode; },
     unmount() {
       if (unmounted) return;
       unmounted = true;
       unmountDepth++;
       try {
-        try {
-          disposeRoot?.();
-        } catch {
-          /* ignore */
-        }
-        // Fallback for eagerly built keyed lists that were never adopted.
-        const fallbackList = rootNode.nodeType === 1
-          ? mountedLists.get(rootNode as Element)
-          : undefined;
-        fallbackList?.dispose();
-        try {
-          rootNode.parentNode?.removeChild(rootNode);
-        } catch {
-          /* ignore */
-        }
-      } finally {
-        unmountDepth--;
-      }
+        try { disposeRoot(); } catch {}
+        cleanupDetachedDelegationRoot(el);
+        if (rootNode.nodeType === 1) mountedLists.get(rootNode as Element)?.dispose();
+        try { rootNode.parentNode?.removeChild(rootNode); } catch {}
+      } finally { unmountDepth--; }
     },
-    stats: collectStats,
+    stats(): MountStats {
+      let lists = 0;
+      let slots = 0;
+      for (const l of activeLists) {
+        if (!l.isDisposed && (l.el === el || el.contains(l.el))) (lists++, (slots += l.slotCount));
+      }
+      return { lists, slots };
+    },
   };
 }
 
 /**
- * Hydrates a server-rendered container atomically: builds & flushes the live SolidJS 2.0
- * DOM tree completely off-DOM from the hydrated client snapshot, then swaps it into
- * `container` in a single synchronous frame (zero blank flash, zero duplicate DOM).
+ * Hydrates a server-rendered container: activates the hydration cursor so
+ * `CompiledTemplate`s and `h.for` lists adopt existing SSR DOM nodes in-place
+ * (`hydratedEl === ssrEl`), falling back cleanly on imperative `h.*` trees or mismatches.
  */
 export function hydrate(
   container: Element | string,
   root: Node | (() => Node),
 ): MountHandle {
-  return mount(container, root, { replace: true });
+  return mount(container, root, { replace: true, hydrate: true } as MountOptions);
 }
 
 /**
@@ -3212,59 +2207,9 @@ export function hydrate(
  * bindings that read that field. Subscriptions auto-dispose via `onCleanup`.
  */
 export function useValue<T>(source: LiveValueLike<T>): Accessor<T> {
-  const initial = source.get();
-  let disposed = false;
-  if (isPlainRecord(initial) && !AsyncResult.isAsyncResult(initial)) {
-    const [raw, setRaw] = createSignal<Record<string, unknown>>(initial, {
-      equals: false,
-      ownedWrite: true,
-    } as any);
-    const unsub = source.subscribe((next) => {
-      scheduleBridgeWrite(() => {
-        if (!disposed) setRaw(() => next as Record<string, unknown>);
-      });
-    });
-    if (getOwner()) {
-      solidOnCleanup(() => {
-        disposed = true;
-        unsub();
-      });
-    }
-    const store = createProjection<Record<string, unknown>>(
-      (draft) => {
-        const next = raw();
-        if (!isPlainRecord(next)) return;
-        for (const k of Object.keys(draft)) {
-          if (!(k in next)) delete draft[k];
-        }
-        for (const [k, v] of Object.entries(next)) {
-          const sanitized = sanitizeRowField(v);
-          if (!Object.is(draft[k], sanitized)) {
-            draft[k] = sanitized;
-          }
-        }
-      },
-      shallowSeedRecord(initial),
-    );
-    return () => store as unknown as T;
-  }
-
-  const [value, setValue] = createSignal<T>(initial as Exclude<T, Function>, {
-    equals: AsyncResult.isAsyncResult(initial) ? false : Object.is,
-    ownedWrite: true,
-  } as any);
-  const unsub = source.subscribe((next) => {
-    scheduleBridgeWrite(() => {
-      if (!disposed) setValue((() => next) as any);
-    });
-  });
-  if (getOwner()) {
-    solidOnCleanup(() => {
-      disposed = true;
-      unsub();
-    });
-  }
-  return value;
+  const attached = attachTrackedValue(source, true);
+  if (getOwner()) solidOnCleanup(attached.dispose);
+  return attached.read;
 }
 
 /**
@@ -3277,7 +2222,7 @@ export function useStream<A, E = unknown>(
 ): ReactiveStream<A, E> {
   const stream = resolveStream(source);
   let disposed = false;
-  const [version, setVersion] = createSignal(0, { ownedWrite: true } as any);
+  const [version, setVersion] = createSignal(0, OWNED);
   const unsub = stream.subscribe(() => {
     scheduleBridgeWrite(() => {
       if (!disposed) setVersion((n) => n + 1);
@@ -3362,143 +2307,52 @@ function retainBridgeEntry(
   return entry.read!;
 }
 
-function attachTrackedValue<T>(
-  source: LiveSubscribable<T>,
-  granular: boolean,
-): {
-  readonly read: () => T;
-  readonly dispose: () => void;
-} {
+function attachTrackedValue<T>(source: LiveSubscribable<T>, granular: boolean): { readonly read: () => T; readonly dispose: () => void } {
   const initial = source.get();
   let disposed = false;
   if (granular && isPlainRecord(initial) && !AsyncResult.isAsyncResult(initial)) {
     let read!: () => T;
     let unsub: (() => void) | undefined;
-    const disposeRoot = createRoot((dispose) => {
-      const [raw, setRaw] = createSignal<Record<string, unknown>>(initial, {
-        equals: false,
-        ownedWrite: true,
-      } as any);
-      unsub = source.subscribe((next) => {
-        scheduleBridgeWrite(() => {
-          if (!disposed) setRaw(() => next as Record<string, unknown>);
-        });
-      });
-      const store = createProjection<Record<string, unknown>>(
-        (draft) => {
-          const next = raw();
-          if (!isPlainRecord(next)) return;
-          for (const k of Object.keys(draft)) {
-            if (!(k in next)) delete draft[k];
-          }
-          for (const [k, v] of Object.entries(next)) {
-            const sanitized = sanitizeRowField(v);
-            if (!Object.is(draft[k], sanitized)) {
-              draft[k] = sanitized;
-            }
-          }
-        },
-        shallowSeedRecord(initial),
-      );
-      read = () => store as unknown as T;
-      return dispose;
+    const disposeRoot = createRoot((d) => {
+      const [raw, setRaw] = createSignal<Record<string, unknown>>(initial, OWNED_RAW);
+      unsub = source.subscribe((next) => scheduleBridgeWrite(() => !disposed && setRaw(() => next as Record<string, unknown>)));
+      read = makeRecordProjection<T>(initial, raw);
+      return d;
     });
-    return {
-      read,
-      dispose() {
-        disposed = true;
-        try {
-          unsub?.();
-        } catch {
-          /* ignore */
-        }
-        disposeRoot();
-      },
-    };
+    return { read, dispose: () => ((disposed = true), tryCall(unsub), disposeRoot()) };
   }
-
-  const [val, setVal] = createSignal<T>(initial as Exclude<T, Function>, {
-    equals: isPlainRecord(initial) || AsyncResult.isAsyncResult(initial) ? false : Object.is,
-    ownedWrite: true,
-  } as any);
-  const unsub = source.subscribe((next) => {
-    scheduleBridgeWrite(() => {
-      if (!disposed) setVal((() => next) as any);
-    });
-  });
-  return {
-    read: val,
-    dispose() {
-      disposed = true;
-      try {
-        unsub();
-      } catch {
-        /* ignore */
-      }
-    },
-  };
+  const [val, setVal] = createSignal<T>(initial as Exclude<T, Function>, isPlainRecord(initial) || AsyncResult.isAsyncResult(initial) ? OWNED_RAW : OWNED);
+  const unsub = source.subscribe((next) => scheduleBridgeWrite(() => !disposed && setVal((() => next) as any)));
+  return { read: val, dispose: () => ((disposed = true), tryCall(unsub)) };
 }
 
-function attachTrackedStream(source: StreamSubscribable): {
-  readonly read: () => number;
-  readonly dispose: () => void;
-} {
+const tryCall = (fn: (() => void) | undefined) => { try { fn?.(); } catch {} };
+
+function attachTrackedStream(source: StreamSubscribable): { readonly read: () => number; readonly dispose: () => void } {
   let disposed = false;
-  const [ver, setVer] = createSignal(0, { ownedWrite: true } as any);
-  const unsub = source.subscribe(() => {
-    scheduleBridgeWrite(() => {
-      if (!disposed) setVer((n) => n + 1);
-    });
-  });
-  return {
-    read: ver,
-    dispose() {
-      disposed = true;
-      try {
-        unsub();
-      } catch {
-        /* ignore */
-      }
-    },
-  };
+  const [ver, setVer] = createSignal(0, OWNED);
+  const unsub = source.subscribe(() => scheduleBridgeWrite(() => !disposed && setVer((n) => n + 1)));
+  return { read: ver, dispose: () => ((disposed = true), tryCall(unsub)) };
 }
+
+const getBridgeEntry = (map: WeakMap<object, TrackedBridgeEntry>, key: object): TrackedBridgeEntry => {
+  let e = map.get(key);
+  if (!e) map.set(key, (e = { refs: 0, detachScheduled: false, read: undefined, dispose: undefined }));
+  return e;
+};
 
 setReactiveBridge({
   readValue<T>(source: LiveSubscribable<T>, cacheKey?: object, granular = false): T {
-    if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) return source.get();
-    if (!getObserver()) return source.get();
-    const key = cacheKey ?? source;
-    let entry = bridgeValueCache.get(key);
-    if (!entry) {
-      entry = { refs: 0, detachScheduled: false, read: undefined, dispose: undefined };
-      bridgeValueCache.set(key, entry);
-    }
-    return retainBridgeEntry(entry, () => attachTrackedValue(source, granular))() as T;
+    if (isSsrEnv() || !getObserver()) return source.get();
+    return retainBridgeEntry(getBridgeEntry(bridgeValueCache, cacheKey ?? source), () => attachTrackedValue(source, granular))() as T;
   },
   trackStream(source: StreamSubscribable): void {
-    if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) return;
-    if (!getObserver()) return;
-    let entry = bridgeStreamCache.get(source);
-    if (!entry) {
-      entry = { refs: 0, detachScheduled: false, read: undefined, dispose: undefined };
-      bridgeStreamCache.set(source, entry);
-    }
-    retainBridgeEntry(entry, () => attachTrackedStream(source))();
+    if (isSsrEnv() || !getObserver()) return;
+    retainBridgeEntry(getBridgeEntry(bridgeStreamCache, source), () => attachTrackedStream(source))();
   },
   observe(fn: () => void): () => void {
-    if ((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]) {
-      fn();
-      return () => {};
-    }
-    return createRoot((dispose) => {
-      createEffect(
-        () => {
-          fn();
-        },
-        () => {},
-      );
-      return dispose;
-    });
+    if (isSsrEnv()) return (fn(), () => {});
+    return createRoot((d) => (createEffect(fn, () => {}), d));
   },
 });
 
@@ -3533,12 +2387,20 @@ export function mountSurface<Req, Props = void>(
   container: Element | string,
   surface: SurfaceLike<Req, Props>,
   client: unknown,
-  options?: { readonly props?: Props; readonly services?: Record<string, unknown> },
+  options?: {
+    readonly props?: Props;
+    readonly services?: Record<string, unknown>;
+    readonly params?: Readonly<Record<string, unknown>>;
+  },
 ): SurfaceMountHandle<Req> {
-  const resolved = surface.resolve(
-    client,
-    options?.services !== undefined ? { services: options.services } : undefined,
-  );
+  const resolveOpts =
+    options?.services !== undefined || options?.params !== undefined
+      ? {
+          ...(options.services !== undefined ? { services: options.services } : {}),
+          ...(options.params !== undefined ? { params: options.params } : {}),
+        }
+      : undefined;
+  const resolved = surface.resolve(client, resolveOpts);
   let handle: MountHandle;
   try {
     handle = mount(container, () => surface.render(resolved.req, options?.props as Props));

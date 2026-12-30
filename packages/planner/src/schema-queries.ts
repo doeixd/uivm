@@ -1973,6 +1973,18 @@ function wrapStaticMountedView<Row>(inner: MountedView<Row>): MountedView<Row> {
       if (!snapshotted) inner.loadMore(d);
     },
     windowLimit: () => inner.windowLimit(),
+    coverage: () => {
+      if (!snapshotted) return inner.coverage();
+      const targetRows = inner.windowLimit();
+      return {
+        confirmedRows: snapEntries.size,
+        ...(targetRows !== undefined ? { targetRows } : {}),
+        hasMore: false,
+        complete: !disposed,
+        freshness: "stale" as const,
+        partial: false,
+      };
+    },
     dispose,
     stats: (): MountStats => ({
       ...inner.stats(),

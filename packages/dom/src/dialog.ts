@@ -29,182 +29,93 @@ export interface DialogOptions {
 }
 
 const SSR_FLAG = Symbol.for("uivm.ssr.active");
+const FOCUSABLE = "a[href],area[href],button:not([disabled]),input:not([disabled]):not([type='hidden']),select:not([disabled]),textarea:not([disabled]),iframe,object,embed,[contenteditable]:not([contenteditable='false']),[tabindex]:not([tabindex='-1'])";
 
-const FOCUSABLE_SELECTOR = [
-  "a[href]",
-  "area[href]",
-  "button:not([disabled])",
-  "input:not([disabled]):not([type='hidden'])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  "iframe",
-  "object",
-  "embed",
-  "[contenteditable]:not([contenteditable='false'])",
-  "[tabindex]:not([tabindex='-1'])",
-].join(", ");
+interface OpenDialogEntry { readonly closeOnEscape: boolean; readonly onClose: () => void; }
+const openStack: OpenDialogEntry[] = [];
 
-interface OpenDialogEntry {
-  readonly closeOnEscape: boolean;
-  readonly onClose: () => void;
-}
+const getFocusable = (c: HTMLElement): HTMLElement[] =>
+  typeof c.querySelectorAll !== "function"
+    ? []
+    : Array.from(c.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+        (el) => !(el as HTMLButtonElement).disabled && !el.hasAttribute("hidden") && el.getAttribute("aria-hidden") !== "true" && el.getAttribute("tabindex") !== "-1" && el.style?.display !== "none" && el.style?.visibility !== "hidden",
+      );
 
-const openDialogStack: OpenDialogEntry[] = [];
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  if (typeof container.querySelectorAll !== "function") return [];
-  const candidates = Array.from(
-    container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-  );
-  return candidates.filter((el) => {
-    if ((el as HTMLButtonElement).disabled) return false;
-    if (el.hasAttribute("hidden")) return false;
-    if (el.getAttribute("aria-hidden") === "true") return false;
-    if (el.getAttribute("tabindex") === "-1") return false;
-    if (el.style?.display === "none" || el.style?.visibility === "hidden") return false;
-    return true;
-  });
-}
-
-/**
- * Renders an accessible modal dialog into a portal when `options.open()` is truthy.
- */
 export function createDialog(options: DialogOptions): Node {
-  const closeOnBackdrop = options.closeOnBackdrop !== false;
-  const closeOnEscape = options.closeOnEscape !== false;
-  const trapFocus = options.trapFocus !== false;
+  const closeBackdrop = options.closeOnBackdrop !== false;
+  const closeEsc = options.closeOnEscape !== false;
+  const trap = options.trapFocus !== false;
 
   return h.when(options.open, () => {
-    const target =
-      options.target ?? (typeof document !== "undefined" ? document.body : undefined);
+    const target = options.target ?? (typeof document !== "undefined" ? document.body : undefined);
     if (!target) return null;
 
     return h.portal(target, () => {
       const isSsr = Boolean((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]);
       const doc = !isSsr && typeof document !== "undefined" ? document : undefined;
-      const previousFocus =
-        doc && "activeElement" in doc
-          ? ((doc.activeElement as HTMLElement | null) ?? null)
-          : null;
-
+      const prevFocus = doc && "activeElement" in doc ? (doc.activeElement as HTMLElement | null) ?? null : null;
       let dialogEl: HTMLElement | undefined;
 
-      const backdropAttrs: AttrsInput[] = [
-        options.backdropClass ? h.Class(options.backdropClass) : false,
-        closeOnBackdrop
-          ? h.OnClick((event) => {
-              if (event.target === event.currentTarget) {
-                options.onClose();
-              }
-            })
-          : false,
-      ];
-
-      const dialogAttrs: AttrsInput[] = [
-        h.Role("dialog"),
-        h.Attr("aria-modal", "true"),
-        h.Tabindex(-1),
-        options.dialogClass ? h.Class(options.dialogClass) : false,
-        options.ariaLabel ? h.Attr("aria-label", options.ariaLabel) : false,
-        options.ariaLabelledBy ? h.Attr("aria-labelledby", options.ariaLabelledBy) : false,
-        h.Ref<HTMLElement>((el) => {
-          dialogEl = el;
-        }),
-      ];
-
-      const tree = h.div(backdropAttrs, [h.div(dialogAttrs, [options.content()])]);
+      const tree = h.div(
+        {
+          class: options.backdropClass,
+          onClick: closeBackdrop ? (e) => { if (e.target === e.currentTarget) options.onClose(); } : undefined,
+        },
+        h.div(
+          {
+            role: "dialog",
+            "aria-modal": "true",
+            tabIndex: -1,
+            class: options.dialogClass,
+            "aria-label": options.ariaLabel,
+            "aria-labelledby": options.ariaLabelledBy,
+            ref: (el: HTMLElement) => { dialogEl = el; },
+          },
+          options.content(),
+        ),
+      );
 
       if (!isSsr && doc) {
-        const entry: OpenDialogEntry = {
-          closeOnEscape,
-          onClose: options.onClose,
-        };
-        openDialogStack.push(entry);
-
-        const handleKeyDown = (event: KeyboardEvent): void => {
-          const top = openDialogStack[openDialogStack.length - 1];
-          if (top !== entry) return;
-
-          if (event.key === "Escape") {
-            if (closeOnEscape) {
-              event.preventDefault();
-              event.stopPropagation();
-              options.onClose();
-            }
+        const entry: OpenDialogEntry = { closeOnEscape: closeEsc, onClose: options.onClose };
+        openStack.push(entry);
+        const onKey = (ev: KeyboardEvent): void => {
+          if (openStack[openStack.length - 1] !== entry) return;
+          if (ev.key === "Escape") {
+            if (closeEsc) (ev.preventDefault(), ev.stopPropagation(), options.onClose());
             return;
           }
-
-          if (event.key === "Tab" && trapFocus && dialogEl) {
-            const focusables = getFocusableElements(dialogEl);
-            if (focusables.length === 0) {
-              event.preventDefault();
-              dialogEl.focus?.();
-              return;
-            }
-            const first = focusables[0]!;
-            const last = focusables[focusables.length - 1]!;
-            const active = doc.activeElement as HTMLElement | null;
-
-            if (!active || !dialogEl.contains(active)) {
-              event.preventDefault();
-              (event.shiftKey ? last : first).focus?.();
-              return;
-            }
-
-            if (event.shiftKey) {
-              if (active === first || active === dialogEl) {
-                event.preventDefault();
-                last.focus?.();
-              }
-            } else if (active === last) {
-              event.preventDefault();
-              first.focus?.();
+          if (ev.key === "Tab" && trap && dialogEl) {
+            const list = getFocusable(dialogEl);
+            if (!list.length) return (ev.preventDefault(), dialogEl.focus?.());
+            const first = list[0]!;
+            const last = list[list.length - 1]!;
+            const act = doc.activeElement as HTMLElement | null;
+            if (!act || !dialogEl.contains(act)) return (ev.preventDefault(), (ev.shiftKey ? last : first).focus?.());
+            if (ev.shiftKey ? act === first || act === dialogEl : act === last) {
+              ev.preventDefault();
+              (ev.shiftKey ? last : first).focus?.();
             }
           }
         };
-
-        const keyTarget = typeof window !== "undefined" ? window : doc;
-        keyTarget.addEventListener("keydown", handleKeyDown as EventListener, true);
-
+        const kt = typeof window !== "undefined" ? window : doc;
+        kt.addEventListener("keydown", onKey as EventListener, true);
         let alive = true;
         queueMicrotask(() => {
           if (!alive || !dialogEl) return;
-          const customTarget = options.initialFocus?.();
-          if (customTarget && typeof customTarget.focus === "function") {
-            customTarget.focus();
-            return;
-          }
-          const focusables = getFocusableElements(dialogEl);
-          if (focusables.length > 0) {
-            focusables[0]!.focus?.();
-          } else {
-            dialogEl.focus?.();
-          }
+          const custom = options.initialFocus?.();
+          if (custom && typeof custom.focus === "function") return custom.focus();
+          (getFocusable(dialogEl)[0] ?? dialogEl).focus?.();
         });
-
         onCleanup(() => {
           alive = false;
-          const idx = openDialogStack.indexOf(entry);
-          if (idx !== -1) openDialogStack.splice(idx, 1);
-          try {
-            keyTarget.removeEventListener("keydown", handleKeyDown as EventListener, true);
-          } catch {
-            /* ignore */
-          }
-          if (
-            previousFocus &&
-            typeof previousFocus.focus === "function" &&
-            previousFocus.isConnected !== false
-          ) {
-            try {
-              previousFocus.focus();
-            } catch {
-              /* ignore */
-            }
+          const idx = openStack.indexOf(entry);
+          if (idx >= 0) openStack.splice(idx, 1);
+          try { kt.removeEventListener("keydown", onKey as EventListener, true); } catch {}
+          if (prevFocus && typeof prevFocus.focus === "function" && prevFocus.isConnected !== false) {
+            try { prevFocus.focus(); } catch {}
           }
         });
       }
-
       return tree;
     });
   });

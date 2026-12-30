@@ -19,6 +19,7 @@ import {
   type NodeServerResponseLike,
   type UivmHandler,
 } from "@doeixd/uivm-planner/server";
+import type { OptimizeApplicationOptions } from "@doeixd/uivm-planner/compiler";
 import type { SsrRenderer } from "./ssr.js";
 
 export interface ViteResolveConfigLike {
@@ -54,6 +55,22 @@ export interface ViteResolvedConfigLike {
 export interface ViteResolveIdOptionsLike {
   readonly ssr?: boolean;
   readonly isEntry?: boolean;
+}
+
+export interface ViteTransformOptionsLike {
+  readonly ssr?: boolean;
+}
+
+export interface ViteTransformResultLike {
+  readonly code: string;
+  readonly map?: {
+    readonly version: 3;
+    readonly file: string;
+    readonly sources: readonly string[];
+    readonly sourcesContent?: readonly string[];
+    readonly names: readonly string[];
+    readonly mappings: string;
+  } | null;
 }
 
 export interface ViteModuleNodeLike {
@@ -151,6 +168,27 @@ export interface UivmViteCompilerOptions {
   readonly dom?: boolean;
 }
 
+export interface UivmViteSolidCompilerOptions {
+  readonly generate?: "dom" | "ssr" | "hydrate";
+  readonly runtimeImport?: string;
+  readonly solidImport?: string;
+  readonly uivmPasses?: boolean;
+  readonly sourceMap?: boolean;
+  readonly knownViews?: Readonly<Record<string, readonly string[]>>;
+  readonly viewNameMap?: Readonly<Record<string, string>>;
+  /** Emit HMR boundary acceptance preserving warm UIVM client cuts in `vite dev`. Defaults to `true`. */
+  readonly hmr?: boolean;
+}
+
+export type UivmViteOptimizerOptions = Omit<OptimizeApplicationOptions, "graph"> & {
+  /** Optional in-memory project file map for diskless/virtual `virtual:uivm/plans` optimization. */
+  readonly files?: Readonly<Record<string, string>>;
+  /** Optional explicit entry path override (defaults to `options.app`). */
+  readonly entry?: string | readonly string[];
+  /** Optional project root directory override (defaults to Vite's resolved root). */
+  readonly rootDir?: string;
+};
+
 export type UivmVirtualModuleProvider = string | (() => string | Promise<string>);
 
 export interface UivmVitePluginOptions {
@@ -175,12 +213,27 @@ export interface UivmVitePluginOptions {
     readonly watchFiles?: readonly string[];
   };
   /**
-   * Composition mode with Solid 2's Vite plugin (`@solidjs/vite-plugin`).
+   * Composition mode with Solid 2:
    * - `"standalone"` (default): UIVM manages `"browser"` resolve conditions for client builds.
-   * - `"integrated"`: Defers resolve conditions to Solid's Vite plugin, merges `resolve.dedupe`,
+   * - `"integrated"`: Defers resolve conditions to `@solidjs/vite-plugin`, merges `resolve.dedupe`,
    *   and validates in `configResolved` that a Solid plugin is registered.
+   * - `"uivm"`: Compiles `.tsx`/`.jsx` (and optionally `.ts` with `aotTemplates: true`) via UIVM's
+   *   first-party Solid 2 compiler frontend (`@doeixd/uivm/solid-compiler`) with automatic keyed list
+   *   lowering, AOT template hoisting, dual DOM/SSR codegen, and warm client-cut HMR preservation.
    */
-  readonly solid?: "standalone" | "integrated";
+  readonly solid?: "standalone" | "integrated" | "uivm";
+  /**
+   * Enable AOT `h.*` static subtree hoisting in `.ts`/`.js` files.
+   * Defaults to `false` unless explicitly enabled.
+   */
+  readonly aotTemplates?: boolean;
+  /**
+   * Enable automatic whole-app query optimization for `virtual:uivm/plans`
+   * (runs `extractProjectFieldDemands` + `analyzeApplication` + `optimizeApplication`).
+   */
+  readonly optimizer?: boolean | UivmViteOptimizerOptions;
+  /** Extra options forwarded to `compileSolidModule` when `solid: "uivm"` or `aotTemplates: true`. */
+  readonly solidCompiler?: UivmViteSolidCompilerOptions;
   /** Optional dedicated `uivm.app.ts` entry for static inspection and virtual modules. */
   readonly app?: string;
   /** Optional schema entry path for static analysis and virtual modules. */
@@ -268,7 +321,19 @@ export interface UivmVitePlugin {
     importer?: string,
     options?: ViteResolveIdOptionsLike,
   ): string | null | undefined;
-  load?(id: string): string | null | undefined | Promise<string | null | undefined>;
+  load?(
+    id: string,
+    options?: { readonly ssr?: boolean },
+  ): string | null | undefined | Promise<string | null | undefined>;
+  transform?(
+    code: string,
+    id: string,
+    options?: ViteTransformOptionsLike,
+  ):
+    | ViteTransformResultLike
+    | null
+    | undefined
+    | Promise<ViteTransformResultLike | null | undefined>;
   configureServer?(server: ViteDevServerLike): void;
   handleHotUpdate?(ctx: ViteHmrContextLike): Promise<void> | void;
   hotUpdate?(ctx: ViteHotUpdateContextLike): Promise<void> | void;
@@ -1095,11 +1160,29 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
   const exportName = devServerOpts?.exportName ?? "default";
   const enableSsrHtml = devServerOpts ? devServerOpts.ssr !== false : false;
   const solidMode = options?.solid ?? "standalone";
+  const enableAotTemplates = Boolean(options?.aotTemplates);
+  const optimizerOpt = options?.optimizer;
 
   let currentCommand: "serve" | "build" = "serve";
   let currentIsSsrBuild = false;
   let resolvedRoot: string | undefined;
   let activeServer: ViteDevServerLike | undefined;
+
+  let solidCompilerPromise: Promise<typeof import("@doeixd/uivm-solid-compiler")> | undefined;
+  const loadSolidCompiler = () => {
+    if (!solidCompilerPromise) {
+      solidCompilerPromise = import("@doeixd/uivm-solid-compiler");
+    }
+    return solidCompilerPromise;
+  };
+
+  let plannerCompilerPromise: Promise<typeof import("@doeixd/uivm-planner/compiler")> | undefined;
+  const loadPlannerCompiler = () => {
+    if (!plannerCompilerPromise) {
+      plannerCompilerPromise = import("@doeixd/uivm-planner/compiler");
+    }
+    return plannerCompilerPromise;
+  };
 
   const runtimeManager = devServerOpts
     ? createDevRuntimeManager({
@@ -1265,7 +1348,7 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
       return undefined;
     },
 
-    load(id) {
+    load(id, loadOpts) {
       if (!id.startsWith(RESOLVED_VIRTUAL_PREFIX)) {
         return undefined;
       }
@@ -1284,6 +1367,81 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
         return typeof customProvider === "function" ? customProvider() : customProvider;
       }
 
+      if (shortName === "plans" && optimizerOpt) {
+        const optCfg: UivmViteOptimizerOptions =
+          typeof optimizerOpt === "object" ? optimizerOpt : {};
+        const entry = optCfg.entry ?? options?.app;
+        const files = optCfg.files;
+        if (entry || files) {
+          return (async () => {
+            const [plannerCompiler, solidCompiler] = await Promise.all([
+              loadPlannerCompiler(),
+              loadSolidCompiler().catch(() => undefined),
+            ]);
+
+            const effectiveRoot = optCfg.rootDir ?? resolvedRoot;
+            const resolvedEntry =
+              entry ?? (files ? Object.keys(files).sort()[0] : undefined);
+
+            if (!resolvedEntry) {
+              return [
+                `export const virtualModule = ${JSON.stringify(fullId)};`,
+                `export const plans = Object.freeze({});`,
+                `export default plans;`,
+              ].join("\n");
+            }
+
+            const extractedDemands =
+              solidCompiler && files
+                ? solidCompiler.extractProjectFieldDemands(files)
+                : [];
+            const graph = plannerCompiler.analyzeApplication({
+              entry: resolvedEntry,
+              ...(effectiveRoot ? { rootDir: effectiveRoot } : {}),
+              ...(files ? { files } : {}),
+            });
+            const externalDemands = [
+              ...extractedDemands,
+              ...(optCfg.externalDemands ?? []),
+            ];
+            const optResult = plannerCompiler.optimizeApplication({
+              ...optCfg,
+              graph,
+              externalDemands,
+            });
+            const isSsrTarget = Boolean(loadOpts?.ssr || currentIsSsrBuild);
+            const emittedBundle = isSsrTarget
+              ? optResult.bundle
+              : plannerCompiler.stripClientCompiledPlanBundle(optResult.bundle, graph);
+
+            const emittedReport = isSsrTarget
+              ? optResult.report
+              : {
+                  protocolVersion: optResult.report.protocolVersion,
+                  graphFingerprint: optResult.report.graphFingerprint,
+                  totalViews: optResult.report.totalViews,
+                  minimalProjectionViews: optResult.report.minimalProjectionViews,
+                  totalPrunedColumns: optResult.report.totalPrunedColumns,
+                  totalMergedCuts: optResult.report.totalMergedCuts,
+                  totalRelCountRewrites: optResult.report.totalRelCountRewrites,
+                  estimatedWireSavingsRatio: optResult.report.estimatedWireSavingsRatio,
+                };
+
+            return [
+              `export const virtualModule = ${JSON.stringify(fullId)};`,
+              `export const appEntry = ${JSON.stringify(options?.app ?? null)};`,
+              `export const schemaEntry = ${JSON.stringify(options?.schema ?? null)};`,
+              `export const target = ${JSON.stringify(isSsrTarget ? "server" : "client")};`,
+              `export const plans = Object.freeze(${JSON.stringify(emittedBundle)});`,
+              `export const bundle = plans;`,
+              `export const report = Object.freeze(${JSON.stringify(emittedReport)});`,
+              `export const fieldDemands = Object.freeze(${JSON.stringify(externalDemands)});`,
+              `export default plans;`,
+            ].join("\n");
+          })();
+        }
+      }
+
       if (shortName === "devtools") {
         if (options?.devtools?.host === "none") {
           return DEVTOOLS_PROD_NOOP_STUB;
@@ -1291,7 +1449,8 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
         const host = options?.devtools?.host ?? "overlay";
         const capture = options?.devtools?.capture ?? "metadata";
         const solidBridge =
-          options?.devtools?.solid ?? (solidMode === "integrated" ? "auto" : "off");
+          options?.devtools?.solid ??
+          (solidMode === "integrated" || solidMode === "uivm" ? "auto" : "off");
         return [
           "export const enabled = true;",
           `export const devtoolsConfig = Object.freeze(${JSON.stringify({ host, capture, solid: solidBridge })});`,
@@ -1313,6 +1472,72 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
       return undefined;
     },
   };
+
+  if (solidMode === "uivm" || enableAotTemplates) {
+    plugin.transform = async (code, id, transformOpts) => {
+      if (!id || id.startsWith("\0")) return null;
+      const cleanId = id.split(/[?#]/, 1)[0] ?? id;
+      if (cleanId.includes("/node_modules/") || cleanId.includes("\\node_modules\\")) {
+        return null;
+      }
+
+      const lower = cleanId.toLowerCase();
+      const isJsx = lower.endsWith(".tsx") || lower.endsWith(".jsx");
+      const isTsOrJs =
+        lower.endsWith(".ts") ||
+        lower.endsWith(".mts") ||
+        lower.endsWith(".js") ||
+        lower.endsWith(".mjs");
+
+      const shouldCompileJsx = solidMode === "uivm" && isJsx;
+      const shouldCompileAotTs =
+        enableAotTemplates && isTsOrJs && (code.includes("h.") || code.includes("useView("));
+
+      if (!shouldCompileJsx && !shouldCompileAotTs) {
+        return null;
+      }
+
+      const solidCompiler = await loadSolidCompiler();
+      const isSsr = Boolean(transformOpts?.ssr || currentIsSsrBuild);
+      const scOpts = options?.solidCompiler;
+      const generate = isSsr ? "ssr" : (scOpts?.generate ?? "dom");
+      const isDev = currentCommand === "serve";
+
+      const result = solidCompiler.compileSolidModule(code, {
+        filename: cleanId,
+        generate,
+        dev: isDev,
+        uivmPasses: scOpts?.uivmPasses ?? true,
+        aotTemplates: enableAotTemplates || solidMode === "uivm",
+        sourceMap: scOpts?.sourceMap ?? true,
+        ...(scOpts?.runtimeImport ? { runtimeImport: scOpts.runtimeImport } : {}),
+        ...(scOpts?.solidImport ? { solidImport: scOpts.solidImport } : {}),
+        ...(scOpts?.knownViews ? { knownViews: scOpts.knownViews } : {}),
+        ...(scOpts?.viewNameMap ? { viewNameMap: scOpts.viewNameMap } : {}),
+      });
+
+      if (result.skipped) {
+        return null;
+      }
+
+      let finalCode = result.code;
+      // Preserve warm UIVM client cuts across client JSX component HMR edits
+      if (
+        isDev &&
+        !isSsr &&
+        shouldCompileJsx &&
+        scOpts?.hmr !== false &&
+        !finalCode.includes("import.meta.hot")
+      ) {
+        finalCode += "\n/* uivm:hmr-preserve-client-cuts */\nif (import.meta.hot) { import.meta.hot.accept(); }\n";
+      }
+
+      return {
+        code: finalCode,
+        map: result.map,
+      };
+    };
+  }
 
   if (devServerOpts && runtimeManager) {
     plugin.configureServer = (server) => {

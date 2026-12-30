@@ -29,6 +29,7 @@ import {
 } from "@tanstack/db";
 import type { MountedView, MountStats, SingletonHandle } from "./client.js";
 import {
+  defineDerivedValue,
   defineDerivedView,
   isDerivedView,
   type DerivedContext,
@@ -479,6 +480,7 @@ function createBoundRefinement<BaseRow, OutRow>(
     updateParams: (p) => parent.updateParams(p),
     loadMore: (d) => parent.loadMore(d),
     windowLimit: () => parent.windowLimit(),
+    coverage: () => parent.coverage(),
     dispose,
     stats: (): MountStats => ({
       ...parent.stats(),
@@ -576,3 +578,17 @@ export function view(nameOrConfig: any, maybeConfig?: any): any {
     },
   } as any);
 }
+
+/**
+ * Effect-style companion namespace for defining views and derived projections:
+ * - `View.make`: unified `view(...)` builder (relational, parameterized, derived, or bound refinement)
+ * - `View.define`: low-level `defineView(...)`
+ * - `View.derived`: shared client-side `defineDerivedView(...)`
+ * - `View.value`: shared client-side scalar `defineDerivedValue(...)`
+ */
+export const View = {
+  make: view,
+  define: defineView,
+  derived: defineDerivedView,
+  value: defineDerivedValue,
+} as const;

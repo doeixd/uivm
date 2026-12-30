@@ -8,7 +8,14 @@
  * - One-line isomorphic SSR `router.dehydrate(server, url)`
  */
 import { AsyncResult, Cause, Option, createLiveValue, type LiveValue } from "@doeixd/uivm-core";
-import type { IvmClient } from "./client.js";
+import type {
+  IvmClient,
+  MountedView,
+  PreloadHandle,
+  PreloadOptions,
+  Priority,
+  ReactiveParamInput,
+} from "./client.js";
 import {
   unwrapDerivedValueViews,
   unwrapViewDefs,
@@ -25,7 +32,7 @@ import {
   type ViewDef,
 } from "./query.js";
 import type { IvmServer } from "./server.js";
-import type { Surface } from "./surface.js";
+import { isSurfaceDef, type Surface } from "./surface.js";
 import {
   createBrowserUrlAdapter,
   syncUrlTable,
@@ -256,12 +263,13 @@ function getLazySurfaceCache(): WeakMap<Function, LazySurfaceCacheEntry> {
   return cache;
 }
 
-/** Returns true when `v` is a `LazySurface` factory function. */
+/** Returns true when `v` is a `LazySurface` factory function (excluding class-tag `Surface` constructors). */
 export function isLazySurface(v: unknown): v is LazySurface<any> {
-  return typeof v === "function";
+  return typeof v === "function" && !isSurfaceDef(v);
 }
 
 function isSurfaceObject(v: unknown): v is Surface<any, any, any> {
+  if (isSurfaceDef(v)) return true;
   return (
     typeof v === "object" &&
     v !== null &&
@@ -336,6 +344,68 @@ export function resolveLazySurface(
   return promise;
 }
 
+export interface RouteTransitionPolicy {
+  /** Maximum time (ms) to hold the previous eligible screen before revealing destination shell/fallback. Explicit `0` disables hold. */
+  readonly holdMs?: number;
+  /** Earliest time (ms) to display a navigation progress indicator. */
+  readonly indicatorDelayMs?: number;
+  /** Optional decorative minimum duration (ms) for an actually shown progress indicator. */
+  readonly minimumIndicatorMs?: number;
+  /** Optional minimum duration (ms) for an actually displayed managed skeleton region (default `0`). */
+  readonly minimumSkeletonMs?: number;
+  /** Subset of declared route views/loader keys that gate presentation swap. Omitted = all eligible required views; `[]` = swap immediately. */
+  readonly waitFor?: readonly (string | ViewDef<any, any> | AnyViewDef<any>)[];
+  /** Eager, synchronously available fallback placeholder while destination code/shell is unavailable. */
+  readonly fallback?: (() => unknown) | unknown;
+}
+
+export interface RoutePrefetchSpec {
+  readonly view: AnyViewDef<any> | string;
+  readonly params?: Params | ReactiveParamInput;
+  readonly priority?: Priority;
+  readonly strategy?: "eager" | "expand";
+  readonly chunkSize?: number;
+  readonly maxRows?: number;
+  readonly ttlMs?: number;
+  readonly deadlineMs?: number;
+  readonly fallback?: "eager" | "error";
+}
+
+export interface RoutePrefetchContext<
+  TParams = Readonly<Record<string, string>>,
+  TQuery = Readonly<Record<string, unknown>>,
+> {
+  readonly params: TParams;
+  readonly query: TQuery;
+  readonly url: string;
+  readonly pathname: string;
+  readonly client: IvmClient;
+  readonly views: Readonly<Record<string, MountedView<any>>>;
+  readonly recent: readonly string[];
+  readonly signal: AbortSignal;
+}
+
+export function validateRouteTransitionPolicy(
+  policy: RouteTransitionPolicy | undefined,
+  routeId: string,
+): void {
+  if (!policy) return;
+  const numericFields: ReadonlyArray<readonly [keyof RouteTransitionPolicy, unknown]> = [
+    ["holdMs", policy.holdMs],
+    ["indicatorDelayMs", policy.indicatorDelayMs],
+    ["minimumIndicatorMs", policy.minimumIndicatorMs],
+    ["minimumSkeletonMs", policy.minimumSkeletonMs],
+  ];
+  for (const [field, value] of numericFields) {
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new RangeError(
+        `Route "${routeId}": transition.${String(field)} must be a finite non-negative number (received ${String(value)})`,
+      );
+    }
+  }
+}
+
 export interface RouteDef<
   Id extends string = string,
   Path extends string = string,
@@ -352,6 +422,19 @@ export interface RouteDef<
   readonly errorSurface?: Surface<any, any, any>;
   /** Extra views to prefetch / SSR-dehydrate alongside `surface.requires.views`. */
   readonly views?: readonly ViewDef<any, any>[];
+  /** Optional progressive transition & hold timing policy (Comment 1 §3). */
+  readonly transition?: RouteTransitionPolicy;
+  /**
+   * Optional speculative background prefetch declarations evaluated ONLY on the
+   * client after foreground guards pass. Strictly excluded from SSR `dehydrate`,
+   * required views, and loader completion; cancelled automatically on route leave.
+   */
+  readonly prefetch?: (
+    ctx: RoutePrefetchContext<
+      ExtractPathParams<Path> & Readonly<Record<string, string>>,
+      QueryOutputOf<TQuery> & Readonly<Record<string, unknown>>
+    >,
+  ) => readonly RoutePrefetchSpec[] | void;
   /**
    * Runs top-down (parent layouts -> leaf) BEFORE committing the route or mounting surfaces.
    * Return `void | true` to allow, `false` to abort, `redirect(...)` to redirect, or `notFound()` for 404.
@@ -409,6 +492,7 @@ export function defineRoute<
 >(
   def: RouteDef<Id, Path, TQuery, TChildren, TData>,
 ): RouteDef<Id, Path, TQuery, TChildren, TData> {
+  validateRouteTransitionPolicy(def.transition, def.id);
   return def;
 }
 
@@ -498,6 +582,8 @@ export interface RouteMatch<
   readonly query: TQuery;
   /** True when the route is a 404 match (from `notFoundSurface` or `notFound()`). */
   readonly notFound?: boolean;
+  /** Optional per-navigation transition override (highest precedence over route/outlet policy). */
+  readonly transitionOverride?: RouteTransitionPolicy;
   /** Ordered `[outerLayout, ..., leafPage]` matched chain. */
   readonly chain: readonly MatchedRouteLayer[];
 }
@@ -660,6 +746,8 @@ export interface RouterConfig<
 export interface RouterNavigationOptions {
   readonly history?: "push" | "replace";
   readonly scroll?: boolean;
+  /** Optional per-navigation transition override (takes highest precedence over route/outlet policy). */
+  readonly transition?: RouteTransitionPolicy;
 }
 
 export type NavigateArgs<
@@ -1625,8 +1713,96 @@ export function defineRouter<
       let disposed = false;
       let navSeq = 0;
       let activeNavController: AbortController | undefined;
+      let activeNavHoldRelease: (() => void) | undefined;
+      let activeSpeculativeCancels: Array<() => void> = [];
+      let activeSpeculativeController: AbortController | undefined;
+      const recentUrls: string[] = [currentMatch.url];
       let ignoringAdapter = false;
       let initialized = false;
+
+      const releaseNavHold = () => {
+        activeNavHoldRelease?.();
+        activeNavHoldRelease = undefined;
+      };
+
+      const cancelSpeculativePrefetches = (cancels: Array<() => void>, controller?: AbortController) => {
+        if (controller) {
+          try {
+            controller.abort();
+          } catch {
+            /* ignore */
+          }
+        }
+        for (const cancel of cancels) {
+          try {
+            cancel();
+          } catch {
+            /* ignore */
+          }
+        }
+      };
+
+      const startRouteSpeculativePrefetches = (match: RouteMatch) => {
+        if (disposed || match.notFound) return;
+        const hasPrefetch = match.chain.some((l) => typeof l.route.prefetch === "function");
+        if (!hasPrefetch) return;
+        const controller = new AbortController();
+        const cancels: Array<() => void> = [];
+        activeSpeculativeController = controller;
+        activeSpeculativeCancels = cancels;
+
+        const maxSpecs = 16;
+        let started = 0;
+        const ctx: RoutePrefetchContext = {
+          params: match.params,
+          query: match.query,
+          url: match.url,
+          pathname: match.pathname,
+          client,
+          views: Object.freeze({}),
+          recent: Object.freeze([...recentUrls]),
+          signal: controller.signal,
+        };
+
+        for (const layer of match.chain) {
+          if (typeof layer.route.prefetch !== "function") continue;
+          let specs: readonly RoutePrefetchSpec[] | void;
+          try {
+            specs = layer.route.prefetch(ctx);
+          } catch {
+            // Speculation failure must NEVER fail navigation!
+            continue;
+          }
+          if (!Array.isArray(specs)) continue;
+          for (const spec of specs) {
+            if (started >= maxSpecs || disposed || controller.signal.aborted) break;
+            if (!spec || !spec.view) continue;
+            started++;
+            try {
+              const opts: PreloadOptions = {
+                priority: spec.priority ?? "background",
+                ...(spec.strategy !== undefined ? { strategy: spec.strategy } : {}),
+                ...(spec.chunkSize !== undefined ? { chunkSize: spec.chunkSize } : {}),
+                ...(spec.maxRows !== undefined ? { maxRows: spec.maxRows } : {}),
+                ttlMs: spec.ttlMs ?? cache.prefetchTtlMs,
+                ...(spec.deadlineMs !== undefined ? { deadlineMs: spec.deadlineMs } : {}),
+                ...(spec.fallback !== undefined ? { fallback: spec.fallback } : {}),
+                signal: controller.signal,
+              };
+              const res = client.preload(spec.view, spec.params, opts);
+              if (typeof res === "function") {
+                cancels.push(() => res());
+                const maybeHandle = res as PreloadHandle;
+                if (maybeHandle.done && typeof maybeHandle.done.then === "function") {
+                  maybeHandle.done.catch(() => {});
+                }
+              }
+            } catch {
+              // Speculation failure must NEVER fail navigation!
+            }
+          }
+        }
+      };
 
       const blockers = new Set<
         (ctx: NavigationBlockerContext) => boolean | Promise<boolean>
@@ -1761,10 +1937,27 @@ export function defineRouter<
           // Launch ALL entering route loaders in parallel BEFORE mounting DOM (zero waterfall!)
           startChainLoadersInParallel(next);
         }
-        currentMatch = next;
-        syncRouteTable(next);
-        for (const qs of querySyncs) qs.syncFromUrl(next.url);
+        const prevSpecCancels = activeSpeculativeCancels;
+        const prevSpecController = activeSpeculativeController;
+        if (!same) {
+          activeSpeculativeCancels = [];
+          activeSpeculativeController = undefined;
+          recentUrls.unshift(next.url);
+          if (recentUrls.length > 32) recentUrls.length = 32;
+        }
+        const committed: RouteMatch<RouteIdOf<Routes>> = navOpts?.transition
+          ? { ...next, transitionOverride: navOpts.transition }
+          : next;
+        currentMatch = committed;
+        syncRouteTable(committed);
+        for (const qs of querySyncs) qs.syncFromUrl(committed.url);
         if (!same && (initialized || !isInitial)) notify();
+        releaseNavHold();
+        if (!same) {
+          // Cancel previous route's unused speculative leases AFTER destination mounts have adopted compatible warm cuts!
+          cancelSpeculativePrefetches(prevSpecCancels, prevSpecController);
+          startRouteSpeculativePrefetches(next);
+        }
       };
 
       const runGuardsAndCommit = (
@@ -1809,6 +2002,7 @@ export function defineRouter<
           | { readonly redirect: RouteRedirect }
           | { readonly notFound: RouteNotFound } => {
           if (result === false) {
+            releaseNavHold();
             if (!isInitial && (fromPopState || adapter.getUrl() !== currentMatch.url)) {
               restorePopUrl();
             }
@@ -1899,6 +2093,7 @@ export function defineRouter<
       } else {
         syncRouteTable(currentMatch);
         startChainLoadersInParallel(currentMatch);
+        startRouteSpeculativePrefetches(currentMatch);
       }
       initialized = true;
 
@@ -1913,12 +2108,17 @@ export function defineRouter<
           activeNavController.abort();
           activeNavController = undefined;
         }
+        releaseNavHold();
 
         const initialTarget = matchNode(nextUrl).match;
         const sameTarget =
           initialTarget.url === currentMatch.url &&
           initialTarget.id === currentMatch.id &&
           Boolean(initialTarget.notFound) === Boolean(currentMatch.notFound);
+
+        if (!sameTarget && typeof client.acquireForegroundHold === "function") {
+          activeNavHoldRelease = client.acquireForegroundHold("navigation", "critical");
+        }
 
         if (blockers.size > 0 && !sameTarget) {
           const action: NavigationBlockerContext["action"] = fromPopState
@@ -1948,11 +2148,13 @@ export function defineRouter<
                     }
                   }
                   if (blocked) {
+                    releaseNavHold();
                     if (fromPopState || adapter.getUrl() !== currentMatch.url) restorePopUrl();
                     return;
                   }
                   runGuardsAndCommit(nextUrl, fromPopState, navOpts, seq, 0, false, false);
                 } catch {
+                  releaseNavHold();
                   if (!disposed && seq === navSeq && (fromPopState || adapter.getUrl() !== currentMatch.url)) {
                     restorePopUrl();
                   }
@@ -1961,6 +2163,7 @@ export function defineRouter<
               return;
             }
             if (res === true) {
+              releaseNavHold();
               if (fromPopState || adapter.getUrl() !== currentMatch.url) restorePopUrl();
               return;
             }
@@ -2170,6 +2373,10 @@ export function defineRouter<
         dispose() {
           if (disposed) return;
           disposed = true;
+          releaseNavHold();
+          cancelSpeculativePrefetches(activeSpeculativeCancels, activeSpeculativeController);
+          activeSpeculativeCancels = [];
+          activeSpeculativeController = undefined;
           if (activeNavController) {
             activeNavController.abort();
             activeNavController = undefined;
@@ -2206,3 +2413,4 @@ export function createRouter<
 }
 
 export * from "./route-contract.js";
+export * from "./transition-coordinator.js";

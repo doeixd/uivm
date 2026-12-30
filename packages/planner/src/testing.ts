@@ -249,7 +249,7 @@ export function createTestApp(options: TestAppOptions): TestApp {
 }
 
 export type ResolveTestSurfaceOptions<
-  Spec extends RequirementsSpec<any, any, any, any, any>,
+  Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
   Props = void,
   Out = unknown,
 > = Omit<TestAppOptions, "views" | "tables"> & {
@@ -271,7 +271,7 @@ export type ResolveTestSurfaceOptions<
 } & ServiceInputs<Spec>;
 
 export interface ResolvedTestSurface<
-  Spec extends RequirementsSpec<any, any, any, any, any>,
+  Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
   Out = unknown,
 > extends TestApp {
   readonly req: ResolvedRequirements<Spec>;
@@ -287,7 +287,7 @@ export interface ResolvedTestSurface<
   unmount(options?: TestDisposeOptions): Promise<void>;
 }
 
-function collectSurfaceViews(spec: RequirementsSpec<any, any, any, any, any>): ViewDef<any, any>[] {
+function collectSurfaceViews(spec: RequirementsSpec<any, any, any, any, any, any, any>): ViewDef<any, any>[] {
   const byName = new Map<string, ViewDef<any, any>>();
   for (const viewDef of Object.values(spec.views ?? {}) as AnyViewDef<any>[]) {
     for (const base of unwrapViewDefs(viewDef)) {
@@ -304,7 +304,7 @@ function collectSurfaceViews(spec: RequirementsSpec<any, any, any, any, any>): V
 
 function collectInferredTables(
   views: readonly ViewDef<any, any>[],
-  spec: RequirementsSpec<any, any, any, any, any>,
+  spec: RequirementsSpec<any, any, any, any, any, any, any>,
 ): Table<any, any, any>[] {
   const byName = new Map<string, Table<any, any, any>>();
   const add = (tbl: Table<any, any, any>) => {
@@ -329,7 +329,7 @@ function collectInferredTables(
  * and verifies zero leaked cuts on `dispose({ assertClean: true })`.
  */
 export async function resolveTestSurface<
-  Spec extends RequirementsSpec<any, any, any, any, any>,
+  Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
   Props = void,
   Out = unknown,
 >(

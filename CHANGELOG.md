@@ -2,6 +2,37 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [0.5.0] - 2026-12-29
+
+Major compiler, template engine, query optimization, and navigation-scheduling release adding the new **`@doeixd/uivm-solid-compiler`** workspace (`@doeixd/uivm/solid-compiler` subpath — **17 tree-shakeable ESM subpaths**), **Template Engine v2**, **Automatic Whole-App Query Optimizer**, **RFC Issue #4 Priority Preload Scheduler & Progressive Transitions**, **Effect-style companion namespaces & class-tag aliases**, **`h.*` TypeScript inference overhaul**, and **4 new `tla-ts` formal models** (540 passing workspace tests + 19 Pulse full-stack E2E tests).
+
+### Added
+- **Custom Solid 2 JSX Compiler Frontend (`@doeixd/uivm/solid-compiler` & `@doeixd/uivm/vite`):**
+  - Pure-JS TypeScript-AST `ParserAdapter` with unified JSX + `h.*` IR, static field-demand extraction, dual `dom` / `ssr` / `hydrate` codegen with VLQ source maps, automatic `<For each={list.rows()}>` → keyed `row(id)` lowering, AOT `h.*` hoisting, diagnostics `UIVM401`–`UIVM403`, and Vite `solid: "uivm"`, `aotTemplates`, and `optimizer: true` options.
+- **Template Engine v2 (`@doeixd/uivm/dom`):**
+  - Hoisted `<template>.innerHTML` cloning with linear DOM walker (`WALK_*`, `_$template`, `_$walk`, `_$setText`, `_$setAttr`, `_$setClass`, `_$setStyle`, `_$setProp`, `_$insert`, `_$spread`), delegated events (`_$delegateEvent`), structural anchor slots (`slot.show`, `slot.for`, `slot.child`), `h.for` template fast-path, zero-DOM SSR string fast-path (`_$ssr`), and hydration adoption (`_$hydrateAdopt`).
+- **Automatic Whole-App Query Optimizer (`@doeixd/uivm/compiler`, `/client`, `/server`):**
+  - Fixpoint `FieldDemand` analysis across views, fragments, surfaces, JSX, and `h.*`; `wireProjection: "minimal"` column pruning (keeping private `scope`/`authorize` predicates server-side); `include()` → `relCount` aggregate rewriting; shared-cut merging; safe predicate pushdown; PGO trace hints; diagnostics `UIVM205`/`UIVM206`/`UIVM302`; CLI `optimize`; and runtime `compiledPlans` adoption with fingerprint fallback.
+- **RFC Issue #4 Priority Preload Scheduler & Progressive Route Transitions (`@doeixd/uivm/client`, `/server`, `/router`, `/dom`, `/devtools`):**
+  - Priority-aware `client.preload(...)` scheduler (`critical` / `high` / `normal` / `background`), `scheduledWindowsV1` capability + `windowReady` fences, foreground holds & cooperative preemption, mid-flight foreground promotion without duplicate subscribes, `mounted.coverage()`, `client.withPriority()`, `ServerConfig.scheduler` fairness & rate limits.
+  - Framework-neutral `createTransitionCoordinator`, `resolveTransitionPolicy`, `createManagedSkeleton`, and `routerOutlet` progressive transitions (`holdMs`, `indicatorDelayMs`, `minimumIndicatorMs`, `waitFor`, `outlet.transition()`, per-navigation `RouterNavigationOptions.transition`, and `withHotkeysGate` for offscreen staged surfaces).
+  - DevTools **Scheduler** panel & **Navigation** lane with live hold/indicator/preemption timelines.
+- **Effect-Style Companion Namespaces & `h.*` TypeScript Inference (`@doeixd/uivm/dom`, `/client`):**
+  - Added `Component.make` / `Component.Class` / `Component.is`, `Template.make` / `Template.is` / `Template.invalidate`, `Surface.make` / `Surface.Class` / `Surface.is`, `View.make`, `Action.make` / `Action.implement`, and `Fragment.make` / `Fragment.include`.
+  - Overhauled `packages/dom/src/types.ts` with strict per-element props, event targeting, `bind` mutual exclusion, and clean contextual parameter inference on `h.for` callbacks.
+- **Formal Verification (`specs/`) & 100%-Coverage API Reference (`skills/uivm/`):**
+  - Added 4 `tla-ts` formal models (`TemplateHydration.tla.ts`, `CompiledPlanEquivalence.tla.ts`, `SolidCompilerKeyedLowering.tla.ts`, `BackgroundPreloadScheduler.tla.ts`) verified with 0 violations and 0 deadlocks.
+  - Generated 100%-coverage [skills/uivm/references/api-reference.md](skills/uivm/references/api-reference.md) across all 17 subpaths.
+
+### Fixed
+- `createBrowserClient` (`@doeixd/uivm/client`) now accepts `Record<string, AnyTableSource>` (including native TanStack DB `collectionOptions()` descriptors).
+- `h.for` live & array overloads preserve contextual parameter inference on `render: (row) => ...` callbacks.
+- `routerOutlet` & `routerLink` (`@doeixd/uivm/router`): guarded `typeof Node !== "undefined"` for Node SSR, seeded atomic swaps from settled sibling cuts to prevent flicker on rapid `j`/`k` stepping, suppressed unwanted focus outlines on boundary focus & pointer link clicks, and fixed `dispatchWithLease` sync pass-through in `@doeixd/uivm/vite`.
+- Hardened optimizer wire projection (never leaks private `scope`/`authorize` columns), runtime `planFingerprint` fallback, shared cut `updateParams`, and `client.park` refCount handling uncovered by `tla-ts`.
+
+### Changed
+- Upgraded the Pulse full-stack demo (`examples/fullstack-vite-plus`) with 361 real `solidjs/solid` issues + comments, incremental `.limit(25)` pagination (`Load 25 more` / `+100` / `Load all`), real artificial API latency toggle (`Off` / `350ms` / `900ms`), instant frame-locked dark/light theme switching, sharper aligned issue icons, and optically centered keyboard shortcut keycaps.
+
 ## [0.4.0] - 2026-12-29
 
 Major feature release implementing **RFC Issue #1** (first-class TanStack DB collections, declarative `defineDb`, unified `view()`, ordinary HTML props-object `h`, schema queries & `relCount`, Drizzle structural derivation, route contracts, and Solid 2 control flow) and **RFC Issue #2** (router-free `@doeixd/uivm/solid` JSX adapter, portable `@doeixd/uivm/compiler` + CLI, generational Vite HMR lifecycle, `defineComponent` / passive `withDevtools(h)` / experimental `h.template`, and versioned `TraceEvent` v1 DevTools protocol). Expands `@doeixd/uivm` to **16 tree-shakeable ESM subpaths** and **446 passing workspace tests** (+14 Pulse full-stack E2E tests).

@@ -136,9 +136,11 @@ export interface ResolvedRequirements<Spec extends RequirementsSpec<any, any, an
 }
 
 export type ServiceInputs<Spec extends RequirementsSpec<any, any, any, any, any, any, any>> =
-  keyof NonEmptyRecord<Spec["services"]> extends never
-    ? { readonly services?: Record<string, never> }
-    : { readonly services: ResolvedServices<Spec["services"]> };
+  0 extends 1 & Spec
+    ? any
+    : keyof NonEmptyRecord<Spec["services"]> extends never
+      ? { readonly services?: Record<string, never> }
+      : { readonly services: ResolvedServices<Spec["services"]> };
 
 type MergeField<A, B, K extends keyof RequirementsSpec<any, any, any, any, any, any, any>> =
   NonEmptyRecord<A extends Record<K, infer V> ? V : {}> &
@@ -209,6 +211,8 @@ export interface Surface<
   Props = void,
   Out = unknown,
 > {
+  readonly __ivmSurface: true;
+  readonly surfaceName?: string;
   readonly requires: Spec;
   /** Pure render function — accepts any superset `req` (trivial to test with mocks or compose into parent surfaces). */
   render(req: ResolvedRequirements<Spec>, props: Props): Out;
@@ -233,19 +237,79 @@ export interface Surface<
   ): ConfirmedSnapshot;
 }
 
+export type SurfaceDef<
+  Spec extends RequirementsSpec<any, any, any, any, any, any, any> = RequirementsSpec<
+    any,
+    any,
+    any,
+    any,
+    any,
+    any,
+    any
+  >,
+  Out = unknown,
+  Props = void,
+> = Surface<Spec, Props, Out>;
+
+export type SurfaceRequest<Spec extends RequirementsSpec<any, any, any, any, any, any, any>> =
+  ResolvedRequirements<Spec>;
+
+export type ResolvedSurface<Spec extends RequirementsSpec<any, any, any, any, any, any, any>> =
+  ResolvedSurfaceHandle<Spec>;
+
+export type ResolveSurfaceOptions<
+  Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
+> = ServiceInputs<Spec> & {
+  /** Optional route/layer-scoped params pinning parameterized views to this surface instance. */
+  readonly params?: Readonly<Record<string, unknown>>;
+};
+
+export interface SurfaceClassInstance<
+  Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
+  Props = any,
+  Out = unknown,
+> {
+  /** Convenience type carrier for `render(req: typeof this.Request)` — never accessed at runtime. */
+  readonly Request: ResolvedRequirements<Spec>;
+  render(req: ResolvedRequirements<Spec>, props: Props): Out;
+}
+
+export type SurfaceClassBase<
+  Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
+  Props = any,
+  Out = unknown,
+> = (abstract new () => SurfaceClassInstance<Spec, Props, Out>) &
+  Surface<Spec, Props, Out> & {
+    readonly __ivmSurface: true;
+    readonly surfaceName: string;
+    readonly requires: Spec;
+    render(req: ResolvedRequirements<Spec>, props?: Props): Out;
+  };
+
 /**
- * Defines a typed UI surface / component with explicit upward-composable
- * requirements (`views`, `values`, `writes`, `state`, `services`, `actions`).
+ * Returns `true` for both plain `Surface` objects (`defineSurface`, `Surface.make(reqs, render)`)
+ * and class-tag `Surface` constructors (`Surface.Class(name, reqs)`, `Surface.make(name, reqs)`).
  */
-export function defineSurface<
+export function isSurfaceDef(value: unknown): value is Surface<any, any, any> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    (value as { __ivmSurface?: unknown }).__ivmSurface === true
+  );
+}
+
+function createSurface<
   const Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
   Props = void,
   Out = unknown,
 >(
   requires: Spec,
   render: (req: ResolvedRequirements<Spec>, props: Props) => Out,
+  surfaceName?: string,
 ): Surface<Spec, Props, Out> {
   return {
+    __ivmSurface: true,
+    ...(surfaceName !== undefined ? { surfaceName } : {}),
     requires,
     render,
     resolve(client, options) {
@@ -275,11 +339,26 @@ export function defineSurface<
       // Deduplicate identical ViewDef references if two keys share the same view name (or derived views share parents).
       // Wrap `rows` with a no-op `dispose` so `h.list(req.views.x)` unsubscribes on DOM unmount
       // without prematurely killing the `Surface`-owned MountedView (enabling BFCache parking!).
+      const pinnedParams = (options as { params?: Readonly<Record<string, unknown>> } | undefined)?.params;
       const byViewName = new Map<string, MountedView<any>>();
       const acquireBase = (v: ViewDef<any, any>): MountedView<any> => {
         let mounted = byViewName.get(v.name);
         if (!mounted) {
-          mounted = client.mount(v);
+          let scoped: Record<string, unknown> | undefined;
+          if (pinnedParams && v.plan.params.length > 0) {
+            for (const spec of v.plan.params) {
+              if (spec.key in pinnedParams && pinnedParams[spec.key] !== undefined && pinnedParams[spec.key] !== "") {
+                (scoped ??= {})[spec.key] = pinnedParams[spec.key];
+              } else if (
+                spec.column in pinnedParams &&
+                pinnedParams[spec.column] !== undefined &&
+                pinnedParams[spec.column] !== ""
+              ) {
+                (scoped ??= {})[spec.column] = pinnedParams[spec.column];
+              }
+            }
+          }
+          mounted = scoped ? client.mount(v, { params: scoped }) : client.mount(v);
           byViewName.set(v.name, mounted);
           mountedList.push(mounted);
         }
@@ -493,5 +572,153 @@ export function defineSurface<
   };
 }
 
+/**
+ * Defines a typed UI surface / component with explicit upward-composable
+ * requirements (`views`, `values`, `writes`, `state`, `services`, `actions`).
+ */
+export function defineSurface<
+  const Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
+  Props = void,
+  Out = unknown,
+>(
+  requires: Spec,
+  render: (req: ResolvedRequirements<Spec>, props: Props) => Out,
+): Surface<Spec, Props, Out> {
+  return createSurface(requires, render);
+}
+
 /** Ergonomic alias for `defineSurface`. */
 export const withRequirements = defineSurface;
+
+function surfaceClass<
+  const Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
+  Props = any,
+  Out = unknown,
+>(
+  name: string,
+  requires: Spec,
+): SurfaceClassBase<Spec, Props, Out> {
+  const baseSurface = createSurface<Spec, Props, Out>(
+    requires,
+    () => {
+      throw new TypeError(
+        `Surface class "${name}" must be subclassed with an instance render(req) method`,
+      );
+    },
+    name,
+  );
+
+  abstract class SurfaceBase {
+    static readonly __ivmSurface = true as const;
+    static readonly surfaceName: string = name;
+    static readonly requires: Spec = requires;
+    declare readonly Request: ResolvedRequirements<Spec>;
+
+    static resolve(
+      client: IvmClient,
+      options?: ServiceInputs<Spec>,
+    ): ResolvedSurfaceHandle<Spec> {
+      return baseSurface.resolve(client, options);
+    }
+
+    static preload(
+      client: IvmClient,
+      options?: {
+        readonly params?: Partial<Record<keyof NonEmptyRecord<Spec["views"]>, Params>>;
+        readonly ttlMs?: number;
+      },
+    ): () => void {
+      return baseSurface.preload(client, options);
+    }
+
+    static dehydrate(
+      server: IvmServer,
+      params?: Partial<Record<keyof NonEmptyRecord<Spec["views"]>, Params>>,
+      options?: { readonly session?: unknown },
+    ): ConfirmedSnapshot {
+      return baseSurface.dehydrate(server, params, options);
+    }
+
+    static render(
+      this: unknown,
+      req: ResolvedRequirements<Spec>,
+      props?: Props,
+    ): Out {
+      if (typeof this !== "function") {
+        throw new TypeError(
+          `Surface "${name}".render() must be called on the Surface class constructor`,
+        );
+      }
+      const instance = new (this as new () => SurfaceClassInstance<Spec, Props, Out>)();
+      if (typeof instance.render !== "function") {
+        throw new TypeError(
+          `Surface class "${name}" must implement an instance render(req) method`,
+        );
+      }
+      return instance.render(req, props as Props);
+    }
+
+    abstract render(req: ResolvedRequirements<Spec>, props: Props): Out;
+  }
+
+  return SurfaceBase as unknown as SurfaceClassBase<Spec, Props, Out>;
+}
+
+function surfaceMake<
+  const Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
+  Props = void,
+  Out = unknown,
+>(
+  requires: Spec,
+  render: (req: ResolvedRequirements<Spec>, props: Props) => Out,
+): Surface<Spec, Props, Out>;
+function surfaceMake<
+  const Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
+  Props = void,
+  Out = unknown,
+>(
+  name: string,
+  requires: Spec,
+  render: (req: ResolvedRequirements<Spec>, props: Props) => Out,
+): Surface<Spec, Props, Out> & { readonly surfaceName: string };
+function surfaceMake<
+  const Spec extends RequirementsSpec<any, any, any, any, any, any, any>,
+  Props = any,
+  Out = unknown,
+>(
+  name: string,
+  requires: Spec,
+): SurfaceClassBase<Spec, Props, Out>;
+function surfaceMake(
+  nameOrRequires: string | RequirementsSpec<any, any, any, any, any, any, any>,
+  requiresOrRender:
+    | RequirementsSpec<any, any, any, any, any, any, any>
+    | ((req: any, props: any) => any),
+  maybeRender?: (req: any, props: any) => any,
+): any {
+  if (typeof nameOrRequires === "string") {
+    const name = nameOrRequires;
+    const requires = requiresOrRender as RequirementsSpec<any, any, any, any, any, any, any>;
+    if (typeof maybeRender === "function") {
+      return createSurface(requires, maybeRender, name);
+    }
+    return surfaceClass(name, requires);
+  }
+  return createSurface(
+    nameOrRequires,
+    requiresOrRender as (req: any, props: any) => any,
+  );
+}
+
+/**
+ * Effect-style companion namespace for `Surface`:
+ * - `Surface.make(requires, render)`: functional surface (alias for `defineSurface`)
+ * - `Surface.make(name, requires, render)`: named functional surface (`surfaceName: name`)
+ * - `Surface.make(name, requires)` / `Surface.Class(name, requires)`: Effect-style class-tag surface base
+ * - `Surface.is(value)`: type guard for both plain and class-tag surfaces
+ */
+export const Surface = {
+  make: surfaceMake,
+  Class: surfaceClass,
+  is: isSurfaceDef,
+} as const;

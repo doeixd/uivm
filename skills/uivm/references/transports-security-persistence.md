@@ -165,10 +165,15 @@ import { uivmVitePlugin } from "@doeixd/uivm/vite";
 export default defineConfig({
   plugins: [
     uivmVitePlugin({
-      // Composition mode with `@solidjs/vite-plugin`:
+      // Composition mode with Solid 2:
       // - "standalone" (default): UIVM manages `"browser"` resolve conditions for client builds
-      // - "integrated": defers conditions to Solid's Vite plugin, merges `dedupe`, validates plugin presence in `configResolved`
+      // - "integrated": defers conditions to `@solidjs/vite-plugin`, merges `dedupe`, validates plugin presence in `configResolved`
+      // - "uivm": compiles `.tsx`/`.jsx` (and `.ts` with `aotTemplates: true`) via `@doeixd/uivm/solid-compiler`
+      //   with automatic keyed list lowering, AOT `<template>` hoisting, dual DOM/SSR codegen, and warm-cut HMR
       solid: "standalone",
+      aotTemplates: false,                 // set `true` to hoist static `h.*` subtrees in `.ts`/`.js` files
+      optimizer: true,                     // enables automatic whole-app `optimizeApplication` for `virtual:uivm/plans`
+      // solidCompiler: { generate: "dom", uivmPasses: true, sourceMap: true, hmr: true },
       devServer: {
         entry: "/src/server/dev-entry.ts", // exports `UivmHandler` or `{ handler, ssr?, getSession?, getExtra?, dispose? }`
         // exportName: "default",          // default: "default"
@@ -192,15 +197,22 @@ export default defineConfig({
 - **Generational dev runtime (`createDevRuntimeManager`):** Tracks monotonic load generations, shares one `ssrLoadModule` per generation, admits request leases (`acquireLease` / `tryAcquireLeaseSync`), stops admitting new requests immediately on HMR invalidation, drains active leases up to `drainTimeoutMs`, self-disposes stale loads, and invokes `entry.dispose()` (or fallback `handler.close()`) at most once per generation.
 - **Built-in `virtual:uivm/*` modules (`UIVM_VIRTUAL_MODULE_NAMES`):** `schema`, `validators`, `forms`, `db`, `collections`, `queries`, `actions`, `routes`, `plans`, and `devtools`. In production builds (`command === "build"`), `virtual:uivm/devtools` ALWAYS emits a zero-cost no-op stub (`enabled = false`).
 
+### Priority-Aware Background Preload Scheduler (`client.preload` & `ServerConfig.scheduler`)
+Cooperative priority-aware background warming across `@doeixd/uivm/client` and `@doeixd/uivm/server` (RFC #4):
+- **Client `client.preload(view, params?, options?)`:** Accepts `PreloadOptions` (`priority: "critical" | "user-visible" | "background" | "idle"`, `strategy: "eager" | "expand"`, `chunkSize`, `maxRows`, `ttlMs`, `signal`, `deadlineMs`, `fallback: "eager" | "error"`). Returns a callable `PreloadHandle` (`handle()` cancels; also exposes `id`, reactive `status: LiveValue<WarmStatus>`, `pause()`, `resume()`, `cancel(reason?)`, and `done: Promise<WarmResult>`).
+- **Negotiated `scheduledWindowsV1` & foreground promotion:** When the server advertises `"scheduledWindowsV1"`, `"expand"` jobs warm rows in cooperative chunks that pause automatically during foreground holds (`client.withPriority("critical", ...)` / `enterPriorityScope`), offline periods, hidden tabs (`idle.pauseWhenHidden`), or `Save-Data`. Mounting a view that is queued or warming **promotes** it immediately to foreground priority (`0` wasted work) and adopts confirmed rows instantaneously. Configure client budgets via `createClient({ scheduler: { background: { concurrency, chunkSize, maxBytesPerSecond }, idle, cache: { maxViews, maxBytes } } })` and inspect passively via `client.inspect().scheduler`.
+- **Server fairness (`ServerConfig.scheduler`):** Pass `scheduler: { maxBackgroundQueries, maxBackgroundQueriesPerClient, maxBackgroundBytesPerSecond, advertisedCapabilities }` to `createServer(...)` so background warming never starves interactive cuts.
+
 ---
 
-## 1B. Portable Build-Only Static Compiler & CLI (`@doeixd/uivm/compiler`)
+## 1B. Portable Build-Only Static Compiler, Whole-App Query Optimizer & CLI (`@doeixd/uivm/compiler`)
 
 Strictly zero dependency on Vite, DOM, browser APIs, or SQLite — uses only Node built-ins (`node:crypto`, `node:fs`, `node:path`) and supports pure in-memory analysis via `options.files`. **Never boots app code, SQLite, or user callbacks.**
 
 ```ts
 import {
   analyzeApplication,
+  optimizeApplication,
   explainView,
   explainRoute,
   diffGraphs,
@@ -213,10 +225,19 @@ const graph = analyzeApplication({
   entry: "./src/uivm.app.ts", // side-effect-free declaration entry (or pass in-memory `files`)
   diagnostics: { UIVM201: "error" }, // per-code overrides: "off" | "info" | "warn" | "error"
 });
+
+// 5-pass Automatic Whole-App Query Optimizer (opt-in via `virtual:uivm/plans` or `compiledPlans`):
+// 1. UI->SQL `FieldDemand` fixpoint projection pruning  2. Dead `include()` pruning & `include()` -> pure-server `relCount`
+// 3. Route-level cross-view cut merging (MQO)           4. Safe derived-view predicate pushdown (IR-only)
+// 5. Profile-Guided Optimization (PGO) from `TraceEvent` v1 exports
+const opt = optimizeApplication({ graph, externalDemands, trace });
+// Pass `opt.bundle` (or `import plans from "virtual:uivm/plans"`) to `createServer({ compiledPlans })` & `createClient({ compiledPlans })`.
+// Inspect before/after transformations: `opt.explainOptimizedView("projectIssues")`.
+
 const viewPlan = explainView(graph, "projectIssues"); // ordered server/client/dom stages, tables, params, consumers
 const routePlan = explainRoute(graph, "issues");      // layoutChain, directViews, inheritedViews, candidateUnusedViews
 const diff = diffGraphs(prevGraph, graph);            // placementShifts, expandedProjections, breakingChanges
-const compiled = compileApplication(graph, { target: "client" }); // deterministic virtual:uivm/{schema,forms,queries,routes,plans}
+const compiled = compileApplication(graph, { target: "client", optimize: true }); // deterministic virtual:uivm/{schema,forms,queries,routes,plans}
 const report = profileTrace(exportedTraceJson);       // latency percentiles, bytes, rows, retainedBinds per definition
 ```
 

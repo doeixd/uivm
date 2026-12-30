@@ -12,7 +12,8 @@ import {
   type HydrateFromWindowOptions,
   type SsrPayload,
 } from "./hydrate.js";
-import type { Table, ViewDef } from "./query.js";
+import type { ViewDef } from "./query.js";
+import type { AnyTableSource } from "./sources.js";
 import type { IvmRouter, RouterDefinition } from "./router.js";
 import {
   createOfflineTransport,
@@ -28,7 +29,7 @@ import {
 } from "./transport.js";
 import type { UrlAdapter } from "./url.js";
 
-export type BoundDbClient<TTables extends Record<string, Table<any, any, any>>> = IvmClient & {
+export type BoundDbClient<TTables extends Record<string, AnyTableSource>> = IvmClient & {
   readonly db: BoundDb<TTables>;
 };
 
@@ -72,7 +73,7 @@ export interface CreateBrowserClientOptions<
 }
 
 export interface BrowserClientHandle<
-  TTables extends Record<string, Table<any, any, any>> = Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource> = Record<string, AnyTableSource>,
   TRouterDef extends RouterDefinition<any> | undefined = undefined,
   TSsrExtra = unknown,
 > {
@@ -115,7 +116,7 @@ function randomCutIdPrefix(): string {
  * 5. Creates `router.createClientRouter(client, { adapter })` when `options.router` is provided
  */
 export function createBrowserClient<
-  TTables extends Record<string, Table<any, any, any>>,
+  TTables extends Record<string, AnyTableSource>,
   TRouterDef extends RouterDefinition<any> | undefined = undefined,
   TSsrExtra = unknown,
 >(

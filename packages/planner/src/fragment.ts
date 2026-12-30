@@ -300,3 +300,15 @@ export function fragment<
 
   return def;
 }
+
+/**
+ * Effect-style companion namespace for co-located typed data fragments:
+ * - `Fragment.make`: alias for `fragment`
+ * - `Fragment.include`: alias for `includeFragment`
+ * - `Fragment.is`: type guard alias for `isFragment`
+ */
+export const Fragment = {
+  make: fragment,
+  include: includeFragment,
+  is: isFragment,
+} as const;

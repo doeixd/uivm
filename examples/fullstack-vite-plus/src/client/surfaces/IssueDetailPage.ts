@@ -28,6 +28,46 @@ function initialsOf(name: string): string {
   return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();
 }
 
+/** Decorative, non-focusable skeleton shown while `issueDetailView` is loading after hold expiry. */
+function IssueDetailSkeleton(): HTMLElement {
+  return h.div(
+    {
+      class: "detail-skeleton detail-skeleton-delayed",
+      "aria-hidden": "true",
+      "data-issue-detail-skeleton": "true",
+    },
+    h.div(
+      { class: "breadcrumb" },
+      h.span({ class: "skel-box skel-crumb" }),
+      h.span({ class: "skel-box skel-key" }),
+    ),
+    h.div(
+      { class: "detail-split" },
+      h.div(
+        { class: "detail-main detail-skeleton-main" },
+        h.span({ class: "skel-box skel-detail-title" }),
+        h.span({ class: "skel-box skel-detail-line", style: { width: "92%" } }),
+        h.span({ class: "skel-box skel-detail-line", style: { width: "78%" } }),
+        h.span({ class: "skel-box skel-detail-line", style: { width: "61%" } }),
+      ),
+      h.aside(
+        { class: "properties-rail" },
+        h.span({ class: "skel-box skel-prop-heading" }),
+        h.div(
+          { class: "prop-list" },
+          h.repeat(4, () =>
+            h.div(
+              { class: "prop-row" },
+              h.span({ class: "skel-box skel-prop-label" }),
+              h.span({ class: "skel-box skel-prop-value" }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 export const IssueDetailPage = defineSurface(
   {
     views: {
@@ -41,17 +81,26 @@ export const IssueDetailPage = defineSurface(
       feedback: FeedbackService,
     },
   },
-  (req) => {
-    useHead(() => ({
-      title: `${req.views.detail.first()?.key ?? "Issue"} · ${req.views.detail.first()?.title ?? "Detail"} — Pulse`,
-    }));
+  (req, props?: { readonly params?: Readonly<Record<string, string>> }) => {
+    const pinnedIssueId = () => props?.params?.issueId || req.services.router.params().issueId || "";
+    const pinnedProjectId = () =>
+      props?.params?.projectId || req.services.router.params().projectId || "p-core";
+
+    const cachedSummary = () => {
+      const id = pinnedIssueId();
+      return id ? req.views.siblings.parent.value(id) : undefined;
+    };
+
+    useHead(() => {
+      const cur = req.views.detail.first() ?? cachedSummary();
+      return {
+        title: `${cur?.key ?? "Issue"} · ${cur?.title ?? "Detail"} — Pulse`,
+      };
+    });
 
     let commentInputEl: HTMLInputElement | undefined;
 
-    const getSiblingPosition = () => {
-      const r = req.services.router.params();
-      const issueId = r.issueId ?? "";
-      const projectId = r.projectId || "p-core";
+    const getPositionFor = (issueId: string, projectId: string) => {
       const filteredIds = req.views.siblings.rows.keys();
       const ids =
         issueId && filteredIds.includes(issueId)
@@ -68,30 +117,62 @@ export const IssueDetailPage = defineSurface(
       };
     };
 
-    // Prefetch immediate prev & next neighbor issues automatically via auto-tracked `effect()`
+    const getSiblingPosition = () => getPositionFor(pinnedIssueId(), pinnedProjectId());
+
+    // Eagerly prefetch immediate neighbors ([-3..+5]) AND cooperatively background-warm
+    // the rest of the project's issues so holding j/k across 16+ issues stays 100% warm!
     effect(() => {
-      const { prevId, nextId, projectId } = getSiblingPosition();
-      if (!projectId) return;
-      const targets = [prevId, nextId]
-        .filter((id): id is string => Boolean(id))
-        .map((id) => req.services.router.href("issueDetail", { projectId, issueId: id }));
-      if (targets.length === 0) return;
-      let cancelled = false;
-      queueMicrotask(() => {
-        if (!cancelled) req.services.router.prefetchAll(targets);
-      });
-      return () => {
-        cancelled = true;
-      };
+      const { ids, index, projectId } = getSiblingPosition();
+      if (!projectId || index < 0) return;
+      const immediateOffsets = [-1, 1, 2, -2, 3, -3, 4, 5];
+      const eagerTargets: string[] = [];
+      const seen = new Set<string>([ids[index]!]);
+      for (const offset of immediateOffsets) {
+        const id = ids[index + offset];
+        if (id && !seen.has(id)) {
+          seen.add(id);
+          eagerTargets.push(req.services.router.href("issueDetail", { projectId, issueId: id }));
+        }
+      }
+      if (eagerTargets.length > 0) {
+        req.services.router.prefetchAll(eagerTargets);
+      }
+
+      // Background-warm remaining issues in this project at low priority (cooperatively yields to foreground work!)
+      const bgIds: string[] = [];
+      for (let dist = 1; dist < ids.length && bgIds.length < 24; dist++) {
+        for (const candidate of [ids[index + dist], ids[index - dist]]) {
+          if (candidate && !seen.has(candidate)) {
+            seen.add(candidate);
+            bgIds.push(candidate);
+          }
+        }
+      }
+      for (const id of bgIds) {
+        req.services.router.client.preload(
+          issueDetailView,
+          { issueId: [id] },
+          { priority: "background", ttlMs: 60_000 },
+        );
+      }
     });
 
     const stepSibling = (delta: -1 | 1) => {
-      const { ids, index, projectId } = getSiblingPosition();
+      const r = req.services.router.params();
+      const currentId = r.issueId || pinnedIssueId();
+      const projectId = r.projectId || pinnedProjectId();
+      const { ids, index } = getPositionFor(currentId, projectId);
       if (index < 0) return;
       const targetId = ids[index + delta];
       if (!targetId) return;
       req.state.ui.set({ focusedIssueId: targetId });
-      req.services.router.navigate("issueDetail", { projectId, issueId: targetId });
+      const hasCachedSummary = Boolean(req.views.siblings.parent.value(targetId));
+      req.services.router.navigate(
+        "issueDetail",
+        { projectId, issueId: targetId },
+        undefined,
+        hasCachedSummary ? { transition: { holdMs: 0, waitFor: [] } } : undefined,
+      );
     };
 
     const commentForm = createDraft(req.state.commentDraft, {
@@ -104,7 +185,7 @@ export const IssueDetailPage = defineSurface(
 
     const goBack = () =>
       req.services.router.navigate("issues", {
-        projectId: req.services.router.params().projectId || "p-core",
+        projectId: pinnedProjectId(),
       });
 
     const activeIssue = () => req.views.detail.first();
@@ -131,9 +212,102 @@ export const IssueDetailPage = defineSurface(
       },
     });
 
+    const renderCachedSummaryShell = (summary: NonNullable<ReturnType<typeof cachedSummary>>) => [
+      h.div(
+        { class: "breadcrumb" },
+        h.a(
+          {
+            class: "link-btn",
+            attrs: routerLink(req.services.router, "issues", () => ({
+              projectId: pinnedProjectId(),
+            })),
+          },
+          ChevronLeftIcon(14),
+          h.span("Issues"),
+          h.span({ class: "kbd" }, "u"),
+        ),
+        h.span({ class: "crumb-sep" }, "/"),
+        h.span({ class: "issue-key" }, summary.key),
+        h.show(
+          () => getSiblingPosition().total > 1,
+          () =>
+            h.div(
+              { class: "detail-stepper", "data-issue-stepper": "true" },
+              h.button(
+                {
+                  type: "button",
+                  class: "stepper-btn",
+                  "data-prev-issue": "true",
+                  "aria-label": "Previous issue",
+                  disabled: () => !getSiblingPosition().prevId,
+                  onClick: () => stepSibling(-1),
+                },
+                "‹",
+              ),
+              h.span({ class: "stepper-pos" }, () => {
+                const { index, total } = getSiblingPosition();
+                return index >= 0 ? `${index + 1} / ${total}` : `– / ${total}`;
+              }),
+              h.button(
+                {
+                  type: "button",
+                  class: "stepper-btn",
+                  "data-next-issue": "true",
+                  "aria-label": "Next issue",
+                  disabled: () => !getSiblingPosition().nextId,
+                  onClick: () => stepSibling(1),
+                },
+                "›",
+              ),
+            ),
+        ),
+        h.span(
+          { class: "sync-tag breadcrumb-sync" },
+          h.span({ class: "sync-dot waiting" }),
+          "loading thread…",
+        ),
+      ),
+      h.div(
+        { class: "detail-split" },
+        h.div(
+          { class: "detail-main" },
+          h.input({
+            type: "text",
+            class: "detail-title-input",
+            "data-detail-title": "true",
+            value: summary.title,
+            readOnly: true,
+          }),
+          h.div(
+            {
+              class: "detail-skeleton-main detail-skeleton-delayed",
+              "aria-hidden": "true",
+              "data-issue-comments-loading": "true",
+            },
+            h.span({ class: "skel-box skel-detail-line", style: { width: "86%" } }),
+            h.span({ class: "skel-box skel-detail-line", style: { width: "64%" } }),
+          ),
+        ),
+        h.aside(
+          { class: "properties-rail" },
+          h.h3({ class: "rail-heading" }, "Properties"),
+          h.div(
+            { class: "prop-list" },
+            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Status"), h.span({ class: "prop-value" }, summary.status)),
+            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Priority"), h.span({ class: "prop-value" }, summary.priority)),
+            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Assignee"), h.span({ class: "prop-value" }, summary.assignee)),
+          ),
+        ),
+      ),
+    ];
+
     return h.div(
       { class: "page" },
       h.matchOne(req.views.detail, {
+        onInitial: () => {
+          const summary = cachedSummary();
+          return summary ? renderCachedSummaryShell(summary) : IssueDetailSkeleton();
+        },
         onEmpty: () =>
           EmptyState({
             icon: AlertCircleIcon(16),

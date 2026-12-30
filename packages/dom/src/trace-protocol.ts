@@ -33,7 +33,9 @@ export type TraceEventKind =
   | "bind"
   | "dispose"
   | "reject"
-  | "hydrate";
+  | "hydrate"
+  | "preload"
+  | "transition";
 
 export interface TraceEvent {
   readonly version: 1;
@@ -401,6 +403,8 @@ const KIND_COUNTER: Record<TraceEventKind, keyof Counters> = {
   dispose: "disposals",
   derive: "derives",
   reconcile: "reconciles",
+  preload: "mounts",
+  transition: "derives",
 };
 
 function bumpCounters(c: Counters, ev: TraceEvent, approxBytes: number, dropped: number): void {
@@ -435,6 +439,7 @@ export function createTraceRecorder(
 
   const seqTrace = new Map<number, { traceId: string; lastId: string; sentAt: number; def?: string; key?: string }>();
   const cutTrace = new Map<string, { traceId: string; lastId: string; view: string }>();
+  const schedTrace = new Map<string, { traceId: string; lastId: string }>();
 
   let profiling = false;
   let hasProfileSession = false;
@@ -476,10 +481,13 @@ export function createTraceRecorder(
     seq++;
     const safeFields = input.fields?.filter((f) => typeof f === "string" && !isSensitiveTraceKey(f));
     const rawMeta = input.meta ? redactTraceValue(input.meta) : undefined;
-    const safeMeta =
+    let safeMeta =
       rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta) && Object.keys(rawMeta).length > 0
-        ? (rawMeta as Readonly<Record<string, unknown>>)
+        ? (rawMeta as Record<string, unknown>)
         : undefined;
+    if (safeMeta && (input.kind === "preload" || input.kind === "transition") && "params" in safeMeta) {
+      safeMeta = { ...safeMeta, params: "[REDACTED]", paramsRedacted: true };
+    }
 
     let ev: TraceEvent = {
       version: 1,
@@ -551,6 +559,7 @@ export function createTraceRecorder(
     generation++;
     seqTrace.clear();
     cutTrace.clear();
+    schedTrace.clear();
     profiling = false;
     hasProfileSession = false;
     startedAt = undefined;
@@ -670,6 +679,50 @@ export function createTraceRecorder(
       return;
     }
 
+    const isPreload = event.type.startsWith("preload:") || event.type.startsWith("scheduler:") || event.type === "preload";
+    const isTrans = !isPreload && (event.type.startsWith("transition:") || event.type === "transition");
+    if (isPreload || isTrans) {
+      const stage = event.type.includes(":")
+        ? event.type.slice(event.type.indexOf(":") + 1)
+        : String(rec.stage ?? rec.event ?? rec.phase ?? (isPreload ? "preload" : "transition"));
+      const key = isPreload
+        ? String(rec.jobId ?? event.cutId ?? event.view ?? "")
+        : rec.navigationId !== undefined
+          ? String(rec.navigationId)
+          : String(rec.to ?? "");
+      const mapKey = key ? `${isPreload ? "p" : "t"}:${key}` : "";
+      const prev = mapKey ? schedTrace.get(mapKey) : undefined;
+      const traceId = prev?.traceId ?? `${isPreload ? "pre" : "nav"}-${generation}-${key || ++traceCounter}`;
+      meta.stage = stage;
+      const rowsOut = isPreload
+        ? typeof rec.confirmedRows === "number"
+          ? rec.confirmedRows
+          : typeof rec.loadedRows === "number"
+            ? rec.loadedRows
+            : undefined
+        : undefined;
+      const ev = pushEvent({
+        origin: isPreload && stage === "confirmed" ? "server" : "browser",
+        traceId,
+        parentIds: prev ? [prev.lastId] : [],
+        definitionId: isPreload ? (event.view ?? (key || "scheduler")) : String(rec.to ?? event.view ?? "navigation"),
+        instanceId: key || undefined,
+        kind: isPreload ? "preload" : "transition",
+        rowsOut,
+        bytes,
+        durationMs,
+        meta,
+      });
+      if (mapKey) {
+        if (/^(?:completed|cancelled|failed|evicted|committed|superseded|error)$/.test(stage)) {
+          schedTrace.delete(mapKey);
+        } else {
+          schedTrace.set(mapKey, { traceId, lastId: ev.eventId });
+        }
+      }
+      return;
+    }
+
     const kind: TraceEventKind =
       event.type === "reconcile" || event.type === "commit" || event.type === "hydrate" ? event.type : "derive";
     pushEvent({
@@ -766,6 +819,7 @@ export function createTraceRecorder(
       subs.clear();
       seqTrace.clear();
       cutTrace.clear();
+      schedTrace.clear();
     },
   };
 }

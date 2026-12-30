@@ -33,10 +33,10 @@ h.div([h.Class("card")], ["Body"]);
 ```
 - **Props rules:** Plain objects in first position are typed per tag (no `Partial<HTMLElement>` or blanket index signature — typos like `{ disabeld: true }` and children on void elements like `h.input({ type: "text" }, "x")` are compile-time errors!). `attrs` composes descriptor bundles (`routerLink`, `draft.field`, `draft.formAttrs`), `bind` lowers to `bindInput`/`bindCheckbox`/`bindSelect`, neither is ever emitted as an HTML attribute, `type` is established before `value`/`checked`, and single-owner conflicts (`bind` + `value`, duplicate `href`/`onClick`) fail fast with clear diagnostics.
 - **`h.for` / `h.list` props support:** `attrs` and `itemAttrs` accept either descriptor arrays OR plain props objects (`attrs: { class: "issue-list" }`, `itemAttrs: (id) => ({ "data-issue-row": id, class: () => ... })`).
-- **Higher-order components, passive tracing & experimental templates (`@doeixd/uivm/dom`):**
-  - `defineComponent<P>(name?, body)` returns a plain callable DOM function `Comp(props)` AND `Comp.with(builder, props)` for lexical builder injection (`withDevtools(h, recorder)`, SSR, or test builders — zero mutable global renderer state, never double-invokes accessors).
+- **Higher-order components, passive tracing & Template Engine v2 (`@doeixd/uivm/dom`):**
+  - `Component.make(name?, body)` / `defineComponent<P>(name?, body)` returns a plain callable DOM function `Comp(props)` AND `Comp.with(builder, props)` for lexical builder injection (`withDevtools(h, recorder)`, SSR, or test builders — zero mutable global renderer state, never double-invokes accessors). Effect-style class tags are also supported via `Component.Class<P>(name)` / `Component.make<P>(name)` (`class Card extends Component.Class<Props>("Card") { render(h, p) { ... } }`) and `Component.is(v)`.
   - `withDevtools(h, recorder, options?)` decorates any `h` builder with passive single-pass DOM attribution (`WeakMap<Node, DomBindingAttribution>`, zero strong DOM node refs, zero captured values). Pair with `createDevtoolsRecorder({ maxEvents? })`, `getNodeAttribution(node)` (walks ancestors), `getDirectNodeAttribution(node)`, and `trackFieldReads(accessor, onFieldRead?)` to record exact field paths (`issue().title`, `issue().comments.keys()`) in one compute pass.
-  - Experimental `h.template<P>((t, slot) => ...)` / `createTemplate` compiles an inert pure-structure DOM skeleton cached per `(definition, document, generation)` with `slot.text`/`attr`/`class`/`prop`/`on` cloned per instance (SSR-safe, zero captured first-row closures; cache control via `getTemplateGeneration()` / `invalidateTemplateCache()`).
+  - **Template Engine v2** (`Template.make<P>(name?, (t, slot) => ...)` / `h.template` / `createTemplate`, `Template.is`, `Template.invalidate`): compiles static markup once into a hoisted `<template>.innerHTML` DOM skeleton cached per `(definition, document, generation)`, walks cloned roots in a single flat linear pass (`_$walk` with `WALK_FIRST`/`WALK_NEXT`/`WALK_PARENT`/`WALK_CAPTURE`), delegates common bubbling events (`_$delegateEvent`), supports reactive text/attr/class/style/prop/ref slots plus **structural comment-anchor slots** (`slot.child`, `slot.show`, `slot.for`), renders via a zero-DOM **SSR string fast-path** (`_$ssr`), and adopts SSR nodes in-place during `hydrate()` (`_$hydrateAdopt` / `HydrationCursor`). Cache control via `getTemplateGeneration()` / `invalidateTemplateCache()` (`Template.invalidate()`).
 - **Headless form & filter renderers + `createAsyncView`:** `h.formFor(form, { submitLabel, controls })`, `h.field(form.fields.title)`, `h.submit(form, "Save")`, `h.filterBar(filters)`, `h.search(filters.search)`, `h.selectField(filters.status)`, `h.resetFilters(filters)`, `defineControls(...)` (all structural, SSR-safe, zero planner/TanStack runtime dep in `@doeixd/uivm/dom`); and `createAsyncView(mountedView, { mode?, suspend? })` for opt-in Solid 2.0 `<Loading>` / `<Errored>` integration sharing 1 subscription without suspending on optimistic `waiting: true` writes.
 Falsy items (`false`, `null`, `undefined`) inside attrs arrays or children arrays are ignored cleanly (making conditional attrs/children trivial).
 
@@ -298,6 +298,12 @@ const form = createSolidForm(quickCreateForm, {
 // <form {...form.props()}><input {...form.context.projectId.props()} /><input {...form.fields.title.props()} /></form>
 ```
 
+### Custom Solid 2 Compiler Frontend (`@doeixd/uivm/solid-compiler`)
+Build-only, zero Vite/DOM/SQLite runtime dependency. Enable automatically in Vite via `uivmVitePlugin({ solid: "uivm", aotTemplates: true, optimizer: true })` or call directly in build scripts:
+- **`compileSolidModule(code, options)`:** compiles `.tsx`/`.jsx` (and AOT `h.*` subtrees in `.ts`) to Template Engine v2 DOM (`generate: "dom"`), SSR string fast-path (`"ssr"`), or hydration (`"hydrate"`) output with SourceMap v3 and warm-cut Vite HMR acceptance.
+- **UIVM lowering passes & diagnostics (`UIVM401`–`UIVM403`):** automatically lowers `<For each={list.rows()}>{(item) => ...}</For>` to incremental keyed `<For each={list.successKeys()}>` + `list.row(id)` cells (`findIncrementalKeyedListLowerings`), hoists static `h.*` subtrees into `<template>` clones (`findHoistableHSubtrees`), extracts UI `FieldDemand[]` (`extractFieldDemands`, `extractProjectFieldDemands`), and reports unknown view fields (`UIVM401`), non-keyed loops (`UIVM402`), and eager reads (`UIVM403`).
+- **`compileSolidApp(options)`:** closed-loop whole-app pipeline combining `extractProjectFieldDemands` → `analyzeApplication` → `optimizeApplication` → `compileSolidModule` with `buildKnownViewsFromGraph`.
+
 ---
 
 ## 5. Mounting, Unmounting & Diagnostics
@@ -338,6 +344,7 @@ if (import.meta.env.DEV) {
     position: "bottom-right",    // "bottom-right" | "bottom-left"
     theme: "dark",               // "dark" | "light" | "system" (persisted in localStorage)
     recorder,                    // optional shared TraceRecorder for Vite DevTools / CLI hosts
+    outlet,                      // optional RouterOutletHandle for passive Navigation lane inspection
   });
   // Controls: dt.recorder, dt.refresh(), dt.setOpen(true), dt.isOpen(),
   //           dt.setTheme("light"), dt.getTheme(), dt.inspectNode(el), dt.exportTrace(), dt.unmount()
@@ -380,10 +387,11 @@ const adapter = createViteDevtoolsAdapter(client, recorder);
 // adapter.snapshot(), adapter.subscribeFrom(cursor, cb), adapter.inspectNode(el), adapter.explain(query), adapter.exportRedactedTrace()
 ```
 
-Displays three live tabs plus header **Element Picker** (`[data-uivm-dt-picker]`), **Record / Stop Profiler** (`[data-uivm-dt-profile]`), and **Export Redacted Trace** (`[data-uivm-dt-export]`) — powered by `client.inspect()`, `client.subscribeEvents()`, and `TraceEvent` v1 (Tailwind Zinc light/dark theme toggle, draggable launcher & header, Escape to close, width toggle `⤢`, Copy JSON, lazy row sampling, and O(1) incremental event prepending):
+Displays live tabs plus header **Element Picker** (`[data-uivm-dt-picker]`), **Record / Stop Profiler** (`[data-uivm-dt-profile]`), and **Export Redacted Trace** (`[data-uivm-dt-export]`) — powered by `client.inspect()`, `client.subscribeEvents()`, and `TraceEvent` v1 (Tailwind Zinc light/dark theme toggle, draggable launcher & header, Escape to close, width toggle `⤢`, Copy JSON, lazy row sampling, and O(1) incremental event prepending):
 1. **Views** (`cuts`) — searchable list of active server/split/local views (placement badge, `root`, active params, row & nested counts) and client-derived views/values (`0 server cuts`, inline value preview); click any card to inspect query split stats and live sample rows JSON.
 2. **State** (`state`) — live online/offline sync banner (watermark, pending, queued, preloaded), pending optimistic writes, and all local tables/singletons with trait badges (`singleton`, `persist`, `broadcast`), inline singleton key-value chips, and click-to-expand JSON preview.
-3. **Activity** (`events`) — filterable (`All` / `Writes` / `Views` / `Errors`) and clearable waterfall of `cut:*`, `mutation:*`, `action:*`, and `session:reset` events; click any row to inspect the full event payload JSON.
+3. **Activity** (`events`) — filterable (`All` / `Writes` / `Views` / `Errors`) and clearable waterfall of `cut:*`, `mutation:*`, `action:*`, `preload`, `transition`, and `session:reset` events; click any row to inspect the full event payload JSON.
+4. **Scheduler & Navigation Lanes** — passive, read-only lanes powered by `client.inspect().scheduler` (`DevtoolsSchedulerSnapshot`: queued/running/suspended/promoted preload jobs, active foreground holds, prefetched bytes used vs. evicted, warm cache occupancy) and `options.outlet` (`DevtoolsNavigationRecord`: displayed vs. requested route, phase, `policySource`, `holdMs`/`holdRemainingMs`, `timeToShellMs`/`timeToUsableMs`, required vs. deferred keys, warm cache adoption, and supersession reasons). Reading either lane never starts or retains queries.
 
 ---
 

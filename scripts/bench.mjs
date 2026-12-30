@@ -3,13 +3,36 @@
  * Run with: npm run bench
  */
 import { performance } from "node:perf_hooks";
+import { Window } from "happy-dom";
 import { stringifyDeltaFrame } from "../packages/core/dist/index.js";
+import {
+  _$setAttr,
+  _$setClass,
+  _$setText,
+  createHtmlTemplate,
+  createTemplate,
+  flush,
+  h,
+  mount,
+  WALK_CAPTURE,
+  WALK_FIRST,
+  WALK_NEXT,
+  WALK_PARENT,
+  walkTemplateNodes,
+} from "../packages/dom/dist/index.js";
+import { renderToHtml } from "../packages/dom/dist/ssr.js";
+import {
+  analyzeApplication,
+  optimizeApplication,
+} from "../packages/planner/dist/compiler.js";
 import {
   count,
   createClient,
+  createInMemoryTransport,
   createMemoryHarness,
   createServer,
   defineView,
+  dehydrateCut,
   eq,
   localSingleton,
   table,
@@ -261,10 +284,308 @@ async function runBenchmarks() {
   aggMounted.dispose();
   await aggHarness.dispose();
 
+  // 7. Template Engine v2 vs imperative `h`: 1,000-row mount + 1,000-row SSR string fast-path vs DOM-backed SSR
+  const tplRows1k = rows1k;
+  const RowTemplate = createTemplate("BenchRow", (t, slot) =>
+    t.li(
+      [
+        slot.attr("data-id", (r) => r.id),
+        slot.class((r) => ({ "issue-row": true, done: r.done })),
+      ],
+      [
+        t.span({ class: "issue-key" }, slot.text((r) => r.id)),
+        t.span({ class: "issue-title" }, slot.text((r) => r.title)),
+        t.span({ class: "issue-prio" }, slot.text((r) => r.priority)),
+      ],
+    ),
+  );
+  const ListTemplate = createTemplate("BenchList", (t, slot) =>
+    t.ul(
+      { class: "issue-list" },
+      slot.for((p) => p.rows, {
+        render: RowTemplate,
+      }),
+    ),
+  );
+  const rowSkeleton = createHtmlTemplate(
+    `<li class="issue-row"><span class="issue-key">_</span><span class="issue-title">_</span><span class="issue-prio">_</span></li>`,
+  );
+  const rowWalkOps = [
+    WALK_CAPTURE, 0,
+    WALK_FIRST, WALK_FIRST, WALK_CAPTURE, 1,
+    WALK_PARENT, WALK_NEXT, WALK_FIRST, WALK_CAPTURE, 2,
+    WALK_PARENT, WALK_NEXT, WALK_FIRST, WALK_CAPTURE, 3,
+  ];
+  const renderTemplateV2List = (rows) => {
+    const ul = document.createElement("ul");
+    ul.className = "issue-list";
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const li = rowSkeleton(document);
+      const [el, t1, t2, t3] = walkTemplateNodes(li, rowWalkOps, 4);
+      _$setAttr(el, "data-id", r.id);
+      _$setClass(el, { "issue-row": true, done: r.done });
+      _$setText(t1, r.id);
+      _$setText(t2, r.title);
+      _$setText(t3, r.priority);
+      ul.appendChild(li);
+    }
+    return ul;
+  };
+  const renderImperativeList = (rows) =>
+    h.ul(
+      { class: "issue-list" },
+      ...rows.map((r) =>
+        h.li(
+          { "data-id": r.id, class: { "issue-row": true, done: r.done } },
+          h.span({ class: "issue-key" }, r.id),
+          h.span({ class: "issue-title" }, r.title),
+          h.span({ class: "issue-prio" }, r.priority),
+        ),
+      ),
+    );
+
+  // 7a. 1,000-row DOM mount (happy-dom) — both paths verified to produce 1,000 populated <li> nodes
+  const hadDoc = "document" in globalThis;
+  const prevDoc = globalThis.document;
+  const hadNode = "Node" in globalThis;
+  const prevNode = globalThis.Node;
+  const win = new Window();
+  globalThis.document = win.document;
+  globalThis.Node = win.Node;
+
+  let tplMountMs = 0;
+  let hMountMs = 0;
+  try {
+    const DOM_ITERS = 5;
+    // Warmup
+    const warmHost = win.document.createElement("div");
+    mount(warmHost, () => renderTemplateV2List(tplRows1k.slice(0, 20))).unmount();
+    mount(warmHost, () => renderImperativeList(tplRows1k.slice(0, 20))).unmount();
+
+    const tTplMount0 = performance.now();
+    for (let i = 0; i < DOM_ITERS; i++) {
+      const host = win.document.createElement("div");
+      const hdl = mount(host, () => renderTemplateV2List(tplRows1k));
+      flush();
+      if (host.firstElementChild?.children.length !== tplRows1k.length) {
+        throw new Error("Template v2 mount row count mismatch");
+      }
+      hdl.unmount();
+    }
+    tplMountMs = (performance.now() - tTplMount0) / DOM_ITERS;
+
+    const tHMount0 = performance.now();
+    for (let i = 0; i < DOM_ITERS; i++) {
+      const host = win.document.createElement("div");
+      const hdl = mount(host, () => renderImperativeList(tplRows1k));
+      flush();
+      if (host.firstElementChild?.children.length !== tplRows1k.length) {
+        throw new Error("Imperative h mount row count mismatch");
+      }
+      hdl.unmount();
+    }
+    hMountMs = (performance.now() - tHMount0) / DOM_ITERS;
+  } finally {
+    if (hadDoc) globalThis.document = prevDoc;
+    else delete globalThis.document;
+    if (hadNode) globalThis.Node = prevNode;
+    else delete globalThis.Node;
+    await win.close();
+  }
+
+  // 7b. 1,000-row SSR string fast-path vs DOM-backed SSR
+  const SSR_ITERS = 10;
+  // Warmup
+  const tplSsrSample = renderToHtml(() => ListTemplate({ rows: tplRows1k }));
+  const hSsrSample = renderToHtml(() => renderImperativeList(tplRows1k));
+
+  const tTplSsr0 = performance.now();
+  for (let i = 0; i < SSR_ITERS; i++) {
+    renderToHtml(() => ListTemplate({ rows: tplRows1k }));
+  }
+  const tplSsrMs = (performance.now() - tTplSsr0) / SSR_ITERS;
+
+  const tHSsr0 = performance.now();
+  for (let i = 0; i < SSR_ITERS; i++) {
+    renderToHtml(() => renderImperativeList(tplRows1k));
+  }
+  const hSsrMs = (performance.now() - tHSsr0) / SSR_ITERS;
+
+  // 8. Whole-App Query Optimizer: wire delta & SSR snapshot bytes before vs after FieldDemand minimal projection + merged co-mounted cuts
+  const optIssues = table("optIssues", { key: "id" });
+  const optAllView = defineView({
+    name: "optAllIssues",
+    tables: { optIssues },
+    query: (q, t) =>
+      q
+        .from({ optIssues: t.optIssues })
+        .select(({ optIssues: i }) => ({
+          id: i.id,
+          title: i.title,
+          status: i.status,
+          priority: i.priority,
+          description: i.description,
+          auditLog: i.auditLog,
+          internalNotes: i.internalNotes,
+        }))
+        .orderBy(({ optIssues: i }) => i.id),
+  });
+  const optOpenView = defineView({
+    name: "optOpenIssues",
+    tables: { optIssues },
+    query: (q, t) =>
+      q
+        .from({ optIssues: t.optIssues })
+        .where(({ optIssues: i }) => eq(i.status, "open"))
+        .select(({ optIssues: i }) => ({
+          id: i.id,
+          title: i.title,
+          priority: i.priority,
+          description: i.description,
+          auditLog: i.auditLog,
+          internalNotes: i.internalNotes,
+        }))
+        .orderBy(({ optIssues: i }) => i.id),
+  });
+
+  const optFiles = {
+    "/bench/uivm.app.ts": `
+      import { defineDb, defineRoute, defineRouter, defineView, eq, table } from "@doeixd/uivm";
+      export const optIssues = table("optIssues", {
+        key: "id",
+        fields: {
+          id: { type: "string", primaryKey: true },
+          title: { type: "string" },
+          status: { type: "string" },
+          priority: { type: "string" },
+          description: { type: "string" },
+          auditLog: { type: "string" },
+          internalNotes: { type: "string", private: true },
+        },
+      });
+      export const db = defineDb({ optIssues });
+      export const optAllIssues = defineView({
+        name: "optAllIssues",
+        tables: { optIssues },
+        query: (q, t) =>
+          q.from({ optIssues: t.optIssues })
+            .select(({ optIssues: i }) => ({
+              id: i.id, title: i.title, status: i.status, priority: i.priority,
+              description: i.description, auditLog: i.auditLog, internalNotes: i.internalNotes,
+            }))
+            .orderBy(({ optIssues: i }) => i.id),
+      });
+      export const optOpenIssues = defineView({
+        name: "optOpenIssues",
+        tables: { optIssues },
+        query: (q, t) =>
+          q.from({ optIssues: t.optIssues })
+            .where(({ optIssues: i }) => eq(i.status, "open"))
+            .select(({ optIssues: i }) => ({
+              id: i.id, title: i.title, priority: i.priority,
+              description: i.description, auditLog: i.auditLog, internalNotes: i.internalNotes,
+            }))
+            .orderBy(({ optIssues: i }) => i.id),
+      });
+      export const router = defineRouter({
+        routes: [
+          defineRoute({ id: "board", path: "/board", views: [optAllIssues, optOpenIssues] }),
+        ],
+      });
+    `,
+  };
+  const optGraph = analyzeApplication({ entry: "/bench/uivm.app.ts", rootDir: "/bench", files: optFiles });
+  const optRes = optimizeApplication({
+    graph: optGraph,
+    externalDemands: [
+      {
+        consumerId: "BoardAllSurface",
+        consumerKind: "jsx",
+        viewName: "optAllIssues",
+        columns: ["id", "title", "status"],
+        confidence: "proven",
+      },
+      {
+        consumerId: "BoardOpenSurface",
+        consumerKind: "jsx",
+        viewName: "optOpenIssues",
+        columns: ["id", "title", "priority"],
+        confidence: "proven",
+      },
+    ],
+  });
+
+  const heavyPad = "x".repeat(240);
+  const optRows = Array.from({ length: 400 }, (_, i) => ({
+    id: `opt-${String(i).padStart(4, "0")}`,
+    title: `Board item #${i}`,
+    status: i % 2 === 0 ? "open" : "closed",
+    priority: i % 3 === 0 ? "high" : "medium",
+    description: `Full markdown spec for item #${i}: ${heavyPad}`,
+    auditLog: `2026-02-01 created; 2026-02-02 triaged; 2026-02-03 reviewed; ${heavyPad}`,
+    internalNotes: `Private triage metadata #${i}: ${heavyPad}`,
+  }));
+
+  async function measureOptRun(compiledPlans) {
+    const tr = createInMemoryTransport();
+    const srv = createServer({
+      transport: tr.server,
+      tables: [optIssues],
+      views: [optAllView, optOpenView],
+      initialData: { optIssues: optRows },
+      ...(compiledPlans ? { compiledPlans } : {}),
+    });
+    const cli = createClient({
+      transport: tr.client,
+      views: [optAllView, optOpenView],
+      ...(compiledPlans ? { compiledPlans } : {}),
+    });
+
+    let initWireBytes = 0;
+    let mutWireBytes = 0;
+    let phase = "init";
+    const origSendOpt = tr.server.send.bind(tr.server);
+    tr.server.send = (msg) => {
+      if (msg?.type === "frame" && msg.frame.cutId !== "@ack") {
+        const b = Buffer.byteLength(stringifyDeltaFrame(msg.frame), "utf8");
+        if (phase === "init") initWireBytes += b;
+        else mutWireBytes += b;
+      }
+      return origSendOpt(msg);
+    };
+
+    const mAll = cli.mount(optAllView);
+    const mOpen = cli.mount(optOpenView);
+    await tr.idle();
+    const subs = srv.stats().subscribeCount;
+
+    phase = "mut";
+    srv.update(optIssues, "opt-0000", { ...optRows[0], title: "Updated Board item #0" });
+    await tr.idle();
+
+    const ssrSnap = dehydrateCut(srv, optAllView);
+    const ssrBytes = Buffer.byteLength(JSON.stringify(ssrSnap), "utf8");
+
+    mAll.dispose();
+    mOpen.dispose();
+    cli.dispose();
+    srv.close();
+    return { initWireBytes, mutWireBytes, ssrBytes, subs };
+  }
+
+  const optBefore = await measureOptRun(undefined);
+  const optAfter = await measureOptRun(optRes.bundle);
+
   const wireReduction = ((1 - lastFrameBytes / fullPayloadBytes) * 100).toFixed(1);
   const wire10kReduction = ((1 - lastFrameBytes / full10kBytes) * 100).toFixed(2);
   const aggRawBytes = Buffer.byteLength(JSON.stringify(aggRows), "utf8");
   const aggReduction = ((1 - aggWireBytes / aggRawBytes) * 100).toFixed(2);
+  const ssrSpeedup = (hSsrMs / Math.max(tplSsrMs, 0.001)).toFixed(2);
+  const mountSpeedup = (hMountMs / Math.max(tplMountMs, 0.001)).toFixed(2);
+  const optInitReduction = ((1 - optAfter.initWireBytes / optBefore.initWireBytes) * 100).toFixed(1);
+  const optMutReduction = ((1 - optAfter.mutWireBytes / optBefore.mutWireBytes) * 100).toFixed(1);
+  const optSsrReduction = ((1 - optAfter.ssrBytes / optBefore.ssrBytes) * 100).toFixed(1);
 
   console.log("\n@doeixd/uivm Benchmark Results (Node.js " + process.version + "):\n");
   console.log("| Metric | Result |");
@@ -277,6 +598,11 @@ async function runBenchmarks() {
   console.log(`| Server-side \`groupBy\` pushdown (10,000 rows → ${aggRowCount} group counts) | ${aggWireBytes} B vs ${(aggRawBytes / 1024).toFixed(0)} KB (${aggReduction}% smaller) |`);
   console.log(`| Live \`loadMore(25)\` incremental expansion (25 → ${pagedCount} rows) | ${fmtMs(loadMoreMs)} |`);
   console.log(`| BFCache \`client.park()\` Back adoption latency | ${fmtMs(bfcacheMs)} (${extraSubs} extra server subscribes) |`);
+  console.log(`| Template Engine v2 vs imperative \`h\` (1,000-row DOM mount) | ${fmtMs(tplMountMs)} vs ${fmtMs(hMountMs)} (${mountSpeedup}x) |`);
+  console.log(`| Template Engine v2 SSR string fast-path vs DOM-backed \`h\` SSR (1,000 rows, ${(tplSsrSample.length / 1024).toFixed(1)} KB / ${(hSsrSample.length / 1024).toFixed(1)} KB) | ${fmtMs(tplSsrMs)} vs ${fmtMs(hSsrMs)} (${ssrSpeedup}x faster) |`);
+  console.log(`| Whole-App Query Optimizer — initial co-mounted wire bytes (${optBefore.subs} → ${optAfter.subs} sub) | ${(optAfter.initWireBytes / 1024).toFixed(1)} KB vs ${(optBefore.initWireBytes / 1024).toFixed(1)} KB (${optInitReduction}% smaller) |`);
+  console.log(`| Whole-App Query Optimizer — 1-row mutation wire delta (minimal projection + merged cut) | ${optAfter.mutWireBytes} B vs ${optBefore.mutWireBytes} B (${optMutReduction}% smaller) |`);
+  console.log(`| Whole-App Query Optimizer — SSR \`dehydrateCut\` snapshot bytes | ${(optAfter.ssrBytes / 1024).toFixed(1)} KB vs ${(optBefore.ssrBytes / 1024).toFixed(1)} KB (${optSsrReduction}% smaller) |`);
   console.log("");
 }
 

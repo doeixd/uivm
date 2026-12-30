@@ -126,6 +126,14 @@
   --warn-text: #92400e;
 }
 
+/* Disable all CSS transitions during dark/light switch so every element snaps on the exact same frame */
+:root.theme-switching,
+:root.theme-switching *,
+:root.theme-switching *::before,
+:root.theme-switching *::after {
+  transition: none !important;
+}
+
 *,
 *::before,
 *::after {
@@ -223,10 +231,28 @@ a.seg-btn {
   min-width: 0;
 }
 
+a:focus,
+a:focus-visible,
+button:focus,
+button:focus-visible,
+input:focus,
+input:focus-visible,
+select:focus,
+select:focus-visible,
+textarea:focus,
+textarea:focus-visible,
+main:focus,
+h1:focus,
+.uivm-route-outlet:focus,
+.uivm-route-outlet:focus-visible,
+[tabindex="-1"]:focus,
+[tabindex="-1"]:focus-visible {
+  outline: none;
+}
+
 .icon {
-  display: inline-block;
+  display: block;
   flex-shrink: 0;
-  vertical-align: middle;
 }
 
 .muted {
@@ -389,6 +415,9 @@ a.seg-btn {
   margin-left: auto;
   font-family: var(--font-mono);
   font-size: 10px;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
   color: var(--text-muted);
   letter-spacing: 0.02em;
 }
@@ -1019,7 +1048,7 @@ a.seg-btn {
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
-.create-bar:focus-within {
+.create-bar:has(.create-bar-input:focus) {
   border-color: var(--border-focus);
   box-shadow: 0 0 0 2px var(--focus-ring);
 }
@@ -1156,9 +1185,9 @@ a.seg-btn {
 .issue-row {
   display: flex;
   align-items: center;
-  gap: 11px;
-  min-height: 44px;
-  padding: 9px 4px;
+  gap: 10px;
+  min-height: 42px;
+  padding: 7px 6px;
   margin-inline: 0;
   border-radius: 0;
   border-bottom: 1px solid var(--border-subtle);
@@ -1197,6 +1226,8 @@ a.seg-btn {
 .issue-checkbox {
   appearance: none;
   -webkit-appearance: none;
+  display: block;
+  margin: 0;
   width: 14px;
   height: 14px;
   border-radius: 4px;
@@ -1233,8 +1264,8 @@ a.seg-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: none;
   border-radius: 5px;
@@ -1252,6 +1283,8 @@ a.seg-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 14px;
+  height: 14px;
 }
 
 .prio-cell {
@@ -1259,6 +1292,7 @@ a.seg-btn {
   align-items: center;
   justify-content: center;
   width: 18px;
+  height: 18px;
   flex-shrink: 0;
 }
 
@@ -1266,8 +1300,9 @@ a.seg-btn {
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 450;
+  line-height: 1;
   color: var(--text-muted);
-  min-width: 68px;
+  min-width: 82px;
   flex-shrink: 0;
 }
 
@@ -1282,6 +1317,7 @@ a.seg-btn {
   cursor: pointer;
   font-size: 13px;
   font-weight: 450;
+  line-height: 1.4;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1295,17 +1331,38 @@ a.seg-btn {
 .issue-meta-right {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
+}
+
+.pin-btn {
+  color: var(--text-muted);
+  opacity: 0.42;
+}
+
+.issue-row:hover .pin-btn,
+.pin-btn.active {
+  opacity: 1;
+}
+
+.pin-btn.active {
+  color: var(--amber);
 }
 
 .comment-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: flex-end;
+  gap: 5px;
   font-size: 11.5px;
+  line-height: 1;
   color: var(--text-muted);
-  min-width: 30px;
+  min-width: 34px;
+}
+
+.issue-meta-right .sync-tag {
+  min-width: 56px;
+  justify-content: flex-end;
 }
 
 .issue-row .issue-delete-btn {
@@ -1861,18 +1918,21 @@ a.seg-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  height: 18px;
+  min-width: 19px;
+  height: 19px;
   padding: 0 5px;
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 500;
   line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
   color: var(--text-muted);
   background: var(--bg-kbd);
   border: 1px solid var(--border);
   border-radius: 4px;
   flex-shrink: 0;
+  vertical-align: middle;
 }
 
 .header-actions {
@@ -1913,6 +1973,9 @@ a.seg-btn {
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
   letter-spacing: 0.02em;
 }
 
@@ -1930,6 +1993,9 @@ a.seg-btn {
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 500;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
   cursor: pointer;
   transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
 }
@@ -2038,7 +2104,38 @@ a.seg-btn {
 .kb-hint-item {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  line-height: 1;
+}
+
+/* Incremental live-window pagination bar */
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.pagination-info {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pagination-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pagination-complete {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 /* Command Palette & Shortcuts Modal */
@@ -2361,4 +2458,150 @@ a.seg-btn {
 }
 .pinned-chip a:hover {
   text-decoration: underline;
+}
+
+/* --------------------------------------------------------------------------
+ * Progressive Transition Skeletons & Neutral Loading Placeholders
+ * -------------------------------------------------------------------------- */
+
+@keyframes pulse-skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.skel-box {
+  display: inline-block;
+  border-radius: 4px;
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface) 25%,
+    var(--bg-hover) 50%,
+    var(--bg-surface) 75%
+  );
+  background-size: 200% 100%;
+  animation: pulse-skeleton-shimmer 1.4s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+.issue-skeleton-row {
+  cursor: default;
+  pointer-events: none;
+  user-select: none;
+}
+
+.issue-skeleton-row:hover {
+  background: transparent;
+}
+
+.skel-checkbox {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+}
+
+.skel-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+}
+
+.skel-key {
+  width: 58px;
+  height: 12px;
+}
+
+.skel-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+}
+
+.skel-title {
+  height: 13px;
+  min-width: 120px;
+}
+
+.skel-pill {
+  width: 34px;
+  height: 18px;
+  border-radius: 999px;
+}
+
+.skel-sync {
+  width: 46px;
+  height: 14px;
+}
+
+.comment-pill-loading {
+  opacity: 0.55;
+}
+
+@keyframes pulse-skeleton-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.detail-skeleton-delayed {
+  opacity: 0;
+  animation: pulse-skeleton-reveal 140ms ease 220ms forwards;
+}
+
+.detail-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.detail-skeleton-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.skel-crumb {
+  width: 72px;
+  height: 14px;
+}
+
+.skel-detail-title {
+  width: 62%;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.skel-detail-line {
+  height: 13px;
+}
+
+.skel-prop-heading {
+  width: 84px;
+  height: 12px;
+  margin-bottom: 10px;
+}
+
+.skel-prop-label {
+  width: 56px;
+  height: 12px;
+}
+
+.skel-prop-value {
+  width: 88px;
+  height: 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skel-box {
+    animation: none;
+    background: var(--bg-surface);
+  }
 }

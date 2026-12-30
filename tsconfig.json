@@ -4,6 +4,7 @@
     { "path": "./packages/core" },
     { "path": "./packages/planner" },
     { "path": "./packages/dom" },
+    { "path": "./packages/solid-compiler" },
     { "path": "./packages/uivm" }
   ]
 }

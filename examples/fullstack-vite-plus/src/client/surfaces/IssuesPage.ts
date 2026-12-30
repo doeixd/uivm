@@ -9,7 +9,13 @@ import {
   type IssueStatus,
 } from "../../db/schema.js";
 import { comments, filters, issueDraft, issues, pins, ui } from "../../shared/tables.js";
-import { activeProjectView, filteredIssuesView } from "../../shared/views.js";
+import {
+  activeProjectView,
+  filteredIssuesView,
+  issueCommentCountsView,
+  projectIssuesView,
+  projectStatsView,
+} from "../../shared/views.js";
 import {
   AlertCircleIcon,
   CommentIcon,
@@ -19,6 +25,7 @@ import {
   SearchIcon,
   ShieldAlertIcon,
   SpinnerIcon,
+  StarIcon,
   StatusIcon,
   TrashIcon,
 } from "../icons.js";
@@ -65,9 +72,33 @@ function createIssueActions(
   };
 }
 
+const SKELETON_TITLE_WIDTHS = ["56%", "42%", "64%", "48%", "52%", "38%"] as const;
+
+/** Decorative, non-focusable list-shaped skeleton row shown while `projectIssuesView` is loading. */
+function IssueSkeletonLi(index: number): HTMLElement {
+  const titleWidth = SKELETON_TITLE_WIDTHS[index % SKELETON_TITLE_WIDTHS.length] ?? "50%";
+  return h.li(
+    {
+      class: "issue-row issue-skeleton-row",
+      "aria-hidden": "true",
+      "data-issue-skeleton": "true",
+    },
+    h.span({ class: "skel-box skel-checkbox" }),
+    h.span({ class: "skel-box skel-icon" }),
+    h.span({ class: "skel-box skel-key" }),
+    h.span({ class: "skel-box skel-dot" }),
+    h.span({ class: "skel-box skel-title", style: { width: titleWidth } }),
+    h.span(
+      { class: "issue-meta-right" },
+      h.span({ class: "skel-box skel-pill" }),
+      h.span({ class: "skel-box skel-sync" }),
+    ),
+  );
+}
+
 /** Shared row loading / rollback-error states passed cleanly into `h.for`. */
 const issueRowStates = {
-  onInitial: () => h.span({ class: "subtle" }, "Loading issue…"),
+  onInitial: () => h.span({ class: "skel-box skel-title", "aria-hidden": "true" }),
   onFailure: (cause: () => Cause.Cause<unknown>, res: () => any) =>
     h.div(
       { class: "issue-error" },
@@ -90,6 +121,9 @@ export const IssuesPage = defineSurface(
     views: {
       project: activeProjectView,
       issues: filteredIssuesView,
+      projectIssues: projectIssuesView,
+      commentCounts: issueCommentCountsView,
+      projectStats: projectStatsView,
     },
     writes: { issues, comments },
     state: { pins, filters, ui, issueDraft },
@@ -263,16 +297,43 @@ export const IssuesPage = defineSurface(
       if (titleInputEl) titleInputEl.value = "";
     };
 
+    const totalProjectIssues = () => {
+      const pid = req.services.router.params().projectId || "p-core";
+      const stat = req.views.projectStats.values().find((s) => s.projectId === pid);
+      const fromStat = stat ? Number(stat.total) : 0;
+      return Math.max(fromStat, req.views.projectIssues.count());
+    };
+
+    const isExpandingPage = () => {
+      const cov = req.views.projectIssues.coverage();
+      const loaded = req.views.projectIssues.count();
+      const target = cov.targetRows ?? req.views.projectIssues.windowLimit();
+      const total = totalProjectIssues();
+      return (
+        target !== undefined &&
+        target > loaded &&
+        loaded < total &&
+        !cov.complete
+      );
+    };
+
+    const loadMoreIssues = (delta: number) => {
+      if (delta <= 0) return;
+      req.views.projectIssues.loadMore(delta);
+    };
+
     return h.div({ class: "page" },
-      // Compact page heading with live project name & unfiltered count via `req.views.issues.parent.count()`!
+      // Compact page heading with live project name & exact server total vs loaded window!
       h.div({ class: "issues-page-head" },
         h.matchOne(req.views.project, {
           onEmpty: () => h.h1("Issues"),
           onSuccess: (p) =>
             h.div({ class: "issues-page-title-group" },
               h.h1(() => p().name),
-              h.span({ class: "issues-count-badge" }, () => {
-                const total = req.views.issues.parent.count();
+              h.span({ class: "issues-count-badge", "data-issues-count": "true" }, () => {
+                const loaded = req.views.projectIssues.count();
+                const total = totalProjectIssues();
+                if (total > loaded) return `${loaded} of ${total} issues`;
                 return `${total} ${total === 1 ? "issue" : "issues"}`;
               }),
             ),
@@ -396,7 +457,7 @@ export const IssuesPage = defineSurface(
           }),
           ref: (el) => { listEl = el; },
         },
-        loading: () => h.li({ class: "empty-box" }, "Loading issues…"),
+        loading: () => h.repeat(6, (i) => IssueSkeletonLi(i)),
         empty: () =>
           req.views.issues.parent.count() === 0
             ? h.li(
@@ -470,7 +531,7 @@ export const IssuesPage = defineSurface(
             }),
             h.span(
               { class: "prio-cell", title: () => `Priority: ${issue().priority}` },
-              PriorityIcon(() => issue().priority, 13),
+              PriorityIcon(() => issue().priority, 14),
             ),
             h.span({ class: "issue-key" }, () => issue().key),
             h.button({
@@ -490,8 +551,11 @@ export const IssuesPage = defineSurface(
             h.div({ class: "issue-meta-right" },
               h.button({
                 type: "button",
-                class: () => ({ "btn-icon": true, active: pinLens.exists() }),
+                class: () => ({ "btn-icon": true, "pin-btn": true, active: pinLens.exists() }),
                 "data-pin-issue": id,
+                "data-pinned": () => (pinLens.exists() ? "true" : "false"),
+                "aria-pressed": () => (pinLens.exists() ? "true" : "false"),
+                "aria-label": () => (pinLens.exists() ? "Unpin issue" : "Pin issue"),
                 title: () => (pinLens.exists() ? "Unpin issue" : "Pin issue"),
                 onClick: () => {
                   if (pinLens.exists()) {
@@ -507,15 +571,30 @@ export const IssuesPage = defineSurface(
                     });
                   }
                 },
-              }, () => (pinLens.exists() ? "★" : "☆")),
-              h.span({ class: "comment-pill", title: "Comments" },
-                CommentIcon(12),
-                h.span({ "data-comment-count": "true" }, () => issue().commentCount),
+              }, StarIcon(() => pinLens.exists(), 14)),
+              h.span(
+                {
+                  class: () => ({
+                    "comment-pill": true,
+                    "comment-pill-loading": req.views.commentCounts.loading(),
+                  }),
+                  title: () =>
+                    req.views.commentCounts.loading() ? "Loading comment count…" : "Comments",
+                },
+                CommentIcon(13),
+                h.span(
+                  {
+                    "data-comment-count": "true",
+                    "data-comment-count-state": () =>
+                      req.views.commentCounts.loading() ? "loading" : "ready",
+                  },
+                  () => (req.views.commentCounts.loading() ? "–" : issue().commentCount),
+                ),
               ),
               h.span({
                 class: () => ({ "sync-tag": true, "sync-tag-waiting": res().waiting }),
               },
-                h.show(() => res().waiting, () => SpinnerIcon(11)),
+                h.show(() => res().waiting, () => SpinnerIcon(12)),
                 () => (res().waiting ? "saving…" : "synced"),
               ),
               h.button({
@@ -525,7 +604,7 @@ export const IssuesPage = defineSurface(
                 "aria-label": "Delete issue",
                 title: "Delete issue (shortcut: d — denied when role=member)",
                 onClick: () => actions.remove(id),
-              }, TrashIcon(13)),
+              }, TrashIcon(14)),
             ),
           ];
         },
@@ -548,6 +627,57 @@ export const IssuesPage = defineSurface(
               onClick: () => req.state.filters.set({ status: "all", priority: "all", search: "" }),
             }, "Clear filters"),
           }),
+      ),
+
+      // Incremental live-window pagination footer (`req.views.projectIssues.loadMore(delta)`)
+      h.show(
+        () => !req.views.projectIssues.loading() && totalProjectIssues() > 25,
+        () =>
+          h.div({ class: "pagination-bar", "data-pagination-bar": "true" },
+            h.div({ class: "pagination-info" },
+              h.span(() => {
+                const loaded = req.views.projectIssues.count();
+                const visible = req.views.issues.count();
+                const total = totalProjectIssues();
+                const filtered = visible !== loaded ? ` (${visible} matching filter)` : "";
+                return `Showing ${loaded} of ${total} issues${filtered}`;
+              }),
+            ),
+            h.show(
+              () => req.views.projectIssues.hasMore() || req.views.projectIssues.count() < totalProjectIssues(),
+              () =>
+                h.div({ class: "pagination-actions" },
+                  h.button({
+                    type: "button",
+                    class: "btn btn-sm",
+                    "data-load-more": "true",
+                    disabled: () => isExpandingPage(),
+                    onClick: () => loadMoreIssues(25),
+                  },
+                    h.show(() => isExpandingPage(), () => SpinnerIcon(12)),
+                    h.span(() => (isExpandingPage() ? "Loading…" : "Load 25 more")),
+                  ),
+                  h.button({
+                    type: "button",
+                    class: "btn btn-sm",
+                    "data-load-more-100": "true",
+                    disabled: () => isExpandingPage(),
+                    onClick: () => loadMoreIssues(100),
+                  }, "+100"),
+                  h.button({
+                    type: "button",
+                    class: "btn btn-ghost btn-sm",
+                    "data-load-all": "true",
+                    disabled: () => isExpandingPage(),
+                    onClick: () => {
+                      const remaining = Math.max(25, totalProjectIssues() - req.views.projectIssues.count());
+                      loadMoreIssues(remaining);
+                    },
+                  }, "Load all"),
+                ),
+              () => h.span({ class: "pagination-complete" }, "All issues loaded"),
+            ),
+          ),
       ),
 
       // Subtle Vim / keyboard discoverability footer

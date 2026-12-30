@@ -1,10 +1,13 @@
 import { defineConfig } from "vite-plus";
 import { uivmVitePlugin } from "@doeixd/uivm/vite";
 
+const isStaticDemo = process.env.VITE_STATIC_DEMO === "true";
+
 export default defineConfig({
   plugins: [
     uivmVitePlugin({
       devServer: { entry: "/src/server/dev-entry.ts" },
+      ...(isStaticDemo ? { diagnostics: { UIVM103: "off" } } : {}),
     }),
   ],
   server: { port: 5179 },
