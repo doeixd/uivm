@@ -2434,7 +2434,7 @@ h1:focus,
 
 @media (max-width: 768px) {
   :root {
-    --content-pad: 16px;
+    --content-pad: 14px;
   }
 
   .shell {
@@ -2443,7 +2443,7 @@ h1:focus,
     min-height: 100dvh;
   }
 
-  /* Native sticky mobile top bar with safe-area notch support */
+  /* Compact native sticky mobile top bar with safe-area notch support */
   .mobile-topbar {
     position: sticky;
     top: 0;
@@ -2451,9 +2451,9 @@ h1:focus,
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    min-height: calc(52px + env(safe-area-inset-top));
-    padding: env(safe-area-inset-top) 12px 0;
+    gap: 6px;
+    min-height: calc(46px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 10px 0;
     background: var(--bg-header);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
@@ -2464,28 +2464,28 @@ h1:focus,
   .mobile-topbar-right {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     min-width: 0;
   }
 
   .mobile-brand {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     color: var(--text-primary);
     text-decoration: none;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 600;
     letter-spacing: -0.015em;
-    padding: 4px 6px;
+    padding: 4px 4px;
   }
 
   .mobile-icon-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 38px;
-    height: 38px;
+    width: 36px;
+    height: 36px;
     padding: 0;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
@@ -2504,8 +2504,8 @@ h1:focus,
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 26px;
-    padding: 0 8px;
+    height: 24px;
+    padding: 0 7px;
     border-radius: 999px;
     background: var(--bg-surface);
     border: 1px solid var(--border);
@@ -2548,7 +2548,7 @@ h1:focus,
     left: 0;
     bottom: 0;
     z-index: 50;
-    width: min(300px, 84vw);
+    width: min(296px, 84vw);
     height: 100dvh;
     padding-top: env(safe-area-inset-top);
     padding-bottom: env(safe-area-inset-bottom);
@@ -2573,39 +2573,31 @@ h1:focus,
   }
 
   .nav-item {
-    min-height: 40px;
-    padding: 8px 10px;
-    font-size: 14px;
+    min-height: 38px;
+    padding: 7px 10px;
+    font-size: 13.5px;
   }
 
   .status-row {
-    min-height: 36px;
+    min-height: 34px;
   }
 
   .role-seg-btn,
   .theme-toggle-btn {
-    min-height: 30px;
-    padding: 0 10px;
+    min-height: 28px;
+    padding: 0 9px;
     font-size: 12px;
   }
 
   /* Main content clears fixed bottom tab bar */
   .main {
     flex: 1;
-    padding-bottom: calc(68px + env(safe-area-inset-bottom));
+    padding-bottom: calc(58px + env(safe-area-inset-bottom));
   }
 
+  /* Remove duplicate desktop project sub-header on mobile (bottom tab bar + h1 cover it) */
   .project-header {
-    position: static;
-    height: auto;
-    min-height: 44px;
-    padding: 6px 0;
-    background: var(--bg-canvas);
-    backdrop-filter: none;
-  }
-
-  .project-header-inner {
-    gap: 8px;
+    display: none;
   }
 
   .header-cmd-btn,
@@ -2617,33 +2609,80 @@ h1:focus,
   }
 
   .page {
-    padding: 16px var(--content-pad) 28px;
-    gap: 16px;
+    padding: 12px var(--content-pad) 20px;
+    gap: 10px;
+  }
+
+  h1 {
+    font-size: 17px;
+    line-height: 1.25;
   }
 
   .page-header {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 12px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .page-header-copy {
+    min-width: 0;
+    gap: 2px;
+  }
+
+  .page-subtitle {
+    font-size: 12px;
+    line-height: 1.35;
   }
 
   .page-header .btn {
-    width: 100%;
-    height: 40px;
+    height: 34px;
+    padding: 0 11px;
+    flex-shrink: 0;
   }
 
-  .kpi-bar,
-  .project-grid {
-    grid-template-columns: 1fr;
+  .issues-page-head {
+    min-height: 24px;
+  }
+
+  .issues-toolbar {
+    gap: 8px;
+  }
+
+  /* Compact 3-up horizontal KPI strip on mobile (keeps all project cards above the fold!) */
+  .kpi-bar {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .kpi-cell {
-    padding: 12px 16px;
+    padding: 10px 10px;
+    gap: 2px;
   }
 
-  .kpi-cell + .kpi-cell {
-    border-left: none;
-    border-top: 1px solid var(--border);
+  .kpi-label {
+    font-size: 10.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .kpi-value {
+    font-size: 18px;
+  }
+
+  .kpi-value-mono {
+    font-size: 13px;
+    line-height: 1.4;
+  }
+
+  .project-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .project-card {
+    padding: 12px 14px;
+    gap: 6px;
   }
 
   /* Prevent iOS Safari input auto-zoom (requires >= 16px) */
@@ -2657,43 +2696,42 @@ h1:focus,
     font-size: 16px;
   }
 
-  /* 2-row touch-friendly issue composer */
+  /* Compact single-row inline issue composer on mobile */
   .create-bar {
-    flex-wrap: wrap;
-    padding: 10px 12px;
-    gap: 8px;
+    flex-wrap: nowrap;
+    padding: 4px 4px 4px 10px;
+    gap: 6px;
   }
 
   .create-bar-input {
-    flex: 1 1 calc(100% - 26px);
-    min-height: 36px;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 32px;
+    padding: 2px 0;
   }
 
-  .create-bar-divider {
+  .create-bar-divider,
+  .create-bar-select,
+  .create-bar [data-create-batch] {
     display: none;
   }
 
-  .create-bar-select {
-    flex: 1 1 auto;
-    height: 36px;
-    border: 1px solid var(--border);
-    background-color: var(--bg-surface);
-  }
-
   .create-bar .btn {
-    height: 36px;
-    padding: 0 12px;
+    height: 32px;
+    padding: 0 11px;
+    flex-shrink: 0;
   }
 
-  /* Full-width filter controls */
+  /* Compact filter bar: slim segmented tabs + single-line search */
   .filter-bar {
     flex-direction: column;
     align-items: stretch;
-    gap: 10px;
+    gap: 6px;
   }
 
   .segmented {
     width: 100%;
+    padding: 2px;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
@@ -2706,9 +2744,9 @@ h1:focus,
   .seg-btn {
     flex: 1 0 auto;
     justify-content: center;
-    height: 32px;
-    padding: 0 12px;
-    font-size: 12.5px;
+    height: 28px;
+    padding: 0 9px;
+    font-size: 12px;
   }
 
   .search-wrap {
@@ -2716,38 +2754,38 @@ h1:focus,
   }
 
   .search-input {
-    height: 38px;
+    height: 34px;
   }
 
-  /* Linear-mobile 2-line issue rows (zero HTML duplication via CSS Grid!) */
+  /* High-density Linear-mobile 2-line issue rows (~8 rows visible above the fold!) */
   .issue-row {
     display: grid;
-    grid-template-columns: 20px 22px minmax(0, 1fr) auto;
+    grid-template-columns: 18px 20px minmax(0, 1fr) auto;
     grid-template-rows: auto auto;
-    column-gap: 8px;
-    row-gap: 6px;
+    column-gap: 7px;
+    row-gap: 3px;
     align-items: center;
-    padding: 11px 2px;
-    min-height: 58px;
+    padding: 8px 2px;
+    min-height: 48px;
   }
 
   .issue-checkbox {
     grid-column: 1;
     grid-row: 1;
-    width: 16px;
-    height: 16px;
+    width: 15px;
+    height: 15px;
   }
 
   .issue-checkbox:checked::after {
-    left: 4.5px;
-    top: 1.5px;
+    left: 4px;
+    top: 1px;
   }
 
   .status-btn {
     grid-column: 2;
     grid-row: 1;
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
   }
 
   .issue-title-link {
@@ -2757,27 +2795,29 @@ h1:focus,
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
-    font-size: 14px;
-    line-height: 1.38;
+    font-size: 13.5px;
+    line-height: 1.32;
   }
 
   .prio-cell {
     grid-column: 2;
     grid-row: 2;
     justify-self: center;
+    width: 16px;
+    height: 16px;
   }
 
   .issue-key {
     grid-column: 3;
     grid-row: 2;
     min-width: 0;
-    font-size: 11.5px;
+    font-size: 11px;
   }
 
   .issue-meta-right {
     grid-column: 4;
     grid-row: 2;
-    gap: 6px;
+    gap: 4px;
   }
 
   .issue-meta-right .sync-tag {
@@ -2792,56 +2832,91 @@ h1:focus,
   .issue-row .pin-btn,
   .issue-row .issue-delete-btn {
     opacity: 0.65;
-    width: 30px;
-    height: 30px;
+    width: 26px;
+    height: 26px;
   }
 
-  /* Pagination bar stacked cleanly for thumbs */
+  /* Compact pagination bar */
   .pagination-bar {
     flex-direction: column;
     align-items: stretch;
-    gap: 10px;
+    gap: 8px;
+    padding: 8px 10px;
   }
 
   .pagination-actions {
     display: grid;
     grid-template-columns: 1fr auto auto;
-    gap: 8px;
+    gap: 6px;
   }
 
   .pagination-actions .btn {
-    height: 38px;
+    height: 34px;
   }
 
-  /* Issue Detail & Settings mobile polish */
+  /* Compact Issue Detail & 2-column Properties grid so comments sit higher */
   .breadcrumb {
     flex-wrap: wrap;
-    row-gap: 6px;
+    row-gap: 4px;
   }
 
   .stepper-btn {
-    width: 30px;
-    height: 30px;
-    font-size: 16px;
+    width: 28px;
+    height: 28px;
+    font-size: 15px;
+  }
+
+  .detail-split {
+    gap: 14px;
   }
 
   .detail-title-input {
-    font-size: 18px;
+    font-size: 17px;
+    padding: 4px 6px;
+  }
+
+  .detail-textarea {
+    min-height: 84px;
+  }
+
+  .properties-rail {
+    padding: 10px 12px;
+  }
+
+  .prop-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+  }
+
+  .prop-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 0;
+    border-bottom: none;
   }
 
   .comment-composer {
-    flex-wrap: wrap;
+    padding: 6px 8px;
+    gap: 6px;
   }
 
   .comment-composer .btn {
-    width: 100%;
-    height: 38px;
+    height: 34px;
+    flex-shrink: 0;
+  }
+
+  .settings-panel-header,
+  .settings-panel-body {
+    padding: 12px 14px;
   }
 
   .settings-row {
     flex-direction: column;
     align-items: flex-start;
-    gap: 10px;
+    gap: 8px;
+    padding: 10px 0;
   }
 
   .modal-card,
@@ -2854,7 +2929,7 @@ h1:focus,
     grid-template-columns: 1fr;
   }
 
-  /* Native frosted-glass bottom tab bar */
+  /* Compact native frosted-glass bottom tab bar */
   .mobile-tabbar {
     position: fixed;
     left: 0;
@@ -2863,8 +2938,8 @@ h1:focus,
     z-index: 42;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    min-height: calc(56px + env(safe-area-inset-bottom));
-    padding: 4px 6px env(safe-area-inset-bottom);
+    min-height: calc(50px + env(safe-area-inset-bottom));
+    padding: 3px 6px env(safe-area-inset-bottom);
     background: var(--bg-header);
     backdrop-filter: blur(18px);
     -webkit-backdrop-filter: blur(18px);
@@ -2876,15 +2951,15 @@ h1:focus,
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
-    min-height: 46px;
-    padding: 4px 2px;
+    gap: 2px;
+    min-height: 44px;
+    padding: 3px 2px;
     border: none;
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-muted);
     text-decoration: none;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 500;
     line-height: 1;
     cursor: pointer;
@@ -2898,22 +2973,22 @@ h1:focus,
     background: var(--bg-hover);
   }
 
-  /* Position toasts & DevTools cleanly above the bottom tab bar */
+  /* Position toasts & DevTools cleanly above the compact bottom tab bar */
   .toast-stack {
-    left: 12px;
-    right: 12px;
-    bottom: calc(66px + env(safe-area-inset-bottom));
+    left: 10px;
+    right: 10px;
+    bottom: calc(58px + env(safe-area-inset-bottom));
     max-width: none;
   }
 
   .chord-pill {
-    left: 12px;
-    bottom: calc(66px + env(safe-area-inset-bottom));
+    left: 10px;
+    bottom: calc(58px + env(safe-area-inset-bottom));
   }
 
   [data-uivm-devtools] {
-    bottom: calc(66px + env(safe-area-inset-bottom)) !important;
-    right: 12px !important;
+    bottom: calc(58px + env(safe-area-inset-bottom)) !important;
+    right: 10px !important;
   }
 }
 
