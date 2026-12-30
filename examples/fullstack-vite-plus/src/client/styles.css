@@ -1660,6 +1660,9 @@ h1:focus,
 .avatar-circle {
   width: 22px;
   height: 22px;
+  line-height: 1;
+  /* Shift the initials half a pixel toward the leading edge. */
+  padding-inline-end: 1px;
   border-radius: 50%;
   background: var(--bg-active);
   border: 1px solid var(--border);
