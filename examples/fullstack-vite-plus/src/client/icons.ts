@@ -55,6 +55,12 @@ export function SettingsIcon(size = 14) {
 }
 
 /** Search magnifier icon */
+export function CommandKeyIcon() {
+  return h.svg(svgBase(12), [
+    h.path([h.Attr("d", "M5.5 5.5H3.5a2 2 0 1 1 2-2v9a2 2 0 1 1-2-2h9a2 2 0 1 1-2 2v-9a2 2 0 1 1 2 2Z")]),
+  ]);
+}
+
 export function SearchIcon(size = 14) {
   return h.svg(svgBase(size), [
     h.circle([h.Attr("cx", "7"), h.Attr("cy", "7"), h.Attr("r", "4.5")]),

@@ -2,7 +2,7 @@ import { defineSurface } from "@doeixd/uivm/client";
 import { h } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
 import { activeProjectView } from "../../shared/views.js";
-import { IssuesIcon, SearchIcon, SettingsIcon } from "../icons.js";
+import { CommandKeyIcon, IssuesIcon, SearchIcon, SettingsIcon } from "../icons.js";
 import { FeedbackService, RouterService } from "../services.js";
 
 /**
@@ -77,10 +77,11 @@ export const ProjectLayout = defineSurface(
                   h.Type("button"),
                   h.Class("header-cmd-btn"),
                   h.Attr("data-open-palette", "true"),
+                  h.Attr("aria-label", "Open command palette"),
                   h.Title("Command Palette (Ctrl/Cmd + K)"),
                   h.OnClick(() => req.services.feedback.openPalette()),
                 ],
-                [SearchIcon(12), h.span([h.Class("header-cmd-key")], ["⌘K"])],
+                [SearchIcon(14), h.span([h.Class("header-cmd-key")], [CommandKeyIcon(), "K"])],
               ),
               h.button(
                 [

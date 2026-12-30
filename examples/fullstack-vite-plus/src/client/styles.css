@@ -1465,6 +1465,10 @@ h1:focus,
   transition: background-color 100ms ease, color 100ms ease;
 }
 
+.stepper-btn[data-next-issue] svg {
+  transform: rotate(180deg);
+}
+
 .stepper-btn:hover:not(:disabled) {
   background: var(--bg-seg-active);
   color: var(--text-primary);
@@ -1477,6 +1481,8 @@ h1:focus,
 }
 
 .stepper-pos {
+  white-space: pre;
+  font-variant-numeric: tabular-nums;
   padding: 0 6px;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -2005,7 +2011,7 @@ h1:focus,
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: 12px;
   cursor: pointer;
   transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
@@ -2018,13 +2024,12 @@ h1:focus,
 }
 
 .header-cmd-key {
-  font-family: var(--font-mono);
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
-  text-box-trim: trim-both;
-  text-box-edge: cap alphabetic;
-  letter-spacing: 0.02em;
 }
 
 .header-help-btn {

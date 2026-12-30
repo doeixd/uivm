@@ -298,6 +298,12 @@ export const IssueDetailPage = defineSurface(
       req.services.warming.cancelIssueHover(pos.projectId, targetId);
     };
 
+    const stepperPosition = () => {
+      const { index, total } = getSiblingPosition();
+      const current = index >= 0 ? String(index + 1) : "–";
+      return `${current.padStart(String(total).length)} / ${total}`;
+    };
+
     const stepSibling = (delta: -1 | 1) => {
       const r = req.services.router.params();
       const currentId = r.issueId || pinnedIssueId();
@@ -498,12 +504,9 @@ export const IssueDetailPage = defineSurface(
                   onBlur: () => cancelStepperNeighbor(-1),
                   onClick: () => stepSibling(-1),
                 },
-                "‹",
+                ChevronLeftIcon(12),
               ),
-              h.span({ class: "stepper-pos" }, () => {
-                const { index, total } = getSiblingPosition();
-                return index >= 0 ? `${index + 1} / ${total}` : `– / ${total}`;
-              }),
+              h.span({ class: "stepper-pos" }, stepperPosition),
               h.button(
                 {
                   type: "button",
@@ -521,7 +524,7 @@ export const IssueDetailPage = defineSurface(
                   onBlur: () => cancelStepperNeighbor(1),
                   onClick: () => stepSibling(1),
                 },
-                "›",
+                ChevronLeftIcon(12),
               ),
             ),
         ),
@@ -683,12 +686,9 @@ export const IssueDetailPage = defineSurface(
                       onBlur: () => cancelStepperNeighbor(-1),
                       onClick: () => stepSibling(-1),
                     },
-                    "‹",
+                    ChevronLeftIcon(12),
                   ),
-                  h.span({ class: "stepper-pos" }, () => {
-                    const { index, total } = getSiblingPosition();
-                    return index >= 0 ? `${index + 1} / ${total}` : `– / ${total}`;
-                  }),
+                  h.span({ class: "stepper-pos" }, stepperPosition),
                   h.button(
                     {
                       type: "button",
@@ -707,7 +707,7 @@ export const IssueDetailPage = defineSurface(
                       onBlur: () => cancelStepperNeighbor(1),
                       onClick: () => stepSibling(1),
                     },
-                    "›",
+                    ChevronLeftIcon(12),
                   ),
                 ),
             ),

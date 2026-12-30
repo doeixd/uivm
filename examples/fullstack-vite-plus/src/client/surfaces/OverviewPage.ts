@@ -18,6 +18,7 @@ import {
   CloseIcon,
   OverviewGridIcon,
   PlusIcon,
+  CommandKeyIcon,
   SearchIcon,
   SpinnerIcon,
 } from "../icons.js";
@@ -182,11 +183,12 @@ export const OverviewPage = defineSurface(
                 type: "button",
                 class: "header-cmd-btn",
                 "data-open-palette": "true",
+                "aria-label": "Open command palette",
                 title: "Command Palette (Ctrl/Cmd + K)",
                 onClick: () => req.services.feedback.openPalette(),
               },
-              SearchIcon(12),
-              h.span({ class: "header-cmd-key" }, "⌘K"),
+              SearchIcon(14),
+              h.span({ class: "header-cmd-key" }, CommandKeyIcon(), "K"),
             ),
             h.button(
               {
