@@ -1,43 +1,56 @@
 # @doeixd/uivm
 
-**UIVM keeps a live query in sync across a server and a Solid UI.** Define a view in TypeScript. The server sends the initial result and subsequent changes. TanStack DB maintains relational results, and Solid components subscribe to the rows they display.
+**Write one live query across the server and browser. UIVM turns it into a subscription and keeps the result current on both sides.**
 
-Imagine an issue tracker with an open-issues list and a dashboard showing how many issues remain. Close an issue in one tab and the dashboard in another tab updates. You write one mutation without a separate cache update for each screen.
+Solid updates the UI. TanStack DB maintains queries over collections. **UIVM uses the query itself to decide which server data the browser needs** and keeps that subscription in sync as local state changes.
+
+The goal is to make adding a live screen as simple as defining the data it needs. Once you connect your data source and transport, you can register a view without building a new endpoint, a subscription protocol, and a client cache updater for that screen.
 
 [Try Pulse](https://uivm-pulse-demo.pages.dev/projects/p-core/issues) · [Quick start](#quick-start) · [Integrate one screen](#integrate-one-screen) · [Performance](#performance) · [API reference](#api-reference) · [Changelog](CHANGELOG.md)
 
-## Where UIVM fits
+## One query, two places to run it
 
-| If you use… | What changes when you add UIVM |
-| --- | --- |
-| **Solid 2** | Read a view with `useView`. Each keyed row exposes reactive values, pending state, and errors. Keep your existing components and router. |
-| **TanStack DB** | Keep compatible collections. UIVM adds server query planning, subscriptions, and delivery of changes to the browser. |
-| **TanStack Query** | Keep request-based queries for other data. For a live screen, let UIVM own its subscription and optimistic writes. The two caches do not synchronize automatically. |
-| **TanStack Start** | This repo has no dedicated Start adapter. A possible first experiment is a browser-only component on one Solid 2 route, with a separate UIVM backend. Check your app’s Solid version first. |
+Imagine a **Pinned issues** sidebar. The browser owns the pins and their order. The server owns the issues. A user can pin three issues from three different projects, drag them into a new order, and see a teammate rename one.
 
-**Consider UIVM** when several screens or clients need to stay current as shared records change, especially when one edit affects a list, a detail page, and an aggregate.
+You could sync every issue to the browser. Or you could watch the local pins, send the IDs to the server, keep that subscription up to date, and merge incoming changes into the list. With UIVM, the join describes which issues to subscribe to.
 
-**Keep your current setup** if a request and occasional refetch already meet your needs, your queries are entirely local, or you cannot run a server that receives changes and maintains subscriptions.
-
-## How it works
-
-```text
-Server table or synced collection
-              │
-         server query  ◄──── subscription parameters
-              │
-      initial rows + changes
-              ▼
-      browser live view ◄──── local filters, drafts, pins
-              │
-        Solid row cells ────► rendered list and counts
+```ts
+// Simplified from Pulse. Both sides register this view.
+export const pinnedIssues = defineView({
+  name: "pinnedIssues",
+  tables: { issues, pins },
+  query: (q, t) =>
+    q.from({ issue: t.issues })
+      .innerJoin({ pin: t.pins }, ({ issue, pin }) => eq(issue.id, pin.issueId))
+      .select(({ issue, pin }) => ({
+        id: issue.id,
+        title: issue.title,
+        position: pin.position,
+      }))
+      .orderBy(({ pin }) => pin.position),
+});
 ```
 
-The planner splits a view into server and browser work. The server portion is called a **cut**. Compatible subscriptions can share query work. Browser filters operate on rows already loaded, so searching a whole paginated dataset requires a server query or loading the remaining rows.
+UIVM reads the join and the ownership of each table to decide where the work runs.
 
-A title edit that leaves membership and order unchanged can update one row while its siblings keep their existing DOM. Closing an issue can change list membership and counts. A join or a sort change can affect many rows. The work depends on the result that changed.
+| What happens | What UIVM does |
+| --- | --- |
+| You pin an issue | Sends the pinned IDs as parameters to the server query. The server streams matching issues within the session’s read scope. |
+| You reorder the pins | Runs the join and sort in the browser. The order stays local. |
+| A teammate renames a pinned issue | Delivers the changed row to the browser. TanStack DB maintains the joined result and Solid updates the title. |
+
+The server portion of a view is called a **cut**. UIVM manages its initial results, subsequent changes, and subscription lifetime. Compatible views can share a cut. You still own authorization, persistence, and getting external database changes into the server.
+
+[See the Pulse view](examples/fullstack-vite-plus/src/shared/views.ts) · [See the collection integration test](packages/planner/test/native-collections.test.ts)
+
+## When to use UIVM
+
+- **You already use Solid and TanStack DB.** If your collections already sync exactly the rows you need, keep that setup. UIVM helps when you’re writing custom sync logic for each new screen.
+- **You use TanStack Query or Start.** Keep request-based data in your existing loaders and queries. Try UIVM on one screen where other users’ edits or changing local selections need to update a live result. There’s no dedicated Start adapter yet.
 
 ## Quick start
+
+This example runs an in-memory server in the browser so you can try a live subscription, a rejected write, and a server update without setting up a backend.
 
 In an existing Solid 2 JSX app, install `@doeixd/uivm`. To run this example from scratch, start in an empty directory with Node.js 24 or later.
 
@@ -206,7 +219,7 @@ The insert button calls the in-memory server directly to simulate a change origi
 <details>
 <summary>Solid development warning in v0.6.0</summary>
 
-With Solid 2.0.6, the adapter’s initial check for an existing reactive bridge can log `STRICT_READ_UNTRACKED`. The three interactions above work with that warning. Check the source of any additional warnings in your own components.
+With Solid 2.0.6, the adapter’s initial check for an existing reactive bridge can log `STRICT_READ_UNTRACKED`. The three interactions above work with that warning. The adapter on `main` checks for a bridge without making an untracked read. Check the source of any additional warnings in your own components.
 
 </details>
 
@@ -239,6 +252,42 @@ mount("#app", () =>
 `h.for` passes the successful row accessor to `render`. Use `h.list` with `h.matchEntry` when you need the raw entry.
 
 </details>
+
+## Bind Solid hooks once (unreleased)
+
+On `main`, export hooks next to the client in `tasks.ts`. The quick start above uses the published v0.6.0 API.
+
+```ts
+import { createSolidHooks } from "@doeixd/uivm/solid";
+
+// After creating the client
+export const { useView, useSurface, useClient } = createSolidHooks(client);
+```
+
+Components can now import the bound hooks without a provider. TypeScript infers the projected row and checks declared view parameters. `useClient()` preserves the client's concrete type, including its table methods.
+
+```tsx
+import { openTasks, tasks, useView } from "./tasks";
+
+function Progress() {
+  const all = useView(tasks);
+  const open = useView(openTasks);
+  return <p>{all.count() - open.count()} of {all.count()} complete</p>;
+}
+```
+
+If the active client can change, pass a Solid accessor directly.
+
+```ts
+const [currentClient, setClient] = createSignal(client);
+const hooks = createSolidHooks(currentClient);
+```
+
+- `hooks.useView(tasks)` keeps the same handle across switches. It drops the previous client's rows even with `keepPreviousData`. The standalone hook also accepts `useView(tasks, { client: currentClient })`.
+- Read `hooks.useClient()` inside a reactive scope or event handler to get the current client.
+- With an accessor, `const board = hooks.useSurface(surface)` returns an accessor too. Read `board().views` and `board().actions` so they follow the active client. With a fixed client, use `board.views` and `board.actions` directly.
+
+The factory leaves client disposal to your application.
 
 ## Integrate one screen
 
