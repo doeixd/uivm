@@ -8,6 +8,7 @@
  * 100% optional: raw `defineView` queries continue working unchanged.
  */
 import type { LiveStream } from "@doeixd/uivm-core";
+import { noteSelection, recordParents } from "./projection-metadata.js";
 import {
   include,
   getTableMeta,
@@ -222,6 +223,7 @@ export function fragment<
     spec,
     tables,
     select(q, rowRef, boundTables) {
+      noteSelection(q, def);
       const projection: Record<string, unknown> = {};
       for (const [field, value] of Object.entries(spec as Record<string, unknown>)) {
         if (value === true) {
@@ -266,10 +268,12 @@ export function fragment<
       return projection as FragmentSelectOutput<Row, Spec, typeof rowRef>;
     },
     extend(extra) {
-      return fragment(tableDef, {
+      const child = fragment(tableDef, {
         ...(spec as Record<string, unknown>),
         ...(extra as Record<string, unknown>),
-      } as any) as any;
+      } as any);
+      recordParents(child, [def]);
+      return child as any;
     },
     merge(other) {
       const myMeta = getTableMeta(tableDef);
@@ -279,10 +283,12 @@ export function fragment<
           `Cannot merge fragments from different tables ("${myMeta.name}" vs "${otherMeta.name}")`,
         );
       }
-      return fragment(tableDef, {
+      const merged = fragment(tableDef, {
         ...(spec as Record<string, unknown>),
         ...(other.spec as Record<string, unknown>),
-      } as any) as any;
+      } as any);
+      recordParents(merged, [def, other]);
+      return merged as any;
     },
     mask(row, options) {
       if (!options?.strict || row === null || typeof row !== "object") {

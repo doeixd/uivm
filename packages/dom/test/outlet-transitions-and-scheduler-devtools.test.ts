@@ -1248,6 +1248,18 @@ describe("DevTools Scheduler panel, Navigation lane & TraceEvent v1 preload/tran
       pendingMutations: [],
       localTables: {},
       preloadCount: 1,
+      listDetails: {
+        resolvers: [
+          { view: "issueDetail", coverage: {
+            state: "preview", fields: ["title", "assignee"], source: "projectIssues", freshness: "live",
+          } },
+          { view: "privateDetail", coverage: { state: "validating", fields: [], reason: "scope-mismatch" } },
+        ],
+        bindings: [
+          { leases: [{ jobId: "job-1", priority: "user-visible", reasons: ["focus", "adjacent"] }] },
+          { leases: [], blocked: "save-data" },
+        ],
+      },
       scheduler: {
         activeHolds: ["navigation", "mutation"],
         jobs: [
@@ -1362,6 +1374,14 @@ describe("DevTools Scheduler panel, Navigation lane & TraceEvent v1 preload/tran
     expect(text).toContain("Background work paused · navigation, mutation");
     expect(text).toContain("4.0KB");
     expect(text).toContain("512B");
+
+    const detail = root.querySelector("[data-uivm-devtools-list-detail]")?.textContent;
+    expect(detail).toContain("projectIssues → issueDetail");
+    expect(detail).toContain("title, assignee");
+    expect(detail).toContain("scope-mismatch");
+    expect(detail).toContain("Warming blocked · save-data");
+    expect(detail).toContain("1 warming lease");
+    expect(detail).toContain("issueDetail · User-visible · focus, adjacent");
 
     // Navigation lane content
     const navLane = root.querySelector('[data-uivm-devtools-nav-lane="true"]');

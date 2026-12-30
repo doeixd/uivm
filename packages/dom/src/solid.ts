@@ -908,7 +908,71 @@ const createErroredMountedStub = <Row,>(name: string): SolidMountedViewLike<Row>
 
 export type SolidClientSource<C extends SolidUivmClientLike = SolidUivmClientLike> = C | Accessor<C>;
 
+/** Structural so standalone Solid builds do not bundle the planner. */
+interface DetailBinding {
+  readonly detail: SolidViewSpecLike;
+  readonly projection: { readonly fields: readonly string[] };
+  readonly __resolvedDetail?: unknown;
+}
+interface DetailReads {
+  preview(): unknown;
+  value(): unknown;
+  ready(): boolean;
+  coverage(): unknown;
+  field(key: string): unknown;
+  dispose(): void;
+}
+interface DetailClient {
+  resolveDetail(definition: DetailBinding, options: object): DetailReads;
+  resolveViewDetail(view: unknown, options: object): DetailReads;
+}
+type DetailOptions<N extends DetailBinding> = Omit<UseViewOptions, "params" | "keepPreviousData" | "preview"> & {
+  readonly params: ViewParamsOf<N["detail"]> | Accessor<ViewParamsOf<N["detail"]>>;
+  /** Borrow a route mount. Its owner remains responsible for releasing it. */
+  readonly target?: SolidMountedViewLike<SolidViewRowOf<N["detail"]>>;
+};
+type DetailResult<N extends DetailBinding> = NonNullable<N["__resolvedDetail"]>;
+type AutoPreview<Row> = Partial<Pick<Row, {
+  [K in keyof Row]-?: Extract<Row[K], object> extends never ? K : never
+}[keyof Row]>>;
+export type ProgressiveViewHandle<Row> = SolidViewHandle<Row> & {
+  preview(): AutoPreview<Row> | undefined;
+  coverage(): {
+    readonly fields: readonly string[];
+    readonly state: "absent" | "preview" | "validating" | "ready" | "terminal";
+    readonly reason?: string;
+    readonly source?: string;
+    readonly freshness?: "live" | "stale";
+  };
+  field<K extends keyof Row>(key: K): { available: false } | { available: true; value: Row[K] };
+};
+
+/** Read a typed partial projection while the authoritative view loads. */
+export function useDetail<N extends DetailBinding>(
+  definition: N, options: DetailOptions<N>,
+): DetailResult<N> {
+  const { target, ...rest } = options;
+  if (target) {
+    const source = options.client;
+    const client = useClient(typeof source === "function" ? untrack(source) : source);
+    const detail = (client as unknown as DetailClient).resolveDetail(definition, {
+      target,
+      params: () => typeof source === "function" && source() !== client ? {} :
+        canonicalizeParams(typeof options.params === "function" ? options.params() : options.params).params,
+    });
+    // A borrowed route mount belongs to its original client only.
+    if (typeof source === "function") {
+      createEffect(source, next => { if (next !== client) detail.dispose(); });
+    }
+    safeOnCleanup(() => detail.dispose());
+    return detail as DetailResult<N>;
+  }
+  return useView(definition.detail, { ...rest, preview: definition }) as unknown as DetailResult<N>;
+}
+
 export interface UseViewOptions {
+  /** Opt in to client-local scalar projection reuse while loading a keyed detail. */
+  readonly preview?: "auto" | DetailBinding;
   /** Explicit client override (defaults to `<UivmProvider>` context via `useClient()`). */
   readonly client?: SolidClientSource;
   /** Reactive or static view parameters (e.g., `params: () => ({ projectId: props.projectId })`). */
@@ -1067,6 +1131,10 @@ export function adaptMountedView<Row = any>(
  */
 export function useView<V extends SolidViewSpecLike<any>>(
   viewOrSpec: V,
+  options: UseViewOptions & { readonly preview: "auto" },
+): ProgressiveViewHandle<SolidViewRowOf<V>>;
+export function useView<V extends SolidViewSpecLike<any>>(
+  viewOrSpec: V,
   options?: UseViewOptions,
 ): SolidViewHandle<SolidViewRowOf<V>>;
 export function useView<Row = any>(
@@ -1082,19 +1150,23 @@ export function useView<Row = any>(
   const { view, viewName, baseParams } = unwrapViewSpec(viewOrSpec);
   const parkMs = options.parkMs ?? 30_000;
   const maxParked = options.maxParked ?? 12;
-  const keepPreviousData = options.keepPreviousData ?? false;
+  const keepPreviousData = !options.preview && (options.keepPreviousData ?? false);
 
   const hasReactiveParams =
     typeof options.params === "function" ||
     hasAccessorParamValues(options.params) ||
     hasAccessorParamValues(baseParams);
-  const hasExplicitParams = baseParams !== undefined || options.params !== undefined;
+  // The internal route singleton uses "id" as its storage key. Bind a declared
+  // id default explicitly so a detail query never looks up the row "singleton".
+  const defaults = options.preview && view?.tables?.$params?.__ivmSingleton?.initial;
+  const defaultId = defaults && hasOwn.call(defaults, "id") ? { id: defaults.id } : undefined;
+  const hasExplicitParams = !!defaultId || baseParams !== undefined || options.params !== undefined;
 
   const readParamsObject = (): Readonly<Record<string, unknown>> | undefined => {
     const dyn =
       typeof options.params === "function" ? options.params() : options.params;
-    if (!baseParams && !dyn) return undefined;
-    return { ...(baseParams ?? {}), ...(dyn ?? {}) };
+    if (!baseParams && !dyn) return defaultId;
+    return { ...defaultId, ...baseParams, ...dyn };
   };
 
   const initialCanonical = untrack(() => canonicalizeParams(readParamsObject()));
@@ -1170,6 +1242,23 @@ export function useView<Row = any>(
     );
   };
 
+  // Bind only on opt-in and use the same ref-counted mount as a regular useView.
+  let detail: DetailReads | undefined;
+  const bindDetail = options.preview && (() => {
+    const mode = options.preview!;
+    const resolver = client as unknown as DetailClient;
+    const target = activeEntry.mounted;
+    // Keep defaults on the same generation as the acquired mount.
+    const params = { ...target.params?.(), ...currentParamsObj };
+    const input = { target, params: () => params };
+    detail = mode === "auto"
+      ? resolver.resolveViewDetail(activeEntry.mounted.view, input)
+      : resolver.resolveDetail(mode, input);
+  });
+  if (bindDetail) {
+    try { bindDetail(); }
+    catch (error) { releaseSharedMount(activeEntry, { parkMs: 0 }); throw error; }
+  }
   watchActiveSettlement(activeEntry, generation);
 
   const cancelPendingEntry = (parkOpts?: SolidViewDisposeOptions) => {
@@ -1194,9 +1283,11 @@ export function useView<Row = any>(
     activeSettleUnsub?.();
     activeSettleUnsub = undefined;
 
+    detail?.dispose();
+    detail = undefined;
     const oldEntry = activeEntry;
     const preservePrev =
-      Boolean(opts?.preservePrevious) &&
+      !options.preview && Boolean(opts?.preservePrevious) &&
       oldEntry.store.isReadySync() &&
       oldEntry.store.getErrorSync() === undefined;
 
@@ -1257,6 +1348,7 @@ export function useView<Row = any>(
 
     // Immediate switch to new generation (ZERO stale bleed across projects!)
     activeEntry = nextEntry;
+    bindDetail?.();
     if (!oldEntryReleased) {
       releaseSharedMount(oldEntry, opts?.forceDisposeOld ? { parkMs: 0 } : undefined);
     }
@@ -1296,6 +1388,7 @@ export function useView<Row = any>(
     activeSettleUnsub?.();
     activeSettleUnsub = undefined;
     cancelPendingEntry({ parkMs: 0 });
+    detail?.dispose();
     releaseSharedMount(activeEntry, disposeOpts);
   };
 
@@ -1314,7 +1407,7 @@ export function useView<Row = any>(
     error: () => activeStore().row(key).error(),
   });
 
-  return {
+  const handle: SolidViewHandle<Row> = {
     successKeys: fwd("successKeys"),
     allKeys: fwd("allKeys"),
     row,
@@ -1332,6 +1425,22 @@ export function useView<Row = any>(
     stats: () => ({ retainedCells: activeEntry.store.retainedCellCount(), fullScans: activeEntry.store.fullScanCount() }),
     dispose,
   };
+  if (!options.preview) return handle;
+  // Suppress stale data even during the render before the parameter effect runs.
+  const current = () => {
+    activeStore();
+    if (disposed || (typeof source === "function" && source() !== client)) return;
+    if (hasReactiveParams && !sameCanonical(canonicalizeParams(readParamsObject()), currentParamsKey,
+      currentParamsObj, currentParamsCanonicalizable)) return;
+    return detail;
+  };
+  return Object.assign(handle, {
+    preview: () => current()?.preview(),
+    value: () => current()?.value(),
+    ready: () => current()?.ready() ?? false,
+    coverage: () => current()?.coverage() ?? { state: "absent", fields: [] },
+    field: (key: string) => current()?.field(key) ?? { available: false },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,7 +1573,10 @@ function bindContractAction(client: SolidUivmClientLike, raw: any, tracker?: any
   return raw && typeof raw === "object" && "name" in raw && typeof client.action === "function" ? (input: any) => client.action!(raw, input) : raw;
 }
 
-type InferSurfaceViews<S> = S extends { readonly requires?: { readonly views?: infer V } }
+type InferSurfaceViews<S> = S extends { readonly __routeViews?: infer V }
+  ? { readonly [K in keyof V]: SolidViewHandle<SolidViewRowOf<V[K]>> &
+      (V[K] extends { readonly previewSource: infer N extends DetailBinding } ? DetailResult<N> : {}) }
+  : S extends { readonly requires?: { readonly views?: infer V } }
   ? V extends Readonly<Record<string, any>>
     ? { readonly [K in keyof V]: SolidViewHandle<SolidViewRowOf<V[K]>> }
     : Record<string, SolidViewHandle<any>>
@@ -1502,6 +1614,11 @@ type SurfaceFor<S, P> = SolidSurfaceHandle<
 export interface SolidHooks<C extends SolidUivmClientLike, Reactive extends boolean = false> {
   /** Read inside a tracked scope or event handler to get the current client. */
   useClient(): C;
+  useDetail<N extends DetailBinding>(definition: N, options: Omit<DetailOptions<N>, "client">): DetailResult<N>;
+  useView<V extends SolidViewSpecLike>(
+    view: V,
+    options: BoundViewOptions<NoInfer<V>> & { readonly preview: "auto" },
+  ): ProgressiveViewHandle<SolidViewRowOf<V>>;
   useView<V extends SolidViewSpecLike>(
     view: V,
     options?: BoundViewOptions<NoInfer<V>>,
@@ -1520,7 +1637,9 @@ export function createSolidHooks<C extends SolidUivmClientLike>(source: SolidCli
 export function createSolidHooks<C extends SolidUivmClientLike>(source: SolidClientSource<C>): SolidHooks<C, boolean> {
   return {
     useClient: () => useClient(typeof source === "function" ? source() : source),
-    useView: (view: SolidViewSpecLike, options?: UseViewOptions) => useView(view, { ...options, client: source }),
+    useDetail: (definition, options) => useDetail(definition, { ...options, client: source }),
+    useView: ((view: SolidViewSpecLike, options?: UseViewOptions) =>
+      useView(view, { ...options, client: source })) as SolidHooks<C>["useView"],
     useSurface: (surface, options) => {
       const mount = (client: C) => useSurface(surface, { ...options, client });
       if (typeof source !== "function") return mount(source);
@@ -1753,7 +1872,10 @@ export function useSurface<
             const mode = spec?.modifiers?.scheduling;
             if (mode === "lazy" || mode === "preloadOnly") continue;
             const u = unwrapViewSpec(spec);
-            next[alias] = useView(u.view, { client, params: u.baseParams ?? resolvedParams, parkMs, maxParked });
+            next[alias] = useView(u.view, {
+              client, params: u.baseParams ?? resolvedParams, parkMs, maxParked,
+              preview: spec.previewSource,
+            });
           }
         } catch (error) {
           for (const handle of Object.values(next)) handle.dispose();

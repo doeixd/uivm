@@ -74,8 +74,8 @@ The server sends an initial result and subsequent changes over Server-Sent Event
 ### What keeps navigation responsive?
 
 - **Load the next screen early.** The [browser router](src/client/router-browser.ts) loads route code on demand and starts loading the detail module when the issue list opens, unless the browser requests reduced data usage.
-- **Prepare data separately from code.** The [warming coordinator](src/client/issue-warming.ts) uses hover, focus, and navigation direction to prioritize likely destinations. The [issue list](src/client/surfaces/IssuesPage.ts) can prefetch more rows before expanding the visible window.
-- **Reuse known values.** [Issue detail](src/client/surfaces/IssueDetailPage.ts) can show a cached title and properties while the thread loads. The skeleton, preview, and editable panel share five rows. The controls become editable when live data arrives.
+- **Prepare data separately from code.** The [navigation policy](src/shared/issue-navigation.ts) uses hover, focus, and navigation direction to prioritize likely destinations. Only lean list rows warm in bulk, keeping unrelated comment threads off the wire. The [issue list](src/client/surfaces/IssuesPage.ts) can prefetch more rows before expanding the visible window.
+- **Reuse known values.** [Issue detail](src/client/surfaces/IssueDetailPage.ts) borrows confirmed title and property fields from a compatible list or sibling index while the full detail request runs. The skeleton, preview, and editable panel share five rows. The controls become editable when live data arrives.
 - **Avoid work outside the viewport.** Loaded issue titles remain searchable while heavier row controls mount near the viewport. [Control batching](src/client/control-fetch.ts) combines compatible subscriptions and priority updates into fewer requests.
 
 ## Find the code

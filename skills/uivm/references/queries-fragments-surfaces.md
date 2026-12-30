@@ -274,6 +274,14 @@ const visibleOnlyDone = view({
 });
 ```
 
+### Projection reuse and list-to-detail navigation (main after 0.7.0)
+
+- For a dialog or hover card, call `useView(detailView, { params, preview: "auto" })`. Only rely on a partial scalar shape while loading. Read `value()` for the full result. Check `error()` and handle `ready() && !value()` as an empty target.
+- For a typed projection, use `defineListDetail({ list, detail, params: row => ({ projectId: row.projectId, issueId: row.id }), preview: "auto", warm: { hoverMs: 50, focus: true, adjacent: 1 } })`. Export `PreviewOf<typeof navigation>` for a header component. Narrow with `preview: { from: IssueRowFragment, fields: ["id", "title"] }` when needed. Keep all identity and route constraint fields in both source and target projections.
+- Use `createSolidHooks(client).useDetail(navigation, { params })` or add `.previewFrom(navigation)` at the end of a Solid route view requirement. When a route already owns the mount, pass it as `target`. Outside Solid use `client.resolveDetail(navigation, { target, params: () => params })`. Dispose the resolver on cleanup. It borrows the target. Read `coverage()` for provenance, `field("description").available` for field presence.
+- Bind one owner with `client.bindListDetail(navigation, { list: mountedList, order: () => filtered.rows.keys(), orderSource: filtered.rows, router, route: "issueDetail" })`. Call `nav.active(id)` before stepping. Use `nav.link(row)` for anchors or `nav.intent(id, "focus")`, `nav.cancelIntent(id, "focus")` and `nav.open(id)` for delegated controls. Dispose on owner teardown. Set `warm: false` for preview only. Set `preview: false` for intent only.
+- Reuse requires confirmed fields and provable identity. Scoped tables, opaque transforms and extra target predicates fall back to the authoritative request. Never infer child completeness from counts. The full query always runs. Speculative bulk detail loads are disabled until the transport supports a byte ceiling. Inspect `client.inspect().listDetails` for passive diagnostics.
+
 ### Composable Read-Only View Inputs & Reactive Per-Mount Params
 - **Composable view inputs:** Pass any `ViewDef` or `DerivedViewDef` directly inside `defineView({ tables: { visible: filteredIssuesView, pins } })` (or `view(..., { from: { visible: filteredIssuesView, pins } })`). UIVM reuses the active mounted parent cut (0 extra server subscriptions) and mirrors its rows incrementally into a read-only local collection.
 - **Per-mount reactive params:** Pass static values or reactive accessors (e.g. a Solid signal) directly to `client.mount(projectIssuesView, { params: { projectId: activeProjectId } })`. Each mount gets its own isolated private `$params` collection so concurrent mounts on different projects never clobber one another or the global router singleton.

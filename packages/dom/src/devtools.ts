@@ -239,6 +239,27 @@ export interface DevtoolsInspectSnapshot {
   readonly localTableDetails?: readonly DevtoolsLocalTableDetail[];
   readonly preloadCount: number;
   readonly scheduler?: DevtoolsSchedulerSnapshot;
+  /** Last observed metadata only. Inspecting must never read through a resolver. */
+  readonly listDetails?: {
+    readonly resolvers: readonly {
+      readonly view: string;
+      readonly coverage: {
+        readonly state: string;
+        readonly fields: readonly string[];
+        readonly source?: string;
+        readonly freshness?: string;
+        readonly reason?: string;
+      };
+    }[];
+    readonly bindings: readonly {
+      readonly blocked?: string;
+      readonly leases: readonly {
+        readonly jobId: string;
+        readonly priority: string;
+        readonly reasons: readonly string[];
+      }[];
+    }[];
+  };
   readonly navigationHistory?: readonly DevtoolsNavigationRecord[];
 }
 
@@ -517,7 +538,7 @@ const matchEvFilter = (ev: DevtoolsClientEvent, f: EventFilter) =>
 
 function tabFingerprint(s: DevtoolsInspectSnapshot, t: TabKey, navs?: readonly DevtoolsNavigationRecord[]): string {
   const data = t === "cuts" ? [s.activeCuts, s.derivedViews]
-    : t === "scheduler" ? [s.activeCuts.length, s.scheduler, navs]
+    : t === "scheduler" ? [s.activeCuts.length, s.scheduler, s.listDetails, navs]
     : [getPendingWrites(s), s.localTableDetails ?? s.localTables];
   // Compare all records, even when there are more than the trace export limit.
   return JSON.stringify(redactTraceValue([s.lastWatermark, s.status, s.preloadCount, data], {
@@ -1002,6 +1023,32 @@ export function mountDevtools(
             statCell("Cached for reuse", String(m?.parkedCuts ?? sch.cache?.parkedViews ?? snapshot.preloadCount)),
           ]),
         ], { "data-uivm-devtools-scheduler-summary": "true" }));
+      }
+
+      const details = snapshot.listDetails;
+      if (details) {
+        const leases = details.bindings.flatMap(b => b.leases);
+        const blocked = new Set(details.bindings.flatMap(b => b.blocked ? [b.blocked] : []));
+        if (details.resolvers.length || leases.length || blocked.size) {
+          const names = new Map(jobs.map(j => [j.id, j.view]));
+          append(frag, [
+            sec("List to detail"),
+            div("u-st", [
+              ...details.resolvers.map(({ view, coverage: c }) => div("", [
+                div("u-tp", [
+                  sp("u-nm", c.source && c.source !== view ? `${c.source} → ${view}` : view),
+                  sp("u-dm", stLbl(c.state)),
+                ]),
+                div("u-sb", join(c.freshness, c.reason, c.fields.join(", "))),
+              ])),
+              ...[...blocked].map(code => div("u-sb u-wn", `Warming blocked · ${code}`)),
+              leases.length > 0 && div("u-ch2", [
+                sp("u-dm", plural(leases.length, "warming lease")),
+                ...leases.map(l => div("u-sb", join(names.get(l.jobId), prioLbl(l.priority), l.reasons.join(", ")))),
+              ]),
+            ], { "data-uivm-devtools-list-detail": "true" }),
+          ]);
+        }
       }
 
       append(frag, [

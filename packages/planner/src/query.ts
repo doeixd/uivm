@@ -55,6 +55,7 @@ import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { Schema, type LiveStream, type ValidationIssue } from "@doeixd/uivm-core";
 import { createLocalCollection, safeCleanupCollection } from "./collections.js";
 import { analyzeCutPlan, type CutPlan, type WireProjection } from "./plan.js";
+import { analyzeProjection, beginProjection } from "./projection-metadata.js";
 import {
   assertNoDuplicateSourceIds,
   getSourceMeta,
@@ -130,6 +131,8 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly name: string;
   readonly keyColumn: string;
   readonly getKey: (row: Row) => string;
+  /** A function-derived key cannot be reconstructed from an equality on keyColumn. */
+  readonly customKey?: boolean;
   /** Optional optimistic concurrency version column (numeric counter auto-incremented on server, or string etag/timestamp). */
   readonly versionColumn?: string;
   /** Optional client-side ID generator for optimistic inserts (e.g. `createId`). */
@@ -284,6 +287,7 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
     name,
     keyColumn: String(keyColumn),
     getKey,
+    ...(typeof keyOption === "function" ? { customKey: true } : {}),
     ...(options?.versionColumn !== undefined ? { versionColumn: String(options.versionColumn) } : {}),
     ...(options?.defaultId ? { defaultId: options.defaultId } : {}),
     ...(options?.defaults !== undefined ? { defaults: options.defaults } : {}),
@@ -550,9 +554,12 @@ function buildView<
   }
 
   try {
-    const builder = query(new Query(), stubs as unknown as BoundCollections<TTables>);
+    const q = new Query();
+    beginProjection(q);
+    const builder = query(q, stubs as unknown as BoundCollections<TTables>);
     const ir = (builder as unknown as { _getQuery(): any })._getQuery();
     const plan = analyzeCutPlan(ir, idToMeta, overscan, wireProjection);
+    analyzeProjection(q, plan, ir, idToMeta.get(ir.from?.collection?.id));
     return {
       name,
       tables,

@@ -2,7 +2,8 @@ import { createEffect, createMemo, createSignal } from "solid-js";
 import { defineSurface } from "@doeixd/uivm/client";
 import { bindHotkeys, createDraft, createTxState, effect, h, onCleanup, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { type IssuePreview, commentDraft, comments, filters, issues, pins, ui } from "../../shared/tables.js";
+import { siblingNavigation, type IssuePreview } from "../../shared/issue-navigation.js";
+import { commentDraft, comments, filters, issues, pins, ui } from "../../shared/tables.js";
 import { filteredIssueIndexView, issueDetailView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -14,7 +15,7 @@ import {
   TrashIcon,
 } from "../icons.js";
 import { EmptyState } from "../EmptyState.js";
-import { FeedbackService, RouterService, WarmingService } from "../services.js";
+import { ClientService, FeedbackService, RouterService, WarmingService } from "../services.js";
 
 const NEXT_STATUS = {
   backlog: "in_progress",
@@ -233,6 +234,7 @@ export const IssueDetailPage = defineSurface(
       router: RouterService,
       feedback: FeedbackService,
       warming: WarmingService,
+      client: ClientService,
     },
   },
   (req, props?: { readonly params?: Readonly<Record<string, string>> }) => {
@@ -240,26 +242,13 @@ export const IssueDetailPage = defineSurface(
     const pinnedProjectId = () =>
       props?.params?.projectId || req.services.router.params().projectId || "p-core";
 
-    const warmedDetail = createMemo(() => {
-      if (!req.views.detail.loading()) return undefined;
-      return req.services.warming.getWarmedDetail(pinnedProjectId(), pinnedIssueId());
+    const detail = req.services.client.resolveDetail(siblingNavigation, {
+      target: req.views.detail,
+      source: req.views.siblings.parent,
+      params: () => ({ projectId: pinnedProjectId(), issueId: pinnedIssueId() }),
     });
-
-    const cachedSummary = () => {
-      const id = pinnedIssueId();
-      const pid = pinnedProjectId();
-      if (!id) return undefined;
-      const fromSiblings = req.views.siblings.parent.value(id);
-      if (fromSiblings && fromSiblings.projectId === pid) return fromSiblings;
-      const uiState = req.state.ui();
-      const preview = uiState.previewIssue;
-      if (preview && preview.id === id && preview.projectId === pid) return preview;
-      const fromList = uiState.siblingList?.projectId === pid ? uiState.siblingList.previews[id] : undefined;
-      if (fromList && fromList.projectId === pid) return fromList;
-      const warmed = warmedDetail();
-      if (warmed && warmed.projectId === pid) return warmed;
-      return undefined;
-    };
+    onCleanup(() => detail.dispose());
+    const cachedSummary = () => detail.preview();
 
     useHead(() => {
       const cur = req.views.detail.first() ?? cachedSummary();
@@ -268,8 +257,7 @@ export const IssueDetailPage = defineSurface(
       };
     });
 
-    // Keep cached previewIssue & pinned chip title fresh with live detail updates,
-    // and clear stale preview/pin if this issue is confirmed absent.
+    // Pins belong to Pulse. Only update them from the live target.
     let detailSyncDisposed = false;
     onCleanup(() => {
       detailSyncDisposed = true;
@@ -284,29 +272,6 @@ export const IssueDetailPage = defineSurface(
         queueMicrotask(() => {
           if (detailSyncDisposed) return;
           if (cur) {
-            const prev = req.state.ui.get().previewIssue;
-            if (
-              !prev ||
-              prev.id !== cur.id ||
-              prev.projectId !== cur.projectId ||
-              prev.key !== cur.key ||
-              prev.title !== cur.title ||
-              prev.status !== cur.status ||
-              prev.priority !== cur.priority ||
-              prev.assignee !== cur.assignee
-            ) {
-              req.state.ui.set({
-                previewIssue: {
-                  id: cur.id,
-                  projectId: cur.projectId,
-                  key: cur.key,
-                  title: cur.title,
-                  status: cur.status,
-                  priority: cur.priority,
-                  assignee: cur.assignee,
-                },
-              });
-            }
             const existingPin = req.state.pins.get(cur.id);
             if (existingPin && existingPin.title !== cur.title) {
               req.state.pins.update(cur.id, (draft) => {
@@ -314,10 +279,6 @@ export const IssueDetailPage = defineSurface(
               });
             }
           } else if (id && !loading) {
-            const prev = req.state.ui.get().previewIssue;
-            if (prev && prev.id === id) {
-              req.state.ui.set({ previewIssue: null });
-            }
             if (req.state.pins.has(id)) {
               req.state.pins.delete(id);
             }
@@ -352,30 +313,35 @@ export const IssueDetailPage = defineSurface(
       return getPositionFor(pinnedIssueId(), pinnedProjectId());
     });
 
-    // Persistent sliding detail window owned by the app-level warming coordinator:
-    // acquires overlapping leases BEFORE releasing out-of-window leases and survives
-    // Issue A -> Issue B unmount -> mount handoffs without cancelling in-flight cuts!
+    const nav = req.services.client.bindListDetail(
+      req.services.warming.enabled ? siblingNavigation : { ...siblingNavigation, warm: false },
+      {
+        list: req.views.siblings.parent,
+        orderSource: req.views.siblings.rows,
+        order: () => getSiblingPosition().ids,
+        router: req.services.router,
+        route: "issueDetail",
+        query: () => req.state.filters.get(),
+      },
+    );
+    onCleanup(req.services.warming.attach(nav));
     effect(() => {
-      const { ids, index, projectId } = getSiblingPosition();
-      if (!projectId || index < 0) return;
-      req.services.warming.reconcileDetailWindow(projectId, ids, index);
+      const { ids, index } = getSiblingPosition();
+      nav.active(ids[index]);
     });
 
     const promoteStepperNeighbor = (direction: -1 | 1, immediate: boolean) => {
       const pos = getSiblingPosition();
       const targetId = direction === -1 ? pos.prevId : pos.nextId;
       if (!targetId || !pos.projectId) return;
-      req.services.warming.scheduleIssueHover(pos.projectId, targetId, {
-        immediate,
-        dwellMs: 50,
-      });
+      nav.intent(targetId, immediate ? "focus" : "hover");
     };
 
     const cancelStepperNeighbor = (direction: -1 | 1) => {
       const pos = getSiblingPosition();
       const targetId = direction === -1 ? pos.prevId : pos.nextId;
       if (!targetId || !pos.projectId) return;
-      req.services.warming.cancelIssueHover(pos.projectId, targetId);
+      nav.cancelIntent(targetId);
     };
 
     const stepperPosition = () => h.span({
@@ -397,41 +363,14 @@ export const IssueDetailPage = defineSurface(
       const targetId = ids[index + delta];
       if (!targetId) return;
 
-      // Acquire persistent user-visible destination lease BEFORE navigating so exiting
-      // Issue A NEVER cancels in-flight Issue B before Issue B mounts!
-      req.services.warming.prepareDetailNavigation(projectId, targetId, delta);
-
-      const uiState = req.state.ui.get();
-      const warmedTarget = req.services.warming.getWarmedDetail(projectId, targetId);
-      const targetSummary =
-        req.views.siblings.parent.value(targetId) ??
-        (uiState.siblingList?.projectId === projectId
-          ? uiState.siblingList.previews[targetId]
-          : undefined) ??
-        warmedTarget;
-      req.state.ui.set({
-        focusedIssueId: targetId,
-        ...(targetSummary && targetSummary.projectId === projectId
-          ? {
-              previewIssue: {
-                id: targetSummary.id,
-                projectId: targetSummary.projectId,
-                key: targetSummary.key,
-                title: targetSummary.title,
-                status: targetSummary.status,
-                priority: targetSummary.priority,
-                assignee: targetSummary.assignee,
-              },
-            }
-          : {}),
-      });
-      const hasCachedSummary = Boolean(targetSummary && targetSummary.projectId === projectId);
-      req.services.router.navigate(
-        "issueDetail",
-        { projectId, issueId: targetId },
-        req.state.filters.get(),
-        hasCachedSummary ? { transition: { holdMs: 0, waitFor: [] } } : undefined,
-      );
+      nav.direction(delta);
+      req.state.ui.set({ focusedIssueId: targetId });
+      // While the index loads we may only have ordered IDs from the previous list.
+      if (!nav.open(targetId)) {
+        req.services.router.navigate(
+          "issueDetail", { projectId, issueId: targetId }, req.state.filters.get(),
+        );
+      }
     };
 
     const scopedCommentDraft = Object.assign(
@@ -615,7 +554,7 @@ export const IssueDetailPage = defineSurface(
         h.span(
           { class: "sync-tag breadcrumb-sync" },
           h.span({ class: "sync-dot waiting" }),
-          () => (warmedDetail() ? "syncing…" : "loading thread…"),
+          "loading thread…",
         ),
       ),
       h.div(
@@ -630,64 +569,13 @@ export const IssueDetailPage = defineSurface(
             readOnly: true,
             ref: (el) => attachTitleAutoSize(el, () => summary().title),
           }),
-          h.show(
-            warmedDetail,
-            (warmed) =>
-              h.div(
-                { class: "detail-main", "data-warmed-detail": "true" },
-                h.textarea({
-                  class: "detail-textarea detail-description",
-                  rows: 5,
-                  readOnly: true,
-                  value: () => warmed().description,
-                }),
-                h.div({ class: "detail-divider" }),
-                h.div(
-                  { class: "comments-section" },
-                  h.div(
-                    { class: "section-header" },
-                    h.h2({ class: "section-title" }, "Discussion"),
-                  ),
-                  h.ul(
-                    { class: "comment-list" },
-                    h.for(() => warmed().comments, {
-                      keyed: (c) => c.id,
-                      fallback: () =>
-                        h.li(
-                          EmptyState({
-                            icon: CommentIcon(15),
-                            title: "No discussion yet",
-                            description:
-                              "Leave a note or status update to start the conversation.",
-                            compact: true,
-                            testId: "comments-empty",
-                          }),
-                        ),
-                      render: (c) =>
-                        h.li(
-                          { class: "comment-card", "data-comment-id": () => c().id },
-                          h.div(
-                            { class: "comment-header" },
-                            h.span({ class: "avatar-circle" }, () => initialsOf(c().author)),
-                            h.span({ class: "comment-author" }, () => c().author),
-                            h.span({ class: "comment-time" }, () => c().createdAt.slice(0, 10)),
-                          ),
-                          h.p({ class: "comment-body" }, () => c().body),
-                        ),
-                    }),
-                  ),
-                  h.div({ class: "skel-box skel-composer", "aria-hidden": "true" }),
-                ),
-              ),
-            () =>
-              h.div(
-                {
-                  class: "detail-main detail-skeleton-delayed",
-                  "aria-hidden": "true",
-                  "data-issue-comments-loading": "true",
-                },
-                ThreadSkeleton(),
-              ),
+          h.div(
+            {
+              class: "detail-main detail-skeleton-delayed",
+              "aria-hidden": "true",
+              "data-issue-comments-loading": "true",
+            },
+            ThreadSkeleton(),
           ),
         ),
         PropertiesRail(summary),

@@ -666,6 +666,60 @@ For a remote reader, keep the ordering stable and bind cursors to the filter and
 ### Solid JSX
 
 <details>
+<summary>Show a confirmed title immediately while the detail loads (on main)</summary>
+
+Open a dialog from an already mounted list. Add `description: string` to `Todo` and to the seed rows. Keep the list projection lean. Register `todoDetail` alongside `projectTodos` on both client and server.
+
+```ts
+import { and, defineListDetail } from "@doeixd/uivm/client";
+
+export const todoDetail = view("todoDetail", {
+  from: { todos: db.tables.todos },
+  params: { projectId: param.string("p1"), todoId: param.string("1") },
+  query: (q, t, p) => q.from({ todo: t.todos })
+    .where(({ todo }) => and(eq(todo.projectId, p.projectId), eq(todo.id, p.todoId)))
+    .select(({ todo }) => ({
+      id: todo.id, projectId: todo.projectId, title: todo.title,
+      done: todo.done, description: todo.description,
+    })),
+});
+```
+
+Use the bound hook from `tasks.ts`. The detail request starts immediately. An eligible preview can populate the heading while the description is still unavailable.
+
+```tsx
+import { useView, todoDetail } from "./tasks";
+
+function TaskDialog(props: { projectId: string; id: string }) {
+  const task = useView(todoDetail, {
+    preview: "auto",
+    params: () => ({ projectId: props.projectId, todoId: props.id }),
+  });
+  return <article>
+    <h2>{task.preview()?.title ?? "Task"}</h2>
+    <p>{task.error() ? "Could not load task" : !task.ready() ? "Loading…"
+      : task.value()?.description ?? "Task not found"}</p>
+  </article>;
+}
+```
+
+For a typed header and navigation intent, add this declaration to `tasks.ts`. `useDetail(tasksNav, { params })` from `createSolidHooks(client)` exposes only shared fields on `preview()`. `field("description")` distinguishes an unavailable field from an empty string.
+
+```ts
+export const tasksNav = defineListDetail({
+  list: projectTodos, detail: todoDetail, preview: "auto",
+  params: todo => ({ projectId: todo.projectId, todoId: todo.id }),
+  warm: { hoverMs: 50, focus: true, adjacent: 1, budget: { maxDetailLeases: 4 } },
+});
+```
+
+A Solid route contract can declare `routeView(todoDetail).withParams(params).required().previewFrom(tasksNav)`. The preview never satisfies the required-record check. [Pulse](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/shared/issue-navigation.ts) shows how to bind hover, stepping and list warming using `client.bindListDetail` and borrow the destination mount with `client.resolveDetail`.
+
+The first implementation sends the full detail query. It skips speculative bulk thread loads because a row limit cannot bound comment bytes. Inspect `coverage()` or the DevTools Loading panel to see the source and why a preview was unavailable.
+
+</details>
+
+<details>
 <summary>Share a client through context and retry a failed load</summary>
 
 Use this alternative when the parent chooses the client. The standalone hooks below come from the adapter. The quick start imports its bound hook from `./tasks`.
@@ -1690,6 +1744,7 @@ npm run check   # Build the workspaces and run the test suite
 npm run docs:check  # Check public exports, documented imports and the npm README
 npm run size    # Check bundle budgets
 npm run bench   # Run the benchmarks
+node scripts/bench-preview.mjs  # Measure local header reads at 1k and 10k rows
 ```
 
 After editing this README, run `npm run docs:sync` to update the npm copy with GitHub links. See the [documentation guide](https://github.com/doeixd/uivm/blob/main/docs/README.md) for the skill, references, and historical design notes.

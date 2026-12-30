@@ -37,6 +37,7 @@ import {
 import { isDerivedView, unwrapViewDefs, type AnyViewDef, type DerivedViewDef } from "./derived.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
 import type { Params } from "./plan.js";
+import type { ListDetailDef } from "./list-detail.js";
 import { getTableMeta, type Table, type ViewDef } from "./query.js";
 import {
   defineRouter,
@@ -152,6 +153,11 @@ export interface RouteViewRequirement<
   readonly view: TView;
   readonly params?: Readonly<Record<string, unknown>>;
   readonly modifiers: TMods;
+  /** Preview is presentation-only. Required record checks still await the target. */
+  readonly previewSource?: ListDetailDef<ViewDef<any, any>, ViewDef<any, any>, any>;
+  previewFrom<N extends ListDetailDef<ViewDef<any, any>, ViewDef<any, any>, any> & { readonly detail: TView }>(
+    source: N,
+  ): RouteViewRequirement<TView, TMods> & { readonly previewSource: N };
   required(): RouteViewRequirement<
     TView,
     RouteViewModifiers<"required", TMods["scheduling"], TMods["freshness"]>
@@ -248,6 +254,7 @@ function makeRouteViewRequirement<
   view: TView,
   params: Readonly<Record<string, unknown>> | undefined,
   flags: InternalModifierFlags,
+  previewSource?: ListDetailDef<ViewDef<any, any>, ViewDef<any, any>, any>,
 ): RouteViewRequirement<TView, TMods> {
   const viewName = (view as { name?: string }).name ?? "view";
   validateModifierCombination(flags, viewName);
@@ -271,7 +278,7 @@ function makeRouteViewRequirement<
         throwContradictory(viewName, `${axis} modifiers`, `${curVal}()`, `${nextVal}()`);
       }
     }
-    return makeRouteViewRequirement(view, nextParams, { ...flags, ...patch });
+    return makeRouteViewRequirement(view, nextParams, { ...flags, ...patch }, previewSource);
   };
 
   return Object.freeze({
@@ -279,6 +286,11 @@ function makeRouteViewRequirement<
     view,
     ...(params ? { params: Object.freeze({ ...params }) } : {}),
     modifiers: modifiers as TMods,
+    ...(previewSource ? { previewSource } : {}),
+    previewFrom(source: ListDetailDef<ViewDef<any, any>, ViewDef<any, any>, any>) {
+      if (source.detail !== view) throw new TypeError("previewFrom must target the route view");
+      return makeRouteViewRequirement(view, params, flags, source);
+    },
     required: () => nextWith({ availability: "required", availabilityExplicit: true }),
     optional: () => nextWith({ availability: "optional", availabilityExplicit: true }),
     eager: () => nextWith({ scheduling: "eager", schedulingExplicit: true }),
@@ -1123,6 +1135,7 @@ export interface RouteContract<
   Out = unknown,
 > {
   readonly [ROUTE_CONTRACT_BRAND]: true;
+  readonly __routeViews?: TViews;
   readonly routeId: Id;
   readonly path: Path;
   readonly hasSurface: boolean;

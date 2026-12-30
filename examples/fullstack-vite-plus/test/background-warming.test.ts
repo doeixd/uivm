@@ -401,41 +401,36 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     flush();
   });
 
-  it("3. Bulk projectIssueDetailsView warms the whole project in 1 cut (not 300 cuts) and serves instant warmed body/comments on un-hovered issue open", async () => {
+  it("opens a confirmed header immediately without warming unbounded comment threads", async () => {
     const env = setup("/projects/p-core/issues");
     await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
-
-    // Wait for the single bulk `projectIssueDetails` cut to warm and complete
-    await waitFor(() => env.warming.getWarmedDetail("p-core", "solid-5798") !== undefined, 4_000);
-
-    const bulkSubs = env.transport.sentByClient.filter(
-      (m) => m.type === "subscribe" && m.view === "projectIssueDetails",
+    await wait(450);
+    const subscriptions = (name: string) => env.transport.sentByClient.filter(
+      m => m.type === "subscribe" && m.view === name,
     );
-    const individualDetailSubs = env.transport.sentByClient.filter(
-      (m) => m.type === "subscribe" && m.view === "issueDetail",
-    );
-    expect(bulkSubs.length).toBe(1);
-    expect(individualDetailSubs.length).toBe(0);
-
-    const warmed = env.warming.getWarmedDetail("p-core", "solid-5798");
-    expect(warmed).toBeDefined();
-    expect(warmed!.key).toBe("SOLID-5798");
-    expect(warmed!.comments.length).toBeGreaterThan(0);
-
-    // Hold server frames so live `issueDetailView` stays in `onInitial`, then navigate
-    // directly to un-hovered `solid-5798`: warmed body & comments MUST render immediately!
+    expect(subscriptions("projectIssueDetails")).toHaveLength(0);
+    expect(subscriptions("issueDetail")).toHaveLength(0);
+    const link = env.container.querySelector<HTMLAnchorElement>('[data-open-issue="solid-5798"]')!;
+    const title = link.textContent!.trim();
     env.transport.holdServerFrames = true;
-    env.container.querySelector<HTMLAnchorElement>('[data-open-issue="solid-5798"]')!.click();
+    link.click();
     await env.transport.idle();
     flush();
-
-    expect(env.container.querySelector('[data-warmed-detail="true"]')).toBeTruthy();
-    expect(env.container.querySelector('[data-issue-comments-loading="true"]')).toBeNull();
-    expect(env.container.querySelectorAll(".comment-card").length).toBe(warmed!.comments.length);
+    const header = () => env.container.querySelector<HTMLTextAreaElement>("[data-detail-title]");
+    expect(header()?.value).toBe(title);
+    expect(header()?.readOnly).toBe(true);
+    expect(env.container.querySelector('[data-issue-comments-loading="true"]')).toBeTruthy();
+    expect(env.container.querySelectorAll("[data-comment-id]")).toHaveLength(0);
+    expect(subscriptions("issueDetail")).toHaveLength(1);
+    expect("previewIssue" in env.client.db.ui.get()).toBe(false);
+    expect(env.client.db.ui.get().siblingList).not.toHaveProperty("previews");
 
     env.transport.holdServerFrames = false;
     env.transport.flushAll();
     await env.transport.idle();
+    await waitFor(() => !!env.container.querySelector("[data-comment-id]"));
+    expect(header()?.readOnly).toBe(false);
+    expect(header()?.value).toBe(title);
   });
 
   it("enables Next at row 25 as soon as the delayed sibling index arrives", async () => {
@@ -522,7 +517,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     expect(env.client.db.filters.get().status).toBe("backlog");
   });
 
-  it("5. Clear Cache clears previewIssue, siblingList, focusedIssueId (preserving drafts & theme), cancels active warming leases, and enforces 750ms quiet cooldown", async () => {
+  it("5. Clear Cache clears siblingList, focusedIssueId (preserving drafts & theme), cancels active warming leases, and enforces 750ms quiet cooldown", async () => {
     const env = setup("/projects/p-core/issues");
     await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
 
@@ -533,19 +528,9 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     });
     env.client.db.ui.set({
       focusedIssueId: "solid-5798",
-      previewIssue: {
-        id: "solid-5798",
-        projectId: "p-core",
-        key: "SOLID-5798",
-        title: "Stale preview",
-        status: "backlog",
-        priority: "high",
-        assignee: "Ada",
-      },
       siblingList: {
         projectId: "p-core",
         ids: ["solid-5798"],
-        previews: {},
       },
     });
 
@@ -569,7 +554,6 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     flush();
 
     // Ephemeral cache/UI state cleared immediately
-    expect(env.client.db.ui.get().previewIssue).toBeNull();
     expect(env.client.db.ui.get().siblingList).toBeNull();
     expect(env.client.db.ui.get().focusedIssueId).toBe("");
 
@@ -578,9 +562,6 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     expect(env.client.db.issueDraft.get().byProject["p-core"]?.title).toBe(
       "Keep my unsaved draft",
     );
-
-    // Warmed detail lookup cleared
-    expect(env.warming.getWarmedDetail("p-core", "solid-5798")).toBeUndefined();
 
     // During the 750ms quiet cooldown (check at 250ms), ZERO background warming fires!
     await env.transport.idle();

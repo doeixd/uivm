@@ -304,7 +304,6 @@ export function createPulseApp(
     }
     warming.onClearCache(750);
     uiState.set({
-      previewIssue: null,
       siblingList: null,
       visibleLimitByProject: {},
       focusedIssueId: "",

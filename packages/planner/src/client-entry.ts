@@ -19,6 +19,9 @@ export {
   type ImplementActionOptions,
 } from "./action.js";
 export * from "./fragment.js";
+export { defineListDetail, type ListDetailDef, type PreviewOf, type PreviewProjection } from "./list-detail.js";
+export * from "./list-detail-warming.js";
+export type { ResolvedDetail, DetailCoverage, ResolveDetailOptions } from "./detail-runtime.js";
 export {
   analyzeCutPlan,
   planView,

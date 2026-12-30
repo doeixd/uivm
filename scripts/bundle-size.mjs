@@ -34,13 +34,16 @@ const targets = [
     name: "@doeixd/uivm/client (full barrel)",
     entry: fromRoot("packages/planner/dist/client-entry.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 90,
+    // Includes the optional list/detail warming engine and policy evaluator.
+    maxGzipKb: 98,
   },
   {
     name: "@doeixd/uivm/client (tree-shaken)",
     virtualCode: `export { table, defineView, createClient } from ${JSON.stringify(fromRoot("packages/planner/dist/client-entry.js"))};`,
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 45,
+    excludeWarming: true,
+    // Includes keyed coverage reads. Keep policy/intent code out of this build.
+    maxGzipKb: 48,
   },
   {
     name: "@doeixd/uivm/rpc (own code)",
@@ -52,7 +55,7 @@ const targets = [
     name: "@doeixd/uivm/devtools (own code)",
     entry: fromRoot("packages/dom/dist/devtools.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 21,
+    maxGzipKb: 21.5,
   },
   {
     name: "@doeixd/uivm/router (full barrel)",
@@ -64,13 +67,13 @@ const targets = [
     name: "@doeixd/uivm/router (tree-shaken)",
     virtualCode: `export { defineRoute, defineRouter, createRouter } from ${JSON.stringify(fromRoot("packages/planner/dist/router.js"))};`,
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 11,
+    maxGzipKb: 11.25,
   },
   {
     name: "@doeixd/uivm/solid (own code)",
     entry: fromRoot("packages/dom/dist/solid.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 12,
+    maxGzipKb: 12.5,
   },
   {
     name: "@doeixd/uivm/solid-router (own code)",
@@ -125,6 +128,10 @@ async function measureTarget(target) {
   });
   const outputs = Array.isArray(result) ? result : [result];
   const chunk = outputs[0].output.find((o) => o.type === "chunk");
+  if (target.excludeWarming && Object.entries(chunk.modules).some(([path, info]) =>
+    path.endsWith("list-detail-warming.js") && info.renderedLength > 0)) {
+    throw new Error("The base client pulled in speculative list/detail warming");
+  }
   const code = Buffer.from(chunk.code, "utf8");
   const gzip = gzipSync(code, { level: 9 });
   return {

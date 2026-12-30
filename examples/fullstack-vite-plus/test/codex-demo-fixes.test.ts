@@ -695,19 +695,16 @@ describe("Codex demo fixes regression suite (Pulse UI, SQLite, Cloudflare Worker
     expect(detailSubIds.size).toBeLessThanOrEqual(3);
     expect(detailSubIds.has("solid-5792")).toBe(true);
 
-    // Pre-populate ui.previewIssue with a p-core issue, then deep-link to mismatched `/projects/p-ssr/issues/solid-5798`!
-    env.client.db.ui.set({
-      previewIssue: {
-        id: "solid-5798",
-        projectId: "p-core",
-        key: "SOLID-5798",
-        title: "Cross-project spoofed preview",
-        status: "backlog",
-        priority: "high",
-        assignee: "Ada",
-      },
-    });
-    await env.router.navigate("issueDetail", { projectId: "p-ssr", issueId: "solid-5798" });
+    // The mounted p-core list contains this key. A p-ssr deep link must never reuse it.
+    env.transport.holdServerFrames = true;
+    const mismatch = env.router.navigate("issueDetail", { projectId: "p-ssr", issueId: "solid-5798" });
+    await env.transport.idle();
+    await wait(190);
+    flush();
+    expect(env.container.querySelector("[data-detail-title]")).toBeNull();
+    env.transport.holdServerFrames = false;
+    env.transport.flushAll();
+    await mismatch;
     await env.transport.idle();
     await wait(50);
     flush();

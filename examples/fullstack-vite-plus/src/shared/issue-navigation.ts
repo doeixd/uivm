@@ -1,0 +1,32 @@
+import { defineListDetail, defineWarmPolicy, type PreviewOf } from "@doeixd/uivm/client";
+import { issueDetailView, projectIssueIndexView, projectIssuesView } from "./views.js";
+
+const detail = {
+  hover: { dwellMs: 50 },
+  focus: true,
+  touch: { visible: 6, settleMs: 350 },
+  adjacent: { before: 1, after: 1, extraInDirection: 2, decayMs: 2500 },
+};
+const budget = { concurrent: 2, maxDetailLeases: 6, respectSaveData: true, pauseWhenHidden: true };
+const common = {
+  detail: issueDetailView,
+  params: (issue: { id: string; projectId: string }) => ({
+    projectId: issue.projectId, issueId: issue.id,
+  }),
+  preview: "auto",
+} as const;
+
+// The visible list stays paginated. Only the lean rows are warmed in bulk.
+export const issueNavigation = defineListDetail({
+  ...common, list: projectIssuesView,
+  warm: defineWarmPolicy({
+    detail, budget,
+    list: { window: { settleMs: 280, chunkSize: 75, maxRows: 400 } },
+  }),
+});
+
+// Once on detail, the live sibling index supplies the same header projection.
+export const siblingNavigation = defineListDetail({
+  ...common, list: projectIssueIndexView, warm: defineWarmPolicy({ detail, budget }),
+});
+export type IssuePreview = PreviewOf<typeof issueNavigation>;

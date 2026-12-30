@@ -127,6 +127,10 @@ import {
   type TableMeta,
   type ViewDef,
 } from "./query.js";
+import { DetailIndex, type AutoDetail, type ResolvedDetail, type ResolveDetailOptions } from "./detail-runtime.js";
+import type { ListDetailDef } from "./list-detail.js";
+import type { ViewRowOf } from "./surface.js";
+import type { BindListDetailOptions, ListDetailBinding, ListDetailRouter } from "./list-detail-warming.js";
 import type { ActionDef } from "./action.js";
 import {
   createSubmissionTracker,
@@ -461,6 +465,8 @@ export interface ClientInspectSnapshot {
     readonly sampleRows?: ReadonlyArray<unknown>;
   }>;
   readonly preloadCount: number;
+  /** Last observed coverage and active warm leases, without reading user accessors. */
+  readonly listDetails?: ReturnType<DetailIndex["inspect"]>;
   /** Passive scheduler & warm-cache snapshot (reading `inspect()` never starts or retains queries). */
   readonly scheduler: SchedulerInspectSnapshot;
 }
@@ -476,6 +482,13 @@ export interface MountViewOptions {
 export interface IvmClient {
   readonly tx: ClientTx;
   readonly lastWatermark: bigint;
+  /** Reuse a confirmed projection while a borrowed detail mount validates membership. */
+  resolveDetail<N extends ListDetailDef<any, any, any>>(definition: N, options: ResolveDetailOptions<N>): ResolvedDetail<N>;
+  resolveViewDetail<D extends ViewDef<any, any>>(view: D, options: ResolveDetailOptions<AutoDetail<D>>): ResolvedDetail<AutoDetail<D>>;
+  bindListDetail<L extends ViewDef<any, any>, D extends ViewDef<any, any>, P extends object, R extends ListDetailRouter = ListDetailRouter>(
+    definition: ListDetailDef<L, D, P>, options: BindListDetailOptions<ViewRowOf<L>, R>,
+  ): ListDetailBinding<ViewRowOf<L>>;
+  clearPreviews(): void;
   /** TanStack DB client backing per-client `collectionOptions()` materialization. */
   readonly dbClient: DbClient;
   /** Built-in reactive system status (`online`, `queuedMutations`, `pendingMutations`, `activeCuts`, `watermark`). */
@@ -1072,6 +1085,19 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   #_rLim?: number;
   #_sMore = false;
   #_conf = false;
+  #detailFailed = false;
+
+  detailPhysical(): MountRuntime { return this.sharedPhysical?.runtime ?? this; }
+
+  detailPhase(): "disposed" | "waiting" | "failed" | "confirmed" {
+    if (this.#disposed) return "disposed";
+    if (this.sharedPhysical) return this.sharedPhysical.runtime.detailPhase();
+    if (this.#detailFailed) return "failed" as const;
+    return this.#_conf && !this.#_awP && !this.#_awS && !this.#_lVal ? "confirmed" as const : "waiting" as const;
+  }
+
+  detailEntry(key: string) { return this.#exposed.get(key); }
+
   #_initFl = false;
   #_reconc = false;
   #_flWin = false;
@@ -1833,6 +1859,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   #sendParams(next: Params): void {
     this.#currentParams = next;
     this.#paramEpoch += 1;
+    this.#detailFailed = false;
+    this.#client.details.transition(this);
     this.#_initFl = false;
     this.#_conf = false;
     this.#dropHold("page");
@@ -1922,6 +1950,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       watermark: frame.watermark,
       deltaCount: frame.deltas.length,
     });
+    const notifyDetail = !this.#_conf || this.#_lVal || this.#detailFailed;
     const settledParam = this.#_awP && !isEarlierEpoch;
     if (settledParam) {
       this.#_awP = false;
@@ -2077,9 +2106,11 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         targetRows !== undefined &&
         this.#_cLim !== undefined &&
         this.#_cLim < targetRows;
+      this.#detailFailed = false;
       if (!isPartialEmptyPrefix) {
         this.#setLoading(false);
       }
+      if (notifyDetail) this.#client.details.transition(this);
     }
   }
 
@@ -2135,6 +2166,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     if (msgType === "setLimit") this.#dropHold("page");
     else this.#clearHolds(true);
+    if (msgType === "subscribe" || msgType === "updateParams") {
+      this.#detailFailed = true;
+      this.#client.details.transition(this);
+    }
     if (msgType === "subscribe") {
       this.#_initFl = this.#_awS = false;
       this.#setLoading(false);
@@ -2599,6 +2634,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.#paramEpoch += 1;
     this.#_awP = true;
     this.#_awS = true;
+    this.#detailFailed = false;
+    this.#client.details.transition(this);
     this.#_reconc = true;
     this.#_iRef.clear();
     if (this.#client.hasForegroundLease(this.cutId)) {
@@ -2759,6 +2796,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   dispose(): void {
     if (this.#disposed) return;
+    if (this.#client.details.deferDispose(this)) return;
     this.#disposed = true;
     this.#_pWin = undefined;
     this.#client.cancelBorrowedWarm(this.cutId, "disposed");
@@ -2952,7 +2990,9 @@ class ClientRuntime implements IvmClient {
   readonly tx: ClientTx;
   readonly status: LiveValue<ClientStatus>;
 
+  readonly details: DetailIndex;
   constructor(config: ClientConfig) {
+    this.details = new DetailIndex(this.mounts, () => this.isOnline, config.scheduler?.clock);
     this.transport = config.transport;
     this.#_oDb = !config.dbClient;
     this.dbClient = config.dbClient ?? new DbClient();
@@ -4033,9 +4073,36 @@ class ClientRuntime implements IvmClient {
     }
 
     this.#_mH.set(handle, controller);
+    this.details.delegate(handle, () => released ? undefined : delegate);
     this.#_mC.add(controller);
     return handle;
   }
+
+  resolveDetail<N extends ListDetailDef<any, any, any>>(definition: N, options: ResolveDetailOptions<N>): ResolvedDetail<N> {
+    return this.details.resolve(definition.detail, options, definition);
+  }
+
+  resolveViewDetail<D extends ViewDef<any, any>>(view: D, options: ResolveDetailOptions<AutoDetail<D>>): ResolvedDetail<AutoDetail<D>> {
+    return this.details.resolve(view, options);
+  }
+
+  bindListDetail<L extends ViewDef<any, any>, D extends ViewDef<any, any>, P extends object, R extends ListDetailRouter = ListDetailRouter>(
+    definition: ListDetailDef<L, D, P>, options: BindListDetailOptions<ViewRowOf<L>, R>,
+  ): ListDetailBinding<ViewRowOf<L>> {
+    const handoffMs = definition.warm ? definition.warm.retain?.handoffMs : undefined;
+    if (!definition.__bind) throw new TypeError("Expected a defineListDetail declaration");
+    const binding = definition.__bind(this, definition, {
+      ...options,
+      onDispose: () => {
+        this.details.forget(binding);
+        options.onDispose?.();
+      },
+    }, row => this.details.handoff(definition, options.list, row, handoffMs));
+    this.details.own(binding);
+    return binding;
+  }
+
+  clearPreviews(): void { this.details.clear(); }
 
   mount<Out>(view: DerivedValueDef<Out, any, any>): MountedDerivedValue<Out>;
   mount<BaseRow, OutRow>(
@@ -4179,6 +4246,7 @@ class ClientRuntime implements IvmClient {
   #registerRuntime(runtime: MountRuntime, foreground = true): MountRuntime {
     if (foreground) this.#_fg.add(runtime.cutId);
     this.mounts.set(runtime.cutId, runtime);
+    if (foreground) this.details.register(runtime);
     this.notifyStatus();
     if (foreground) this.#emitMountEvent(runtime, false);
     return runtime;
@@ -4249,6 +4317,7 @@ class ClientRuntime implements IvmClient {
       },
     ): MountRuntime => {
       this.#_fg.add(runtime.cutId);
+      this.details.register(runtime);
       runtime.promoteToForeground(
         compactObj({
           declaredLimit,
@@ -4460,6 +4529,7 @@ class ClientRuntime implements IvmClient {
     this.#_fg.delete(runtime.cutId);
     this.#scheduler.unregisterCut(runtime.cutId);
     this.mounts.delete(runtime.cutId);
+    this.details.unregister(runtime);
     for (const [key, entry] of this.#preloads) {
       if (entry.runtime === runtime) {
         clearTimeout(entry.timer);
@@ -5031,6 +5101,7 @@ class ClientRuntime implements IvmClient {
     if (this.#disposed) return;
     // Invalidate session generation & cancel all scheduled jobs/timers/permits FIRST!
     this.#_sEp += 1;
+    this.details.reset();
     this.#scheduler.resetSession("session-reset");
     this.#_relNetH();
     // Reject late callbacks from prior account / session before rebinding
@@ -5084,6 +5155,7 @@ class ClientRuntime implements IvmClient {
     for (const runtime of [...this.mounts.values()]) {
       if (!this.#_isPre(runtime)) runtime.resetForSession();
     }
+    this.details.resume();
     tryCall((this.transport as { reconnect?: () => void }).reconnect);
 
     this.notifyStatus();
@@ -5220,6 +5292,7 @@ class ClientRuntime implements IvmClient {
       return;
     }
     if (frame.cutId === "@resync") {
+      this.details.clear();
       this.#scheduler.resetSession("resync");
       for (const key of [...this.#preloads.keys()]) {
         this.#cancelPreload(key);
@@ -5379,6 +5452,7 @@ class ClientRuntime implements IvmClient {
       localTables,
       localTableDetails,
       preloadCount: this.#preloads.size + this.#scheduler.parkedCount,
+      listDetails: this.details.inspect(),
       scheduler: this.#scheduler.inspect(),
     };
   }
@@ -5399,6 +5473,7 @@ class ClientRuntime implements IvmClient {
   #tearDownSync(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.details.reset(true);
     this.#scheduler.dispose();
     this.#_relNetH();
     this.#clearLocalTimers();

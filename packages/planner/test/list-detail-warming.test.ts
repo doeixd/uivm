@@ -1,0 +1,306 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createLiveValue } from "@doeixd/uivm-core";
+import { bindListDetail, defineWarmPolicy, evaluateWarmPolicy, type WarmPolicy } from "../src/list-detail-warming.js";
+import type { IvmClient, MountedView } from "../src/client.js";
+import { defineListDetail, type ListDetailDef } from "../src/list-detail.js";
+import { eq, param, table, type ViewDef } from "../src/query.js";
+import { view } from "../src/view-builder.js";
+import { createMemoryHarness } from "../src/testing.js";
+import { defineRoute, defineRouter, redirect } from "../src/router.js";
+import { createMemoryUrlAdapter } from "../src/url.js";
+
+type Row = { id: string; projectId: string };
+const policy = defineWarmPolicy({
+  detail: {
+    focus: true, hover: { dwellMs: 50 }, touch: { visible: 2, settleMs: 350 },
+    adjacent: { before: 1, after: 1, extraInDirection: 1, decayMs: 2500 },
+  },
+  budget: { concurrent: 2, maxDetailLeases: 4 },
+});
+const order = ["a", "b", "c", "d", "e", "f"];
+const unsub = vi.fn();
+
+function setup(warm: WarmPolicy | false = policy) {
+  let ids = order;
+  let online = true;
+  let projectId = "p1";
+  const handles: Array<{ cancel: ReturnType<typeof vi.fn>; complete: () => void }> = [];
+  const status = { online };
+  const connection = new Set<(s: typeof status) => void>();
+  let invalidate = () => {};
+  const makeHandle = () => {
+    const id = String(handles.length);
+    const { promise: done, resolve } = Promise.withResolvers<void>();
+    let state = "running";
+    const handle = {
+      id, status: () => ({ state }),
+      cancel: vi.fn(() => { state = "cancelled"; resolve(); }),
+      complete() { state = "completed"; resolve(); },
+      done,
+    };
+    handles.push(handle);
+    return handle;
+  };
+  const preload = vi.fn(makeHandle);
+  const clearPreviews = vi.fn();
+  const client = {
+    status: createLiveValue(() => ({ online }), cb => { connection.add(cb); return () => connection.delete(cb); }),
+    hasForegroundCut: () => false, preload, clearPreviews,
+  } as unknown as IvmClient;
+  const prefetchMore = vi.fn();
+  const warmWindow = vi.fn(makeHandle);
+  const list = {
+    value: (id: string) => ids.includes(id) ? { id, projectId } : undefined,
+    params: () => ({ projectId: [projectId] }),
+    rows: { subscribe(cb: () => void) { invalidate = cb; return unsub; } },
+    windowLimit: () => 25, hasMore: () => true, prefetchMore, warmWindow,
+  } as unknown as MountedView<Row>;
+  const definition = {
+    list: { plan: { rootKeyColumn: "id" } }, detail: { name: "detail" },
+    params: (row: Row) => ({ projectId: row.projectId, issueId: row.id }), warm,
+  } as unknown as ListDetailDef<ViewDef<any, Row>>;
+  const router = { navigate: vi.fn(), href: vi.fn((_, p) => "/issues/" + p.issueId) };
+  const release = vi.fn();
+  const handoff = vi.fn((row: Row) => ({ eligible: row.id === "a", release }));
+  const bind = () => bindListDetail(client, definition, {
+    list, order: () => ids, router, route: "detail", query: () => ({ search: "test" }),
+  }, handoff);
+  return {
+    nav: bind(), bind, preload, handles, clearPreviews, prefetchMore, warmWindow, router, handoff, release,
+    reorder(next: string[]) { ids = next; invalidate(); },
+    changeProject() { projectId = "p2"; invalidate(); },
+    setOnline(value: boolean) { online = value; for (const cb of connection) cb({ online }); },
+  };
+}
+
+describe("list/detail policy", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it("merges independent reasons, favors direction, decays and handles a missing anchor", () => {
+    const input = {
+      order, active: "c", direction: { delta: 1 as const, since: 0 },
+      intents: { focus: { id: "d", since: 0 } },
+      visible: { ids: ["d", "a", "f"], since: 0 },
+    };
+    const result = evaluateWarmPolicy(policy, { ...input, now: 350 });
+    expect(result.requests[0]).toEqual({
+      id: "d", priority: "user-visible", reasons: ["focus", "predicted", "adjacent", "touch"],
+    });
+    expect(result.requests.map(r => r.id)).toEqual(["d", "e", "b", "a"]);
+    expect(result.wakeAt).toBe(2500);
+    expect(evaluateWarmPolicy(policy, { ...input, now: 2500 }).requests.map(r => r.id)).toEqual(["d", "b", "a"]);
+    expect(evaluateWarmPolicy(policy, { order, now: 0, active: "x" }).requests).toEqual([]);
+  });
+
+  it("does not lose an overlapping hover on blur or restart dwell on duplicate intent", async () => {
+    const { nav, preload, handles } = setup();
+    nav.intent("a");
+    await vi.advanceTimersByTimeAsync(49);
+    nav.intent("a");
+    expect(preload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    nav.intent("a", "focus");
+    nav.cancelIntent("a", "focus");
+    expect(preload).toHaveBeenCalledTimes(1);
+    expect(handles[0]!.cancel).not.toHaveBeenCalled();
+    nav.cancelIntent("a");
+    expect(handles[0]!.cancel).toHaveBeenCalledTimes(1);
+    nav.intent("b");
+    nav.dispose();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(preload).toHaveBeenCalledTimes(1);
+    expect(unsub).toHaveBeenCalled();
+  });
+
+  it("bounds touch, releases on filter and scope changes, respects offline and cooldown", async () => {
+    const { nav, preload, handles, reorder, changeProject, setOnline, clearPreviews } = setup();
+    nav.visible(order);
+    await vi.advanceTimersByTimeAsync(349);
+    expect(preload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(preload).toHaveBeenCalledTimes(2);
+    reorder(["b", "c"]);
+    await Promise.resolve();
+    expect(handles[0]!.cancel).toHaveBeenCalled();
+    changeProject();
+    await Promise.resolve();
+    expect(handles[1]!.cancel).toHaveBeenCalled();
+    setOnline(false);
+    nav.intent("b", "focus");
+    expect(preload).toHaveBeenCalledTimes(2);
+    setOnline(true);
+    expect(preload).toHaveBeenCalledTimes(3);
+    nav.clear({ cooldownMs: 750 });
+    expect(clearPreviews).toHaveBeenCalled();
+    nav.intent("b", "focus");
+    await vi.advanceTimersByTimeAsync(749);
+    expect(preload).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(preload).toHaveBeenCalledTimes(4);
+    nav.dispose();
+  });
+
+  it("keeps native link gestures and only overrides the hold for a proven preview", () => {
+    const { nav, router, preload, handoff, handles } = setup();
+    const link = nav.link(() => ({ id: "a", projectId: "p1" }));
+    expect(link.href()).toBe("/issues/a");
+    link.onClick(new MouseEvent("click", { ctrlKey: true }));
+    link.onClick(new MouseEvent("click", { button: 1 }));
+    expect(handoff).not.toHaveBeenCalled();
+    nav.intent("a");
+    const click = new MouseEvent("click", { cancelable: true });
+    link.onClick(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(preload).toHaveBeenCalledWith(expect.anything(), { projectId: "p1", issueId: "a" }, expect.objectContaining({ priority: "critical" }));
+    expect(router.navigate).toHaveBeenCalledWith("detail", { projectId: "p1", issueId: "a" }, { search: "test" }, {
+      transition: { holdMs: 0, waitFor: [] }, onAbandon: expect.any(Function),
+    });
+    nav.open("b");
+    expect(router.navigate.mock.lastCall?.[3].transition).toBeUndefined();
+    nav.dispose();
+    expect(handles[1]!.cancel).not.toHaveBeenCalled();
+  });
+
+  it("navigates by key in current order with warming disabled and unwinds failed handoffs", () => {
+    const { nav, reorder, router, preload, release } = setup(false);
+    nav.active("b");
+    reorder(["d", "b", "a"]);
+    expect(nav.step(1)).toBe(true);
+    expect(router.navigate.mock.lastCall?.[1].issueId).toBe("a");
+    reorder(["d", "b"]);
+    expect(nav.step(1)).toBe(false);
+    router.navigate.mockImplementationOnce(() => { throw new Error("abandoned"); });
+    expect(() => nav.open("b")).toThrow("abandoned");
+    expect(release).toHaveBeenCalledOnce();
+    expect(preload).not.toHaveBeenCalled();
+    nav.dispose();
+  });
+
+  it("uses hidden list warming, deduplicates near-end interest and refuses uncapped bulk", async () => {
+    const { nav, prefetchMore, warmWindow, handles, preload } = setup({
+      list: { nearEnd: { rows: 2, prefetchMore: 25 }, window: { settleMs: 280, maxRows: 400, chunkSize: 75 } },
+      detail: { bulk: { view: {} as ViewDef, params: p => p, enabled: "opt-in", maxRows: 400, chunkSize: 75, settleMs: 0 } },
+    });
+    nav.visible(["e"]);
+    nav.visible(["f"]);
+    expect(prefetchMore).toHaveBeenCalledExactlyOnceWith(25, { priority: "user-visible" });
+    expect(warmWindow).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(280);
+    expect(warmWindow).toHaveBeenCalledExactlyOnceWith({ priority: "background", maxRows: 400, chunkSize: 75 });
+    expect(preload).not.toHaveBeenCalled();
+    expect(nav.inspect().blocked).toBe("bulk-byte-ceiling-unsupported");
+    nav.dispose();
+    expect(handles[0]!.cancel).toHaveBeenCalled();
+  });
+
+  it("reverses prediction and fills available slots only as previous requests settle", async () => {
+    const { nav, preload, handles } = setup();
+    nav.direction(1);
+    nav.active("c");
+    expect(preload).toHaveBeenCalledTimes(2);
+    handles[0]!.complete();
+    await Promise.resolve();
+    expect(preload).toHaveBeenCalledTimes(3);
+    nav.direction(-1);
+    expect(handles[1]!.cancel).toHaveBeenCalled();
+    expect(nav.inspect().leases.some(l => l.reasons.includes("predicted"))).toBe(true);
+    nav.dispose();
+  });
+
+  it("respects clear cooldown on remount while keeping click-to-open available", async () => {
+    const { nav, bind, preload } = setup();
+    nav.clear({ cooldownMs: 100 });
+    nav.dispose();
+    const next = bind();
+    next.intent("b", "focus");
+    expect(preload).not.toHaveBeenCalled();
+    expect(next.open("a")).toBe(true);
+    expect(preload).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(preload).toHaveBeenCalledTimes(2);
+    next.dispose();
+  });
+});
+
+it("shares one physical detail request across owners and foreground adoption", async () => {
+  const tickets = table<{ id: string; title: string }>("tickets");
+  const list = view("list", {
+    from: { tickets },
+    query: (q, t) => q.from({ t: t.tickets }).select(({ t }) => ({ id: t.id, title: t.title })),
+  });
+  const detail = view("detail", {
+    from: { tickets }, params: { ticketId: param.string() },
+    query: (q, t, p) => q.from({ t: t.tickets }).where(({ t }) => eq(t.id, p.ticketId))
+      .select(({ t }) => ({ id: t.id, title: t.title })),
+  });
+  const relation = defineListDetail({
+    list, detail, params: row => ({ ticketId: row.id }), warm: { focus: true },
+  });
+  const h = createMemoryHarness({
+    views: [list, detail], tables: [tickets], initialData: {
+      tickets: [{ id: "one", title: "Work" }, { id: "two", title: "Other" }],
+    },
+  });
+  try {
+    const source = h.client.mount(list);
+    await h.flush();
+    const order = vi.fn(() => source.rows.keys());
+    let subscriptions = 0;
+    h.transport.server.onMessage(m => { if (m.type === "subscribe" && m.view === detail.name) subscriptions++; });
+    const a = h.client.bindListDetail(relation, { list: source });
+    const b = h.client.bindListDetail(relation, { list: source, order, orderSource: source.rows });
+    a.intent("one", "focus");
+    b.intent("one", "focus");
+    a.dispose();
+    await vi.waitFor(() => expect(subscriptions).toBe(1));
+    await h.client.tx.update(tickets, "two", row => ({ ...row, title: "Changed" })).settled;
+    await h.flush();
+    expect(source.value("two")?.title).toBe("Changed");
+    expect(order).toHaveBeenCalledTimes(1);
+    b.prepare("one");
+    b.dispose();
+    source.dispose();
+    const mounted = h.client.mount(detail, { params: { ticketId: "one" } });
+    await h.flush();
+    expect(mounted.first()?.title).toBe("Work");
+    expect(subscriptions).toBe(1);
+    mounted.dispose();
+  } finally {
+    await h.dispose();
+  }
+});
+
+it("releases abandoned handoffs on blockers, redirects, supersession and router disposal", async () => {
+  const h = createMemoryHarness({ views: [], tables: [] });
+  const router = defineRouter({ routes: [
+    defineRoute({ id: "home", path: "/" }),
+    defineRoute({ id: "detail", path: "/detail" }),
+    defineRoute({ id: "redirect", path: "/redirect", beforeEnter: () => redirect("/") }),
+  ] as const }).createClientRouter(h.client, { adapter: createMemoryUrlAdapter("/") });
+  const release = vi.fn();
+  const opts = { onAbandon: release, transition: { holdMs: 0 } };
+  try {
+    const unblock = router.block(() => true);
+    router.navigate("detail", {}, {}, opts);
+    expect(release).toHaveBeenCalledTimes(1);
+    unblock();
+    router.navigate("detail", {}, {}, opts);
+    expect(release).toHaveBeenCalledTimes(1);
+    router.navigate("redirect", {}, {}, opts);
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(router.current().transitionOverride).toBeUndefined();
+    const gate = Promise.withResolvers<boolean>();
+    router.block(() => gate.promise);
+    router.navigate("detail", {}, {}, opts);
+    router.navigate("detail", {}, {}, opts);
+    expect(release).toHaveBeenCalledTimes(3);
+    router.dispose();
+    gate.resolve(false);
+    await Promise.resolve();
+    expect(release).toHaveBeenCalledTimes(4);
+  } finally {
+    router.dispose();
+    await h.dispose();
+  }
+});

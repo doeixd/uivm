@@ -31,8 +31,8 @@ import {
   TrashIcon,
 } from "../icons.js";
 import { EmptyState } from "../EmptyState.js";
-import type { WarmableMountedView } from "../issue-warming.js";
-import { FeedbackService, RouterService, WarmingService } from "../services.js";
+import { issueNavigation, type IssuePreview } from "../../shared/issue-navigation.js";
+import { ClientService, FeedbackService, RouterService, WarmingService } from "../services.js";
 
 const NEXT_STATUS: Record<IssueStatus, IssueStatus> = {
   backlog: "in_progress",
@@ -136,11 +136,25 @@ export const IssuesPage = defineSurface(
       router: RouterService,
       feedback: FeedbackService,
       warming: WarmingService,
+      client: ClientService,
     },
   },
   (req, props?: { readonly params?: Readonly<Record<string, string>> }) => {
     const pinnedProjectId =
       props?.params?.projectId || req.services.router.params().projectId || "p-core";
+
+    const nav = req.services.client.bindListDetail(
+      req.services.warming.enabled ? issueNavigation : { ...issueNavigation, warm: false },
+      {
+        list: req.views.projectIssues,
+        orderSource: req.views.issues.rows,
+        order: () => req.views.issues.rows.keys(),
+        router: req.services.router,
+        route: "issueDetail",
+        query: () => req.state.filters.get(),
+      },
+    );
+    onCleanup(req.services.warming.attach(nav));
 
     useHead(() => ({
       title: `${req.views.project.first()?.name ?? "Issues"} · Issues — Pulse`,
@@ -207,9 +221,6 @@ export const IssuesPage = defineSurface(
     });
 
     const actions = createIssueActions(req.writes.issues, rowTx, (id, tx) => {
-      if (req.state.ui.get().previewIssue?.id === id) {
-        req.state.ui.set({ previewIssue: null });
-      }
       const existingPin = req.state.pins.get(id);
       if (existingPin) {
         req.state.pins.delete(id);
@@ -244,13 +255,13 @@ export const IssuesPage = defineSurface(
     const focusRowById = (id: string | null) => {
       req.state.ui.set({ focusedIssueId: id ?? "" });
       if (id) {
-        req.services.warming.scheduleIssueHover(pinnedProjectId, id, { immediate: true });
+        nav.intent(id, "focus");
         const rowEl = listEl?.querySelector(`[data-issue-row="${id}"]`);
         if (rowEl && typeof (rowEl as HTMLElement).scrollIntoView === "function") {
           (rowEl as HTMLElement).scrollIntoView({ block: "nearest" });
         }
       } else {
-        req.services.warming.cancelIssueHover();
+        nav.cancelIntent(undefined, "focus");
       }
     };
 
@@ -271,68 +282,12 @@ export const IssuesPage = defineSurface(
       focusRowById(ids[nextIdx] ?? null);
     };
 
-    const rememberPreview = (cur: {
-      readonly id: string;
-      readonly projectId: string;
-      readonly key: string;
-      readonly title: string;
-      readonly status: IssueStatus;
-      readonly priority: IssuePriority;
-      readonly assignee: string;
-    }) => {
-      const ids = req.views.issues.rows.keys();
-      const previews: Record<string, {
-        readonly id: string;
-        readonly projectId: string;
-        readonly key: string;
-        readonly title: string;
-        readonly status: IssueStatus;
-        readonly priority: IssuePriority;
-        readonly assignee: string;
-      }> = {};
-      // Until the live index arrives only nearby stepper targets need previews.
-      const index = ids.indexOf(cur.id);
-      for (const rowId of ids.slice(Math.max(0, index - 8), index + 9)) {
-        const item = req.views.issues.value(rowId);
-        if (item) {
-          previews[rowId] = {
-            id: item.id,
-            projectId: item.projectId,
-            key: item.key,
-            title: item.title,
-            status: item.status,
-            priority: item.priority,
-            assignee: item.assignee,
-          };
-        }
-      }
-      req.services.warming.prepareDetailNavigation(cur.projectId, cur.id);
+    const openIssue = (issue: IssuePreview) => {
       req.state.ui.set({
-        focusedIssueId: cur.id,
-        previewIssue: {
-          id: cur.id,
-          projectId: cur.projectId,
-          key: cur.key,
-          title: cur.title,
-          status: cur.status,
-          priority: cur.priority,
-          assignee: cur.assignee,
-        },
-        ...(ids.length > 0 && cur.projectId === pinnedProjectId
-          ? { siblingList: { projectId: pinnedProjectId, ids, previews } }
-          : {}),
+        focusedIssueId: issue.id,
+        siblingList: { projectId: pinnedProjectId, ids: req.views.issues.rows.keys() },
       });
-    };
-
-    const openIssue = (issue: Parameters<typeof rememberPreview>[0]) => {
-      rememberPreview(issue);
-      // A confirmed list row is enough to render the detail shell immediately.
-      req.services.router.navigate(
-        "issueDetail",
-        { projectId: issue.projectId, issueId: issue.id },
-        req.state.filters.get(),
-        { transition: { holdMs: 0, waitFor: [] } },
-      );
+      nav.open(issue.id);
     };
 
     const openFocused = (): boolean => {
@@ -622,7 +577,7 @@ export const IssuesPage = defineSurface(
     const prefetchMoreIssues = (delta: number, priority: Priority = "user-visible") => {
       if (delta <= 0) return;
       if (req.views.projectIssues.hasMore()) {
-        (req.views.projectIssues as WarmableMountedView).prefetchMore(delta, { priority });
+        req.views.projectIssues.prefetchMore(delta, { priority });
       }
     };
 
@@ -723,15 +678,6 @@ export const IssuesPage = defineSurface(
       },
     );
 
-    // Cooperative background warming behind the 25-row visible cap + 1 bulk project detail cut!
-    effect(() => {
-      const loading = req.views.projectIssues.loading();
-      const hasMore = req.views.projectIssues.hasMore();
-      if (loading) return;
-      void hasMore;
-      req.services.warming.warmProjectList(pinnedProjectId, req.views.projectIssues);
-    });
-
     let lastIntersectionPrefetchKey: string | null = null;
     effect(() => {
       const near = footerNearViewport();
@@ -751,24 +697,9 @@ export const IssuesPage = defineSurface(
       prefetchMoreIssues(25, "background");
     });
 
-    // On touch/mobile devices (no mouse hover), coordinator-managed warming of top 6 visible issues
-    // (automatically cancels obsolete warming when filters/project change or Clear Cache runs!).
-    effect(() => {
-      if (typeof window === "undefined" || !window.matchMedia?.("(hover: none)").matches) {
-        req.services.warming.cancelTouchWarm();
-        return;
-      }
-      if (req.views.projectIssues.loading()) {
-        req.services.warming.cancelTouchWarm();
-        return;
-      }
-      const topIds = req.views.issues.rows.keys().slice(0, 6);
-      req.services.warming.scheduleTouchWarm(pinnedProjectId, topIds);
-    });
-    onCleanup(() => {
-      req.services.warming.cancelTouchWarm();
-      req.services.warming.cancelIssueHover();
-    });
+    if (typeof window !== "undefined" && window.matchMedia?.("(hover: none)").matches) {
+      effect(() => nav.visible(req.views.projectIssues.loading() ? [] : req.views.issues.rows.keys().slice(0, 6)));
+    }
 
     return h.div({ class: "page" },
       // Compact page heading with live project name & exact server total vs loaded window!
@@ -885,43 +816,14 @@ export const IssuesPage = defineSurface(
         itemAttrs: (pinKey) => ({ class: "pinned-chip", "data-pin-key": pinKey }),
         render: (pin) => [
           h.a({
-            onPointerEnter: (pe) => {
-              if (pe.pointerType !== "mouse") return;
-              const p = pin();
-              req.services.warming.scheduleIssueHover(p.projectId, p.issueId, { dwellMs: 50 });
+            onPointerEnter: (event) => {
+              if (event.pointerType === "mouse" && pin().projectId === pinnedProjectId) nav.intent(pin().issueId);
             },
-            onPointerLeave: (pe) => {
-              if (pe.pointerType !== "mouse") return;
-              const p = pin();
-              req.services.warming.cancelIssueHover(p.projectId, p.issueId);
-            },
+            onPointerLeave: () => nav.cancelIntent(pin().issueId, "hover"),
             onFocus: () => {
-              const p = pin();
-              req.services.warming.scheduleIssueHover(p.projectId, p.issueId, { immediate: true });
+              if (pin().projectId === pinnedProjectId) nav.intent(pin().issueId, "focus");
             },
-            onBlur: () => {
-              const p = pin();
-              req.services.warming.cancelIssueHover(p.projectId, p.issueId);
-            },
-            onPointerDown: () => {
-              const p = pin();
-              const existing = req.views.issues.parent.value(p.issueId);
-              if (existing) rememberPreview(existing);
-              else {
-                req.services.warming.prepareDetailNavigation(p.projectId, p.issueId);
-                req.state.ui.set({
-                  previewIssue: {
-                    id: p.issueId,
-                    projectId: p.projectId,
-                    key: p.key,
-                    title: p.title,
-                    status: "backlog",
-                    priority: "medium",
-                    assignee: "—",
-                  },
-                });
-              }
-            },
+            onBlur: () => nav.cancelIntent(pin().issueId, "focus"),
             attrs: routerLink(
               req.services.router,
               "issueDetail",
@@ -958,10 +860,10 @@ export const IssuesPage = defineSurface(
               const id = (event.target as HTMLElement).dataset?.issueRow;
               if (!id || event.pointerType !== "mouse") return;
               if (event.type === "pointerleave") {
-                req.services.warming.cancelIssueHover(pinnedProjectId, id);
+                nav.cancelIntent(id, "hover");
               } else {
                 if (req.state.ui.get().focusedIssueId !== id) req.state.ui.set({ focusedIssueId: id });
-                req.services.warming.scheduleIssueHover(pinnedProjectId, id);
+                nav.intent(id);
               }
             };
             el.addEventListener("pointerenter", hover, true);
@@ -973,11 +875,11 @@ export const IssuesPage = defineSurface(
           },
           onFocusIn: event => {
             const id = (event.target as HTMLElement).dataset.openIssue;
-            if (id) req.services.warming.scheduleIssueHover(pinnedProjectId, id, { immediate: true });
+            if (id) nav.intent(id, "focus");
           },
           onFocusOut: event => {
             const id = (event.target as HTMLElement).dataset.openIssue;
-            if (id) req.services.warming.cancelIssueHover(pinnedProjectId, id);
+            if (id) nav.cancelIntent(id, "focus");
           },
           onClick: event => {
             if (event.defaultPrevented || event.button !== 0) return;

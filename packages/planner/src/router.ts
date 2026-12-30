@@ -744,6 +744,8 @@ export interface RouterConfig<
 }
 
 export interface RouterNavigationOptions {
+  /** Release resources reserved for this destination if blocked, redirected, superseded or disposed. */
+  readonly onAbandon?: () => void;
   readonly history?: "push" | "replace";
   readonly scroll?: boolean;
   /** Optional per-navigation transition override (takes highest precedence over route/outlet policy). */
@@ -1724,6 +1726,7 @@ export function defineRouter<
       let navSeq = 0;
       let activeNavController: AbortController | undefined;
       let activeNavHoldRelease: (() => void) | undefined;
+      let abandonDestination: (() => void) | undefined;
       let activeNavHoldSeq = 0;
       let activeSpeculativeCancels: Array<() => void> = [];
       let activeSpeculativeController: AbortController | undefined;
@@ -1732,11 +1735,17 @@ export function defineRouter<
       let ignoringAdapter = false;
       let initialized = false;
 
+      const abandon = () => {
+        const release = abandonDestination;
+        abandonDestination = undefined;
+        release?.();
+      };
       const releaseNavHold = (seq?: number) => {
         if (seq !== undefined && seq !== activeNavHoldSeq) return;
         activeNavHoldRelease?.();
         activeNavHoldRelease = undefined;
         activeNavHoldSeq = 0;
+        abandon();
       };
 
       const flushDeferredSpecCancel = () => pendingDeferredSpecCancel?.();
@@ -1965,6 +1974,9 @@ export function defineRouter<
           recentUrls.unshift(committed.url);
           if (recentUrls.length > 32) recentUrls.length = 32;
         }
+        // From here ownership belongs to the new route, including during
+        // synchronous navigation triggered inside a route-table listener.
+        if (!same && !committed.notFound) abandonDestination = undefined;
         currentMatch = committed;
         syncRouteTable(committed);
         for (const qs of querySyncs) qs.syncFromUrl(committed.url);
@@ -2056,6 +2068,7 @@ export function defineRouter<
         };
 
         const applyRedirect = (redir: RouteRedirect) => {
+          abandon();
           const nextHops = hops + 1;
           if (nextHops > MAX_REDIRECTS) {
             abortGuard();
@@ -2069,6 +2082,7 @@ export function defineRouter<
             false,
             {
               ...navOpts,
+              ...(navOpts?.onAbandon ? { transition: undefined, onAbandon: undefined } : {}),
               history: nextReplace ? "replace" : navOpts?.history,
             },
             seq,
@@ -2080,7 +2094,7 @@ export function defineRouter<
 
         const applyNotFound = (nf: RouteNotFound) => {
           const { match: nfMatch } = createNotFoundNodeAndMatch(candidate.url, nf.message);
-          finalizeCommit(nfMatch, fromPopState, navOpts, forcedReplace, isInitial, seq);
+          finalizeCommit(nfMatch, fromPopState, navOpts?.onAbandon ? { ...navOpts, transition: undefined } : navOpts, forcedReplace, isInitial, seq);
         };
 
         for (let i = 0; i < candidate.chain.length; i++) {
@@ -2156,16 +2170,20 @@ export function defineRouter<
         fromPopState: boolean,
         navOpts?: RouterNavigationOptions,
       ) => {
-        if (disposed) return;
+        if (disposed) return navOpts?.onAbandon?.();
         const seq = ++navSeq;
         if (activeNavController) {
           const previous = activeNavController;
           activeNavController = undefined;
           previous.abort();
-          if (disposed || seq !== navSeq) return;
+          if (disposed || seq !== navSeq) return navOpts?.onAbandon?.();
         }
         releaseNavHold();
-        if (disposed || seq !== navSeq) return;
+        if (disposed || seq !== navSeq) return navOpts?.onAbandon?.();
+        if (navOpts?.onAbandon) {
+          activeNavHoldSeq = seq;
+          abandonDestination = navOpts.onAbandon;
+        }
 
         const initialTarget = matchNode(nextUrl).match;
         const sameTarget =
