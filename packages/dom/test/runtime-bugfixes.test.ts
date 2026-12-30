@@ -149,6 +149,54 @@ describe("1. DevTools bugfixes", () => {
     };
   }
 
+  it("focuses the selected section and keeps expanded JSON and focus during automatic refresh", async () => {
+    const mock = makeMockClient(baseSnapshot());
+    const dt = mountDevtools(mock.client, { target: root });
+    try {
+      const open = root.querySelector<HTMLButtonElement>("[data-uivm-devtools-toggle]")!;
+      open.focus();
+      open.click();
+      expect(document.activeElement?.getAttribute("aria-pressed")).toBe("true");
+      root.querySelector<HTMLElement>(".uvdt-ch")!.click();
+      root.querySelector("details")!.open = true;
+      root.querySelector<HTMLButtonElement>("details button")!.focus();
+      mock.setSnap({ ...baseSnapshot(), lastWatermark: 2n });
+      mock.emitEvent({ type: "cut:frame" });
+      await Promise.resolve();
+      expect(root.querySelector("details")!.open).toBe(true);
+      expect(document.activeElement).toBe(root.querySelector("details button"));
+    } finally {
+      dt.unmount();
+    }
+  });
+
+  it("updates row counts beyond record 64 after touch scrolling settles", async () => {
+    vi.useFakeTimers();
+    const snap = baseSnapshot();
+    const tables = Array.from({ length: 65 }, (_, i) => ({ ...snap.localTableDetails![0]!, name: "item" + i, singleton: false }));
+    const mock = makeMockClient({ ...snap, localTableDetails: tables });
+    const dt = mountDevtools(mock.client, { target: root, initiallyOpen: true });
+    try {
+      root.querySelector<HTMLButtonElement>('[data-uivm-devtools-tab="state"]')!.click();
+      const body = root.querySelector(".uvdt-body")!;
+      body.dispatchEvent(new PointerEvent("pointerdown", { button: 0, pointerId: 3 }));
+      window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 5 }));
+      tables[64]!.rows = 47;
+      mock.emitEvent({ type: "cut:frame" });
+      await vi.advanceTimersByTimeAsync(160);
+      expect(body.textContent).not.toContain("47 rows");
+      window.dispatchEvent(new PointerEvent("pointercancel", { pointerId: 3 }));
+      await vi.advanceTimersByTimeAsync(80);
+      body.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(80);
+      expect(body.textContent).not.toContain("47 rows");
+      await vi.advanceTimersByTimeAsync(80);
+      expect(body.textContent).toContain("47 rows");
+    } finally {
+      dt.unmount();
+    }
+  });
+
   it("1.1 ignores non-primary pointerdown, unfreezes on window blur / contextmenu / setOpen, and defers Activity updates during pointerdown", async () => {
     const mock = makeMockClient(baseSnapshot());
     const dt = mountDevtools(mock.client, { target: root, initiallyOpen: true });
@@ -160,7 +208,7 @@ describe("1. DevTools bugfixes", () => {
     mock.setSnap({ ...baseSnapshot(), lastWatermark: 2n, activeCuts: [], derivedViews: [] });
     mock.emitEvent({ type: "cut:dispose", view: "tasks" });
     await Promise.resolve();
-    expect(panel.textContent).toContain("No active views mounted.");
+    expect(panel.textContent).toContain("No active queries.");
 
     // Switch to Activity tab & hold primary button down
     (panel.querySelector('[data-uivm-devtools-tab="events"]') as HTMLButtonElement).click();
@@ -305,7 +353,7 @@ describe("1. DevTools bugfixes", () => {
     mock.emitEvent({ type: "cut:frame", view: "tasks", deltaCount: 0, watermark: 1n });
     await Promise.resolve();
     expect(panel.textContent).toContain("hydrating");
-    expect(panel.textContent).toContain("broadcast");
+    expect(panel.textContent).toContain("Shared across tabs");
 
     // Scheduler: change activeCuts.length only
     (panel.querySelector('[data-uivm-devtools-tab="scheduler"]') as HTMLButtonElement).click();

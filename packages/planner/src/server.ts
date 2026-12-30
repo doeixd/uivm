@@ -6,6 +6,7 @@ import {
   deepEquals,
   type Collection,
 } from "@tanstack/db";
+import { Deferred, Effect, Exit, Fiber, Queue } from "effect";
 import {
   AsyncResult,
   IvmAuthError,
@@ -73,6 +74,7 @@ import {
 import type { CompiledPlanBundle, CompiledViewPlan, PushdownPredicateIr } from "./optimizer.js";
 import { applyTableDefaults, getTableMeta, type Table, type TableMeta, type ViewDef } from "./query.js";
 import type { ClientMessage, ServerMessage, Transport } from "./transport.js";
+import { getTransportRouting } from "./transport-internal.js";
 
 export {
   defineAction,
@@ -243,6 +245,8 @@ export interface IvmServer {
    * detached on `server.close()`.
    */
   attachTransport(transport: Transport): () => void;
+  /** True after `server.close()` has been called. */
+  readonly closed: boolean;
   close(): void;
 }
 
@@ -452,6 +456,7 @@ class SharedArrangement {
   private exposedRootManual?: ManualCollection<any>;
   private readonly rootRawRefs = new Map<string, unknown>();
   private readonly rootLiveKeyToKey = new Map<unknown, string>();
+  private cachedPriority: Priority | undefined;
 
   constructor(
     registryKey: string,
@@ -461,16 +466,37 @@ class SharedArrangement {
     private readonly zeroOverscan = false,
   ) {
     this.registryKey = registryKey;
-    this.build(params);
-    this.emit = true;
+    try {
+      this.build(params);
+      this.emit = true;
+    } catch (error) {
+      this.cleanup();
+      throw error;
+    }
+  }
+
+  addSubscriber(cut: CutSession): void {
+    this.subscribers.add(cut);
+    this.cachedPriority = undefined;
+  }
+
+  removeSubscriber(cut: CutSession): void {
+    this.subscribers.delete(cut);
+    this.cachedPriority = undefined;
+  }
+
+  invalidatePriority(): void {
+    this.cachedPriority = undefined;
   }
 
   effectivePriority(): Priority {
+    if (this.cachedPriority !== undefined) return this.cachedPriority;
     let best: Priority | undefined;
     for (const sub of this.subscribers) {
       best = best ? maxPriority(best, sub.priority) : sub.priority;
     }
-    return best ?? "user-visible";
+    this.cachedPriority = best ?? "user-visible";
+    return this.cachedPriority;
   }
 
   hasMoreBeyondLimit(effectiveLimit: number): boolean {
@@ -1098,6 +1124,7 @@ class SharedArrangement {
     this.includeEntries.clear();
     this.includeChangeToEntry.clear();
     this.subscribers.clear();
+    this.cachedPriority = undefined;
   }
 }
 
@@ -1196,18 +1223,37 @@ class CutSession {
   private limitOverride?: number;
   private zeroOverscan = false;
   priority: Priority = "user-visible";
+  readonly ownerTransport?: Transport;
+  readonly ownerConnId?: string;
+  readonly cutKey: string;
 
   constructor(
     private readonly ctx: SharedArrangementCtx & {
       readonly cutId: string;
+      readonly cutKey: string;
+      readonly ownerTransport?: Transport;
+      readonly ownerConnId?: string;
       readonly scopeId: string;
       readonly registry: ArrangementRegistry;
-      readonly send: (message: ServerMessage, priority: Priority, onSent?: () => void) => void;
+      readonly send: (
+        message: ServerMessage,
+        priority: Priority,
+        onSent?: () => void,
+        target?: { readonly transport?: Transport; readonly connId?: string },
+      ) => void;
       readonly getLsn: () => bigint;
       readonly supportsScheduledWindows: boolean;
       readonly advertisedCapabilities: readonly string[];
     },
-  ) {}
+  ) {
+    this.cutKey = ctx.cutKey;
+    this.ownerTransport = ctx.ownerTransport;
+    this.ownerConnId = ctx.ownerConnId;
+  }
+
+  getParamEpoch(): number {
+    return this.paramEpoch;
+  }
 
   start(
     params: Params = {},
@@ -1296,18 +1342,10 @@ class CutSession {
       options?.onSent?.();
       return;
     }
-    if (options?.paramEpoch !== undefined && options.paramEpoch < this.paramEpoch) {
+    const reqEpoch = options?.paramEpoch ?? 0;
+    if (reqEpoch !== this.paramEpoch) {
       options?.onSent?.();
       return;
-    }
-    if (options?.priority) {
-      if (!isForegroundPriority(options.priority) && isForegroundPriority(this.priority)) {
-        options?.onSent?.();
-        return;
-      }
-      if (isForegroundPriority(options.priority) && !isForegroundPriority(this.priority)) {
-        this.lastWindowReqId = 0;
-      }
     }
     if (options?.requestId !== undefined) {
       if (options.requestId < this.lastWindowReqId) {
@@ -1316,19 +1354,26 @@ class CutSession {
       }
       this.lastWindowReqId = options.requestId;
     }
-    if (options?.priority) {
+    if (
+      options?.priority &&
+      isForegroundPriority(options.priority) &&
+      priorityRank(options.priority) > priorityRank(this.priority)
+    ) {
       this.priority = options.priority;
+      this.current?.invalidatePriority();
     }
     const wantsUnbounded = nextLimit <= 0 && !this.ctx.plan.server.limit;
     const clamped = wantsUnbounded ? undefined : Math.max(1, Math.floor(nextLimit));
     const hasWindowReq = options?.requestId !== undefined && this.ctx.supportsScheduledWindows;
     const nextZeroOverscan = wantsUnbounded ? false : hasWindowReq ? true : this.zeroOverscan;
+    const responsePriority = options?.priority;
 
     if (this.limitOverride === clamped && this.zeroOverscan === nextZeroOverscan) {
       if (hasWindowReq) {
         // Deterministic completion fence even for duplicate unchanged limit!
         this.flush(true, {
           windowRequestId: options!.requestId!,
+          ...(responsePriority ? { priorityOverride: responsePriority } : {}),
           ...(options?.onSent ? { onSent: options.onSent } : {}),
         });
       } else {
@@ -1356,6 +1401,7 @@ class CutSession {
     if (diffs !== undefined) this.pending = diffs;
     this.flush(true, {
       ...(options?.requestId !== undefined ? { windowRequestId: options.requestId } : {}),
+      ...(responsePriority ? { priorityOverride: responsePriority } : {}),
       ...(options?.onSent ? { onSent: options.onSent } : {}),
     });
   }
@@ -1363,14 +1409,14 @@ class CutSession {
   setPriority(nextPriority: Priority, paramEpoch?: number): void {
     if (this.disposed) return;
     if (paramEpoch !== undefined && paramEpoch < this.paramEpoch) return;
-    if (isForegroundPriority(nextPriority)) {
-      this.lastWindowReqId = 0;
+    if (this.priority !== nextPriority) {
+      this.priority = nextPriority;
+      this.current?.invalidatePriority();
     }
-    this.priority = nextPriority;
   }
 
   effectivePriority(): Priority {
-    return this.current ? maxPriority(this.priority, this.current.effectivePriority()) : this.priority;
+    return this.current ? this.current.effectivePriority() : this.priority;
   }
 
   pushDelta(delta: RowDelta): void {
@@ -1389,6 +1435,7 @@ class CutSession {
     options?: {
       readonly windowRequestId?: number;
       readonly includeCapabilities?: boolean;
+      readonly priorityOverride?: Priority;
       readonly onSent?: () => void;
     },
   ): void {
@@ -1405,7 +1452,13 @@ class CutSession {
     }
     this.lastSentHasMore = hasMore;
     const lsn = this.ctx.getLsn();
-    const deltas = this.pending.map((delta) => makeDelta(delta, lsn));
+    const frameClock = clock(lsn, 0);
+    const deltas: Delta[] = this.pending.map((delta) => ({
+      path: delta.path,
+      value: delta.value,
+      weight: delta.weight,
+      clock: frameClock,
+    }));
     this.pending = [];
     const effectiveLimit = this.limitOverride ?? this.ctx.plan.server.limit?.count;
     let windowReady: WindowReadyMeta | undefined;
@@ -1430,7 +1483,19 @@ class CutSession {
         ? { capabilities: this.ctx.advertisedCapabilities }
         : {}),
     };
-    this.ctx.send({ type: "frame", frame }, this.effectivePriority(), options?.onSent);
+    const target =
+      this.ownerTransport !== undefined || this.ownerConnId !== undefined
+        ? {
+            ...(this.ownerTransport !== undefined ? { transport: this.ownerTransport } : {}),
+            ...(this.ownerConnId !== undefined ? { connId: this.ownerConnId } : {}),
+          }
+        : undefined;
+    this.ctx.send(
+      { type: "frame", frame },
+      options?.priorityOverride ?? this.effectivePriority(),
+      options?.onSent,
+      target,
+    );
   }
 
   get viewName(): string {
@@ -1471,6 +1536,11 @@ interface ServerInternals {
     params?: Params,
     options?: { readonly session?: unknown },
   ): Record<string, ReadonlyArray<Record<string, unknown>>>;
+  insertAsync(
+    table: Table<any, "server", any> | string,
+    row: Record<string, unknown>,
+    options?: ServerMutationOptions,
+  ): Promise<Record<string, unknown>>;
 }
 
 const serverInternals = new WeakMap<IvmServer, ServerInternals>();
@@ -1482,6 +1552,23 @@ export function serverTablesSnapshot(
   options?: { readonly session?: unknown },
 ): Record<string, ReadonlyArray<Record<string, unknown>>> {
   return serverInternals.get(server)?.snapshotTables(view, params, options) ?? {};
+}
+
+/**
+ * Routes progressive form / HTTP inserts through the server's single serialized
+ * async mutation pipeline (validation -> auth -> conflict check -> persist -> publish).
+ */
+export function serverInsertAsync(
+  server: IvmServer,
+  tableDef: Table<any, "server", any> | string,
+  row: Record<string, unknown>,
+  options?: ServerMutationOptions,
+): Promise<Record<string, unknown>> {
+  const internals = serverInternals.get(server);
+  if (!internals) {
+    return Promise.reject(new Error("Invalid IvmServer instance"));
+  }
+  return internals.insertAsync(tableDef, row, options);
 }
 
 export function createServer(config: ServerConfig): IvmServer {
@@ -1611,48 +1698,131 @@ export function createServer(config: ServerConfig): IvmServer {
       ? config.scheduler.maxBackgroundBytesPerSecond
       : Number.POSITIVE_INFINITY;
 
-  const maxQueueSize = Math.max(1, config.maxQueueSize ?? 1000);
-  const foregroundOutbound: Array<{ readonly message: ServerMessage; readonly onSent?: () => void }> = [];
-  const backgroundOutbound: Array<{
+  interface OutboundTarget {
+    readonly scope?: ConnectionScope;
+    readonly transport?: Transport;
+    readonly connId?: string;
+  }
+
+  interface QueuedOutbound {
     readonly message: ServerMessage;
-    readonly bytes: number;
+    readonly target?: OutboundTarget;
+    readonly targetKey: string;
+    readonly cutKey?: string;
+    readonly bytes?: number;
     readonly onSent?: () => void;
-  }> = [];
+  }
+
+  const maxQueueSize = Math.max(1, config.maxQueueSize ?? 1000);
+  const foregroundOutbound: QueuedOutbound[] = [];
+  const backgroundOutbound: QueuedOutbound[] = [];
+  const queuedCountByTarget = new Map<string, number>();
   let bgByteTokens = Number.isFinite(maxBgBytesPerSec)
-    ? Math.max(maxBgBytesPerSec, 64_000)
+    ? maxBgBytesPerSec
     : Number.POSITIVE_INFINITY;
   let lastBgTokenRefill = Date.now();
   let bgRefillTimer: ReturnType<typeof setTimeout> | undefined;
   let drainingOutbound = false;
-  let requestClose: () => void = () => {};
   const attachedTransports = new Map<Transport, () => void>();
   const transportIds = new WeakMap<Transport, string>();
   let transportSeq = 0;
 
   interface QueuedBgTask {
-    readonly cutId: string;
+    readonly cutKey: string;
+    readonly ownerTransport?: Transport;
+    readonly ownerConnId?: string;
     readonly clientKey: string;
     priority: Priority;
     cancelled: boolean;
-    readonly run: (releasePermit: () => void) => void;
+    readonly run: (releasePermit: () => void, effectivePriority: Priority) => void;
   }
   const bgTaskQueue: QueuedBgTask[] = [];
   let inFlightBgGlobal = 0;
   const inFlightBgByClient = new Map<string, number>();
+  interface PendingSubscribe {
+    epoch: number;
+    params: Params;
+    priority: Priority;
+    window: { requestId: number; limit: number } | undefined;
+  }
+  const pendingSubscribes = new Map<string, PendingSubscribe>();
+  let scopeSeq = 0;
+
+  interface ConnectionScope {
+    readonly generation: number;
+    readonly key: string;
+    readonly transport: Transport;
+    readonly connId?: string;
+    readonly finalizers: Map<string, () => void>;
+    closed: boolean;
+  }
+  const connectionScopes = new Map<string, ConnectionScope>();
+
+  const makeCutKey = (
+    sourceTransport: Transport | undefined,
+    ownerConnId: string | undefined,
+    cutId: string,
+  ): string => {
+    const tid = sourceTransport ? (transportIds.get(sourceTransport) ?? "t") : "default";
+    return ownerConnId !== undefined ? `${tid}\u0000${ownerConnId}\u0000${cutId}` : `${tid}\u0000${cutId}`;
+  };
+
+  const connectionScopeKey = (transport: Transport, connId?: string): string => {
+    const tid = transportIds.get(transport) ?? "t";
+    return connId !== undefined ? `${tid}\u0000${connId}` : `${tid}\u0000*`;
+  };
+
+  const clearBgRefillTimerIfIdle = () => {
+    if (backgroundOutbound.length === 0 && bgRefillTimer !== undefined) {
+      clearTimeout(bgRefillTimer);
+      bgRefillTimer = undefined;
+    }
+  };
+
+  const targetKeyOf = (target?: OutboundTarget): string => {
+    if (!target?.transport) return "__broadcast__";
+    const tid = transportIds.get(target.transport) ?? "t";
+    return target.connId !== undefined ? `${tid}\u0000${target.connId}` : `${tid}\u0000*`;
+  };
+
+  const bumpTargetCount = (targetKey: string, delta: number) => {
+    const next = (queuedCountByTarget.get(targetKey) ?? 0) + delta;
+    if (next <= 0) queuedCountByTarget.delete(targetKey);
+    else queuedCountByTarget.set(targetKey, next);
+  };
 
   const refillBgTokens = () => {
     if (!Number.isFinite(maxBgBytesPerSec)) return;
     const now = Date.now();
     const elapsed = Math.max(0, now - lastBgTokenRefill);
     lastBgTokenRefill = now;
-    const burst = Math.max(maxBgBytesPerSec, 64_000);
+    const burst = maxBgBytesPerSec;
     bgByteTokens = Math.min(burst, bgByteTokens + (elapsed / 1000) * maxBgBytesPerSec);
   };
 
-  const deliverMessage = (message: ServerMessage) => {
+  const deliverMessage = (message: ServerMessage, target?: OutboundTarget) => {
+    if (target?.transport) {
+      if (!attachedTransports.has(target.transport)) return;
+      try {
+        const routing = getTransportRouting(target.transport);
+        if (routing) {
+          routing.sendTo(target.connId, message);
+        } else {
+          target.transport.send(message);
+        }
+      } catch {
+        /* transport closed */
+      }
+      return;
+    }
     for (const attached of [...attachedTransports.keys()]) {
       try {
-        attached.send(message);
+        const routing = getTransportRouting(attached);
+        if (routing) {
+          routing.sendTo(undefined, message);
+        } else {
+          attached.send(message);
+        }
       } catch {
         /* transport closed */
       }
@@ -1665,13 +1835,77 @@ export function createServer(config: ServerConfig): IvmServer {
     queueMicrotask(drainOutbound);
   };
 
+  const dropOutboundForOwner = (transport: Transport, connId?: string) => {
+    const matches = (item: QueuedOutbound): boolean =>
+      item.target?.transport === transport &&
+      (connId === undefined || item.target?.connId === connId);
+    for (let i = foregroundOutbound.length - 1; i >= 0; i--) {
+      const item = foregroundOutbound[i]!;
+      if (matches(item)) {
+        foregroundOutbound.splice(i, 1);
+        bumpTargetCount(item.targetKey, -1);
+        item.onSent?.();
+      }
+    }
+    for (let i = backgroundOutbound.length - 1; i >= 0; i--) {
+      const item = backgroundOutbound[i]!;
+      if (matches(item)) {
+        backgroundOutbound.splice(i, 1);
+        bumpTargetCount(item.targetKey, -1);
+        item.onSent?.();
+      }
+    }
+    clearBgRefillTimerIfIdle();
+  };
+
+  const dropOutboundForCut = (cutKey: string) => {
+    for (let i = foregroundOutbound.length - 1; i >= 0; i--) {
+      const item = foregroundOutbound[i]!;
+      if (item.cutKey === cutKey) {
+        foregroundOutbound.splice(i, 1);
+        bumpTargetCount(item.targetKey, -1);
+        item.onSent?.();
+      }
+    }
+    for (let i = backgroundOutbound.length - 1; i >= 0; i--) {
+      const item = backgroundOutbound[i]!;
+      if (item.cutKey === cutKey) {
+        backgroundOutbound.splice(i, 1);
+        bumpTargetCount(item.targetKey, -1);
+        item.onSent?.();
+      }
+    }
+    clearBgRefillTimerIfIdle();
+  };
+
+  const dropOutboundForTargetKey = (tKey: string) => {
+    for (let i = foregroundOutbound.length - 1; i >= 0; i--) {
+      const item = foregroundOutbound[i]!;
+      if (item.targetKey === tKey) {
+        foregroundOutbound.splice(i, 1);
+        bumpTargetCount(item.targetKey, -1);
+        item.onSent?.();
+      }
+    }
+    for (let i = backgroundOutbound.length - 1; i >= 0; i--) {
+      const item = backgroundOutbound[i]!;
+      if (item.targetKey === tKey) {
+        backgroundOutbound.splice(i, 1);
+        bumpTargetCount(item.targetKey, -1);
+        item.onSent?.();
+      }
+    }
+    clearBgRefillTimerIfIdle();
+  };
+
   const drainOutbound = () => {
     drainingOutbound = false;
     while (!closed && (foregroundOutbound.length > 0 || backgroundOutbound.length > 0)) {
       // ALWAYS drain critical/foreground frames (@ack, @action, visible views) ahead of background work!
       if (foregroundOutbound.length > 0) {
         const item = foregroundOutbound.shift()!;
-        deliverMessage(item.message);
+        bumpTargetCount(item.targetKey, -1);
+        deliverMessage(item.message, item.target);
         item.onSent?.();
         continue;
       }
@@ -1691,38 +1925,94 @@ export function createServer(config: ServerConfig): IvmServer {
         }
       }
       const bgItem = backgroundOutbound.shift()!;
+      bumpTargetCount(bgItem.targetKey, -1);
       if (Number.isFinite(maxBgBytesPerSec)) {
-        bgByteTokens -= bgItem.bytes;
+        bgByteTokens -= bgItem.bytes ?? 0;
       }
-      deliverMessage(bgItem.message);
+      deliverMessage(bgItem.message, bgItem.target);
       bgItem.onSent?.();
     }
   };
 
-  const promoteOutboundFramesForCut = (cutId: string) => {
+  const promoteOutboundFramesForCut = (cutId: string, target?: OutboundTarget) => {
     if (backgroundOutbound.length === 0) return;
     let moved = false;
     for (let i = 0; i < backgroundOutbound.length; i++) {
       const item = backgroundOutbound[i]!;
-      if (item.message.type === "frame" && item.message.frame.cutId === cutId) {
+      if (
+        item.message.type === "frame" &&
+        item.message.frame.cutId === cutId &&
+        (!target?.transport ||
+          (item.target?.transport === target.transport &&
+            item.target?.connId === target.connId))
+      ) {
         backgroundOutbound.splice(i, 1);
         i--;
         foregroundOutbound.push({
           message: item.message,
+          ...(item.target ? { target: item.target } : {}),
+          targetKey: item.targetKey,
+          ...(item.cutKey !== undefined ? { cutKey: item.cutKey } : {}),
           ...(item.onSent ? { onSent: item.onSent } : {}),
         });
         moved = true;
       }
     }
-    if (moved) scheduleOutboundDrain();
+    if (moved) {
+      clearBgRefillTimerIfIdle();
+      scheduleOutboundDrain();
+    }
+  };
+
+  const handleQueueOverflow = (target?: OutboundTarget) => {
+    // Isolate overflow to ONLY the offending connection/transport — NEVER kill the shared server!
+    let victimTarget: OutboundTarget | undefined;
+    let victimKey = targetKeyOf(target);
+    let maxCount = queuedCountByTarget.get(victimKey) ?? 0;
+    for (const [k, count] of queuedCountByTarget) {
+      if (count > maxCount) {
+        maxCount = count;
+        victimKey = k;
+      }
+    }
+    for (const item of foregroundOutbound) {
+      if (item.targetKey === victimKey && item.target?.transport) {
+        victimTarget = item.target;
+        break;
+      }
+    }
+    if (!victimTarget?.transport) {
+      for (const item of backgroundOutbound) {
+        if (item.targetKey === victimKey && item.target?.transport) {
+          victimTarget = item.target;
+          break;
+        }
+      }
+    }
+
+    dropOutboundForTargetKey(victimKey);
+    if (victimTarget?.transport) {
+      const routing = getTransportRouting(victimTarget.transport);
+      if (routing && victimTarget.connId !== undefined) {
+        routing.closeConnection(victimTarget.connId);
+      } else {
+        attachedTransports.get(victimTarget.transport)?.();
+      }
+    }
+    return victimKey;
   };
 
   const send = (
     message: ServerMessage,
     priority: Priority = "critical",
     onSent?: () => void,
+    target?: OutboundTarget,
   ) => {
     if (closed || attachedTransports.size === 0) {
+      onSent?.();
+      return;
+    }
+    if (target?.scope?.closed || (target?.transport && !attachedTransports.has(target.transport))) {
       onSent?.();
       return;
     }
@@ -1734,12 +2024,16 @@ export function createServer(config: ServerConfig): IvmServer {
         message.frame.cutId === "@resync" ||
         message.frame.cutId.startsWith("@presence:"));
     const isFg = isControl || isForegroundPriority(priority);
+    const tKey = targetKeyOf(target);
+    const targetQueued = queuedCountByTarget.get(tKey) ?? 0;
     const totalQueued = foregroundOutbound.length + backgroundOutbound.length;
-    if (totalQueued >= maxQueueSize) {
-      foregroundOutbound.length = 0;
-      backgroundOutbound.length = 0;
-      requestClose();
-      return;
+    if (targetQueued >= maxQueueSize || totalQueued >= maxQueueSize) {
+      const victim = handleQueueOverflow(target);
+      if (victim === tKey || closed || target?.scope?.closed ||
+          foregroundOutbound.length + backgroundOutbound.length >= maxQueueSize) {
+        onSent?.();
+        return;
+      }
     }
     frameCount++;
     if (onEventHandler && message.type === "frame") {
@@ -1750,18 +2044,37 @@ export function createServer(config: ServerConfig): IvmServer {
         deltaCount: message.frame.deltas.length,
       });
     }
+    const cutKey =
+      message.type === "frame" && !isControl
+        ? makeCutKey(target?.transport, target?.connId, message.frame.cutId)
+        : undefined;
     if (isFg) {
       if (message.type === "frame" && backgroundOutbound.length > 0) {
-        promoteOutboundFramesForCut(message.frame.cutId);
+        promoteOutboundFramesForCut(message.frame.cutId, target);
       }
-      foregroundOutbound.push({ message, ...(onSent ? { onSent } : {}) });
+      foregroundOutbound.push({
+        message,
+        ...(target ? { target } : {}),
+        targetKey: tKey,
+        ...(cutKey !== undefined ? { cutKey } : {}),
+        ...(onSent ? { onSent } : {}),
+      });
+      bumpTargetCount(tKey, 1);
     } else {
       const bytes = Number.isFinite(maxBgBytesPerSec)
         ? message.type === "frame"
           ? estimateFrameBytes(message.frame)
           : 128
         : 0;
-      backgroundOutbound.push({ message, bytes, ...(onSent ? { onSent } : {}) });
+      backgroundOutbound.push({
+        message,
+        ...(target ? { target } : {}),
+        targetKey: tKey,
+        ...(cutKey !== undefined ? { cutKey } : {}),
+        bytes,
+        ...(onSent ? { onSent } : {}),
+      });
+      bumpTargetCount(tKey, 1);
     }
     scheduleOutboundDrain();
   };
@@ -1802,42 +2115,80 @@ export function createServer(config: ServerConfig): IvmServer {
         else inFlightBgByClient.set(task.clientKey, cur);
         if (!closed) queueMicrotask(pumpBgTasks);
       };
-      task.run(releasePermit);
+      try {
+        task.run(releasePermit, task.priority);
+      } catch (error) {
+        releasePermit();
+        throw error;
+      }
     }
   };
 
   const scheduleOrRunCutTask = (
-    cutId: string,
+    cutKey: string,
+    ownerTransport: Transport | undefined,
+    ownerConnId: string | undefined,
     clientKey: string,
     priority: Priority,
-    run: (releasePermit: () => void) => void,
+    run: (releasePermit: () => void, effectivePriority: Priority) => void,
   ) => {
     if (isForegroundPriority(priority) || (!Number.isFinite(maxBgGlobal) && !Number.isFinite(maxBgPerClient))) {
-      run(() => {});
+      run(() => {}, priority);
       return;
     }
-    bgTaskQueue.push({ cutId, clientKey, priority, cancelled: false, run });
+    bgTaskQueue.push({
+      cutKey,
+      ...(ownerTransport !== undefined ? { ownerTransport } : {}),
+      ...(ownerConnId !== undefined ? { ownerConnId } : {}),
+      clientKey,
+      priority,
+      cancelled: false,
+      run,
+    });
     pumpBgTasks();
   };
 
-  const promoteQueuedTasksForCut = (cutId: string) => {
+  const promoteQueuedTasksForCut = (cutKey: string, promotedPriority: Priority) => {
     const promoted: QueuedBgTask[] = [];
     for (let i = bgTaskQueue.length - 1; i >= 0; i--) {
-      if (bgTaskQueue[i]!.cutId === cutId) {
+      if (bgTaskQueue[i]!.cutKey === cutKey) {
         const [task] = bgTaskQueue.splice(i, 1);
         if (task && !task.cancelled) promoted.unshift(task);
       }
     }
     for (const task of promoted) {
-      task.run(() => {});
+      task.priority = promotedPriority;
+      task.run(() => {}, promotedPriority);
     }
   };
 
-  const cancelQueuedTasksForCut = (cutId: string) => {
+  const reprioritizeQueuedTasksForCut = (cutKey: string, nextPriority: Priority) => {
+    for (const task of bgTaskQueue) {
+      if (task.cutKey === cutKey && !task.cancelled) {
+        task.priority = nextPriority;
+      }
+    }
+  };
+
+  const cancelQueuedTasksForCut = (cutKey: string) => {
     for (let i = bgTaskQueue.length - 1; i >= 0; i--) {
-      if (bgTaskQueue[i]!.cutId === cutId) {
+      if (bgTaskQueue[i]!.cutKey === cutKey) {
         bgTaskQueue[i]!.cancelled = true;
         bgTaskQueue.splice(i, 1);
+      }
+    }
+  };
+
+  const cancelQueuedTasksForOwner = (transport: Transport, connId?: string) => {
+    for (let i = bgTaskQueue.length - 1; i >= 0; i--) {
+      const task = bgTaskQueue[i]!;
+      if (
+        task.ownerTransport === transport &&
+        (connId === undefined || task.ownerConnId === connId)
+      ) {
+        task.cancelled = true;
+        bgTaskQueue.splice(i, 1);
+        if (!cuts.has(task.cutKey)) pendingSubscribes.delete(task.cutKey);
       }
     }
   };
@@ -1902,9 +2253,10 @@ export function createServer(config: ServerConfig): IvmServer {
     op: "insert" | "update" | "delete",
     key: string,
     row: unknown,
+    effectiveSession: unknown = session,
   ): Promise<boolean> => {
     if (meta.authorize) {
-      const allowed = await meta.authorize(authorizeCtx(meta, op, key, row) as any);
+      const allowed = await meta.authorize(authorizeCtx(meta, op, key, row, effectiveSession) as any);
       if (!allowed) return false;
     }
     if (config.authorize) {
@@ -1913,7 +2265,7 @@ export function createServer(config: ServerConfig): IvmServer {
         table: tableName,
         key,
         row,
-        session,
+        session: effectiveSession,
       });
       if (!allowed) return false;
     }
@@ -2050,17 +2402,88 @@ export function createServer(config: ServerConfig): IvmServer {
 
   const MAX_ACK_CACHE = 512;
   const recentAcks = new Map<string, DeltaFrame>();
-  let mutationChain: Promise<void> = Promise.resolve();
 
-  const ackCacheKey = (clientSeq: number, clientId?: string): string =>
-    `${clientId ?? ""}:${clientSeq}`;
+  interface MutationWork {
+    readonly run: () => Promise<unknown>;
+    readonly done: Deferred.Deferred<unknown, unknown>;
+  }
+
+  let mutationQueue: Queue.Queue<MutationWork> | undefined;
+  let mutationWorker: Fiber.Fiber<never, unknown> | undefined;
+
+  const ensureMutationWorker = (): Queue.Queue<MutationWork> => {
+    if (!mutationQueue) {
+      const q = Effect.runSync(Queue.unbounded<MutationWork>());
+      mutationQueue = q;
+      mutationWorker = Effect.runFork(
+        Effect.forever(
+          Effect.gen(function* () {
+            const work = yield* Queue.take(q);
+            yield* Effect.onInterrupt(
+              Effect.gen(function* () {
+                const exit = yield* Effect.exit(
+                  Effect.tryPromise({
+                    try: work.run,
+                    catch: (error) => error,
+                  }),
+                );
+                if (Exit.isSuccess(exit)) {
+                  yield* Deferred.succeed(work.done, exit.value);
+                } else {
+                  yield* Deferred.failCause(work.done, exit.cause);
+                }
+              }),
+              () => Deferred.fail(work.done, new Error("Server is closed")),
+            );
+          }),
+        ),
+      );
+    }
+    return mutationQueue;
+  };
+
+  const shutdownMutationWorker = () => {
+    const q = mutationQueue;
+    mutationQueue = undefined;
+    const fiber = mutationWorker;
+    mutationWorker = undefined;
+    if (q) {
+      const remaining = Effect.runSync(Queue.clear(q));
+      Effect.runSync(Queue.shutdown(q));
+      const closedErr = new Error("Server is closed");
+      for (const item of remaining) {
+        Effect.runSync(Deferred.fail(item.done, closedErr));
+      }
+    }
+    if (fiber) {
+      fiber.interruptUnsafe();
+    }
+  };
+
+  const ackCacheKey = (clientSeq: number, clientId?: string, target?: OutboundTarget): string =>
+    `${target?.scope?.generation ?? 0}:${targetKeyOf(target)}:${clientId ?? ""}:${clientSeq}`;
 
   const enqueueMutation = (fn: () => Promise<void>): void => {
-    const run = async () => {
-      if (closed) return;
-      await fn();
-    };
-    mutationChain = mutationChain.then(run, run);
+    if (closed) return;
+    const q = ensureMutationWorker();
+    const done = Deferred.makeUnsafe<unknown, unknown>();
+    Queue.offerUnsafe(q, {
+      run: async () => {
+        if (closed) return;
+        await fn();
+      },
+      done,
+    });
+  };
+
+  const enqueueMutationWithResult = <T>(fn: () => Promise<T>): Promise<T> => {
+    if (closed) return Promise.reject(new Error("Server is closed"));
+    const q = ensureMutationWorker();
+    const done = Deferred.makeUnsafe<unknown, unknown>();
+    if (!Queue.offerUnsafe(q, { run: fn, done })) {
+      return Promise.reject(new Error("Server is closed"));
+    }
+    return Effect.runPromise(Deferred.await(done)) as Promise<T>;
   };
 
   const rememberAck = (cacheKey: string, frame: DeltaFrame) => {
@@ -2088,6 +2511,7 @@ export function createServer(config: ServerConfig): IvmServer {
     ok: boolean,
     value: unknown,
     clientId?: string,
+    target?: OutboundTarget,
   ) => {
     const frame: DeltaFrame = {
       cutId: "@ack",
@@ -2103,8 +2527,9 @@ export function createServer(config: ServerConfig): IvmServer {
         },
       ],
     };
-    rememberAck(ackCacheKey(clientSeq, clientId), frame);
-    send({ type: "frame", frame });
+    if (target?.scope?.closed) return;
+    rememberAck(ackCacheKey(clientSeq, clientId, target), frame);
+    send({ type: "frame", frame }, "critical", undefined, target);
   };
 
   const sendActionResult = (
@@ -2113,6 +2538,7 @@ export function createServer(config: ServerConfig): IvmServer {
     ok: boolean,
     value: unknown,
     clientId?: string,
+    target?: OutboundTarget,
   ) => {
     const frame: DeltaFrame = {
       cutId: "@action",
@@ -2128,8 +2554,9 @@ export function createServer(config: ServerConfig): IvmServer {
         },
       ],
     };
-    rememberAck(ackCacheKey(clientSeq, clientId), frame);
-    send({ type: "frame", frame });
+    if (target?.scope?.closed) return;
+    rememberAck(ackCacheKey(clientSeq, clientId, target), frame);
+    send({ type: "frame", frame }, "critical", undefined, target);
   };
 
   const lastRowWriter = new Map<string, { readonly clientId: string; readonly clientSeq: number }>();
@@ -2142,6 +2569,7 @@ export function createServer(config: ServerConfig): IvmServer {
     baseVersion: string | number | undefined,
     clientId?: string,
     baseClientSeq?: number,
+    effectiveSession: unknown = session,
   ): void => {
     const versionCol = meta.versionColumn;
     if (!versionCol || baseVersion === undefined) return;
@@ -2152,7 +2580,7 @@ export function createServer(config: ServerConfig): IvmServer {
         lastRowWriter.get(`${tableName}:${key}`)?.clientId === clientId &&
         lastRowWriter.get(`${tableName}:${key}`)?.clientSeq === baseClientSeq);
     if (actualVersion === baseVersion && writerMatches) return;
-    const visible = isRowVisible(tableName, meta, existing);
+    const visible = isRowVisible(tableName, meta, existing, effectiveSession);
     throw new IvmConflictError({
       message: `Conflict on ${tableName}:${key} (expected version ${String(baseVersion)}, found ${String(actualVersion)})`,
       table: tableName,
@@ -2247,15 +2675,18 @@ export function createServer(config: ServerConfig): IvmServer {
       table.apply([{ type: "update", key: keyInput, value: clean }]);
       return { key: keyInput, row: clean };
     }
-    if (!table.collection.has(keyInput)) {
-      throw new IvmNotFoundError({
-        message: `Missing row ${keyInput} in table ${tableName}`,
-        table: tableName,
-        key: keyInput,
-      });
+    if (op === "delete") {
+      if (!table.collection.has(keyInput)) {
+        throw new IvmNotFoundError({
+          message: `Missing row ${keyInput} in table ${tableName}`,
+          table: tableName,
+          key: keyInput,
+        });
+      }
+      table.apply([{ type: "delete", key: keyInput }]);
+      return { key: keyInput };
     }
-    table.apply([{ type: "delete", key: keyInput }]);
-    return { key: keyInput };
+    throw makeValidationError(tableName, keyInput, `Unsupported op "${String(op)}"`);
   };
 
   const nodeId = config.nodeId ?? `node-${Math.random().toString(36).slice(2, 8)}`;
@@ -2368,13 +2799,59 @@ export function createServer(config: ServerConfig): IvmServer {
 
   // Ephemeral presence rooms (never touches SQL or bumps LSN!)
   const presenceRooms = new Map<string, Map<string, Record<string, unknown>>>();
+  const presenceOwners = new Map<string, Set<string>>();
+  const peerOwners = new Map<string, string>();
 
-  const handlePresence = (msg: Extract<ClientMessage, { type: "presence" }>) => {
+  const removePresencePeer = (roomName: string, peerId: string) => {
+    const room = presenceRooms.get(roomName);
+    if (!room) return;
+    const prev = room.get(peerId);
+    if (prev === undefined) return;
+    room.delete(peerId);
+    if (room.size === 0) presenceRooms.delete(roomName);
+    send({
+      type: "frame",
+      frame: {
+        cutId: `@presence:${roomName}`,
+        watermark: lsn,
+        protocolVersion: PROTOCOL_VERSION,
+        deltas: [
+          {
+            path: [peerId],
+            value: success(prev),
+            weight: -1,
+            clock: clock(lsn, 0),
+          },
+        ],
+      },
+    });
+  };
+
+  const handlePresence = (
+    msg: Extract<ClientMessage, { type: "presence" }>,
+    ownerKey?: string,
+  ) => {
     if (typeof msg.room !== "string" || typeof msg.peerId !== "string") return;
+    const entryId = `${msg.room}\u0000${msg.peerId}`;
+    if (ownerKey) {
+      const prevOwner = peerOwners.get(entryId);
+      if (msg.op === "leave") {
+        if (prevOwner !== ownerKey) return;
+        peerOwners.delete(entryId);
+      } else {
+        if (prevOwner && prevOwner !== ownerKey) presenceOwners.get(prevOwner)?.delete(entryId);
+        peerOwners.set(entryId, ownerKey);
+      }
+    }
     let room = presenceRooms.get(msg.room);
     if (!room) presenceRooms.set(msg.room, (room = new Map()));
     const deltas: Delta[] = [];
     if (msg.op === "leave") {
+      if (ownerKey) {
+        const owned = presenceOwners.get(ownerKey);
+        owned?.delete(entryId);
+        if (owned && owned.size === 0) presenceOwners.delete(ownerKey);
+      }
       const prev = room.get(msg.peerId);
       if (prev !== undefined) {
         room.delete(msg.peerId);
@@ -2387,6 +2864,11 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       if (room.size === 0) presenceRooms.delete(msg.room);
     } else {
+      if (ownerKey) {
+        let owned = presenceOwners.get(ownerKey);
+        if (!owned) presenceOwners.set(ownerKey, (owned = new Set()));
+        owned.add(entryId);
+      }
       const nextData = cleanRow((msg.data ?? {}) as AnyRow);
       room.set(msg.peerId, nextData);
       // On join, send full room snapshot so the joining peer sees all existing peers too
@@ -2476,14 +2958,19 @@ export function createServer(config: ServerConfig): IvmServer {
     clientId?: string,
     baseVersion?: string | number,
     baseClientSeq?: number,
+    target?: OutboundTarget,
+    effectiveSession: unknown = session,
   ): Promise<{ key: string; row?: AnyRow }> => {
+    if (op !== "insert" && op !== "update" && op !== "delete") {
+      throw makeValidationError(tableName, keyInput, `Unsupported op "${String(op)}"`);
+    }
     const meta = table.meta;
     const authRow = resolveAuthRow(table, op, keyInput, rowInput);
     const authKey =
       op === "insert" && rowInput && typeof rowInput === "object"
         ? safeKeyOf(meta, rowInput as AnyRow)
         : keyInput;
-    const allowed = await checkAuthorize(tableName, meta, op, authKey, authRow);
+    const allowed = await checkAuthorize(tableName, meta, op, authKey, authRow, effectiveSession);
     if (closed) return { key: keyInput };
     if (!allowed) {
       throw makeAuthError(tableName, authKey);
@@ -2547,12 +3034,21 @@ export function createServer(config: ServerConfig): IvmServer {
         });
       }
       const existing = cleanRow(existingRaw as AnyRow);
-      checkVersionConflict(tableName, meta, keyInput, existing, baseVersion, clientId, baseClientSeq);
+      checkVersionConflict(
+        tableName,
+        meta,
+        keyInput,
+        existing,
+        baseVersion,
+        clientId,
+        baseClientSeq,
+        effectiveSession,
+      );
       stagedRow = cleanRow(validated);
       if (meta.versionColumn && typeof existing[meta.versionColumn] === "number") {
         stagedRow[meta.versionColumn] = Number(existing[meta.versionColumn]) + 1;
       }
-    } else {
+    } else if (op === "delete") {
       const existingRaw = table.collection.get(keyInput);
       if (!existingRaw) {
         throw new IvmNotFoundError({
@@ -2562,7 +3058,18 @@ export function createServer(config: ServerConfig): IvmServer {
         });
       }
       const existing = cleanRow(existingRaw as AnyRow);
-      checkVersionConflict(tableName, meta, keyInput, existing, baseVersion, clientId, baseClientSeq);
+      checkVersionConflict(
+        tableName,
+        meta,
+        keyInput,
+        existing,
+        baseVersion,
+        clientId,
+        baseClientSeq,
+        effectiveSession,
+      );
+    } else {
+      throw makeValidationError(tableName, keyInput, `Unsupported op "${String(op)}"`);
     }
 
     if (config.persistence) {
@@ -2577,7 +3084,7 @@ export function createServer(config: ServerConfig): IvmServer {
       if (closed) return { key: stagedKey };
       const canonical = persisted?.[`${tableName}:${stagedKey}`];
       if (canonical && op !== "delete") {
-        stagedRow = cleanRow(canonical as AnyRow);
+        stagedRow = cleanRow({ ...stagedRow, ...canonical } as AnyRow);
       }
     }
 
@@ -2585,8 +3092,10 @@ export function createServer(config: ServerConfig): IvmServer {
       table.apply([{ type: "insert", key: stagedKey, value: stagedRow! }]);
     } else if (op === "update") {
       table.apply([{ type: "update", key: stagedKey, value: stagedRow! }]);
-    } else {
+    } else if (op === "delete") {
       table.apply([{ type: "delete", key: stagedKey }]);
+    } else {
+      throw makeValidationError(tableName, keyInput, `Unsupported op "${String(op)}"`);
     }
     if (op !== "delete" && clientId !== undefined && clientSeq !== undefined) {
       lastRowWriter.set(`${tableName}:${stagedKey}`, { clientId, clientSeq });
@@ -2604,15 +3113,19 @@ export function createServer(config: ServerConfig): IvmServer {
         result.row !== undefined
           ? pickWireRow(undefined, tableName, result.row, getPrivateColumns(tableName))
           : undefined;
-      sendAck(clientSeq, tableName, result.key, true, ackValue, clientId);
+      sendAck(clientSeq, tableName, result.key, true, ackValue, clientId, target);
     }
     return result;
   };
 
-  const handleMutateBatch = async (msg: Extract<ClientMessage, { type: "mutateBatch" }>) => {
-    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId));
+  const handleMutateBatch = async (
+    msg: Extract<ClientMessage, { type: "mutateBatch" }>,
+    target?: OutboundTarget,
+    effectiveSession: unknown = session,
+  ) => {
+    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId, target));
     if (cached) {
-      send({ type: "frame", frame: cached });
+      send({ type: "frame", frame: cached }, "critical", undefined, target);
       return;
     }
     if (!Array.isArray(msg.ops)) {
@@ -2623,11 +3136,12 @@ export function createServer(config: ServerConfig): IvmServer {
         false,
         makeValidationError("@batch", "", "ops must be an array"),
         msg.clientId,
+        target,
       );
       return;
     }
     if (msg.ops.length === 0) {
-      sendAck(msg.clientSeq, "@batch", "", true, [], msg.clientId);
+      sendAck(msg.clientSeq, "@batch", "", true, [], msg.clientId, target);
       return;
     }
 
@@ -2658,7 +3172,14 @@ export function createServer(config: ServerConfig): IvmServer {
           op.op === "insert" && op.row && typeof op.row === "object"
             ? safeKeyOf(meta, op.row as AnyRow)
             : op.key;
-        const allowed = await checkAuthorize(op.table, meta, op.op, authKey, authRow);
+        const allowed = await checkAuthorize(
+          op.table,
+          meta,
+          op.op,
+          authKey,
+          authRow,
+          effectiveSession,
+        );
         if (closed) return;
         if (!allowed) throw makeAuthError(op.table, authKey);
         authKeys.push(authKey);
@@ -2759,7 +3280,16 @@ export function createServer(config: ServerConfig): IvmServer {
               key: op.key,
             });
           }
-          checkVersionConflict(op.table, meta, op.key, existing, op.baseVersion);
+          checkVersionConflict(
+            op.table,
+            meta,
+            op.key,
+            existing,
+            op.baseVersion,
+            msg.clientId,
+            op.baseClientSeq,
+            effectiveSession,
+          );
           const clean = cleanRow(validated);
           if (meta.versionColumn && typeof existing[meta.versionColumn] === "number") {
             clean[meta.versionColumn] = Number(existing[meta.versionColumn]) + 1;
@@ -2776,7 +3306,16 @@ export function createServer(config: ServerConfig): IvmServer {
               key: op.key,
             });
           }
-          checkVersionConflict(op.table, meta, op.key, existing, op.baseVersion);
+          checkVersionConflict(
+            op.table,
+            meta,
+            op.key,
+            existing,
+            op.baseVersion,
+            msg.clientId,
+            op.baseClientSeq,
+            effectiveSession,
+          );
           setStage(op.table, op.key, null);
           pushChange(op.table, { type: "delete", key: op.key });
           results.push({ table: op.table, op: "delete", key: op.key });
@@ -2847,7 +3386,7 @@ export function createServer(config: ServerConfig): IvmServer {
           ? { row: pickWireRow(undefined, r.table, r.row, getPrivateColumns(r.table)) }
           : {}),
       }));
-      sendAck(msg.clientSeq, "@batch", "", true, ackResults, msg.clientId);
+      sendAck(msg.clientSeq, "@batch", "", true, ackResults, msg.clientId, target);
     } catch (error) {
       if (closed) return;
       const first = msg.ops[0];
@@ -2860,17 +3399,25 @@ export function createServer(config: ServerConfig): IvmServer {
         ok: false,
         clientSeq: msg.clientSeq,
       });
-      sendAck(msg.clientSeq, "@batch", "", false, error, msg.clientId);
+      sendAck(msg.clientSeq, "@batch", "", false, error, msg.clientId, target);
     }
   };
 
-  const handleMutate = async (msg: Extract<ClientMessage, { type: "mutate" }>) => {
-    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId));
+  const handleMutate = async (
+    msg: Extract<ClientMessage, { type: "mutate" }>,
+    target?: OutboundTarget,
+    effectiveSession: unknown = session,
+  ) => {
+    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId, target));
     if (cached) {
-      send({ type: "frame", frame: cached });
+      send({ type: "frame", frame: cached }, "critical", undefined, target);
       return;
     }
-    if (typeof msg.table !== "string" || typeof msg.key !== "string") {
+    if (
+      typeof msg.table !== "string" ||
+      typeof msg.key !== "string" ||
+      (msg.op !== "insert" && msg.op !== "update" && msg.op !== "delete")
+    ) {
       sendAck(
         msg.clientSeq,
         String(msg.table ?? ""),
@@ -2878,6 +3425,7 @@ export function createServer(config: ServerConfig): IvmServer {
         false,
         makeValidationError(String(msg.table ?? ""), String(msg.key ?? ""), "Malformed mutation payload"),
         msg.clientId,
+        target,
       );
       return;
     }
@@ -2888,7 +3436,7 @@ export function createServer(config: ServerConfig): IvmServer {
         table: msg.table,
         key: msg.key,
       });
-      sendAck(msg.clientSeq, msg.table, msg.key, false, error, msg.clientId);
+      sendAck(msg.clientSeq, msg.table, msg.key, false, error, msg.clientId, target);
       return;
     }
     try {
@@ -2902,6 +3450,8 @@ export function createServer(config: ServerConfig): IvmServer {
         msg.clientId,
         msg.baseVersion,
         msg.baseClientSeq,
+        target,
+        effectiveSession,
       );
       if (closed) return;
       emitEvent({
@@ -2924,14 +3474,18 @@ export function createServer(config: ServerConfig): IvmServer {
         ok: false,
         clientSeq: msg.clientSeq,
       });
-      sendAck(msg.clientSeq, msg.table, msg.key, false, error, msg.clientId);
+      sendAck(msg.clientSeq, msg.table, msg.key, false, error, msg.clientId, target);
     }
   };
 
-  const handleAction = async (msg: Extract<ClientMessage, { type: "action" }>) => {
-    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId));
+  const handleAction = async (
+    msg: Extract<ClientMessage, { type: "action" }>,
+    target?: OutboundTarget,
+    effectiveSession: unknown = session,
+  ) => {
+    const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId, target));
     if (cached) {
-      send({ type: "frame", frame: cached });
+      send({ type: "frame", frame: cached }, "critical", undefined, target);
       return;
     }
     const actionName = typeof msg.action === "string" ? msg.action : "";
@@ -2944,7 +3498,7 @@ export function createServer(config: ServerConfig): IvmServer {
         key: actionName,
       });
       emitEvent({ type: "action", action: actionName, ok: false, clientSeq: msg.clientSeq });
-      sendActionResult(msg.clientSeq, pathName, false, error, msg.clientId);
+      sendActionResult(msg.clientSeq, pathName, false, error, msg.clientId, target);
       return;
     }
     try {
@@ -2955,7 +3509,10 @@ export function createServer(config: ServerConfig): IvmServer {
       );
       if (closed) return;
       if (impl.authorize) {
-        const allowed = await impl.authorize({ input: validatedInput, session });
+        const allowed = await impl.authorize({
+          input: validatedInput,
+          session: effectiveSession,
+        });
         if (closed) return;
         if (!allowed) {
           throw new IvmAuthError({
@@ -2965,11 +3522,24 @@ export function createServer(config: ServerConfig): IvmServer {
           });
         }
       }
-      const rawOutput = await impl.handler({
-        input: validatedInput,
-        server,
-        session,
+      // The action already owns the mutation worker. An insert via the handler's
+      // server must run inline, never enqueue behind the action awaiting it.
+      const actionServer: IvmServer = Object.create(server);
+      serverInternals.set(actionServer, {
+        snapshotTables,
+        insertAsync: (table, row, opts) =>
+          performInsert(table, row, opts ?? { session: effectiveSession }),
       });
+      let rawOutput: unknown;
+      try {
+        rawOutput = await impl.handler({
+          input: validatedInput,
+          server: actionServer,
+          session: effectiveSession,
+        });
+      } finally {
+        serverInternals.delete(actionServer);
+      }
       if (closed) return;
       const validatedOutput = await validateActionSchema(
         impl.def.output,
@@ -2981,12 +3551,12 @@ export function createServer(config: ServerConfig): IvmServer {
       // during `handler` BEFORE emitting the `@action` response frame!
       flushAll();
       emitEvent({ type: "action", action: actionName, ok: true, clientSeq: msg.clientSeq });
-      sendActionResult(msg.clientSeq, pathName, true, validatedOutput, msg.clientId);
+      sendActionResult(msg.clientSeq, pathName, true, validatedOutput, msg.clientId, target);
     } catch (error) {
       if (closed) return;
       flushAll();
       emitEvent({ type: "action", action: actionName, ok: false, clientSeq: msg.clientSeq });
-      sendActionResult(msg.clientSeq, pathName, false, error, msg.clientId);
+      sendActionResult(msg.clientSeq, pathName, false, error, msg.clientId, target);
     }
   };
 
@@ -3150,7 +3720,7 @@ export function createServer(config: ServerConfig): IvmServer {
         shared = new SharedArrangement(key, ctx, params, limitOverride, zeroOverscan);
         sharedArrangements.set(key, shared);
       }
-      shared.subscribers.add(cut);
+      shared.addSubscriber(cut);
       return shared;
     },
     transition(cut, current, ctx, scopeId, nextParams, nextLimit, allowInPlaceParams, zeroOverscan = false) {
@@ -3169,7 +3739,7 @@ export function createServer(config: ServerConfig): IvmServer {
       if (existing) {
         const diffs = diffSharedArrangements(current, existing);
         this.release(cut, current);
-        existing.subscribers.add(cut);
+        existing.addSubscriber(cut);
         return { next: existing, diffs };
       }
       if (allowInPlaceParams && current.subscribers.size === 1) {
@@ -3184,11 +3754,11 @@ export function createServer(config: ServerConfig): IvmServer {
       sharedArrangements.set(nextKey, next);
       const diffs = diffSharedArrangements(current, next);
       this.release(cut, current);
-      next.subscribers.add(cut);
+      next.addSubscriber(cut);
       return { next, diffs };
     },
     release(cut, shared) {
-      shared.subscribers.delete(cut);
+      shared.removeSubscriber(cut);
       if (shared.subscribers.size === 0) {
         if (sharedArrangements.get(shared.registryKey) === shared) {
           sharedArrangements.delete(shared.registryKey);
@@ -3203,14 +3773,169 @@ export function createServer(config: ServerConfig): IvmServer {
       ? raw
       : undefined;
 
+  const getOrCreateConnectionScope = (
+    transport: Transport,
+    connId?: string,
+  ): ConnectionScope => {
+    const key = connectionScopeKey(transport, connId);
+    let scope = connectionScopes.get(key);
+    if (!scope || scope.closed) {
+      scope = {
+        generation: ++scopeSeq,
+        key,
+        transport,
+        ...(connId !== undefined ? { connId } : {}),
+        finalizers: new Map(),
+        closed: false,
+      };
+      // Registered first so it runs LAST in reverse teardown order as a safety sweep.
+      scope.finalizers.set("__sweep__", () => {
+        cancelQueuedTasksForOwner(transport, connId);
+        dropOutboundForOwner(transport, connId);
+      });
+      connectionScopes.set(key, scope);
+    }
+    return scope;
+  };
+
+  const registerConnectionFinalizer = (
+    transport: Transport | undefined,
+    connId: string | undefined,
+    resourceId: string,
+    finalizer: () => void,
+  ) => {
+    if (!transport) return;
+    const scope = getOrCreateConnectionScope(transport, connId);
+    scope.finalizers.delete(resourceId);
+    scope.finalizers.set(resourceId, finalizer);
+  };
+
+  const unregisterConnectionFinalizer = (
+    transport: Transport | undefined,
+    connId: string | undefined,
+    resourceId: string,
+  ) => {
+    if (!transport) return;
+    const scope = connectionScopes.get(connectionScopeKey(transport, connId));
+    scope?.finalizers.delete(resourceId);
+  };
+
+  const runScopeTeardown = (scope: ConnectionScope) => {
+    if (scope.closed) return;
+    scope.closed = true;
+    connectionScopes.delete(scope.key);
+    const ackPrefix = `${scope.generation}:`;
+    for (const key of recentAcks.keys()) {
+      if (key.startsWith(ackPrefix)) recentAcks.delete(key);
+    }
+    const fns = [...scope.finalizers.values()].reverse();
+    scope.finalizers.clear();
+    for (const fn of fns) {
+      try {
+        fn();
+      } catch {
+        /* ignore finalizer error */
+      }
+    }
+  };
+
+  const cleanupOwner = (transport: Transport, connId?: string) => {
+    if (connId !== undefined) {
+      const scope = connectionScopes.get(connectionScopeKey(transport, connId));
+      if (scope) {
+        runScopeTeardown(scope);
+      } else {
+        cancelQueuedTasksForOwner(transport, connId);
+        dropOutboundForOwner(transport, connId);
+      }
+    } else {
+      const matchingScopes: ConnectionScope[] = [];
+      for (const scope of connectionScopes.values()) {
+        if (scope.transport === transport) matchingScopes.push(scope);
+      }
+      for (const scope of matchingScopes.reverse()) {
+        runScopeTeardown(scope);
+      }
+      cancelQueuedTasksForOwner(transport);
+      dropOutboundForOwner(transport);
+    }
+
+    // Safety fallback for any cuts or presence entries not yet torn down
+    let disposedAny = false;
+    for (const [key, cut] of [...cuts]) {
+      if (cut.ownerTransport === transport && (connId === undefined || cut.ownerConnId === connId)) {
+        emitEvent({
+          type: "cut:unsubscribe",
+          cutId: cut.inspectCut().cutId,
+          view: cut.viewName,
+        });
+        cut.dispose();
+        cuts.delete(key);
+        pendingSubscribes.delete(key);
+        disposedAny = true;
+      }
+    }
+    if (disposedAny) scheduleSubsetEviction();
+
+    const tid = transportIds.get(transport) ?? "t";
+    const ownerPrefix = connId !== undefined ? `${tid}\u0000${connId}` : `${tid}\u0000`;
+    for (const [pOwnerKey, entries] of [...presenceOwners]) {
+      if (connId !== undefined ? pOwnerKey === ownerPrefix : pOwnerKey.startsWith(ownerPrefix)) {
+        presenceOwners.delete(pOwnerKey);
+        for (const entryId of entries) {
+          const sep = entryId.indexOf("\u0000");
+          if (sep > 0 && peerOwners.get(entryId) === pOwnerKey) {
+            peerOwners.delete(entryId);
+            removePresencePeer(entryId.slice(0, sep), entryId.slice(sep + 1));
+          }
+        }
+      }
+    }
+  };
+
   const handleClientMessage = (msg: ClientMessage, sourceTransport?: Transport) => {
     if (closed) return;
     if (!msg || typeof msg !== "object") return;
-    const clientKey = sourceTransport ? (transportIds.get(sourceTransport) ?? "default") : "default";
+    const routing = getTransportRouting(sourceTransport);
+    const routingSession = routing?.getCurrentSession?.();
+    const effectiveSession = routingSession !== undefined ? routingSession : session;
+    const ownerConnId =
+      routing?.getCurrentConnId() ??
+      ("clientId" in msg && typeof msg.clientId === "string" && msg.clientId.length > 0 && routing
+        ? msg.clientId
+        : undefined);
+    const tid = sourceTransport ? (transportIds.get(sourceTransport) ?? "default") : "default";
+    const clientKey = ownerConnId !== undefined ? `${tid}:${ownerConnId}` : tid;
+    const target: OutboundTarget | undefined = sourceTransport
+      ? {
+          scope: getOrCreateConnectionScope(sourceTransport, ownerConnId),
+          transport: sourceTransport,
+          ...(ownerConnId !== undefined ? { connId: ownerConnId } : {}),
+        }
+      : undefined;
+    const ownerKey = ownerConnId !== undefined ? `${tid}\u0000${ownerConnId}` : `${tid}\u0000*`;
+
     if (msg.type === "subscribe") {
       if (typeof msg.cutId !== "string" || typeof msg.view !== "string") return;
       const view = viewsByName.get(msg.view);
       if (!view) return;
+      const cutKey = makeCutKey(sourceTransport, ownerConnId, msg.cutId);
+      const incomingEpoch = typeof msg.paramEpoch === "number" ? msg.paramEpoch : 0;
+      const existingCut = cuts.get(cutKey);
+      const latestQueuedEpoch = pendingSubscribes.get(cutKey)?.epoch;
+      // Reject stale subscribe BEFORE cancelling queued work or disposing the live cut!
+      if (
+        (existingCut && incomingEpoch < existingCut.getParamEpoch()) ||
+        (latestQueuedEpoch !== undefined && incomingEpoch < latestQueuedEpoch)
+      ) {
+        return;
+      }
+      registerConnectionFinalizer(sourceTransport, ownerConnId, `epoch:${cutKey}`, () => {
+        cancelQueuedTasksForCut(cutKey);
+        dropOutboundForCut(cutKey);
+        pendingSubscribes.delete(cutKey);
+      });
+
       const priority: Priority = validPriority(msg.priority) ?? "user-visible";
       const windowSpec =
         msg.window &&
@@ -3219,14 +3944,27 @@ export function createServer(config: ServerConfig): IvmServer {
         typeof msg.window.limit === "number"
           ? { requestId: msg.window.requestId, limit: msg.window.limit }
           : undefined;
-      cancelQueuedTasksForCut(msg.cutId);
-      const executeSubscribe = (releasePermit: () => void) => {
-        if (closed) {
+      cancelQueuedTasksForCut(cutKey);
+      dropOutboundForCut(cutKey);
+      const pending: PendingSubscribe = {
+        epoch: incomingEpoch, params: msg.params, priority, window: windowSpec,
+      };
+      pendingSubscribes.set(cutKey, pending);
+      const executeSubscribe = (releasePermit: () => void, effectivePriority: Priority) => {
+        if (closed || target?.scope?.closed || pendingSubscribes.get(cutKey) !== pending) {
+          releasePermit();
+          return;
+        }
+        pendingSubscribes.delete(cutKey);
+        const { epoch: incomingEpoch, window: windowSpec } = pending;
+        const liveExisting = cuts.get(cutKey);
+        if (liveExisting && incomingEpoch < liveExisting.getParamEpoch()) {
           releasePermit();
           return;
         }
         subscribeCount++;
-        cuts.get(msg.cutId)?.dispose();
+        liveExisting?.dispose();
+        cuts.delete(cutKey);
         const validatedView = validatedCompiledViews.get(view.name);
         const clientFp =
           typeof msg.planFingerprint === "string" && msg.planFingerprint.length > 0
@@ -3260,18 +3998,27 @@ export function createServer(config: ServerConfig): IvmServer {
               },
             },
             "critical",
+            undefined,
+            target,
           );
         }
-        const cleanParams = sanitizeParams(msg.params);
+        if (closed || target?.scope?.closed) {
+          releasePermit();
+          return;
+        }
+        const cleanParams = sanitizeParams(pending.params);
         const hasRootScope = Boolean(rootTable.meta.scope || config.scope);
         const hasScope = viewHasAnyScope(view);
         const scopeId = !hasScope
           ? "public"
           : config.scopeKey
-            ? `scope:${config.scopeKey(session)}`
-            : `cut:${msg.cutId}`;
+            ? `scope:${config.scopeKey(effectiveSession)}`
+            : `cut:${cutKey}`;
         const sessionCut = new CutSession({
           cutId: msg.cutId,
+          cutKey,
+          ...(sourceTransport !== undefined ? { ownerTransport: sourceTransport } : {}),
+          ...(ownerConnId !== undefined ? { ownerConnId } : {}),
           scopeId,
           registry,
           view,
@@ -3279,7 +4026,7 @@ export function createServer(config: ServerConfig): IvmServer {
           planTag: useCompiled ? `compiled:${compiledView!.planFingerprint}` : "dynamic",
           rootMeta: rootTable.meta,
           tables,
-          send,
+          send: (message, rank, done) => send(message, rank, done, target),
           getLsn: () => lsn,
           nextLiveId: () => `${++liveSeq}`,
           hasRootScope,
@@ -3290,9 +4037,31 @@ export function createServer(config: ServerConfig): IvmServer {
           ...(compiledView?.pushdownPredicates && compiledView.pushdownPredicates.length > 0
             ? { pushdownPredicates: compiledView.pushdownPredicates }
             : {}),
-          isRowVisible: (tableName, meta, row) => isRowVisible(tableName, meta, row, session),
+          isRowVisible: (tableName, meta, row) => isRowVisible(tableName, meta, row, effectiveSession),
         });
-        cuts.set(msg.cutId, sessionCut);
+        if (closed || target?.scope?.closed) {
+          releasePermit();
+          return;
+        }
+        cuts.set(cutKey, sessionCut);
+        registerConnectionFinalizer(sourceTransport, ownerConnId, `cut:${cutKey}`, () => {
+          cancelQueuedTasksForCut(cutKey);
+          dropOutboundForCut(cutKey);
+          pendingSubscribes.delete(cutKey);
+          const active = cuts.get(cutKey);
+          if (active === sessionCut) {
+            if (!closed) {
+              emitEvent({
+                type: "cut:unsubscribe",
+                cutId: msg.cutId,
+                view: sessionCut.viewName,
+              });
+            }
+            sessionCut.dispose();
+            cuts.delete(cutKey);
+            if (!closed) scheduleSubsetEviction();
+          }
+        });
         emitEvent({
           type: "cut:subscribe",
           cutId: msg.cutId,
@@ -3300,17 +4069,41 @@ export function createServer(config: ServerConfig): IvmServer {
           params: cleanParams,
         });
         ensureSubsetLoaded(plan, cleanParams);
-        sessionCut.start(cleanParams, typeof msg.paramEpoch === "number" ? msg.paramEpoch : 0, {
-          priority,
+        sessionCut.start(cleanParams, incomingEpoch, {
+          priority: effectivePriority,
           ...(windowSpec ? { window: windowSpec } : {}),
           onSent: releasePermit,
         });
       };
-      scheduleOrRunCutTask(msg.cutId, clientKey, priority, executeSubscribe);
+      scheduleOrRunCutTask(cutKey, sourceTransport, ownerConnId, clientKey, priority, (release, rank) => {
+        try {
+          executeSubscribe(release, rank);
+        } catch (error) {
+          release();
+          cuts.get(cutKey)?.dispose();
+          cuts.delete(cutKey);
+          unregisterConnectionFinalizer(sourceTransport, ownerConnId, `cut:${cutKey}`);
+          unregisterConnectionFinalizer(sourceTransport, ownerConnId, `epoch:${cutKey}`);
+          throw error;
+        }
+      });
     } else if (msg.type === "updateParams") {
       if (typeof msg.cutId !== "string") return;
-      const cut = cuts.get(msg.cutId);
+      const cutKey = makeCutKey(sourceTransport, ownerConnId, msg.cutId);
+      const cut = cuts.get(cutKey);
+      const pending = pendingSubscribes.get(cutKey);
+      if (pending) {
+        const epoch = msg.paramEpoch ?? pending.epoch;
+        if (epoch < pending.epoch) return;
+        const limit = msg.limit ?? pending.window?.limit;
+        const requestId = epoch > pending.epoch ? 0 : pending.window?.requestId ?? 0;
+        pending.epoch = epoch;
+        pending.params = msg.params;
+        pending.window = limit !== undefined && limit > 0 ? { requestId, limit } : undefined;
+        return;
+      }
       if (cut) {
+        if (msg.paramEpoch !== undefined && msg.paramEpoch < cut.getParamEpoch()) return;
         const cleanParams = sanitizeParams(msg.params);
         emitEvent({
           type: "cut:updateParams",
@@ -3328,41 +4121,65 @@ export function createServer(config: ServerConfig): IvmServer {
       }
     } else if (msg.type === "setLimit") {
       if (typeof msg.cutId !== "string" || typeof msg.limit !== "number") return;
-      const cut = cuts.get(msg.cutId);
-      const priority: Priority = validPriority(msg.priority) ?? cut?.effectivePriority() ?? "user-visible";
-      if (isForegroundPriority(priority)) {
-        promoteOutboundFramesForCut(msg.cutId);
+      const cutKey = makeCutKey(sourceTransport, ownerConnId, msg.cutId);
+      const cut = cuts.get(cutKey);
+      const pending = pendingSubscribes.get(cutKey);
+      if ((msg.paramEpoch ?? 0) !== (pending?.epoch ?? cut?.getParamEpoch())) return;
+      const priority = validPriority(msg.priority) ?? pending?.priority ?? cut?.effectivePriority() ?? "user-visible";
+      if (pending) {
+        if (msg.requestId !== undefined && msg.requestId < (pending.window?.requestId ?? 0)) return;
+        pending.window = { requestId: msg.requestId ?? 0, limit: msg.limit };
+        if (priorityRank(priority) > priorityRank(pending.priority)) {
+          pending.priority = priority;
+          if (isForegroundPriority(priority)) promoteQueuedTasksForCut(cutKey, priority);
+          else reprioritizeQueuedTasksForCut(cutKey, priority);
+        }
+        return;
       }
-      const executeSetLimit = (releasePermit: () => void) => {
-        const target = cuts.get(msg.cutId);
-        if (!target) {
+      if (isForegroundPriority(priority)) {
+        promoteOutboundFramesForCut(msg.cutId, target);
+      }
+      const executeSetLimit = (releasePermit: () => void, effectivePriority: Priority) => {
+        const targetCut = cuts.get(cutKey);
+        if (!targetCut || targetCut !== cut || target?.scope?.closed) {
           releasePermit();
           return;
         }
-        target.setLimit(msg.limit, {
+        targetCut.setLimit(msg.limit, {
           ...(typeof msg.paramEpoch === "number" ? { paramEpoch: msg.paramEpoch } : {}),
           ...(typeof msg.requestId === "number" ? { requestId: msg.requestId } : {}),
-          priority,
+          priority: effectivePriority,
           onSent: releasePermit,
         });
       };
-      scheduleOrRunCutTask(msg.cutId, clientKey, priority, executeSetLimit);
+      scheduleOrRunCutTask(cutKey, sourceTransport, ownerConnId, clientKey, priority, executeSetLimit);
     } else if (msg.type === "setPriority") {
       if (typeof msg.cutId !== "string") return;
       const nextPrio = validPriority(msg.priority);
       if (!nextPrio) return;
-      const cut = cuts.get(msg.cutId);
-      if (cut) {
+      const cutKey = makeCutKey(sourceTransport, ownerConnId, msg.cutId);
+      const cut = cuts.get(cutKey);
+      const pending = pendingSubscribes.get(cutKey);
+      if (msg.paramEpoch !== undefined && msg.paramEpoch !== (pending?.epoch ?? cut?.getParamEpoch())) return;
+      if (pending) pending.priority = nextPrio;
+      else if (cut) {
         cut.setPriority(nextPrio, typeof msg.paramEpoch === "number" ? msg.paramEpoch : undefined);
       }
       if (isForegroundPriority(nextPrio)) {
-        promoteOutboundFramesForCut(msg.cutId);
-        promoteQueuedTasksForCut(msg.cutId);
+        promoteOutboundFramesForCut(msg.cutId, target);
+        promoteQueuedTasksForCut(cutKey, nextPrio);
+      } else {
+        reprioritizeQueuedTasksForCut(cutKey, nextPrio);
       }
     } else if (msg.type === "unsubscribe") {
       if (typeof msg.cutId !== "string") return;
-      cancelQueuedTasksForCut(msg.cutId);
-      const cut = cuts.get(msg.cutId);
+      const cutKey = makeCutKey(sourceTransport, ownerConnId, msg.cutId);
+      cancelQueuedTasksForCut(cutKey);
+      dropOutboundForCut(cutKey);
+      pendingSubscribes.delete(cutKey);
+      unregisterConnectionFinalizer(sourceTransport, ownerConnId, `epoch:${cutKey}`);
+      unregisterConnectionFinalizer(sourceTransport, ownerConnId, `cut:${cutKey}`);
+      const cut = cuts.get(cutKey);
       if (cut) {
         emitEvent({
           type: "cut:unsubscribe",
@@ -3370,17 +4187,35 @@ export function createServer(config: ServerConfig): IvmServer {
           view: cut.viewName,
         });
         cut.dispose();
-        cuts.delete(msg.cutId);
+        cuts.delete(cutKey);
         scheduleSubsetEviction();
       }
     } else if (msg.type === "presence") {
-      handlePresence(msg);
+      handlePresence(msg, ownerKey);
+      if (typeof msg.room === "string" && typeof msg.peerId === "string") {
+        const entryId = `${msg.room}\u0000${msg.peerId}`;
+        if (msg.op === "leave") {
+          unregisterConnectionFinalizer(sourceTransport, ownerConnId, `presence:${entryId}`);
+        } else {
+          const roomName = msg.room;
+          const peerId = msg.peerId;
+          registerConnectionFinalizer(sourceTransport, ownerConnId, `presence:${entryId}`, () => {
+            const owned = presenceOwners.get(ownerKey);
+            owned?.delete(entryId);
+            if (owned && owned.size === 0) presenceOwners.delete(ownerKey);
+            if (peerOwners.get(entryId) === ownerKey) {
+              peerOwners.delete(entryId);
+              removePresencePeer(roomName, peerId);
+            }
+          });
+        }
+      }
     } else if (msg.type === "mutate") {
-      enqueueMutation(() => handleMutate(msg));
+      enqueueMutation(() => handleMutate(msg, target, effectiveSession));
     } else if (msg.type === "mutateBatch") {
-      enqueueMutation(() => handleMutateBatch(msg));
+      enqueueMutation(() => handleMutateBatch(msg, target, effectiveSession));
     } else if (msg.type === "action") {
-      enqueueMutation(() => handleAction(msg));
+      enqueueMutation(() => handleAction(msg, target, effectiveSession));
     }
   };
 
@@ -3392,15 +4227,27 @@ export function createServer(config: ServerConfig): IvmServer {
       transportIds.set(nextTransport, `t:${++transportSeq}`);
     }
     const unsub = nextTransport.onMessage((msg: ClientMessage) => handleClientMessage(msg, nextTransport));
+    const routing = getTransportRouting(nextTransport);
+    const unsubClose = routing?.onConnectionClose((connId) => {
+      if (!closed) cleanupOwner(nextTransport, connId);
+    });
     let detached = false;
     const detach = () => {
       if (detached) return;
       detached = true;
       attachedTransports.delete(nextTransport);
       try {
+        unsubClose?.();
+      } catch {
+        /* ignore */
+      }
+      try {
         unsub();
       } catch {
         /* ignore */
+      }
+      if (!closed) {
+        cleanupOwner(nextTransport);
       }
     };
     attachedTransports.set(nextTransport, detach);
@@ -3619,12 +4466,65 @@ export function createServer(config: ServerConfig): IvmServer {
     return result;
   };
 
+  const performInsert = async (
+    tableOrName: Table<any, "server", any> | string,
+    row: Record<string, unknown>,
+    options?: ServerMutationOptions,
+  ): Promise<Record<string, unknown>> => {
+    if (closed) {
+      throw new Error("Server is closed");
+    }
+    const { tableName, table } = resolveTable(tableOrName);
+    if (!table) {
+      throw new IvmNotFoundError({
+        message: `Unknown table ${tableName}`,
+        table: tableName,
+        key: "",
+      });
+    }
+    const normalizedRow = applyTableDefaults({ __ivmTable: table.meta } as Table<any, any, any>, row);
+    const key = safeKeyOf(table.meta, normalizedRow);
+    const effectiveSession = options && "session" in options ? options.session : session;
+    const result = await performMutation(
+      tableName,
+      table,
+      "insert",
+      key,
+      normalizedRow,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      effectiveSession,
+    );
+    if (closed) {
+      throw new Error("Server is closed");
+    }
+    emitEvent({
+      type: "mutation",
+      source: "server",
+      table: tableName,
+      op: "insert",
+      key: result.key,
+      ok: true,
+    });
+    return (result.row ?? normalizedRow) as Record<string, unknown>;
+  };
+
+  const insertAsync: ServerInternals["insertAsync"] = (table, row, options) =>
+    enqueueMutationWithResult(() => performInsert(table, row, options));
+
   const server: IvmServer = {
+    get closed() {
+      return closed;
+    },
     insert(
       tableOrName: Table<any, any, any> | string,
       row: Record<string, unknown>,
       options?: ServerMutationOptions,
     ) {
+      if (closed) throw new Error("Server is closed");
       const { tableName, table } = resolveTable(tableOrName);
       if (!table) {
         throw new IvmNotFoundError({
@@ -3653,6 +4553,7 @@ export function createServer(config: ServerConfig): IvmServer {
       row: Record<string, unknown>,
       options?: ServerMutationOptions,
     ) {
+      if (closed) throw new Error("Server is closed");
       const { tableName, table } = resolveTable(tableOrName);
       if (!table) {
         throw new IvmNotFoundError({
@@ -3676,6 +4577,7 @@ export function createServer(config: ServerConfig): IvmServer {
       key: string,
       options?: ServerMutationOptions,
     ) {
+      if (closed) throw new Error("Server is closed");
       const { tableName, table } = resolveTable(tableOrName);
       if (!table) {
         throw new IvmNotFoundError({
@@ -3725,11 +4627,16 @@ export function createServer(config: ServerConfig): IvmServer {
     close() {
       if (closed) return;
       closed = true;
+      shutdownMutationWorker();
       cancelSubsetEviction();
       if (bgRefillTimer !== undefined) {
         clearTimeout(bgRefillTimer);
         bgRefillTimer = undefined;
       }
+      for (const scope of [...connectionScopes.values()].reverse()) {
+        runScopeTeardown(scope);
+      }
+      connectionScopes.clear();
       bgTaskQueue.length = 0;
       inFlightBgGlobal = 0;
       inFlightBgByClient.clear();
@@ -3739,6 +4646,10 @@ export function createServer(config: ServerConfig): IvmServer {
         /* ignore */
       }
       presenceRooms.clear();
+      presenceOwners.clear();
+      peerOwners.clear();
+      pendingSubscribes.clear();
+      queuedCountByTarget.clear();
       lazyLoadedKeys.clear();
       loadedSubsets.clear();
       foregroundOutbound.length = 0;
@@ -3762,8 +4673,7 @@ export function createServer(config: ServerConfig): IvmServer {
     },
   };
 
-  requestClose = () => server.close();
-  serverInternals.set(server, { snapshotTables });
+  serverInternals.set(server, { snapshotTables, insertAsync });
   Object.defineProperty(server, "__ivmSnapshotTables", {
     value: snapshotTables,
     enumerable: false,

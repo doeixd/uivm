@@ -1790,6 +1790,18 @@ function createTableCrudCommands<Row extends object, InputRow extends object>(
     },
   });
 
+  const requireId = (op: string, raw: unknown): string => {
+    const id = String(raw ?? "");
+    if (!id) {
+      throw new IvmValidationError({
+        message: `Command "${alias}.${op}" requires a non-empty "id"`,
+        table: tableName,
+        issues: [{ path: "id", message: "id is required" }],
+      });
+    }
+    return id;
+  };
+
   const patchCmd = makeCommandDef<
     { readonly id: string; readonly changes: Partial<Row> },
     void,
@@ -1797,14 +1809,7 @@ function createTableCrudCommands<Row extends object, InputRow extends object>(
   >({
     name: `${alias}.patch`,
     exec: (effectiveInput, ctx) => {
-      const id = String(effectiveInput.id ?? "");
-      if (!id) {
-        throw new IvmValidationError({
-          message: `Command "${alias}.patch" requires a non-empty "id"`,
-          table: tableName,
-          issues: [{ path: "id", message: "id is required" }],
-        });
-      }
+      const id = requireId("patch", effectiveInput.id);
       const normalized = normalizePatchChanges(effectiveInput.changes);
       return ctx.tx.patch(tbl, id, normalized as Partial<Row>);
     },
@@ -1850,17 +1855,7 @@ function createTableCrudCommands<Row extends object, InputRow extends object>(
 
   const deleteCmd = makeCommandDef<{ readonly id: string }, void, never>({
     name: `${alias}.delete`,
-    exec: (effectiveInput, ctx) => {
-      const id = String(effectiveInput.id ?? "");
-      if (!id) {
-        throw new IvmValidationError({
-          message: `Command "${alias}.delete" requires a non-empty "id"`,
-          table: tableName,
-          issues: [{ path: "id", message: "id is required" }],
-        });
-      }
-      return ctx.tx.delete(tbl, id);
-    },
+    exec: (effectiveInput, ctx) => ctx.tx.delete(tbl, requireId("delete", effectiveInput.id)),
     inferAffects: (effectiveInput) => {
       const id = String(effectiveInput.id ?? "");
       return id

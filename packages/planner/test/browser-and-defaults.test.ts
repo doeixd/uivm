@@ -661,8 +661,9 @@ describe("3. One-call Browser Bootstrap: createBrowserClient", () => {
       },
     );
 
-    // 1. SSE URLs derived from basePath
-    expect(env.openedUrls).toEqual(["/api/custom/events"]);
+    // 1. SSE URLs derived from basePath (with per-connection connId query param)
+    expect(env.openedUrls).toHaveLength(1);
+    expect(env.openedUrls[0]).toMatch(/^\/api\/custom\/events\?connId=/);
     expect(app.offline).toBeDefined();
     expect(app.transport).toBe(app.offline);
 
@@ -726,7 +727,8 @@ describe("3. One-call Browser Bootstrap: createBrowserClient", () => {
       cutIdPrefix: "custom-cut",
     });
 
-    expect(env.openedUrls).toEqual(["/api/uivm/events"]);
+    expect(env.openedUrls).toHaveLength(1);
+    expect(env.openedUrls[0]).toMatch(/^\/api\/uivm\/events\?connId=/);
     expect(app.router).toBeUndefined();
     expect(app.offline).toBeUndefined();
     expect(app.transport).toBe(app.sse);

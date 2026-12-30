@@ -1053,21 +1053,27 @@ describe("Production Primitives — DOM, Router, SSR, Dialog & DevTools (Phases 
 
       const res = await harness.client.action(pingAction, { msg: "hello" });
       expect(res).toEqual({ pong: "echo:hello" });
-
-      harness.client.resetSession();
       await harness.flush();
       flush();
 
-      // Switch to Events tab and verify all 3 production event types appear
+      // Switch to Activity tab and verify action send/ack appear before session reset
       const eventsTab = root.querySelector('[data-uivm-devtools-tab="events"]') as HTMLButtonElement;
       eventsTab.click();
       flush();
 
-      const panelText = root.querySelector("[data-uivm-devtools-panel]")?.textContent ?? "";
-      expect(panelText).toContain("action:send");
-      expect(panelText).toContain("action:ack");
-      expect(panelText).toContain("system.ping");
-      expect(panelText).toContain("session:reset");
+      const beforeReset = root.querySelector("[data-uivm-devtools-panel]")?.textContent ?? "";
+      expect(beforeReset).toContain("Sent action");
+      expect(beforeReset).toContain("Saved");
+      expect(beforeReset).toContain("system.ping");
+
+      // Session reset clears prior-session activity and shows neutral Session changed marker
+      harness.client.resetSession();
+      await harness.flush();
+      flush();
+
+      const afterReset = root.querySelector("[data-uivm-devtools-panel]")?.textContent ?? "";
+      expect(afterReset).toContain("Session changed");
+      expect(afterReset).not.toContain("system.ping");
 
       dt.unmount();
       expect(root.querySelector("[data-uivm-devtools]")).toBeNull();

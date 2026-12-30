@@ -149,7 +149,7 @@ describe("UIVM static analyzer on real Pulse fixture", () => {
     expect(routeExp.layoutChain.map((l) => l.routeId)).toEqual(["project", "issueDetail"]);
     expect(routeExp.params).toEqual(["issueId", "projectId"]);
     expect(routeExp.viewsOwned).toEqual(
-      expect.arrayContaining(["activeProject", "allProjects", "issueDetail", "projectIssues"]),
+      expect.arrayContaining(["activeProject", "allProjects", "issueDetail", "projectIssueIndex"]),
     );
   });
 });

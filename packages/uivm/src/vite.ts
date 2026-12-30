@@ -307,8 +307,31 @@ export interface DevRuntimeManager {
   close(): Promise<void>;
 }
 
+export interface VitePluginHookContextLike {
+  addWatchFile?(id: string): void;
+  warn?(
+    warning:
+      | string
+      | {
+          readonly message: string;
+          readonly id?: string;
+          readonly loc?: { readonly line: number; readonly column: number };
+        },
+  ): void;
+  error?(
+    err:
+      | string
+      | {
+          readonly message: string;
+          readonly id?: string;
+          readonly loc?: { readonly line: number; readonly column: number };
+        },
+  ): never;
+}
+
 export interface UivmVitePlugin {
   readonly name: "uivm";
+  readonly enforce?: "pre" | "post";
   /** Generational dev runtime manager when `devServer` is configured. */
   readonly devRuntime?: DevRuntimeManager;
   config(
@@ -322,10 +345,12 @@ export interface UivmVitePlugin {
     options?: ViteResolveIdOptionsLike,
   ): string | null | undefined;
   load?(
+    this: VitePluginHookContextLike | void,
     id: string,
     options?: { readonly ssr?: boolean },
   ): string | null | undefined | Promise<string | null | undefined>;
   transform?(
+    this: VitePluginHookContextLike | void,
     code: string,
     id: string,
     options?: ViteTransformOptionsLike,
@@ -1143,6 +1168,129 @@ function isServerOnlyImport(
   return false;
 }
 
+const EXCLUDED_TRANSFORM_QUERY_KEYS = new Set([
+  "raw",
+  "url",
+  "inline",
+  "no-inline",
+  "worker",
+  "sharedworker",
+  "wasm",
+  "init",
+  "commonjs-entry",
+  "commonjs-proxy",
+  "commonjs-external",
+  "commonjs-es-import",
+]);
+
+function hasExcludedTransformQuery(id: string): boolean {
+  const qIdx = id.indexOf("?");
+  if (qIdx < 0) return false;
+  const hashIdx = id.indexOf("#", qIdx + 1);
+  const query = hashIdx >= 0 ? id.slice(qIdx + 1, hashIdx) : id.slice(qIdx + 1);
+  if (!query) return false;
+  for (const part of query.split("&")) {
+    const eqIdx = part.indexOf("=");
+    const key = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).toLowerCase();
+    if (EXCLUDED_TRANSFORM_QUERY_KEYS.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SKIP_SCAN_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  ".vite",
+  ".turbo",
+  "coverage",
+  ".cache",
+]);
+
+const SCANNABLE_SOURCE_EXTS = [".tsx", ".jsx", ".ts", ".mts", ".js", ".mjs"] as const;
+
+async function discoverProjectSourceFilesOnDisk(
+  rootDir: string | undefined,
+  extraFilePaths: readonly string[],
+): Promise<{ readonly files: Record<string, string>; readonly complete: boolean }> {
+  try {
+    const [fs, path] = await Promise.all([import("node:fs"), import("node:path")]);
+    const files: Record<string, string> = {};
+    let scannedRoot = false, complete = true;
+
+    const readIfSource = (filePath: string) => {
+      try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile() || stat.size > 2 * 1024 * 1024) { complete = false; return; }
+        const norm = filePath.replace(/\\/g, "/");
+        if (!(norm in files)) {
+          files[norm] = fs.readFileSync(filePath, "utf8");
+        }
+      } catch {
+        complete = false;
+      }
+    };
+
+    const walk = (dir: string, depth: number) => {
+      if (depth > 16) { complete = false; return; }
+      let entries: import("node:fs").Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        complete = false;
+        return;
+      }
+      for (const entry of entries) {
+        if (SKIP_SCAN_DIRS.has(entry.name) || entry.name === ".git") continue;
+        if (entry.isSymbolicLink()) { complete = false; continue; }
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full, depth + 1);
+        } else if (entry.isFile()) {
+          const lower = entry.name.toLowerCase();
+          if (SCANNABLE_SOURCE_EXTS.some((ext) => lower.endsWith(ext))) {
+            readIfSource(full);
+          }
+        }
+      }
+    };
+
+    if (rootDir && fs.existsSync(rootDir) && fs.statSync(rootDir).isDirectory()) {
+      walk(rootDir, 0);
+      scannedRoot = true;
+    }
+
+    for (const fp of extraFilePaths) {
+      if (!fp || fp.startsWith("\0") || fp.startsWith("virtual:")) continue;
+      readIfSource(fp);
+    }
+
+    return { files, complete: complete && scannedRoot && Object.keys(files).length > 0 };
+  } catch {
+    return { files: {}, complete: false };
+  }
+}
+
+function invalidateVirtualPlansInGraphs(
+  server: ViteDevServerLike | undefined,
+  environment: ViteEnvironmentLike | undefined,
+): void {
+  const graphs = collectModuleGraphs(server, environment);
+  const virtualIds = ["\0virtual:uivm/plans", "virtual:uivm/plans"];
+  for (const graph of graphs) {
+    for (const vid of virtualIds) {
+      const mod = graph.getModuleById?.(vid) ?? graph.idToModuleMap?.get(vid);
+      if (mod) {
+        graph.invalidateModule?.(mod);
+      }
+    }
+  }
+}
+
 function hasRegisteredSolidPlugin(plugins: readonly VitePluginMetaLike[] | undefined): boolean {
   if (!plugins) return false;
   return plugins.some(
@@ -1199,7 +1347,31 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
   const hmrTimestampCache = new Map<string, Promise<void>>();
   const sameTurnHmrByFile = new Map<string, Promise<void>>();
 
+  // Track files contributing to `virtual:uivm/plans` so edits invalidate plans across all environments
+  const plansWatchedFiles = new Set<string>();
+  let discoveryRoot: string | undefined;
+
+  const invalidatePlansIfRelevant = (ctx: ViteHotUpdateContextLike): void => {
+    if (!optimizerOpt || plansWatchedFiles.size === 0) return;
+    const server = ctx.server ?? activeServer;
+    const root = resolvedRoot ?? server?.config?.root;
+    // Newly created consumers are absent from the previous scan.
+    if (discoveryRoot && normalizePath(ctx.file).startsWith(discoveryRoot) &&
+        SCANNABLE_SOURCE_EXTS.some(ext => ctx.file.toLowerCase().endsWith(ext))) {
+      invalidateVirtualPlansInGraphs(server, ctx.environment);
+      return;
+    }
+    for (const watched of plansWatchedFiles) {
+      if (pathsMatch(ctx.file, watched, root)) {
+        invalidateVirtualPlansInGraphs(server, ctx.environment);
+        break;
+      }
+    }
+  };
+
   const handleHotFileUpdate = (ctx: ViteHotUpdateContextLike): Promise<void> | undefined => {
+    invalidatePlansIfRelevant(ctx);
+
     if (!devServerOpts || !runtimeManager) return undefined;
     const server = ctx.server ?? activeServer;
     const root = resolvedRoot ?? server?.config?.root;
@@ -1253,6 +1425,7 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
 
   const plugin: UivmVitePlugin = {
     name: "uivm",
+    ...(solidMode === "uivm" || enableAotTemplates ? { enforce: "pre" as const } : {}),
     ...(runtimeManager ? { devRuntime: runtimeManager } : {}),
 
     config(userConfig, env) {
@@ -1348,7 +1521,7 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
       return undefined;
     },
 
-    load(id, loadOpts) {
+    load(this: VitePluginHookContextLike | void, id, loadOpts) {
       if (!id.startsWith(RESOLVED_VIRTUAL_PREFIX)) {
         return undefined;
       }
@@ -1372,6 +1545,7 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
           typeof optimizerOpt === "object" ? optimizerOpt : {};
         const entry = optCfg.entry ?? options?.app;
         const files = optCfg.files;
+        const hookCtx = this;
         if (entry || files) {
           return (async () => {
             const [plannerCompiler, solidCompiler] = await Promise.all([
@@ -1391,21 +1565,79 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
               ].join("\n");
             }
 
-            const extractedDemands =
-              solidCompiler && files
-                ? solidCompiler.extractProjectFieldDemands(files)
-                : [];
             const graph = plannerCompiler.analyzeApplication({
               entry: resolvedEntry,
               ...(effectiveRoot ? { rootDir: effectiveRoot } : {}),
               ...(files ? { files } : {}),
             });
+
+            // Derive declared relation fields per view so scalar `.length` is never pruned
+            const knownRelations: Record<string, string[]> = {};
+            for (const node of graph.nodes) {
+              if (node.kind === "view" || node.kind === "derivedView" || node.kind === "derivedValue") {
+                knownRelations[node.name] = (node.metadata.includes ?? []).map((i) => i.field);
+              }
+            }
+
+            const registerWatch = (filePath: string) => {
+              if (!filePath || filePath.startsWith("\0") || filePath.startsWith("virtual:")) return;
+              plansWatchedFiles.add(filePath);
+              if (typeof hookCtx?.addWatchFile === "function") {
+                hookCtx.addWatchFile(filePath);
+              }
+            };
+
+            const analyzedFiles = graph.modules.map((m) => m.filePath);
+            for (const fp of analyzedFiles) registerWatch(fp);
+
+            let uiCoverageComplete = false;
+            let extractedDemands: readonly import("@doeixd/uivm-planner/compiler").FieldDemand[] = [];
+
+            if (files) {
+              for (const fp of Object.keys(files)) registerWatch(fp);
+              if (solidCompiler) {
+                extractedDemands = solidCompiler.extractProjectFieldDemands(files, {
+                  knownRelations,
+                });
+                uiCoverageComplete = true;
+              }
+            } else {
+              // Disk-based `optimizer: true`: discover UI `.tsx`/`.jsx`/`.ts`/`.js` files under rootDir
+              const entryList = Array.isArray(resolvedEntry) ? resolvedEntry : [resolvedEntry];
+              const fallbackRoot =
+                effectiveRoot ??
+                (() => {
+                  const first = entryList[0];
+                  if (!first) return undefined;
+                  const norm = first.replace(/\\/g, "/");
+                  const idx = norm.lastIndexOf("/");
+                  return idx > 0 ? norm.slice(0, idx) : undefined;
+                })();
+              discoveryRoot = fallbackRoot ? normalizePath(fallbackRoot).replace(/\/?$/, "/") : undefined;
+              const discovered = await discoverProjectSourceFilesOnDisk(fallbackRoot, [
+                ...analyzedFiles,
+                ...entryList,
+              ]);
+              for (const fp of Object.keys(discovered.files)) registerWatch(fp);
+              if (solidCompiler && discovered.complete) {
+                extractedDemands = solidCompiler.extractProjectFieldDemands(discovered.files, {
+                  knownRelations,
+                });
+                uiCoverageComplete = true;
+              }
+            }
+
             const externalDemands = [
               ...extractedDemands,
               ...(optCfg.externalDemands ?? []),
             ];
+
+            // Disable field pruning conservatively whenever UI consumer coverage is incomplete
             const optResult = plannerCompiler.optimizeApplication({
               ...optCfg,
+              ...(!uiCoverageComplete
+                ? { enableProjectionPruning: false, enableRelCountRewrite: false }
+                : {}),
               graph,
               externalDemands,
             });
@@ -1474,8 +1706,15 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
   };
 
   if (solidMode === "uivm" || enableAotTemplates) {
-    plugin.transform = async (code, id, transformOpts) => {
+    plugin.transform = async function (
+      this: VitePluginHookContextLike | void,
+      code,
+      id,
+      transformOpts,
+    ) {
       if (!id || id.startsWith("\0")) return null;
+      if (hasExcludedTransformQuery(id)) return null;
+
       const cleanId = id.split(/[?#]/, 1)[0] ?? id;
       if (cleanId.includes("/node_modules/") || cleanId.includes("\\node_modules\\")) {
         return null;
@@ -1516,12 +1755,39 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
         ...(scOpts?.viewNameMap ? { viewNameMap: scOpts.viewNameMap } : {}),
       });
 
+      // Forward UIVM401–UIVM403 diagnostics via Rollup/Vite `this.error` / `this.warn`
+      for (const diag of result.diagnostics) {
+        const severity = options?.diagnostics?.[diag.code] ?? diag.severity;
+        if (severity === "off") continue;
+        const loc = {
+          line: diag.sourceSpan.line,
+          column: Math.max(0, diag.sourceSpan.column - 1),
+        };
+        const message =
+          `[uivm:solid] ${diag.code}: ${diag.message} ` +
+          `(${diag.sourceSpan.file}:${diag.sourceSpan.line}:${diag.sourceSpan.column})\n` +
+          `  ${diag.suggestedAction}`;
+        if (severity === "error") {
+          if (typeof this?.error === "function") {
+            this.error({ message, id: cleanId, loc });
+          } else {
+            throw new Error(message);
+          }
+        } else if (typeof this?.warn === "function") {
+          this.warn({ message, id: cleanId, loc });
+        } else if (severity === "warn") {
+          console.warn(message);
+        }
+      }
+
       if (result.skipped) {
         return null;
       }
 
       let finalCode = result.code;
-      // Preserve warm UIVM client cuts across client JSX component HMR edits
+      // Do NOT inject empty `import.meta.hot.accept()` (which falsely self-accepts without
+      // reconciling live component exports). Only register a non-accepting dispose hook in dev
+      // so Vite propagates edits cleanly to importers / full reload.
       if (
         isDev &&
         !isSsr &&
@@ -1529,7 +1795,7 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
         scOpts?.hmr !== false &&
         !finalCode.includes("import.meta.hot")
       ) {
-        finalCode += "\n/* uivm:hmr-preserve-client-cuts */\nif (import.meta.hot) { import.meta.hot.accept(); }\n";
+        finalCode += "\n/* uivm:hmr-preserve-client-cuts */\nif (import.meta.hot) { import.meta.hot.dispose(() => {}); }\n";
       }
 
       return {
@@ -1537,6 +1803,17 @@ export function uivmVitePlugin(options?: UivmVitePluginOptions): UivmVitePlugin 
         map: result.map,
       };
     };
+  }
+
+  if (optimizerOpt && !devServerOpts) {
+    plugin.configureServer = (server) => {
+      activeServer = server;
+      if (server.config?.root && !resolvedRoot) {
+        resolvedRoot = server.config.root;
+      }
+    };
+    plugin.handleHotUpdate = (ctx) => handleHotFileUpdate(ctx);
+    plugin.hotUpdate = (ctx) => handleHotFileUpdate(ctx);
   }
 
   if (devServerOpts && runtimeManager) {

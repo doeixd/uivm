@@ -48,67 +48,90 @@ import {
 // ---------------------------------------------------------------------------
 
 const hasOwn = Object.prototype.hasOwnProperty;
+const freeze = Object.freeze;
+const runNull = <T,>(fn: () => T): T => runWithOwner(null, fn);
+const pickDef = (src: Record<string, any> | undefined, keys: string): Record<string, any> => {
+  const out: Record<string, any> = {};
+  if (src) for (const k of keys.split(" ")) if (src[k] !== undefined) out[k] = src[k];
+  return out;
+};
 
 function safeOnCleanup(fn: () => void): void {
   if (getOwner()) solidOnCleanup(fn);
 }
 
 function unwrapCauseError(cause: Cause.Cause<unknown>): unknown {
-  const errOpt = Cause.findErrorOption(cause);
-  if (Option.isSome(errOpt)) return errOpt.value;
-  return Cause.squash(cause);
+  const o = Cause.findErrorOption(cause);
+  return Option.isSome(o) ? o.value : Cause.squash(cause);
 }
 
-function entryShallowEqual<Row>(
-  a: Entry<Row, unknown> | undefined,
-  b: Entry<Row, unknown> | undefined,
-): boolean {
+function entryShallowEqual<Row>(a: Entry<Row, unknown> | undefined, b: Entry<Row, unknown> | undefined): boolean {
   if (a === b) return true;
-  if (!a || !b) return false;
-  if (a._tag !== b._tag || a.waiting !== b.waiting) return false;
-  if (AsyncResult.isSuccess(a) && AsyncResult.isSuccess(b)) {
-    return Object.is(a.value, b.value);
-  }
-  if (AsyncResult.isFailure(a) && AsyncResult.isFailure(b)) {
-    return Object.is(a.cause, b.cause) && Object.is(a.previousSuccess, b.previousSuccess);
-  }
-  return true;
+  if (!a || !b || a._tag !== b._tag || a.waiting !== b.waiting) return false;
+  if (AsyncResult.isSuccess(a) && AsyncResult.isSuccess(b)) return Object.is(a.value, b.value);
+  return AsyncResult.isFailure(a) && AsyncResult.isFailure(b) ? Object.is(a.cause, b.cause) && Object.is(a.previousSuccess, b.previousSuccess) : true;
 }
 
-function arrayShallowEqual<T>(a: readonly T[], b: readonly T[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (!Object.is(a[i], b[i])) return false;
-  }
-  return true;
-}
+const arrayShallowEqual = <T,>(a: readonly T[], b: readonly T[]): boolean =>
+  a === b || (a.length === b.length && a.every((v, i) => Object.is(v, b[i])));
 
-function shallowEqualRecord(
-  a: Readonly<Record<string, unknown>>,
-  b: Readonly<Record<string, unknown>>,
-): boolean {
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
-  for (const k of aKeys) {
-    if (!hasOwn.call(b, k) || !Object.is(a[k], b[k])) return false;
+const shallowEqualRecord = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean => {
+  const ak = Object.keys(a);
+  return ak.length === Object.keys(b).length && ak.every((k) => hasOwn.call(b, k) && Object.is(a[k], b[k]));
+};
+
+const hasAccessorParamValues = (raw: unknown): boolean =>
+  Boolean(raw && typeof raw === "object" && Object.values(raw as Record<string, unknown>).some((v) => typeof v === "function" && v.length === 0));
+
+function serializeCanonical(val: unknown, seen: Set<object>): string | null {
+  if (val === undefined) return "u";
+  if (val === null) return "n";
+  const t = typeof val;
+  if (t === "boolean") return val ? "t" : "f";
+  if (t === "number") return Object.is(val, -0) ? "d:-0" : `d:${val}`;
+  if (t === "string") return `s:${JSON.stringify(val)}`;
+  if (t === "bigint") return `b:${val}`;
+  if (t !== "object") return null;
+  const o = val as object;
+  if (o instanceof Date) return `D:${+o}`;
+  if (o instanceof RegExp) return `R:${o}`;
+  if (seen.has(o)) return null;
+  const isArr = Array.isArray(o);
+  if (!isArr) {
+    const p = Object.getPrototypeOf(o);
+    if ((p !== Object.prototype && p !== null) || Object.getOwnPropertySymbols(o).length) return null;
   }
-  return true;
+  seen.add(o);
+  const parts: string[] = [];
+  const items = isArr ? o : Object.keys(o).sort();
+  for (let i = 0; i < items.length; i++) {
+    const p = serializeCanonical(isArr ? items[i] : (o as Record<string, unknown>)[items[i]!], seen);
+    if (p === null) return (seen.delete(o), null);
+    parts.push(isArr ? p : `${JSON.stringify(items[i])}:${p}`);
+  }
+  seen.delete(o);
+  return isArr ? `[${parts.join(",")}]` : `{${parts.join(",")}}`;
 }
 
 function canonicalizeParams(
   raw: Readonly<Record<string, unknown>> | undefined,
-): { readonly params: Readonly<Record<string, unknown>>; readonly key: string } {
-  if (!raw) return { params: {}, key: "{}" };
-  const keys = Object.keys(raw).sort();
-  const clean: Record<string, unknown> = {};
-  for (const k of keys) {
+): { readonly params: Readonly<Record<string, unknown>>; readonly key: string; readonly canonicalizable: boolean } {
+  if (!raw) return { params: {}, key: "{}", canonicalizable: true };
+  const resolved: Record<string, unknown> = {};
+  for (const k of Object.keys(raw).sort()) {
     const v = raw[k];
-    if (v !== undefined) clean[k] = v;
+    resolved[k] = typeof v === "function" && v.length === 0 ? (v as () => unknown)() : v;
   }
-  return { params: clean, key: JSON.stringify(clean) };
+  const key = Object.getOwnPropertySymbols(raw).length ? null : serializeCanonical(resolved, new Set());
+  return key === null ? { params: resolved, key: "", canonicalizable: false } : { params: resolved, key, canonicalizable: true };
 }
+
+const sameCanonical = (
+  a: { readonly key: string; readonly params: Readonly<Record<string, unknown>>; readonly canonicalizable: boolean },
+  bKey: string,
+  bObj: Readonly<Record<string, unknown>>,
+  bCanon: boolean,
+): boolean => (a.canonicalizable && bCanon ? a.key === bKey : !a.canonicalizable && !bCanon && shallowEqualRecord(a.params, bObj));
 
 let pendingMicrotaskFlush = false;
 function scheduleFlush(): void {
@@ -148,27 +171,17 @@ function retainBridgeEntry(
 ): () => unknown {
   entry.refs++;
   if (!entry.read) {
-    if (!sharedBridgeOwner) {
-      runWithOwner(null, () => {
-        createRoot(() => {
-          sharedBridgeOwner = getOwner();
-        });
-      });
-    }
-    const mounted = untrack(() => runWithOwner(sharedBridgeOwner, () => attach()));
-    entry.read = mounted.read;
-    entry.dispose = mounted.dispose;
+    if (!sharedBridgeOwner) runNull(() => createRoot(() => { sharedBridgeOwner = getOwner(); }));
+    Object.assign(entry, untrack(() => runWithOwner(sharedBridgeOwner, attach)));
   }
   safeOnCleanup(() => {
-    entry.refs--;
-    if (entry.refs <= 0 && !entry.detachScheduled) {
+    if (--entry.refs <= 0 && !entry.detachScheduled) {
       entry.detachScheduled = true;
       queueMicrotask(() => {
         entry.detachScheduled = false;
         if (entry.refs <= 0 && entry.dispose) {
           const d = entry.dispose;
-          entry.dispose = undefined;
-          entry.read = undefined;
+          entry.dispose = entry.read = undefined;
           d();
         }
       });
@@ -184,107 +197,41 @@ function retainBridgeEntry(
 export function ensureSolidReactiveBridge(): void {
   if (solidBridgeChecked) return;
   solidBridgeChecked = true;
-
-  // Probe whether a reactive bridge is already registered (e.g., from `@doeixd/uivm/dom`).
   let alreadyBridged = false;
-  const probe: LiveSubscribable<number> = {
-    get: () => 1,
-    subscribe: () => {
-      alreadyBridged = true;
-      return () => {};
-    },
-  };
-  runWithOwner(null, () => {
-    const dispose = createRoot((d) => {
-      const m = createMemo(() => trackLiveValue(probe));
-      m();
-      return d;
-    });
-    dispose();
-  });
+  const probe: LiveSubscribable<number> = { get: () => 1, subscribe: () => ((alreadyBridged = true), () => {}) };
+  runNull(() => createRoot((d) => (createMemo(() => trackLiveValue(probe))(), d))());
   if (alreadyBridged) return;
+
+  const getEntry = (m: WeakMap<object, BridgeEntry>, k: object): BridgeEntry => {
+    let e = m.get(k);
+    if (!e) m.set(k, (e = { refs: 0, detachScheduled: false, read: undefined, dispose: undefined }));
+    return e;
+  };
+  const makeDisp = (unsub: () => void, mark: () => void) => () => { mark(); try { unsub(); } catch {} };
 
   setReactiveBridge({
     readValue<T>(source: LiveSubscribable<T>, cacheKey?: object): T {
       if (!getObserver()) return source.get();
-      const key = cacheKey ?? source;
-      let entry = solidBridgeValues.get(key);
-      if (!entry) {
-        entry = { refs: 0, detachScheduled: false, read: undefined, dispose: undefined };
-        solidBridgeValues.set(key, entry);
-      }
-      return retainBridgeEntry(entry, () => {
-        const initial = source.get();
-        let disposed = false;
-        const [val, setVal] = createSignal<T>(initial as Exclude<T, Function>, {
-          equals:
-            (initial !== null && typeof initial === "object") || AsyncResult.isAsyncResult(initial)
-              ? false
-              : Object.is,
+      return retainBridgeEntry(getEntry(solidBridgeValues, cacheKey ?? source), () => {
+        const init = source.get();
+        let dead = false;
+        const [val, setVal] = createSignal<T>(init as Exclude<T, Function>, {
+          equals: (init !== null && typeof init === "object") || AsyncResult.isAsyncResult(init) ? false : Object.is,
         });
-        const unsub = source.subscribe((next) => {
-          if (disposed) return;
-          runWithOwner(null, () => {
-            setVal((() => next) as any);
-          });
-          scheduleFlush();
-        });
-        return {
-          read: val,
-          dispose() {
-            disposed = true;
-            try {
-              unsub();
-            } catch {
-              /* ignore */
-            }
-          },
-        };
+        const unsub = source.subscribe((next) => { if (!dead) (runNull(() => setVal((() => next) as any)), scheduleFlush()); });
+        return { read: val, dispose: makeDisp(unsub, () => { dead = true; }) };
       })() as T;
     },
     trackStream(source: StreamSubscribable): void {
       if (!getObserver()) return;
-      let entry = solidBridgeStreams.get(source);
-      if (!entry) {
-        entry = { refs: 0, detachScheduled: false, read: undefined, dispose: undefined };
-        solidBridgeStreams.set(source, entry);
-      }
-      retainBridgeEntry(entry, () => {
-        let disposed = false;
+      retainBridgeEntry(getEntry(solidBridgeStreams, source), () => {
+        let dead = false;
         const [ver, setVer] = createSignal(0);
-        const unsub = source.subscribe(() => {
-          if (disposed) return;
-          runWithOwner(null, () => {
-            setVer((n) => n + 1);
-          });
-          scheduleFlush();
-        });
-        return {
-          read: ver,
-          dispose() {
-            disposed = true;
-            try {
-              unsub();
-            } catch {
-              /* ignore */
-            }
-          },
-        };
+        const unsub = source.subscribe(() => { if (!dead) (runNull(() => setVer((n) => n + 1)), scheduleFlush()); });
+        return { read: ver, dispose: makeDisp(unsub, () => { dead = true; }) };
       })();
     },
-    observe(fn: () => void): () => void {
-      return runWithOwner(null, () =>
-        createRoot((dispose) => {
-          createEffect(
-            () => {
-              fn();
-            },
-            () => {},
-          );
-          return dispose;
-        }),
-      );
-    },
+    observe: (fn) => runNull(() => createRoot((d) => (createEffect(fn, () => {}), d))),
   });
 }
 
@@ -341,6 +288,7 @@ export interface SolidUivmClientLike {
   ): void;
   singleton?<State extends object>(tableDef: any): any;
   action?<Input = any, Output = any>(actionDef: any, input: Input): any;
+  bindCommand?(def: any, tracker?: any): any;
   readonly pending?: any;
   readonly submissions?: any;
   readonly tx?: any;
@@ -387,35 +335,15 @@ export type SolidViewRowOf<T> = T extends { readonly __row?: infer R }
       ? R
       : any;
 
-function unwrapViewSpec(viewOrSpec: SolidViewSpecLike<any>): {
-  readonly view: any;
-  readonly viewName: string;
-  readonly baseParams?: Readonly<Record<string, unknown>>;
-} {
-  if (typeof viewOrSpec === "string") {
-    return { view: viewOrSpec, viewName: viewOrSpec };
+function unwrapViewSpec(v: SolidViewSpecLike<any>): { readonly view: any; readonly viewName: string; readonly baseParams?: Readonly<Record<string, unknown>> } {
+  if (typeof v === "string") return { view: v, viewName: v };
+  if (v && typeof v === "object") {
+    const bp = (v as any).params ? { baseParams: (v as any).params } : {};
+    if ("toViewDef" in v && typeof v.toViewDef === "function") { const d = v.toViewDef(); return { view: d, viewName: d.name, ...bp }; }
+    if ("view" in v && v.view && typeof v.view === "object") return { view: v.view, viewName: v.view.name, ...bp };
+    if ("name" in v && typeof v.name === "string") return { view: v, viewName: v.name, ...bp };
   }
-  if (viewOrSpec && typeof viewOrSpec === "object") {
-    if ("toViewDef" in viewOrSpec && typeof viewOrSpec.toViewDef === "function") {
-      const def = viewOrSpec.toViewDef();
-      return {
-        view: def,
-        viewName: def.name,
-        ...(viewOrSpec.params ? { baseParams: viewOrSpec.params } : {}),
-      };
-    }
-    if ("view" in viewOrSpec && viewOrSpec.view && typeof viewOrSpec.view === "object") {
-      return {
-        view: viewOrSpec.view,
-        viewName: viewOrSpec.view.name,
-        ...(viewOrSpec.params ? { baseParams: viewOrSpec.params } : {}),
-      };
-    }
-    if ("name" in viewOrSpec && typeof viewOrSpec.name === "string") {
-      return { view: viewOrSpec, viewName: viewOrSpec.name };
-    }
-  }
-  throw new TypeError("useView: expected a ViewDef, view spec, or view name string.");
+  throw new TypeError("useView: expected ViewDef, spec, or name.");
 }
 
 // ---------------------------------------------------------------------------
@@ -471,11 +399,7 @@ export function useClient<TClient extends SolidUivmClientLike = SolidUivmClientL
   ensureSolidReactiveBridge();
   if (explicitClient !== undefined) return explicitClient;
   const ctx = useContext(UivmClientContext);
-  if (!ctx) {
-    throw new Error(
-      "useClient() must be called inside <UivmProvider client={...}> or passed an explicit { client } option.",
-    );
-  }
+  if (!ctx) throw new Error("useClient() must be called inside <UivmProvider client={...}> or passed an explicit { client } option.");
   return ctx as TClient;
 }
 
@@ -524,60 +448,16 @@ function unwrapUsableEntryValue<Row>(entry: Entry<Row, unknown> | undefined): Ro
   return undefined;
 }
 
-function entryParts<Row>(entry: Entry<Row, unknown> | undefined): {
-  readonly value: Row | undefined;
-  readonly waiting: boolean;
-  readonly error: unknown;
-  readonly isSuccess: boolean;
-  readonly hasUsableValue: boolean;
-  readonly isInitial: boolean;
-  readonly failure: FailureRecord | undefined;
-} {
-  if (!entry) {
-    return {
-      value: undefined,
-      waiting: false,
-      error: undefined,
-      isSuccess: false,
-      hasUsableValue: false,
-      isInitial: false,
-      failure: undefined,
-    };
-  }
-  if (AsyncResult.isSuccess(entry)) {
-    return {
-      value: entry.value,
-      waiting: Boolean(entry.waiting),
-      error: undefined,
-      isSuccess: true,
-      hasUsableValue: true,
-      isInitial: false,
-      failure: undefined,
-    };
-  }
+function entryParts<Row>(entry: Entry<Row, unknown> | undefined) {
+  if (!entry) return { value: undefined, waiting: false, error: undefined, isSuccess: false, hasUsableValue: false, isInitial: false, failure: undefined as FailureRecord | undefined };
+  const waiting = Boolean(entry.waiting);
+  if (AsyncResult.isSuccess(entry)) return { value: entry.value, waiting, error: undefined, isSuccess: true, hasUsableValue: true, isInitial: false, failure: undefined };
   if (AsyncResult.isFailure(entry)) {
-    const err = unwrapCauseError(entry.cause as Cause.Cause<unknown>);
+    const error = unwrapCauseError(entry.cause as Cause.Cause<unknown>);
     const hasPrev = Option.isSome(entry.previousSuccess);
-    const prevVal = hasPrev ? entry.previousSuccess.value.value : undefined;
-    return {
-      value: prevVal,
-      waiting: Boolean(entry.waiting),
-      error: err,
-      isSuccess: false,
-      hasUsableValue: hasPrev,
-      isInitial: false,
-      failure: { error: err, hasPreviousSuccess: hasPrev },
-    };
+    return { value: hasPrev ? entry.previousSuccess.value.value : undefined, waiting, error, isSuccess: false, hasUsableValue: hasPrev, isInitial: false, failure: { error, hasPreviousSuccess: hasPrev } };
   }
-  return {
-    value: undefined,
-    waiting: Boolean(entry.waiting),
-    error: undefined,
-    isSuccess: false,
-    hasUsableValue: false,
-    isInitial: true,
-    failure: undefined,
-  };
+  return { value: undefined, waiting, error: undefined, isSuccess: false, hasUsableValue: false, isInitial: true, failure: undefined };
 }
 
 interface IncrementalViewStore<Row> {
@@ -594,6 +474,9 @@ interface IncrementalViewStore<Row> {
   readonly loading: Accessor<boolean>;
   readonly waiting: Accessor<boolean>;
   readonly error: Accessor<unknown>;
+  isReadySync(): boolean;
+  isLoadingSync(): boolean;
+  getErrorSync(): unknown;
   retainedCellCount(): number;
   fullScanCount(): number;
   dispose(): void;
@@ -603,7 +486,7 @@ function createIncrementalViewStore<Row>(
   mounted: SolidMountedViewLike<Row>,
   mountError?: unknown,
 ): IncrementalViewStore<Row> {
-  return runWithOwner(null, () => {
+  return runNull(() => {
     let disposed = false;
     let fullScans = 0;
 
@@ -632,45 +515,21 @@ function createIncrementalViewStore<Row>(
     let lastOrderVersion: number | undefined =
       typeof mounted.rows.orderVersion === "function" ? mounted.rows.orderVersion() : undefined;
 
-    const updateKeyAccounting = (
-      key: string,
-      prev: Entry<Row, unknown> | undefined,
-      next: Entry<Row, unknown> | undefined,
-    ): {
-      readonly membershipChanged: boolean;
-      readonly successMembershipChanged: boolean;
-    } => {
-      const existed = prev !== undefined;
-      const exists = next !== undefined;
-      const prevParts = entryParts(prev);
-      const nextParts = entryParts(next);
-
-      if (prevParts.isSuccess) successCount--;
-      if (prevParts.isInitial) initialKeySet.delete(key);
-      if (prevParts.waiting) waitingKeySet.delete(key);
-      if (prevParts.failure) {
-        if (prevParts.failure.hasPreviousSuccess) recoverableFailureCount--;
-        failureKeyMap.delete(key);
-      }
-
-      if (exists && next) {
-        entriesByKey.set(key, next);
-        if (nextParts.isSuccess) successCount++;
-        if (nextParts.isInitial) initialKeySet.add(key);
-        if (nextParts.waiting) waitingKeySet.add(key);
-        if (nextParts.failure) {
-          if (nextParts.failure.hasPreviousSuccess) recoverableFailureCount++;
-          failureKeyMap.set(key, nextParts.failure);
-        }
-      } else {
-        entriesByKey.delete(key);
-      }
-
-      return {
-        membershipChanged: existed !== exists,
-        successMembershipChanged: prevParts.hasUsableValue !== nextParts.hasUsableValue,
-      };
-    };
+  const updateKeyAccounting = (key: string, prev: Entry<Row, unknown> | undefined, next: Entry<Row, unknown> | undefined) => {
+    const pp = entryParts(prev), np = entryParts(next);
+    if (pp.isSuccess) successCount--;
+    if (pp.isInitial) initialKeySet.delete(key);
+    if (pp.waiting) waitingKeySet.delete(key);
+    if (pp.failure) (pp.failure.hasPreviousSuccess && recoverableFailureCount--, failureKeyMap.delete(key));
+    if (next) {
+      entriesByKey.set(key, next);
+      if (np.isSuccess) successCount++;
+      if (np.isInitial) initialKeySet.add(key);
+      if (np.waiting) waitingKeySet.add(key);
+      if (np.failure) (np.failure.hasPreviousSuccess && recoverableFailureCount++, failureKeyMap.set(key, np.failure));
+    } else entriesByKey.delete(key);
+    return { membershipChanged: (prev !== undefined) !== (next !== undefined), successMembershipChanged: pp.hasUsableValue !== np.hasUsableValue };
+  };
 
     // Initial snapshot load
     const initialKeys = mounted.rows.keys();
@@ -703,6 +562,9 @@ function createIncrementalViewStore<Row>(
 
     const initialLoading = mounted.loading ? Boolean(mounted.loading.get()) : false;
     const initialOne = mounted.one.get();
+    let currentLoading = initialLoading;
+    let currentError = computeError();
+    let currentReady = computeReady(currentLoading);
 
     const [successKeys, setSuccessKeys] = createSignal<readonly string[]>(orderedSuccessKeys, {
       equals: false,
@@ -715,119 +577,86 @@ function createIncrementalViewStore<Row>(
       equals: entryShallowEqual,
     });
     const [countSig, setCountSig] = createSignal<number>(orderedAllKeys.length);
-    const [loadingSig, setLoadingSig] = createSignal<boolean>(initialLoading);
-    const [readySig, setReadySig] = createSignal<boolean>(computeReady(initialLoading));
+    const [loadingSig, setLoadingSig] = createSignal<boolean>(currentLoading);
+    const [readySig, setReadySig] = createSignal<boolean>(currentReady);
     const [waitingSig, setWaitingSig] = createSignal<boolean>(waitingKeySet.size > 0);
-    const [errorSig, setErrorSig] = createSignal<unknown>(computeError());
+    const [errorSig, setErrorSig] = createSignal<unknown>(currentError);
 
-    const registerWeakAbsent = (key: string, cell: InternalRowCell<Row>): void => {
-      if (disposed) return;
-      if (weakAbsentCells.size > 1024) {
-        for (const [k, r] of weakAbsentCells) {
-          if (r.deref() === undefined) weakAbsentCells.delete(k);
-        }
+  const registerWeakAbsent = (key: string, cell: InternalRowCell<Row>): void => {
+    if (disposed) return;
+    if (weakAbsentCells.size > 1024) for (const [k, r] of weakAbsentCells) if (!r.deref()) weakAbsentCells.delete(k);
+    const ref = new WeakRef(cell);
+    weakAbsentCells.set(key, ref);
+    weakAbsentRegistry?.register(cell, { key, ref }, cell);
+  };
+
+  const retainAbsentCell = (key: string, cell: InternalRowCell<Row>): void => {
+    const owner = getOwner();
+    if (!owner || disposed) return;
+    const owners = (cell.owners ??= new WeakSet());
+    if (owners.has(owner)) return;
+    owners.add(owner);
+    cell.pendingRefs++;
+    if (!entriesByKey.has(key)) pendingCells.set(key, cell);
+    solidOnCleanup(() => {
+      owners.delete(owner);
+      if (--cell.pendingRefs <= 0) {
+        cell.pendingRefs = 0;
+        if (pendingCells.get(key) === cell) pendingCells.delete(key);
       }
-      const ref = new WeakRef(cell);
-      weakAbsentCells.set(key, ref);
-      weakAbsentRegistry?.register(cell, { key, ref }, cell);
-    };
+    });
+  };
 
-    const retainAbsentCell = (key: string, cell: InternalRowCell<Row>): void => {
-      const owner = getOwner();
-      if (!owner || disposed) return;
-      if (!cell.owners) cell.owners = new WeakSet();
-      if (cell.owners.has(owner)) return;
-      cell.owners.add(owner);
-      cell.pendingRefs++;
-      if (!entriesByKey.has(key)) {
-        pendingCells.set(key, cell);
-      }
-      solidOnCleanup(() => {
-        cell.owners?.delete(owner);
-        cell.pendingRefs = Math.max(0, cell.pendingRefs - 1);
-        if (cell.pendingRefs === 0 && pendingCells.get(key) === cell) {
-          pendingCells.delete(key);
-        }
-      });
-    };
-
-    const pushCellUpdate = (
-      key: string,
-      next: Entry<Row, unknown> | undefined,
-      removed: boolean,
-    ): void => {
+    const getCell = (k: string) => cells.get(k) ?? pendingCells.get(k) ?? weakAbsentCells.get(k)?.deref();
+    const pushCellUpdate = (key: string, next: Entry<Row, unknown> | undefined, removed: boolean): void => {
       let cell = cells.get(key);
-      if (!cell && !removed) {
-        cell = pendingCells.get(key) ?? weakAbsentCells.get(key)?.deref();
-        if (cell) {
-          pendingCells.delete(key);
-          weakAbsentCells.delete(key);
-          cells.set(key, cell);
-        }
+      if (!cell && !removed && (cell = pendingCells.get(key) ?? weakAbsentCells.get(key)?.deref())) {
+        pendingCells.delete(key); weakAbsentCells.delete(key); cells.set(key, cell);
       }
       if (!cell) return;
-      const parts = entryParts(next);
-      cell.setEntry(() => next);
-      cell.setValue(() => parts.value);
-      cell.setWaiting(parts.waiting);
-      cell.setError(() => parts.error);
+      const p = entryParts(next);
+      cell.setEntry(() => next); cell.setValue(() => p.value); cell.setWaiting(p.waiting); cell.setError(() => p.error);
       if (removed) {
         cells.delete(key);
-        if (!disposed) {
-          registerWeakAbsent(key, cell);
-          if (cell.pendingRefs > 0) {
-            pendingCells.set(key, cell);
-          }
-        }
+        if (!disposed) { registerWeakAbsent(key, cell); if (cell.pendingRefs > 0) pendingCells.set(key, cell); }
       }
+    };
+
+    const commitKeyArrays = (nextAll: string[], nextSuccess: string[]): boolean => {
+      let ch = false;
+      if (!arrayShallowEqual(orderedAllKeys, nextAll)) ((orderedAllKeys = nextAll), setAllKeys(orderedAllKeys), (ch = true));
+      if (!arrayShallowEqual(orderedSuccessKeys, nextSuccess)) ((orderedSuccessKeys = nextSuccess), setSuccessKeys(orderedSuccessKeys), (ch = true));
+      return ch;
     };
 
     const rebuildOrderedKeyArrays = (): void => {
-      const nextAll: string[] = [];
-      const nextSuccess: string[] = [];
-      const streamKeys = mounted.rows.keys();
-      for (let i = 0; i < streamKeys.length; i++) {
-        const k = streamKeys[i]!;
-        const entry = entriesByKey.get(k);
-        if (!entry) continue;
-        nextAll.push(k);
-        if (hasUsableEntryValue(entry)) nextSuccess.push(k);
+      const nextAll: string[] = [], nextSuccess: string[] = [];
+      for (const k of mounted.rows.keys()) {
+        const e = entriesByKey.get(k);
+        if (e) (nextAll.push(k), hasUsableEntryValue(e) && nextSuccess.push(k));
       }
-      if (!arrayShallowEqual(orderedAllKeys, nextAll)) {
-        orderedAllKeys = nextAll;
-        setAllKeys(orderedAllKeys);
-      }
-      if (!arrayShallowEqual(orderedSuccessKeys, nextSuccess)) {
-        orderedSuccessKeys = nextSuccess;
-        setSuccessKeys(orderedSuccessKeys);
-      }
+      commitKeyArrays(nextAll, nextSuccess);
     };
 
     const syncStatusSignals = (isLoading: boolean, oneMightHaveChanged: boolean): void => {
+      currentLoading = isLoading;
+      currentError = computeError();
+      currentReady = computeReady(currentLoading);
       setCountSig(entriesByKey.size);
       setWaitingSig(waitingKeySet.size > 0);
-      setErrorSig(() => computeError());
-      setReadySig(computeReady(isLoading));
-      if (oneMightHaveChanged) {
-        const nextOne = mounted.one.get();
-        setOneSig(() => nextOne);
-      }
+      setErrorSig(() => currentError);
+      setReadySig(currentReady);
+      if (oneMightHaveChanged) { const n = mounted.one.get(); setOneSig(() => n); }
     };
 
     const applySnapshotFallback = (): void => {
       fullScans++;
-      const streamKeys = mounted.rows.keys();
-      const seen = new Set<string>();
-      const nextAll: string[] = [];
-      const nextSuccess: string[] = [];
+      const seen = new Set<string>(), nextAll: string[] = [], nextSuccess: string[] = [];
       let anyChanged = false;
-
-      for (let i = 0; i < streamKeys.length; i++) {
-        const k = streamKeys[i]!;
+      for (const k of mounted.rows.keys()) {
         const nextEntry = mounted.rows.get(k);
         if (!nextEntry) continue;
-        seen.add(k);
-        nextAll.push(k);
+        seen.add(k); nextAll.push(k);
         if (hasUsableEntryValue(nextEntry)) nextSuccess.push(k);
         const prevEntry = entriesByKey.get(k);
         if (!entryShallowEqual(prevEntry, nextEntry)) {
@@ -836,239 +665,103 @@ function createIncrementalViewStore<Row>(
           anyChanged = true;
         }
       }
-
       for (const prevKey of [...entriesByKey.keys()]) {
         if (!seen.has(prevKey)) {
-          const prevEntry = entriesByKey.get(prevKey);
-          updateKeyAccounting(prevKey, prevEntry, undefined);
+          updateKeyAccounting(prevKey, entriesByKey.get(prevKey), undefined);
           pushCellUpdate(prevKey, undefined, true);
           anyChanged = true;
         }
       }
-
-      if (!arrayShallowEqual(orderedAllKeys, nextAll)) {
-        orderedAllKeys = nextAll;
-        setAllKeys(orderedAllKeys);
-        anyChanged = true;
-      }
-      if (!arrayShallowEqual(orderedSuccessKeys, nextSuccess)) {
-        orderedSuccessKeys = nextSuccess;
-        setSuccessKeys(orderedSuccessKeys);
-        anyChanged = true;
-      }
-
-      if (anyChanged) {
-        setContentVersion((v) => v + 1);
-      }
-      syncStatusSignals(loadingSig(), true);
+      if (commitKeyArrays(nextAll, nextSuccess)) anyChanged = true;
+      if (anyChanged) setContentVersion((v) => v + 1);
+      syncStatusSignals(currentLoading, true);
     };
 
     const applyDeltas = (deltas?: readonly Delta<Row, unknown>[]): void => {
       if (disposed) return;
-
-      runWithOwner(null, () => {
-        const canUseDeltaFastPath =
-          Array.isArray(deltas) &&
-          deltas.length > 0 &&
-          deltas.every((d) => Array.isArray(d.path) && d.path.length === 1);
-
-        if (!canUseDeltaFastPath) {
-          applySnapshotFallback();
-          return;
+      runNull(() => {
+        if (!Array.isArray(deltas) || !deltas.length || !deltas.every((d) => Array.isArray(d.path) && d.path.length === 1)) {
+          return applySnapshotFallback();
         }
-
-        const touchedKeys = new Set<string>();
-        for (let i = 0; i < deltas.length; i++) {
-          touchedKeys.add(deltas[i]!.path[0]!);
-        }
-
-        let membershipOrSuccessChanged = false;
-        let anyEntryChanged = false;
+        const touched = new Set<string>();
+        for (const d of deltas) touched.add(d.path[0]!);
+        let memCh = false, anyCh = false, firstHit = false;
         const firstKey = orderedAllKeys[0];
-        let firstKeyTouched = false;
-
-        for (const k of touchedKeys) {
-          if (k === firstKey) firstKeyTouched = true;
-          const prevEntry = entriesByKey.get(k);
-          const nextEntry = mounted.rows.get(k);
-          if (entryShallowEqual(prevEntry, nextEntry)) continue;
-          anyEntryChanged = true;
-          const { membershipChanged, successMembershipChanged } = updateKeyAccounting(
-            k,
-            prevEntry,
-            nextEntry,
-          );
-          pushCellUpdate(k, nextEntry, nextEntry === undefined);
-          if (membershipChanged || successMembershipChanged) {
-            membershipOrSuccessChanged = true;
-          }
+        for (const k of touched) {
+          if (k === firstKey) firstHit = true;
+          const prev = entriesByKey.get(k), next = mounted.rows.get(k);
+          if (entryShallowEqual(prev, next)) continue;
+          anyCh = true;
+          const r = updateKeyAccounting(k, prev, next);
+          pushCellUpdate(k, next, next === undefined);
+          if (r.membershipChanged || r.successMembershipChanged) memCh = true;
         }
-
-        let orderChanged = false;
+        let ordCh = false;
         if (typeof mounted.rows.orderVersion === "function") {
-          const nextVer = mounted.rows.orderVersion();
-          if (nextVer !== lastOrderVersion) {
-            lastOrderVersion = nextVer;
-            orderChanged = true;
-          }
-        } else if (!membershipOrSuccessChanged) {
-          // Stream without `orderVersion()`: check if keys order actually changed
-          const currentStreamKeys = mounted.rows.keys();
-          if (!arrayShallowEqual(orderedAllKeys, currentStreamKeys)) {
-            orderChanged = true;
-          }
-        }
-
-        if (membershipOrSuccessChanged || orderChanged) {
-          rebuildOrderedKeyArrays();
-        }
-
-        if (anyEntryChanged || membershipOrSuccessChanged || orderChanged) {
-          setContentVersion((v) => v + 1);
-        }
-
-        syncStatusSignals(
-          loadingSig(),
-          firstKeyTouched || membershipOrSuccessChanged || orderChanged || orderedAllKeys.length <= 1,
-        );
+          const nv = mounted.rows.orderVersion();
+          if (nv !== lastOrderVersion) ((lastOrderVersion = nv), (ordCh = true));
+        } else if (!memCh && !arrayShallowEqual(orderedAllKeys, mounted.rows.keys())) ordCh = true;
+        if (memCh || ordCh) rebuildOrderedKeyArrays();
+        if (anyCh || memCh || ordCh) setContentVersion((v) => v + 1);
+        syncStatusSignals(currentLoading, firstHit || memCh || ordCh || orderedAllKeys.length <= 1);
       });
-
       scheduleFlush();
     };
 
     const unsubRows = mounted.rows.subscribe(applyDeltas);
-
     const unsubLoading = mounted.loading?.subscribe((nextLoading) => {
       if (disposed) return;
-      runWithOwner(null, () => {
-        const flag = Boolean(nextLoading);
-        setLoadingSig(flag);
-        setReadySig(computeReady(flag));
-      });
+      currentLoading = Boolean(nextLoading);
+      currentReady = computeReady(currentLoading);
+      runNull(() => (setLoadingSig(currentLoading), setReadySig(currentReady)));
       scheduleFlush();
     });
-
     const unsubOne = mounted.one.subscribe(() => {
       if (disposed) return;
-      runWithOwner(null, () => {
-        const nextOne = mounted.one.get();
-        setOneSig(() => nextOne);
-      });
+      runNull(() => { const n = mounted.one.get(); setOneSig(() => n); });
       scheduleFlush();
     });
 
-    // Lazy cached convenience accessors: ZERO allocation unless read, ZERO createMemo in effect callbacks!
-    let cachedRowsVer = -1;
-    let cachedRowsKeysRef: readonly string[] | undefined;
-    let cachedRows: readonly Row[] = [];
-    const rowsAccessor: Accessor<readonly Row[]> = () => {
-      const keys = successKeys();
-      const ver = contentVersion();
-      if (ver === cachedRowsVer && keys === cachedRowsKeysRef) {
-        return cachedRows;
-      }
-      const out: Row[] = new Array(keys.length);
-      let len = 0;
-      for (let i = 0; i < keys.length; i++) {
-        const val = unwrapUsableEntryValue(entriesByKey.get(keys[i]!));
-        if (val !== undefined) {
-          out[len++] = val;
-        }
-      }
-      if (len !== out.length) out.length = len;
-      cachedRowsVer = ver;
-      cachedRowsKeysRef = keys;
-      cachedRows = out;
-      return out;
+    const cachedView = <T,>(keysSig: Accessor<readonly string[]>, build: (keys: readonly string[]) => readonly T[]): Accessor<readonly T[]> => {
+      let cVer = -1, cKeys: readonly string[] | undefined, cOut: readonly T[] = [];
+      return () => {
+        const keys = keysSig(), ver = contentVersion();
+        if (ver === cVer && keys === cKeys) return cOut;
+        return ((cVer = ver), (cKeys = keys), (cOut = build(keys)));
+      };
     };
-
-    let cachedEntriesVer = -1;
-    let cachedEntriesKeysRef: readonly string[] | undefined;
-    let cachedEntries: readonly (readonly [string, Entry<Row, unknown>])[] = [];
-    const entriesAccessor: Accessor<readonly (readonly [string, Entry<Row, unknown>])[]> = () => {
-      const keys = allKeys();
-      const ver = contentVersion();
-      if (ver === cachedEntriesVer && keys === cachedEntriesKeysRef) {
-        return cachedEntries;
-      }
+    const rowsAccessor = cachedView(successKeys, (keys) => {
+      const out: Row[] = [];
+      for (const k of keys) { const v = unwrapUsableEntryValue(entriesByKey.get(k)); if (v !== undefined) out.push(v); }
+      return out;
+    });
+    const entriesAccessor = cachedView(allKeys, (keys) => {
       const out: Array<readonly [string, Entry<Row, unknown>]> = [];
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i]!;
-        const entry = entriesByKey.get(k);
-        if (entry) out.push([k, entry] as const);
-      }
-      cachedEntriesVer = ver;
-      cachedEntriesKeysRef = keys;
-      cachedEntries = out;
+      for (const k of keys) { const e = entriesByKey.get(k); if (e) out.push([k, e] as const); }
       return out;
-    };
-
-    const valueAccessor: Accessor<Row | undefined> = () => {
-      return unwrapUsableEntryValue(oneSig());
-    };
+    });
+    const valueAccessor: Accessor<Row | undefined> = () => unwrapUsableEntryValue(oneSig());
 
     const row = (key: string): SolidKeyedRowHandle<Row> => {
-      let existing =
-        cells.get(key) ?? pendingCells.get(key) ?? weakAbsentCells.get(key)?.deref();
-
+      let existing = getCell(key);
       if (!existing) {
-        // Allocate per-key reactive cell lazily inside null owner so it lives with the store
-        existing = runWithOwner(null, () => {
-          const initial = entriesByKey.get(key);
-          const parts = entryParts(initial);
-          const [entrySig, setEntry] = createSignal<Entry<Row, unknown> | undefined>(initial, {
-            equals: entryShallowEqual,
-          });
-          const [valSig, setValue] = createSignal<Row | undefined>(
-            parts.value as Exclude<Row, Function> | undefined,
-          );
-          const [waitSig, setWaiting] = createSignal<boolean>(parts.waiting);
-          const [errSig, setError] = createSignal<unknown>(parts.error);
-
+        existing = runNull(() => {
+          const initial = entriesByKey.get(key), p = entryParts(initial);
+          const [entrySig, setEntry] = createSignal<Entry<Row, unknown> | undefined>(initial, { equals: entryShallowEqual });
+          const [valSig, setValue] = createSignal<Row | undefined>(p.value as Exclude<Row, Function> | undefined);
+          const [waitSig, setWaiting] = createSignal<boolean>(p.waiting);
+          const [errSig, setError] = createSignal<unknown>(p.error);
           let cellRef!: InternalRowCell<Row>;
-          const touchCell = () => {
-            if (!entriesByKey.has(key) && getOwner()) {
-              retainAbsentCell(key, cellRef);
-            }
-          };
-
-          const handle: SolidKeyedRowHandle<Row> = Object.freeze({
-            value: () => {
-              touchCell();
-              return valSig();
-            },
-            entry: () => {
-              touchCell();
-              return entrySig();
-            },
-            waiting: () => {
-              touchCell();
-              return waitSig();
-            },
-            error: () => {
-              touchCell();
-              return errSig();
-            },
+          const wrap = <T,>(sig: Accessor<T>): Accessor<T> => () => ((!entriesByKey.has(key) && getOwner() && retainAbsentCell(key, cellRef)), sig());
+          const handle: SolidKeyedRowHandle<Row> = freeze({
+            value: wrap(valSig), entry: wrap(entrySig), waiting: wrap(waitSig), error: wrap(errSig),
           });
-          cellRef = { setEntry, setValue, setWaiting, setError, handle, pendingRefs: 0 };
-          return cellRef;
+          return (cellRef = { setEntry, setValue, setWaiting, setError, handle, pendingRefs: 0 });
         });
-
-        if (entriesByKey.has(key)) {
-          cells.set(key, existing);
-        } else {
-          registerWeakAbsent(key, existing);
-        }
+        entriesByKey.has(key) ? cells.set(key, existing) : registerWeakAbsent(key, existing);
       }
-
-      if (!entriesByKey.has(key)) {
-        retainAbsentCell(key, existing);
-      } else if (!cells.has(key)) {
-        pendingCells.delete(key);
-        weakAbsentCells.delete(key);
-        cells.set(key, existing);
-      }
-
+      if (!entriesByKey.has(key)) retainAbsentCell(key, existing);
+      else if (!cells.has(key)) (pendingCells.delete(key), weakAbsentCells.delete(key), cells.set(key, existing));
       return existing.handle;
     };
 
@@ -1078,13 +771,7 @@ function createIncrementalViewStore<Row>(
       unsubRows();
       unsubLoading?.();
       unsubOne();
-      cells.clear();
-      pendingCells.clear();
-      weakAbsentCells.clear();
-      entriesByKey.clear();
-      waitingKeySet.clear();
-      initialKeySet.clear();
-      failureKeyMap.clear();
+      for (const c of [cells, pendingCells, weakAbsentCells, entriesByKey, waitingKeySet, initialKeySet, failureKeyMap]) c.clear();
     };
 
     return {
@@ -1101,6 +788,9 @@ function createIncrementalViewStore<Row>(
       loading: loadingSig,
       waiting: waitingSig,
       error: errorSig,
+      isReadySync: () => currentReady,
+      isLoadingSync: () => currentLoading,
+      getErrorSync: () => currentError,
       retainedCellCount: () => cells.size,
       fullScanCount: () => fullScans,
       dispose,
@@ -1114,6 +804,7 @@ function createIncrementalViewStore<Row>(
 
 interface SharedMountEntry<Row> {
   readonly poolKey: string;
+  readonly view: unknown;
   readonly client: SolidUivmClientLike;
   readonly mounted: SolidMountedViewLike<Row>;
   readonly store: IncrementalViewStore<Row>;
@@ -1130,47 +821,39 @@ const clientDisposeHooked = new WeakSet<object>();
 function getClientPool(client: SolidUivmClientLike): Map<string, SharedMountEntry<any>> {
   let pool = clientMountPools.get(client);
   if (!pool) {
-    pool = new Map();
-    clientMountPools.set(client, pool);
-    let activeSet = clientActiveEntries.get(client);
-    if (!activeSet) {
-      activeSet = new Set();
-      clientActiveEntries.set(client, activeSet);
-    }
+    clientMountPools.set(client, (pool = new Map()));
+    if (!clientActiveEntries.has(client)) clientActiveEntries.set(client, new Set());
     if (!clientDisposeHooked.has(client)) {
       clientDisposeHooked.add(client);
       client.onDispose?.(() => {
-        const p = clientMountPools.get(client);
+        const drop = (list: Iterable<SharedMountEntry<any>> | undefined) => {
+          if (!list) return;
+          for (const e of [...list]) ((e.released = true), (e.refCount = 0), e.store.dispose());
+        };
         const all = clientActiveEntries.get(client);
-        if (all) {
-          for (const entry of [...all]) {
-            entry.released = true;
-            entry.refCount = 0;
-            entry.store.dispose();
-          }
-          all.clear();
-        }
-        if (p) {
-          for (const entry of [...p.values()]) {
-            entry.released = true;
-            entry.refCount = 0;
-            entry.store.dispose();
-          }
-          p.clear();
-        }
+        const p = clientMountPools.get(client);
+        drop(all); all?.clear();
+        drop(p?.values()); p?.clear();
       });
     }
   }
   return pool;
 }
 
-function makePoolKey(
-  viewName: string,
-  hasExplicitParams: boolean,
-  canonicalParamsKey: string,
-): string {
-  return hasExplicitParams ? `${viewName}\u0000p:${canonicalParamsKey}` : `${viewName}\u0000__implicit__`;
+function parkOrDispose(
+  client: SolidUivmClientLike | undefined,
+  mounted: SolidMountedViewLike<any>,
+  parkMs: number,
+  maxParked: number,
+  disposeOpts?: SolidViewDisposeOptions,
+): void {
+  const ttl = disposeOpts?.parkMs ?? parkMs;
+  if (ttl > 0 && typeof client?.park === "function") {
+    client.park(mounted, { ttlMs: ttl, maxParked: disposeOpts?.maxParked ?? maxParked });
+  } else mounted.dispose();
 }
+
+const makePoolKey = (n: string, exp: boolean, k: string): string => `${n}\0${exp ? `p:${k}` : "_"}`;
 
 function acquireSharedMount<Row>(
   client: SolidUivmClientLike,
@@ -1185,95 +868,48 @@ function acquireSharedMount<Row>(
 ): SharedMountEntry<Row> {
   const pool = getClientPool(client);
   const poolKey = makePoolKey(viewName, hasExplicitParams, paramsKey);
-
   if (!bypassPool) {
-    const existing = pool.get(poolKey);
-    if (existing && !existing.released) {
-      existing.refCount++;
-      existing.parkMs = Math.max(existing.parkMs, parkMs);
-      existing.maxParked = Math.max(existing.maxParked, maxParked);
-      return existing as SharedMountEntry<Row>;
+    const ex = pool.get(poolKey);
+    if (ex && !ex.released && ex.view === view) {
+      ex.refCount++;
+      ex.parkMs = Math.max(ex.parkMs, parkMs);
+      ex.maxParked = Math.max(ex.maxParked, maxParked);
+      return ex as SharedMountEntry<Row>;
     }
   }
-
   let mounted: SolidMountedViewLike<Row>;
-  let mountError: unknown = undefined;
-  try {
-    mounted = client.mount<Row>(
-      view,
-      hasExplicitParams ? { params: { ...params } } : undefined,
-    );
-  } catch (err) {
-    mountError = err;
-    mounted = createErroredMountedStub<Row>(viewName);
-  }
+  let mountError: unknown;
+  try { mounted = client.mount<Row>(view, hasExplicitParams ? { params: { ...params } } : undefined); }
+  catch (err) { mountError = err; mounted = createErroredMountedStub<Row>(viewName); }
 
-  const store = createIncrementalViewStore<Row>(mounted, mountError);
   const entry: SharedMountEntry<Row> = {
-    poolKey,
-    client,
-    mounted,
-    store,
-    refCount: 1,
-    parkMs,
-    maxParked,
-    released: false,
+    poolKey, view, client, mounted, store: createIncrementalViewStore<Row>(mounted, mountError),
+    refCount: 1, parkMs, maxParked, released: false,
   };
-  if (!bypassPool && mountError === undefined) {
-    pool.set(poolKey, entry);
-  }
+  if (!bypassPool && mountError === undefined) pool.set(poolKey, entry);
   clientActiveEntries.get(client)?.add(entry);
   return entry;
 }
 
-function releaseSharedMount(
-  entry: SharedMountEntry<any>,
-  disposeOpts?: SolidViewDisposeOptions,
-): void {
-  if (entry.released) return;
-  entry.refCount--;
-  if (entry.refCount > 0) return;
-
+function releaseSharedMount(entry: SharedMountEntry<any>, disposeOpts?: SolidViewDisposeOptions): void {
+  if (entry.released || --entry.refCount > 0) return;
   entry.released = true;
   clientActiveEntries.get(entry.client)?.delete(entry);
   const pool = clientMountPools.get(entry.client);
-  if (pool && pool.get(entry.poolKey) === entry) {
-    pool.delete(entry.poolKey);
-  }
+  if (pool?.get(entry.poolKey) === entry) pool.delete(entry.poolKey);
   entry.store.dispose();
-
-  const ttl = disposeOpts?.parkMs ?? entry.parkMs;
-  const max = disposeOpts?.maxParked ?? entry.maxParked;
-  if (ttl > 0 && typeof entry.client.park === "function") {
-    entry.client.park(entry.mounted, { ttlMs: ttl, maxParked: max });
-  } else {
-    entry.mounted.dispose();
-  }
+  parkOrDispose(entry.client, entry.mounted, entry.parkMs, entry.maxParked, disposeOpts);
 }
 
-function createErroredMountedStub<Row>(viewName: string): SolidMountedViewLike<Row> {
-  return {
-    view: { name: viewName },
-    rows: {
-      keys: () => [],
-      get: () => undefined,
-      subscribe: () => () => {},
-    },
-    one: {
-      get: () => undefined,
-      subscribe: () => () => {},
-    },
-    count: {
-      get: () => 0,
-      subscribe: () => () => {},
-    },
-    loading: {
-      get: () => false,
-      subscribe: () => () => {},
-    },
-    dispose() {},
-  };
-}
+const noopSub = () => () => {};
+const createErroredMountedStub = <Row,>(name: string): SolidMountedViewLike<Row> => ({
+  view: { name },
+  rows: { keys: () => [], get: () => undefined, subscribe: noopSub },
+  one: { get: () => undefined, subscribe: noopSub },
+  count: { get: () => 0, subscribe: noopSub },
+  loading: { get: () => false, subscribe: noopSub },
+  dispose() {},
+});
 
 // ---------------------------------------------------------------------------
 // 3. `useView(viewOrSpec, options?)` & `adaptMountedView(mounted)`
@@ -1356,20 +992,22 @@ export function adaptMountedView<Row = any>(
   const maxParked = options?.maxParked ?? 12;
   const [refreshing, setRefreshing] = createSignal(false);
   let disposed = false;
+  let retryGen = 0;
+  let retryCleanup: (() => void) | undefined;
+
+  const clearRetrySub = () => {
+    const clean = retryCleanup;
+    retryCleanup = undefined;
+    clean?.();
+  };
 
   const dispose = (disposeOpts?: SolidViewDisposeOptions) => {
     if (disposed) return;
     disposed = true;
+    retryGen++;
+    clearRetrySub();
     store.dispose();
-    if (ownsMounted) {
-      const ttl = disposeOpts?.parkMs ?? parkMs;
-      const max = disposeOpts?.maxParked ?? maxParked;
-      if (ttl > 0 && typeof options?.client?.park === "function") {
-        options.client.park(mounted, { ttlMs: ttl, maxParked: max });
-      } else {
-        mounted.dispose();
-      }
-    }
+    if (ownsMounted) parkOrDispose(options?.client, mounted, parkMs, maxParked, disposeOpts);
   };
 
   safeOnCleanup(() => dispose());
@@ -1388,20 +1026,32 @@ export function adaptMountedView<Row = any>(
     waiting: store.waiting,
     error: store.error,
     retry() {
-      if (disposed) return;
-      if (typeof mounted.updateParams === "function" && typeof mounted.params === "function") {
-        runWithOwner(null, () => setRefreshing(true));
-        scheduleFlush();
-        mounted.updateParams(mounted.params());
-        const clear = () => {
-          runWithOwner(null, () => setRefreshing(false));
-          scheduleFlush();
-        };
-        const unsub = mounted.rows.subscribe(() => {
-          unsub();
-          clear();
-        });
-      }
+      if (disposed || typeof mounted.updateParams !== "function" || typeof mounted.params !== "function") return;
+      clearRetrySub();
+      const gen = ++retryGen;
+      let settled = false, sawRows = false, sawLoading = false;
+      let uR: (() => void) | undefined, uL: (() => void) | undefined;
+      const detach = () => { const a = uR, b = uL; uR = uL = undefined; a?.(); b?.(); };
+      const cancelSelf = () => ((settled = true), detach());
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (retryCleanup === cancelSelf) retryCleanup = undefined;
+        detach();
+        if (!disposed && gen === retryGen) (runNull(() => setRefreshing(false)), scheduleFlush());
+      };
+      retryCleanup = cancelSelf;
+      runNull(() => setRefreshing(true));
+      uR = mounted.rows.subscribe(() => {
+        if (!disposed && gen === retryGen && !settled && ((sawRows = true), !mounted.loading?.get())) finish();
+      });
+      uL = mounted.loading?.subscribe((l) => {
+        if (!disposed && gen === retryGen && !settled) l ? (sawLoading = true) : finish();
+      });
+      try { mounted.updateParams(mounted.params()); } catch (e) { finish(); throw e; }
+      if (settled) detach();
+      else if ((sawRows || sawLoading) && !mounted.loading?.get()) finish();
+      scheduleFlush();
     },
     get mounted() {
       return mounted;
@@ -1440,7 +1090,10 @@ export function useView<Row = any>(
   const maxParked = options.maxParked ?? 12;
   const keepPreviousData = options.keepPreviousData ?? false;
 
-  const hasReactiveParams = typeof options.params === "function";
+  const hasReactiveParams =
+    typeof options.params === "function" ||
+    hasAccessorParamValues(options.params) ||
+    hasAccessorParamValues(baseParams);
   const hasExplicitParams = baseParams !== undefined || options.params !== undefined;
 
   const readParamsObject = (): Readonly<Record<string, unknown>> | undefined => {
@@ -1453,6 +1106,7 @@ export function useView<Row = any>(
   const initialCanonical = untrack(() => canonicalizeParams(readParamsObject()));
   let currentParamsObj = initialCanonical.params;
   let currentParamsKey = initialCanonical.key;
+  let currentParamsCanonicalizable = initialCanonical.canonicalizable;
 
   let activeEntry = acquireSharedMount<Row>(
     client,
@@ -1463,12 +1117,13 @@ export function useView<Row = any>(
     currentParamsKey,
     parkMs,
     maxParked,
+    !currentParamsCanonicalizable,
   );
   let pendingEntry: SharedMountEntry<Row> | undefined;
   let pendingSettleUnsub: (() => void) | undefined;
   let activeSettleUnsub: (() => void) | undefined;
   let generation = 1;
-  let hasEverSettled = !activeEntry.store.loading() && activeEntry.store.ready();
+  let hasEverSettled = !activeEntry.store.isLoadingSync() && activeEntry.store.isReadySync();
   let disposed = false;
 
   const [activeStore, setActiveStore] = createSignal<IncrementalViewStore<Row>>(activeEntry.store, {
@@ -1476,28 +1131,49 @@ export function useView<Row = any>(
   });
   const [refreshingSig, setRefreshingSig] = createSignal<boolean>(false);
 
+  const subscribeLoading = (
+    loading: { subscribe(fn: (v: boolean) => void): () => void },
+    setSlot: (u: (() => void) | undefined) => void,
+    getSlot: () => (() => void) | undefined,
+    onChange: (isLoading: boolean, unsubSelf: () => void) => void,
+  ) => {
+    let rawUnsub: (() => void) | undefined;
+    let done = false;
+    const unsubSelf = () => {
+      if (done) return;
+      done = true;
+      const u = rawUnsub;
+      rawUnsub = undefined;
+      if (getSlot() === unsubSelf) setSlot(undefined);
+      u?.();
+    };
+    setSlot(unsubSelf);
+    rawUnsub = loading.subscribe((flag) => { if (!done) onChange(flag, unsubSelf); });
+    if (done && rawUnsub) { const u = rawUnsub; rawUnsub = undefined; u(); }
+  };
+
   const watchActiveSettlement = (entry: SharedMountEntry<Row>, gen: number) => {
     activeSettleUnsub?.();
     activeSettleUnsub = undefined;
     if (!entry.mounted.loading || !entry.mounted.loading.get()) {
-      if (untrack(() => entry.store.ready())) hasEverSettled = true;
-      runWithOwner(null, () => setRefreshingSig(false));
+      if (entry.store.isReadySync()) hasEverSettled = true;
+      runNull(() => setRefreshingSig(false));
       return;
     }
-    activeSettleUnsub = entry.mounted.loading.subscribe((isLoading) => {
-      if (disposed || gen !== generation) {
-        activeSettleUnsub?.();
-        activeSettleUnsub = undefined;
-        return;
-      }
-      if (!isLoading) {
-        activeSettleUnsub?.();
-        activeSettleUnsub = undefined;
-        if (entry.store.ready()) hasEverSettled = true;
-        runWithOwner(null, () => setRefreshingSig(false));
-        scheduleFlush();
-      }
-    });
+    subscribeLoading(
+      entry.mounted.loading,
+      (u) => { activeSettleUnsub = u; },
+      () => activeSettleUnsub,
+      (isLoading, unsubSelf) => {
+        if (disposed || gen !== generation) return unsubSelf();
+        if (!isLoading) {
+          unsubSelf();
+          if (entry.store.isReadySync()) hasEverSettled = true;
+          runNull(() => setRefreshingSig(false));
+          scheduleFlush();
+        }
+      },
+    );
   };
 
   watchActiveSettlement(activeEntry, generation);
@@ -1515,6 +1191,7 @@ export function useView<Row = any>(
   const rebindToParams = (
     nextParams: Readonly<Record<string, unknown>>,
     nextKey: string,
+    nextCanonicalizable: boolean,
     opts?: { readonly preservePrevious?: boolean; readonly bypassPool?: boolean; readonly forceDisposeOld?: boolean },
   ) => {
     if (disposed) return;
@@ -1526,7 +1203,8 @@ export function useView<Row = any>(
     const oldEntry = activeEntry;
     const preservePrev =
       Boolean(opts?.preservePrevious) &&
-      untrack(() => oldEntry.store.ready() && oldEntry.store.error() === undefined);
+      oldEntry.store.isReadySync() &&
+      oldEntry.store.getErrorSync() === undefined;
 
     let oldEntryReleased = false;
     if (opts?.forceDisposeOld && !preservePrev) {
@@ -1543,45 +1221,43 @@ export function useView<Row = any>(
       nextKey,
       parkMs,
       maxParked,
-      Boolean(opts?.bypassPool),
+      Boolean(opts?.bypassPool) || !nextCanonicalizable,
     );
 
     currentParamsObj = nextParams;
     currentParamsKey = nextKey;
+    currentParamsCanonicalizable = nextCanonicalizable;
 
     const nextIsLoading = Boolean(nextEntry.mounted.loading?.get());
 
     if (preservePrev && nextIsLoading) {
-      // Preserve previous usable data while revalidation is in flight!
       pendingEntry = nextEntry;
-      runWithOwner(null, () => setRefreshingSig(true));
+      runNull(() => setRefreshingSig(true));
       scheduleFlush();
-
-      pendingSettleUnsub = nextEntry.mounted.loading!.subscribe((stillLoading) => {
-        if (disposed || gen !== generation) {
-          pendingSettleUnsub?.();
-          pendingSettleUnsub = undefined;
-          if (pendingEntry === nextEntry) {
-            pendingEntry = undefined;
-            releaseSharedMount(nextEntry, { parkMs: 0 });
+      subscribeLoading(
+        nextEntry.mounted.loading!,
+        (u) => { pendingSettleUnsub = u; },
+        () => pendingSettleUnsub,
+        (stillLoading, unsubSelf) => {
+          if (disposed || gen !== generation) {
+            unsubSelf();
+            return;
           }
-          return;
-        }
-        if (!stillLoading) {
-          pendingSettleUnsub?.();
-          pendingSettleUnsub = undefined;
-          pendingEntry = undefined;
-          const prevToRelease = activeEntry;
-          activeEntry = nextEntry;
-          if (nextEntry.store.ready()) hasEverSettled = true;
-          runWithOwner(null, () => {
-            setActiveStore(() => nextEntry.store);
-            setRefreshingSig(false);
-          });
-          releaseSharedMount(prevToRelease, opts?.forceDisposeOld ? { parkMs: 0 } : undefined);
-          scheduleFlush();
-        }
-      });
+          if (!stillLoading) {
+            unsubSelf();
+            pendingEntry = undefined;
+            const prevToRelease = activeEntry;
+            activeEntry = nextEntry;
+            if (nextEntry.store.isReadySync()) hasEverSettled = true;
+            runNull(() => {
+              setActiveStore(() => nextEntry.store);
+              setRefreshingSig(false);
+            });
+            releaseSharedMount(prevToRelease, opts?.forceDisposeOld ? { parkMs: 0 } : undefined);
+            scheduleFlush();
+          }
+        },
+      );
       return;
     }
 
@@ -1591,7 +1267,7 @@ export function useView<Row = any>(
       releaseSharedMount(oldEntry, opts?.forceDisposeOld ? { parkMs: 0 } : undefined);
     }
 
-    runWithOwner(null, () => {
+    runNull(() => {
       setActiveStore(() => nextEntry.store);
       setRefreshingSig(hasEverSettled && nextIsLoading);
     });
@@ -1603,9 +1279,8 @@ export function useView<Row = any>(
     createEffect(
       () => canonicalizeParams(readParamsObject()),
       (next) => {
-        if (disposed) return;
-        if (next.key === currentParamsKey) return;
-        rebindToParams(next.params, next.key, { preservePrevious: keepPreviousData });
+        if (disposed || sameCanonical(next, currentParamsKey, currentParamsObj, currentParamsCanonicalizable)) return;
+        rebindToParams(next.params, next.key, next.canonicalizable, { preservePrevious: keepPreviousData });
       },
     );
   }
@@ -1622,29 +1297,12 @@ export function useView<Row = any>(
 
   safeOnCleanup(() => dispose());
 
-  const retry = () => {
-    if (disposed) return;
-    const prevWasUsable = activeEntry.store.ready() && activeEntry.store.error() === undefined;
-    rebindToParams(currentParamsObj, currentParamsKey, {
-      preservePrevious: prevWasUsable,
-      bypassPool: true,
-      forceDisposeOld: true,
-    });
-  };
+  const retry = () => !disposed && rebindToParams(currentParamsObj, currentParamsKey, currentParamsCanonicalizable, {
+    preservePrevious: activeEntry.store.isReadySync() && activeEntry.store.getErrorSync() === undefined,
+    bypassPool: true, forceDisposeOld: true,
+  });
 
-  // Delegate accessors cleanly to activeStore() (zero extra signals!)
-  const successKeys: Accessor<readonly string[]> = () => activeStore().successKeys();
-  const allKeys: Accessor<readonly string[]> = () => activeStore().allKeys();
-  const rows: Accessor<readonly Row[]> = () => activeStore().rows();
-  const entries: Accessor<readonly (readonly [string, Entry<Row, unknown>])[]> = () =>
-    activeStore().entries();
-  const one: Accessor<Entry<Row, unknown> | undefined> = () => activeStore().one();
-  const value: Accessor<Row | undefined> = () => activeStore().value();
-  const count: Accessor<number> = () => activeStore().count();
-  const ready: Accessor<boolean> = () => activeStore().ready();
-  const waiting: Accessor<boolean> = () => activeStore().waiting();
-  const error: Accessor<unknown> = () => activeStore().error();
-
+  const fwd = <K extends "successKeys" | "allKeys" | "rows" | "entries" | "one" | "value" | "count" | "ready" | "waiting" | "error">(k: K) => () => activeStore()[k]() as any;
   const row = (key: string): SolidKeyedRowHandle<Row> => ({
     value: () => activeStore().row(key).value(),
     entry: () => activeStore().row(key).entry(),
@@ -1653,29 +1311,21 @@ export function useView<Row = any>(
   });
 
   return {
-    successKeys,
-    allKeys,
+    successKeys: fwd("successKeys"),
+    allKeys: fwd("allKeys"),
     row,
-    rows,
-    entries,
-    one,
-    value,
-    count,
-    ready,
+    rows: fwd("rows"),
+    entries: fwd("entries"),
+    one: fwd("one"),
+    value: fwd("value"),
+    count: fwd("count"),
+    ready: fwd("ready"),
     refreshing: refreshingSig,
-    waiting,
-    error,
+    waiting: fwd("waiting"),
+    error: fwd("error"),
     retry,
-    get mounted() {
-      return activeEntry.mounted;
-    },
-    stats: () => {
-      const s = activeEntry.store;
-      return {
-        retainedCells: s.retainedCellCount(),
-        fullScans: s.fullScanCount(),
-      };
-    },
+    get mounted() { return activeEntry.mounted; },
+    stats: () => ({ retainedCells: activeEntry.store.retainedCellCount(), fullScans: activeEntry.store.fullScanCount() }),
     dispose,
   };
 }
@@ -1776,42 +1426,51 @@ function isRouteContractLike(x: unknown): x is DataRouteContractLike {
   );
 }
 
-function bindContractAction(
-  client: SolidUivmClientLike,
-  rawAction: any,
-  tracker?: { readonly pending?: any; readonly submissions?: any; track?: any },
-): any {
-  if (typeof rawAction === "function") {
-    // Already a bound command (not an unbound CommandDef with `__exec`)
-    if (!("__exec" in rawAction)) return rawAction;
-    // Unbound CommandDef: bind structurally using client.tx / client.action
-    const def = rawAction as {
-      readonly name: string;
-      readonly bound?: Readonly<Record<string, unknown>>;
-      readonly __exec: (input: Readonly<Record<string, unknown>>, ctx: any) => any;
-      readonly __inferAffects?: (input: Readonly<Record<string, unknown>>) => readonly any[];
-    };
-    return (input?: Readonly<Record<string, unknown>>) => {
-      const merged = { ...(def.bound ?? {}), ...(input ?? {}) };
-      const ctx = { client, tx: client.tx, tracker };
-      if (tracker && typeof tracker.track === "function") {
-        return tracker.track(
-          {
-            action: def.name,
-            params: merged,
-            targets: def.__inferAffects ? def.__inferAffects(merged) : [],
-          },
-          () => def.__exec(merged, ctx),
-        );
-      }
-      return def.__exec(merged, ctx);
-    };
+function runCmdWithValidation(cmd: any, input: Readonly<Record<string, unknown>>, ctx: any, depth = 0): any {
+  if (depth > 16) throw new Error(`Composition depth exceeded: "${cmd.name}"`);
+  const std = cmd.inputSchema?.["~standard"];
+  const run = (v: any): any => {
+    const r = cmd.__exec(v, ctx);
+    return r && typeof r === "object" && typeof r.command?.__exec === "function" && "input" in r ? runCmdWithValidation(r.command, r.input, ctx, depth + 1) : r;
+  };
+  const check = (r: any) => {
+    if (!r?.issues) return r && "value" in r ? r.value : input;
+    const list = (Array.isArray(r.issues) ? r.issues : [r.issues]).map((i: any) => ({
+      message: typeof i?.message === "string" ? i.message : String(i),
+      ...(Array.isArray(i?.path) ? { path: i.path.map((s: any) => String(s && typeof s === "object" && "key" in s ? s.key : s)).filter(Boolean).join(".") } : {}),
+    }));
+    throw Object.assign(new Error(`Validation failed: ${list.map((i: any) => i.message).join("; ")}`), { issues: list });
+  };
+  if (typeof std?.validate === "function") {
+    const raw = std.validate(input);
+    return raw && typeof raw.then === "function" ? Promise.resolve(raw).then((r) => run(check(r))) : run(check(raw));
   }
-  if (rawAction && typeof rawAction === "object" && "name" in rawAction && typeof client.action === "function") {
-    return (input: any) => client.action!(rawAction, input);
-  }
-  return rawAction;
+  return run(input);
 }
+
+function bindContractAction(client: SolidUivmClientLike, raw: any, tracker?: any): any {
+  if (typeof raw === "function") {
+    if (!("__exec" in raw)) return raw;
+    if (typeof client.bindCommand === "function") return client.bindCommand(raw, tracker);
+    return (input?: Readonly<Record<string, unknown>>) => {
+      const merged = { ...(input ?? {}), ...(raw.bound ?? {}) }, exec = () => runCmdWithValidation(raw, merged, { client, tx: client.tx, tracker });
+      return tracker?.track ? tracker.track({ action: raw.name, params: merged, targets: raw.__inferAffects ? raw.__inferAffects(merged) : [] }, exec) : exec();
+    };
+  }
+  return raw && typeof raw === "object" && "name" in raw && typeof client.action === "function" ? (input: any) => client.action!(raw, input) : raw;
+}
+
+type InferSurfaceViews<S> = S extends { readonly requires?: { readonly views?: infer V } }
+  ? V extends Readonly<Record<string, any>>
+    ? { readonly [K in keyof V]: SolidViewHandle<SolidViewRowOf<V[K]>> }
+    : Record<string, SolidViewHandle<any>>
+  : Record<string, SolidViewHandle<any>>;
+
+type InferSurfaceReqField<S, K extends string> = S extends { resolve(...a: any[]): { readonly req: infer R } }
+  ? K extends keyof R
+    ? NonNullable<R[K]>
+    : Record<string, any>
+  : Record<string, any>;
 
 /**
  * Resolves a **data-only** `Surface` or `RouteContract` via `client` without
@@ -1821,6 +1480,27 @@ function bindContractAction(
  * ref-counted shared mount pool, so child components calling `useView(...)` on
  * the same compatible cut share ONE live mount & subscription!
  */
+export function useSurface<
+  TSurface extends DataSurfaceLike,
+  TParams = Readonly<Record<string, unknown>>,
+>(
+  surface: TSurface,
+  options?: UseSurfaceOptions<TParams>,
+): SolidSurfaceHandle<
+  InferSurfaceViews<TSurface>,
+  InferSurfaceReqField<TSurface, "values">,
+  InferSurfaceReqField<TSurface, "writes">,
+  InferSurfaceReqField<TSurface, "state">,
+  InferSurfaceReqField<TSurface, "collections">,
+  InferSurfaceReqField<TSurface, "actions">,
+  TParams
+>;
+export function useSurface<
+  TParams = Readonly<Record<string, unknown>>,
+>(
+  contractOrSurface: DataSurfaceLike | DataRouteContractLike,
+  options?: UseSurfaceOptions<TParams>,
+): SolidSurfaceHandle<any, any, any, any, any, any, TParams>;
 export function useSurface<
   TParams = Readonly<Record<string, unknown>>,
 >(
@@ -1844,21 +1524,14 @@ export function useSurface<
   const viewHandles: Record<string, SolidViewHandle<any>> = {};
   const requires = surface.requires;
   const declaredViews = requires?.views ?? {};
-  const hasDerivedValues = Boolean(requires?.values && Object.keys(requires.values).length > 0);
-  const hasReactiveParams = typeof options.params === "function";
-  const hasNonViewRequirements = Boolean(
-    hasDerivedValues ||
-      (requires?.writes && Object.keys(requires.writes).length > 0) ||
-      (requires?.state && Object.keys(requires.state).length > 0) ||
-      (requires?.collections && Object.keys(requires.collections).length > 0) ||
-      (requires?.services && Object.keys(requires.services).length > 0) ||
-      (requires?.actions && Object.keys(requires.actions).length > 0) ||
-      !requires,
-  );
+  const hasKeys = (o: unknown) => Boolean(o && Object.keys(o as object).length);
+  const hasDerivedValues = hasKeys(requires?.values);
+  const hasReactiveParams = typeof options.params === "function" || hasAccessorParamValues(options.params);
+  const hasNonViewRequirements =
+    hasDerivedValues || !requires || "writes state collections services actions".split(" ").some((k) => hasKeys((requires as any)[k]));
 
-  // Mount declared views through `useView` (shares compatible cuts via ref-counting
-  // and supports reactive `params()` rebinding!)
   const viewEntries = Object.entries(declaredViews);
+  const hasResolveContract = isContract && typeof contractOrSurface.resolveContract === "function";
   for (const [alias, viewDef] of viewEntries) {
     viewHandles[alias] = useView(viewDef, {
       client,
@@ -1882,74 +1555,38 @@ export function useSurface<
     const hasExplicitParams = options.params !== undefined;
     const stubUnusedViews = viewEntries.length > 0 && !hasDerivedValues;
 
-    const makePooledClient = (
-      activeParams: Readonly<Record<string, unknown>>,
-      targetPoolBucket: SharedMountEntry<any>[],
-    ) =>
+    const svcOpt = options.services !== undefined ? { services: options.services } : undefined;
+    const makePooledClient = (activeParams: Readonly<Record<string, unknown>>, bucket: SharedMountEntry<any>[]) =>
       new Proxy(client as Record<PropertyKey, any>, {
         get(target, prop) {
           if (prop === "mount") {
-            return (
-              viewOrName: any,
-              mountOpts?: { readonly params?: Readonly<Record<string, unknown>> },
-            ) => {
-              const unwrapped = unwrapViewSpec(viewOrName);
-              // When all declared views are already owned by `viewHandles` and no derived
-              // `values` depend on `surface.resolve`'s mounts, avoid pinning an extra pool
-              // refCount to `initialParams` so reactive `params()` transitions release old cuts!
-              if (stubUnusedViews) {
-                return createErroredMountedStub(unwrapped.viewName);
-              }
-              const mergedRaw = mountOpts?.params
-                ? { ...(unwrapped.baseParams ?? {}), ...mountOpts.params }
-                : hasExplicitParams
-                  ? { ...(unwrapped.baseParams ?? {}), ...activeParams }
-                  : unwrapped.baseParams;
-              const useExplicit =
-                hasExplicitParams ||
-                mountOpts?.params !== undefined ||
-                unwrapped.baseParams !== undefined;
-              const canon = canonicalizeParams(mergedRaw);
-              const entry = acquireSharedMount(
-                client,
-                unwrapped.view,
-                unwrapped.viewName,
-                useExplicit,
-                canon.params,
-                canon.key,
-                parkMs,
-                maxParked,
-              );
-              targetPoolBucket.push(entry);
-              // Return thin wrapper whose `dispose()` is a no-op because we release explicitly
-              return Object.create(entry.mounted, {
-                dispose: { value: () => {} },
+            return (v: any, mo?: { readonly params?: Readonly<Record<string, unknown>> }) => {
+              const u = unwrapViewSpec(v);
+              if (stubUnusedViews) return createErroredMountedStub(u.viewName);
+              const mp = mo?.params ? { ...(u.baseParams ?? {}), ...mo.params } : hasExplicitParams ? { ...(u.baseParams ?? {}), ...activeParams } : u.baseParams;
+              const c = canonicalizeParams(mp);
+              const e = acquireSharedMount(client, u.view, u.viewName, hasExplicitParams || mo?.params !== undefined || u.baseParams !== undefined, c.params, c.key, parkMs, maxParked, !c.canonicalizable);
+              bucket.push(e);
+              return new Proxy(e.mounted, {
+                get(m, key) {
+                  if (key === "dispose") return () => {};
+                  const v = Reflect.get(m, key);
+                  return typeof v === "function" && !v.subscribe ? v.bind(m) : v;
+                },
               });
             };
           }
-          if (prop === "park") {
-            return () => {
-              // Parking is owned by `releaseSharedMount` on `useSurface.dispose`
-            };
-          }
+          if (prop === "park") return () => {};
           const val = Reflect.get(target, prop, target);
           return typeof val === "function" ? val.bind(target) : val;
         },
       });
 
     try {
-      resolvedSurface = surface.resolve(
-        makePooledClient(initialParams.params, pooledHandlesFromResolve),
-        options.services !== undefined ? { services: options.services } : undefined,
-      );
+      resolvedSurface = surface.resolve(makePooledClient(initialParams.params, pooledHandlesFromResolve), svcOpt);
     } catch (err) {
-      for (const handle of Object.values(viewHandles)) {
-        handle.dispose({ parkMs: 0 });
-      }
-      for (const entry of pooledHandlesFromResolve) {
-        releaseSharedMount(entry, { parkMs: 0 });
-      }
-      pooledHandlesFromResolve.length = 0;
+      for (const h of Object.values(viewHandles)) h.dispose({ parkMs: 0 });
+      for (const e of pooledHandlesFromResolve.splice(0)) releaseSharedMount(e, { parkMs: 0 });
       throw err;
     }
 
@@ -1962,85 +1599,64 @@ export function useSurface<
 
     if (hasDerivedValues && hasReactiveParams && resolvedSurface.req.values) {
       let currentSurfaceParamsKey = initialParams.key;
+      let currentSurfaceParamsObj = initialParams.params;
+      let currentSurfaceParamsCanon = initialParams.canonicalizable;
       const [activeValuesSig, setActiveValuesSig] = createSignal<Readonly<Record<string, any>>>(
         resolvedSurface.req.values,
         { equals: false },
       );
 
       for (const [alias, initialVal] of Object.entries(resolvedSurface.req.values)) {
-        const delegatedVal = Object.assign(
-          () => {
-            const cur = activeValuesSig()[alias];
-            return typeof cur === "function" ? cur() : cur?.get?.();
+        const readCur = () => { const c = activeValuesSig()[alias]; return typeof c === "function" ? c() : c?.get?.(); };
+        const delegatedVal = Object.assign(readCur, {
+          get: readCur,
+          subscribe(listener: (v: any) => void) {
+            let innerUnsub: (() => void) | undefined;
+            let first = true;
+            const stop = runNull(() =>
+              createRoot((d) => {
+                createEffect(() => activeValuesSig()[alias], (cur) => {
+                  innerUnsub?.();
+                  innerUnsub = typeof cur?.subscribe === "function" ? cur.subscribe(listener) : undefined;
+                  if (innerUnsub && !first) listener(typeof cur.get === "function" ? cur.get() : cur());
+                  first = false;
+                });
+                return d;
+              }),
+            );
+            return () => (innerUnsub?.(), stop());
           },
-          {
-            get() {
-              const cur = activeValuesSig()[alias];
-              return typeof cur?.get === "function"
-                ? cur.get()
-                : typeof cur === "function"
-                  ? cur()
-                  : undefined;
-            },
-            subscribe(listener: (v: any) => void) {
-              let innerUnsub: (() => void) | undefined;
-              let first = true;
-              const stop = runWithOwner(null, () =>
-                createRoot((disposeSub) => {
-                  createEffect(
-                    () => activeValuesSig()[alias],
-                    (cur) => {
-                      innerUnsub?.();
-                      innerUnsub = undefined;
-                      if (cur && typeof cur.subscribe === "function") {
-                        innerUnsub = cur.subscribe(listener);
-                        if (!first) {
-                          listener(typeof cur.get === "function" ? cur.get() : cur());
-                        }
-                      }
-                      first = false;
-                    },
-                  );
-                  return disposeSub;
-                }),
-              );
-              return () => {
-                innerUnsub?.();
-                stop();
-              };
-            },
-            dispose() {},
-          },
-        );
-        Object.defineProperty(delegatedVal, "name", {
-          value: initialVal?.name ?? alias,
-          configurable: true,
-          enumerable: true,
+          dispose() {},
         });
+        Object.defineProperty(delegatedVal, "name", { value: initialVal?.name ?? alias, configurable: true, enumerable: true });
         exposedValues[alias] = delegatedVal;
       }
 
       createEffect(
         () => canonicalizeParams(paramsAccessor() as Readonly<Record<string, unknown>>),
         (next) => {
-          if (disposed || next.key === currentSurfaceParamsKey) return;
-          currentSurfaceParamsKey = next.key;
+          if (disposed || sameCanonical(next, currentSurfaceParamsKey, currentSurfaceParamsObj, currentSurfaceParamsCanon)) return;
           const nextBucket: SharedMountEntry<any>[] = [];
-          const nextResolved = surface.resolve(
-            makePooledClient(next.params, nextBucket),
-            options.services !== undefined ? { services: options.services } : undefined,
-          );
+          let nextResolved: ReturnType<DataSurfaceLike["resolve"]>;
+          try {
+            nextResolved = surface.resolve(
+              makePooledClient(next.params, nextBucket),
+              options.services !== undefined ? { services: options.services } : undefined,
+            );
+          } catch (err) {
+            for (const entry of nextBucket) releaseSharedMount(entry, { parkMs: 0 });
+            throw err;
+          }
+          currentSurfaceParamsKey = next.key;
+          currentSurfaceParamsObj = next.params;
+          currentSurfaceParamsCanon = next.canonicalizable;
           const prevResolved = resolvedSurface;
           const prevBucket = pooledHandlesFromResolve;
           resolvedSurface = nextResolved;
           pooledHandlesFromResolve = nextBucket;
-          runWithOwner(null, () => {
-            setActiveValuesSig(() => nextResolved.req.values ?? {});
-          });
+          runNull(() => { setActiveValuesSig(() => nextResolved.req.values ?? {}); });
           prevResolved?.dispose({ parkMs: 0 });
-          for (const entry of prevBucket) {
-            releaseSharedMount(entry);
-          }
+          for (const entry of prevBucket) releaseSharedMount(entry);
           scheduleFlush();
         },
       );
@@ -2049,57 +1665,99 @@ export function useSurface<
     }
   }
 
-  const actionsMap: Record<string, any> = {
+  let currentActionsMap: Record<string, any> = {
     ...(resolvedSurface?.req.actions ?? {}),
     ...(options.actions ?? {}),
   };
+  const explicitOverrideActions = options.actions ?? {};
+  const [viewRevision, bumpViews] = createSignal(0);
 
-  // For RouteContracts with declared `.actions(...)`, also resolve contract actions data-only
+  // For RouteContracts with `resolveContract`, re-resolve contract views & actions reactively on param change,
+  // aborting/ignoring stale resolutions and publishing atomically!
   let contractAbort: AbortController | undefined;
   let contractActionsPromise: Promise<void> | undefined;
-  if (isContract && typeof contractOrSurface.resolveContract === "function") {
-    contractAbort = new AbortController();
-    const initialParams = untrack(() => (paramsAccessor() ?? {}) as Record<string, string>);
-    contractActionsPromise = contractOrSurface
-      .resolveContract({
-        params: initialParams,
-        signal: contractAbort.signal,
-      })
-      .then((res) => {
-        if (contractAbort?.signal.aborted) return;
-        if (res.actions) {
-          for (const [alias, act] of Object.entries(res.actions)) {
-            if (!(alias in actionsMap)) {
-              actionsMap[alias] = bindContractAction(client, act, options.tracker);
-            }
+
+  const startContractResolution = (resolvedParams: Readonly<Record<string, unknown>>) => {
+    if (!hasResolveContract || disposed) return;
+    contractAbort?.abort();
+    const abort = (contractAbort = new AbortController());
+
+    currentActionsMap = { ...explicitOverrideActions };
+    const sp: Record<string, string> = {};
+    for (const [k, v] of Object.entries(resolvedParams)) if (v != null) sp[k] = String(v);
+    const resolve = async () => {
+      const res = await contractOrSurface.resolveContract!({ params: sp, signal: abort.signal });
+      if (abort.signal.aborted) return;
+      const nextActions: Record<string, any> = { ...(resolvedSurface?.req.actions ?? {}) };
+      for (const [a, act] of Object.entries(res.actions ?? {})) {
+        if (!(a in explicitOverrideActions)) nextActions[a] = bindContractAction(client, act, options.tracker);
+      }
+      Object.assign(nextActions, explicitOverrideActions);
+      const rViews = res.views ?? {};
+      runNull(() => {
+        const next: typeof viewHandles = {};
+        try {
+          for (const [alias, spec] of Object.entries(rViews)) {
+            const mode = spec?.modifiers?.scheduling;
+            if (mode === "lazy" || mode === "preloadOnly") continue;
+            const u = unwrapViewSpec(spec);
+            next[alias] = useView(u.view, { client, params: u.baseParams ?? resolvedParams, parkMs, maxParked });
           }
+        } catch (error) {
+          for (const handle of Object.values(next)) handle.dispose();
+          throw error;
         }
-      })
-      .catch(() => {
-        /* ignore aborted or deferred contract resolution errors */
+        for (const [alias, old] of Object.entries(viewHandles)) {
+          delete viewHandles[alias];
+          old.dispose();
+        }
+        Object.assign(viewHandles, next);
+        bumpViews(v => v + 1);
+        currentActionsMap = nextActions;
+        contractActionsPromise = undefined;
       });
+      scheduleFlush();
+    };
+    contractActionsPromise = resolve();
+    // Preserve the rejection for callers without requiring an action to be invoked.
+    void contractActionsPromise.catch(() => {});
+  };
+
+  if (hasResolveContract) {
+    const read = () => canonicalizeParams(paramsAccessor() as Readonly<Record<string, unknown>>);
+    let last = untrack(read);
+    startContractResolution(last.params);
+    if (hasReactiveParams) {
+      createEffect(read, next => {
+        if (sameCanonical(next, last.key, last.params, last.canonicalizable)) return;
+        last = next;
+        startContractResolution(next.params);
+      });
+    }
   }
 
-  // Expose a Proxy over `actionsMap` so contract actions work seamlessly even if invoked before microtask settles
   const actionsProxy = isContract
-    ? new Proxy(actionsMap, {
-        get(target, prop) {
-          if (typeof prop !== "string") return Reflect.get(target, prop);
-          if (prop in target) return target[prop];
-          if (contractActionsPromise) {
-            return (...args: any[]) =>
-              contractActionsPromise!.then(() => {
-                const fn = target[prop];
-                if (typeof fn !== "function") {
-                  throw new Error(`useSurface: unknown action "${prop}"`);
-                }
-                return fn(...args);
-              });
-          }
-          return undefined;
+    ? new Proxy({} as Record<string, any>, {
+        get(_t, p) {
+          if (typeof p !== "string") return Reflect.get(currentActionsMap, p);
+          if (p in explicitOverrideActions) return explicitOverrideActions[p];
+          if (!hasResolveContract) return currentActionsMap[p];
+          return (...args: any[]) => {
+            const signal = contractAbort!.signal;
+            const invoke = () => {
+              if (signal.aborted) throw new Error("Stale contract");
+              const fn = currentActionsMap[p];
+              if (typeof fn !== "function") throw new Error(`Unknown action "${p}"`);
+              return fn(...args);
+            };
+            return contractActionsPromise ? contractActionsPromise.then(invoke) : invoke();
+          };
         },
+        has: (_t, p) => p in currentActionsMap,
+        ownKeys: () => Reflect.ownKeys(currentActionsMap),
+        getOwnPropertyDescriptor: (_t, p) => Reflect.getOwnPropertyDescriptor(currentActionsMap, p),
       })
-    : actionsMap;
+    : currentActionsMap;
 
   const dispose = (disposeOpts?: SolidViewDisposeOptions) => {
     if (disposed) return;
@@ -2108,6 +1766,7 @@ export function useSurface<
     for (const handle of Object.values(viewHandles)) {
       handle.dispose(disposeOpts);
     }
+
     if (resolvedSurface) {
       resolvedSurface.dispose({ parkMs: 0 });
     }
@@ -2120,7 +1779,10 @@ export function useSurface<
   safeOnCleanup(() => dispose());
 
   return {
-    views: viewHandles,
+    views: hasResolveContract ? new Proxy(viewHandles, {
+      get(target, key) { viewRevision(); return Reflect.get(target, key); },
+      ownKeys(target) { viewRevision(); return Reflect.ownKeys(target); },
+    }) : viewHandles,
     values: exposedValues,
     writes: resolvedSurface?.req.writes ?? {},
     state: resolvedSurface?.req.state ?? {},
@@ -2393,67 +2055,41 @@ function bridgeReadableToSignal<T>(
   cleanups: Array<() => void>,
 ): Accessor<T> {
   if (!readable) return () => fallback;
-  const sub =
-    typeof readable === "object" && typeof readable.subscribe === "function"
-      ? readable.subscribe.bind(readable)
-      : typeof readable === "function" &&
-          typeof (readable as unknown as { subscribe?: unknown }).subscribe === "function"
-        ? (readable as unknown as { subscribe: (l: (v: T) => void) => () => void }).subscribe.bind(
-            readable,
-          )
-        : undefined;
-
-  if (!sub) {
-    return typeof readable === "function" ? readable : () => readable.get();
-  }
-
+  const sub = typeof (readable as any).subscribe === "function" ? (readable as any).subscribe.bind(readable) : undefined;
+  if (!sub) return typeof readable === "function" ? readable : () => readable.get();
   const initial = untrack(() => readSyncReadable(readable, fallback));
   const [sig, setSig] = createSignal<T>(initial as Exclude<T, Function>, {
     equals: initial !== null && typeof initial === "object" ? false : Object.is,
   });
-  let disposed = false;
-  const unsub = sub((next: T) => {
-    if (disposed) return;
-    runWithOwner(null, () => {
-      setSig((() => next) as any);
-    });
-    scheduleFlush();
-  });
-  cleanups.push(() => {
-    disposed = true;
-    unsub();
-  });
+  let dead = false;
+  const unsub = sub((next: T) => { if (!dead) (runNull(() => setSig((() => next) as any)), scheduleFlush()); });
+  cleanups.push(() => ((dead = true), unsub()));
   return sig;
 }
 
 let standaloneSolidFormCounter = 0;
+const formCounterByRoot = new WeakMap<Owner, number>();
+export const resetSolidFormIdScope = (): void => { standaloneSolidFormCounter = 0; };
+function nextStandaloneFormSeq(): number {
+  let r = getOwner() as (Owner & { _parent?: Owner | null }) | null;
+  if (!r) return ++standaloneSolidFormCounter;
+  while (r._parent) r = r._parent as Owner & { _parent?: Owner | null };
+  const n = (formCounterByRoot.get(r) ?? 0) + 1;
+  formCounterByRoot.set(r, n);
+  return n;
+}
 
-function extractFormErrorDetails(error: unknown): {
-  readonly message: string;
-  readonly issues: readonly ValidationIssue[];
-  readonly fieldErrors: Record<string, string>;
-} {
-  const issues: ValidationIssue[] = [];
-  if (
-    (isIvmValidationError(error) || (error && typeof error === "object" && "issues" in error)) &&
-    Array.isArray((error as { issues?: unknown }).issues)
-  ) {
-    for (const issue of (error as { issues: readonly ValidationIssue[] }).issues) {
-      issues.push(issue);
-    }
-  }
+function extractFormErrorDetails(error: unknown) {
+  const rawIssues = (isIvmValidationError(error) || (error && typeof error === "object" && "issues" in error)) && Array.isArray((error as any).issues)
+    ? (error as { issues: readonly ValidationIssue[] }).issues
+    : [];
   const fieldErrors: Record<string, string> = {};
-  for (const issue of issues) {
-    const key = issue.path && issue.path.length > 0 ? issue.path : "_form";
-    if (!(key in fieldErrors)) fieldErrors[key] = issue.message;
+  for (const i of rawIssues) {
+    const k = i.path || "_form";
+    if (!(k in fieldErrors)) fieldErrors[k] = i.message;
   }
-  const message =
-    error instanceof Error
-      ? error.message
-      : error && typeof error === "object" && "message" in error
-        ? String((error as { message: unknown }).message)
-        : String(error);
-  return { message, issues, fieldErrors };
+  const message = error instanceof Error ? error.message : error && typeof error === "object" && "message" in error ? String((error as any).message) : String(error);
+  return { message, issues: rawIssues, fieldErrors };
 }
 
 /**
@@ -2464,19 +2100,15 @@ function createStandaloneHeadlessForm(
   def: SolidModelFormDefLike,
   options: CreateSolidFormOptions<any>,
 ): SolidHeadlessFormLike {
-  const instanceId = options.id ?? `uivm-solid-form-${def.name}-${++standaloneSolidFormCounter}`;
+  const instanceId = options.id ?? `uivm-solid-form-${def.name}-${nextStandaloneFormSeq()}`;
+  let disposed = false;
+  let submitGen = 0;
 
-  const makeBox = <T,>(initial: T) => {
-    let val = initial;
-    const listeners = new Set<(v: T) => void>();
+  const makeBox = <T,>(val: T) => {
+    const ls = new Set<(v: T) => void>();
     const live = Object.assign(() => val, {
       get: () => val,
-      subscribe(listener: (v: T) => void) {
-        listeners.add(listener);
-        return () => {
-          listeners.delete(listener);
-        };
-      },
+      subscribe: (l: (v: T) => void) => (ls.add(l), () => { ls.delete(l); }),
     });
     return {
       live,
@@ -2484,49 +2116,39 @@ function createStandaloneHeadlessForm(
       set(next: T) {
         if (Object.is(val, next)) return;
         val = next;
-        for (const l of [...listeners]) l(val);
+        for (const l of [...ls]) l(val);
       },
     };
   };
 
   let baseline: Record<string, unknown> = { ...def.initialValues };
-  if (options.draft) {
-    const d = options.draft.get();
-    for (const name of def.fieldNames) {
-      if (hasOwn.call(d, name) && d[name] !== undefined) baseline[name] = d[name];
-    }
-  }
-  if (options.initial) {
-    for (const name of def.fieldNames) {
-      if (hasOwn.call(options.initial, name) && options.initial[name] !== undefined) {
-        baseline[name] = options.initial[name];
-      }
-    }
+  for (const src of [options.draft?.get(), options.initial]) {
+    if (src) for (const n of def.fieldNames) if (hasOwn.call(src, n) && src[n] !== undefined) baseline[n] = src[n];
   }
 
   let draftRevision = 0;
-  const valBoxes = new Map<string, ReturnType<typeof makeBox<unknown>>>();
-  const errBoxes = new Map<string, ReturnType<typeof makeBox<string | undefined>>>();
-  const touchedBoxes = new Map<string, ReturnType<typeof makeBox<boolean>>>();
-  const dirtyBoxes = new Map<string, ReturnType<typeof makeBox<boolean>>>();
-
-  for (const name of def.fieldNames) {
-    valBoxes.set(name, makeBox(baseline[name]));
-    errBoxes.set(name, makeBox<string | undefined>(undefined));
-    touchedBoxes.set(name, makeBox(false));
-    dirtyBoxes.set(name, makeBox(false));
+  type FieldBoxes = { readonly v: ReturnType<typeof makeBox<unknown>>; readonly e: ReturnType<typeof makeBox<string | undefined>>; readonly t: ReturnType<typeof makeBox<boolean>>; readonly d: ReturnType<typeof makeBox<boolean>> };
+  const boxes = new Map<string, FieldBoxes>();
+  for (const n of def.fieldNames) {
+    boxes.set(n, { v: makeBox(baseline[n]), e: makeBox<string | undefined>(undefined), t: makeBox(false), d: makeBox(false) });
   }
 
   const pendingBox = makeBox(false);
   const errorBox = makeBox<string | undefined>(undefined);
   const errorsBox = makeBox<Record<string, string>>({});
   const dirtyBox = makeBox(false);
+  let syncingFromDraft = false;
+  const writeDraft = (patch: Record<string, unknown>) => {
+    if (!options.draft) return;
+    syncingFromDraft = true;
+    try { options.draft.set(patch); } finally { syncingFromDraft = false; }
+  };
 
   const recomputeDirty = () => {
     let any = false;
-    for (const name of def.fieldNames) {
-      const d = !Object.is(valBoxes.get(name)!.get(), baseline[name]);
-      dirtyBoxes.get(name)!.set(d);
+    for (const [n, b] of boxes) {
+      const d = !Object.is(b.v.get(), baseline[n]);
+      b.d.set(d);
       if (d) any = true;
     }
     dirtyBox.set(any);
@@ -2534,69 +2156,55 @@ function createStandaloneHeadlessForm(
 
   const applyErrors = (map: Readonly<Record<string, string>>, formMsg: string | undefined) => {
     const clean: Record<string, string> = {};
-    for (const name of def.fieldNames) {
-      const msg = map[name];
-      errBoxes.get(name)!.set(msg);
-      if (msg !== undefined) clean[name] = msg;
+    for (const [n, b] of boxes) {
+      const msg = map[n];
+      b.e.set(msg);
+      if (msg !== undefined) clean[n] = msg;
     }
     if (map._form) clean._form = map._form;
-    errorsBox.set(Object.freeze(clean));
+    errorsBox.set(freeze(clean));
     errorBox.set(formMsg);
   };
 
-  let syncingFromDraft = false;
   const unsubDraft = options.draft?.subscribe?.((nextDraft) => {
-    if (syncingFromDraft) return;
+    if (disposed || syncingFromDraft) return;
     let changed = false;
-    for (const name of def.fieldNames) {
-      if (hasOwn.call(nextDraft, name) && !Object.is(valBoxes.get(name)!.get(), nextDraft[name])) {
-        valBoxes.get(name)!.set(nextDraft[name]);
-        changed = true;
-      }
+    for (const [n, b] of boxes) {
+      if (hasOwn.call(nextDraft, n) && !Object.is(b.v.get(), nextDraft[n])) (b.v.set(nextDraft[n]), (changed = true));
     }
-    if (changed) {
-      draftRevision++;
-      recomputeDirty();
-    }
+    if (changed) (draftRevision++, recomputeDirty());
   });
 
   const setFieldValue = (name: string, nextVal: unknown, markTouched = true) => {
-    const box = valBoxes.get(name)!;
-    const changed = !Object.is(box.get(), nextVal);
-    box.set(nextVal);
-    if (markTouched) touchedBoxes.get(name)!.set(true);
-    if (changed) {
-      draftRevision++;
-      if (options.draft) {
-        syncingFromDraft = true;
-        try {
-          options.draft.set({ [name]: nextVal });
-        } finally {
-          syncingFromDraft = false;
-        }
-      }
-      if (errBoxes.get(name)!.get() !== undefined) {
-        errBoxes.get(name)!.set(undefined);
-        const nextErrs = { ...errorsBox.get() };
-        delete nextErrs[name];
-        errorsBox.set(Object.freeze(nextErrs));
-        if (Object.keys(nextErrs).length === 0) errorBox.set(undefined);
-      }
-      recomputeDirty();
+    if (disposed) return;
+    const b = boxes.get(name)!;
+    const changed = !Object.is(b.v.get(), nextVal);
+    b.v.set(nextVal);
+    if (markTouched) b.t.set(true);
+    if (!changed) return;
+    draftRevision++;
+    writeDraft({ [name]: nextVal });
+    if (b.e.get() !== undefined) {
+      b.e.set(undefined);
+      const nextErrs = { ...errorsBox.get() };
+      delete nextErrs[name];
+      errorsBox.set(freeze(nextErrs));
+      if (!Object.keys(nextErrs).length) errorBox.set(undefined);
     }
+    recomputeDirty();
   };
 
   const values = (): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
-    for (const name of def.fieldNames) out[name] = valBoxes.get(name)!.get();
+    for (const [n, b] of boxes) out[n] = b.v.get();
     return out;
   };
 
   const contextValues = (): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
-    for (const ctxKey of def.context) {
-      const provider = options.context?.[ctxKey];
-      out[ctxKey] = typeof provider === "function" ? (provider as () => unknown)() : provider;
+    for (const k of def.context) {
+      const p = options.context?.[k];
+      out[k] = typeof p === "function" ? (p as () => unknown)() : p;
     }
     return out;
   };
@@ -2604,141 +2212,92 @@ function createStandaloneHeadlessForm(
   const contextInputs = (): readonly SolidHiddenContextInput[] => {
     const ctx = contextValues();
     const out: SolidHiddenContextInput[] = [];
-    for (const ctxKey of def.context) {
-      const v = ctx[ctxKey];
-      if (v !== undefined && v !== null) {
-        out.push(Object.freeze({ type: "hidden" as const, name: ctxKey, value: String(v) }));
-      }
-    }
-    return Object.freeze(out);
+    for (const k of def.context) if (ctx[k] != null) out.push(freeze({ type: "hidden" as const, name: k, value: String(ctx[k]) }));
+    return freeze(out);
   };
 
   const reset = (overrides?: Record<string, unknown>) => {
+    if (disposed) return;
     const ov = overrides ?? {};
     const resetTpl = def.resetValues as Record<string, unknown> | undefined;
     const patch: Record<string, unknown> = {};
-    for (const name of def.fieldNames) {
-      let nextVal: unknown;
-      if (hasOwn.call(ov, name)) nextVal = ov[name];
-      else if (resetTpl && hasOwn.call(resetTpl, name)) nextVal = resetTpl[name];
-      else if (resetTpl) nextVal = valBoxes.get(name)!.get();
-      else nextVal = baseline[name];
-      valBoxes.get(name)!.set(nextVal);
-      touchedBoxes.get(name)!.set(false);
-      patch[name] = nextVal;
+    for (const [n, b] of boxes) {
+      const nextVal = hasOwn.call(ov, n) ? ov[n] : resetTpl && hasOwn.call(resetTpl, n) ? resetTpl[n] : resetTpl ? b.v.get() : baseline[n];
+      b.v.set(nextVal);
+      b.t.set(false);
+      patch[n] = nextVal;
     }
     if (def.mode === "edit" && overrides) baseline = { ...baseline, ...patch };
     draftRevision++;
-    if (options.draft) {
-      syncingFromDraft = true;
-      try {
-        options.draft.set(patch);
-      } finally {
-        syncingFromDraft = false;
-      }
-    }
+    writeDraft(patch);
     applyErrors({}, undefined);
     recomputeDirty();
   };
 
   const validateCurrent = () => {
     const res = def.validate(values());
-    if (!res.ok) applyErrors(res.fieldErrors, res.message);
-    else applyErrors({}, undefined);
+    applyErrors(res.ok ? {} : res.fieldErrors, res.ok ? undefined : res.message);
     return res;
   };
 
   const submit = async (overrideSubmit?: any) => {
+    if (disposed) return { ok: false, skipped: true, reason: "disposed" };
     if (pendingBox.get()) return { ok: false, skipped: true, reason: "pending" };
     const validation = validateCurrent();
     if (!validation.ok) {
       options.onError?.(new Error(validation.message ?? "Validation failed"));
-      return {
-        ok: false,
-        reason: "validation",
-        issues: validation.issues,
-        fieldErrors: validation.fieldErrors,
-      };
+      return { ok: false, reason: "validation", issues: validation.issues, fieldErrors: validation.fieldErrors };
     }
     const submitFn = overrideSubmit ?? options.submit;
-    const capturedRevision = draftRevision;
-    const capturedContext = contextValues();
+    const myGen = ++submitGen, capRev = draftRevision, capCtx = contextValues();
     pendingBox.set(true);
     applyErrors({}, undefined);
+    const sameCtx = () => draftRevision === capRev && shallowEqualRecord(contextValues(), capCtx);
+    const stale = () => (disposed || myGen !== submitGen ? { ok: false, skipped: true, reason: disposed ? "disposed" : "superseded" } : null);
     try {
-      const value = submitFn
-        ? await submitFn({
-            input: validation.value,
-            context: capturedContext,
-            revision: capturedRevision,
-          })
-        : validation.value;
+      const value = submitFn ? await submitFn({ input: validation.value, context: capCtx, revision: capRev }) : validation.value;
+      const s = stale(); if (s) return s;
       pendingBox.set(false);
-      if (
-        draftRevision === capturedRevision &&
-        shallowEqualRecord(contextValues(), capturedContext)
-      ) {
+      if (sameCtx()) {
         if (def.mode === "create") reset();
-        else {
-          baseline = { ...baseline, ...(validation.value as Record<string, unknown>) };
-          recomputeDirty();
-        }
+        else ((baseline = { ...baseline, ...(validation.value as Record<string, unknown>) }), recomputeDirty());
       }
       options.onSuccess?.(value);
-      return { ok: true, value, input: validation.value, context: capturedContext };
+      return { ok: true, value, input: validation.value, context: capCtx };
     } catch (error) {
+      const s = stale(); if (s) return s;
       pendingBox.set(false);
       const { message, issues, fieldErrors } = extractFormErrorDetails(error);
-      if (
-        draftRevision === capturedRevision &&
-        shallowEqualRecord(contextValues(), capturedContext)
-      ) {
-        applyErrors(fieldErrors, message);
-      }
+      if (sameCtx()) applyErrors(fieldErrors, message);
       options.onError?.(error);
       return { ok: false, reason: "error", error, issues, fieldErrors };
     }
   };
 
   const fields: Record<string, SolidFormFieldHandleInput<any>> = {};
-  for (const name of def.fieldNames) {
+  for (const [name, b] of boxes) {
     const meta = def.fields[name]!;
-    const fieldId = `${instanceId}-${name}`;
-    const errorId = `${instanceId}-${name}-error`;
-    fields[name] = Object.freeze({
-      id: fieldId,
-      errorId,
+    fields[name] = freeze({
+      id: `${instanceId}-${name}`,
+      errorId: `${instanceId}-${name}-error`,
       name,
       label: meta.label,
-      ...(meta.description !== undefined ? { description: meta.description } : {}),
-      ...(meta.placeholder !== undefined ? { placeholder: meta.placeholder } : {}),
       control: meta.control,
-      ...(meta.rows !== undefined ? { rows: meta.rows } : {}),
-      ...(meta.step !== undefined ? { step: meta.step } : {}),
       required: meta.required,
       nullable: meta.nullable,
       options: meta.options,
-      value: valBoxes.get(name)!.live,
-      error: errBoxes.get(name)!.live,
-      touched: touchedBoxes.get(name)!.live,
-      dirty: dirtyBoxes.get(name)!.live,
-      set(nextVal: unknown) {
-        setFieldValue(name, nextVal, true);
-      },
-      blur() {
-        touchedBoxes.get(name)!.set(true);
-      },
+      ...pickDef(meta, "description placeholder rows step"),
+      value: b.v.live,
+      error: b.e.live,
+      touched: b.t.live,
+      dirty: b.d.live,
+      set: (nextVal: unknown) => setFieldValue(name, nextVal, true),
+      blur: () => b.t.set(true),
       attrs() {
-        const c = meta.constraints ?? {};
-        return {
-          ...(c.minLength !== undefined ? { minLength: c.minLength } : {}),
-          ...(c.maxLength !== undefined ? { maxLength: c.maxLength } : {}),
-          ...(c.min !== undefined ? { min: c.min } : {}),
-          ...(c.max !== undefined ? { max: c.max } : {}),
-          ...(c.pattern !== undefined
-            ? { pattern: c.pattern instanceof RegExp ? c.pattern.source : c.pattern }
-            : {}),
-        };
+        const c = meta.constraints;
+        const out = pickDef(c, "minLength maxLength min max");
+        if (c?.pattern !== undefined) out.pattern = c.pattern instanceof RegExp ? c.pattern.source : c.pattern;
+        return out;
       },
     });
   }
@@ -2746,7 +2305,7 @@ function createStandaloneHeadlessForm(
   return {
     id: instanceId,
     def,
-    fields: Object.freeze(fields),
+    fields: freeze(fields),
     pending: pendingBox.live,
     error: errorBox.live,
     errors: errorsBox.live,
@@ -2754,51 +2313,38 @@ function createStandaloneHeadlessForm(
     values,
     contextValues,
     contextInputs,
-    attrs() {
-      return {
-        id: instanceId,
-        method: "post",
-        action: def.actionUrl,
-        noValidate: true,
-        onSubmit: async (event?: any) => {
-          event?.preventDefault?.();
-          // Capture autofill values from DOM form elements if present
-          const formEl = event?.currentTarget ?? event?.target;
-          const elements = formEl?.elements as ArrayLike<any> | undefined;
-          if (elements) {
-            for (let i = 0; i < elements.length; i++) {
-              const el = elements[i];
-              const elName = el?.name;
-              if (!elName || !valBoxes.has(elName)) continue;
-              const meta = def.fields[elName]!;
-              if (el.type === "checkbox") {
-                const checked = Boolean(el.checked);
-                if (!Object.is(valBoxes.get(elName)!.get(), checked)) {
-                  setFieldValue(elName, checked, false);
-                }
-              } else if (el.type !== "radio" && typeof el.value === "string") {
-                const nextVal =
-                  meta.kind === "number"
-                    ? el.value === ""
-                      ? meta.nullable
-                        ? null
-                        : ""
-                      : Number(el.value)
-                    : el.value;
-                if (!Object.is(valBoxes.get(elName)!.get(), nextVal)) {
-                  setFieldValue(elName, nextVal, false);
-                }
-              }
-            }
+    attrs: () => ({
+      id: instanceId,
+      method: "post",
+      action: def.actionUrl,
+      noValidate: true,
+      onSubmit: async (event?: any) => {
+        event?.preventDefault?.();
+        const elements = (event?.currentTarget ?? event?.target)?.elements as ArrayLike<any> | undefined;
+        if (elements) {
+          for (let i = 0; i < elements.length; i++) {
+            const el = elements[i], elName = el?.name, b = elName ? boxes.get(elName) : undefined;
+            if (!b) continue;
+            const meta = def.fields[elName]!;
+            const nextVal =
+              el.type === "checkbox"
+                ? Boolean(el.checked)
+                : el.type !== "radio" && typeof el.value === "string"
+                  ? meta.kind === "number" ? (el.value === "" ? (meta.nullable ? null : "") : Number(el.value)) : el.value
+                  : undefined;
+            if (nextVal !== undefined && !Object.is(b.v.get(), nextVal)) setFieldValue(elName, nextVal, false);
           }
-          return submit();
-        },
-      };
-    },
+        }
+        return submit();
+      },
+    }),
     validate: validateCurrent,
     submit,
     reset,
     dispose() {
+      if (disposed) return;
+      disposed = true;
+      submitGen++;
       unsubDraft?.();
     },
   };
@@ -2815,7 +2361,11 @@ export function createSolidForm<
   headlessForm: TForm,
   options?: CreateSolidFormOptions<any>,
 ): SolidFormHandle<
-  { readonly [K in keyof TForm["fields"] & string]: SolidFormFieldHandle<any> },
+  {
+    readonly [K in keyof TForm["fields"] & string]: SolidFormFieldHandle<
+      TForm["fields"][K] extends SolidFormFieldHandleInput<infer V> ? V : any
+    >;
+  },
   Record<string, SolidFormContextHandle>
 >;
 export function createSolidForm<
@@ -2839,15 +2389,7 @@ export function createSolidForm(
   const createdInternally = isModelFormDefLike(formHandleOrDef);
   const headless: SolidHeadlessFormLike = createdInternally
     ? options.createForm
-      ? options.createForm(formHandleOrDef, {
-          ...(options.id !== undefined ? { id: options.id } : {}),
-          ...(options.context !== undefined ? { context: options.context } : {}),
-          ...(options.initial !== undefined ? { initial: options.initial } : {}),
-          ...(options.draft !== undefined ? { draft: options.draft } : {}),
-          ...(options.submit !== undefined ? { submit: options.submit } : {}),
-          ...(options.onSuccess !== undefined ? { onSuccess: options.onSuccess } : {}),
-          ...(options.onError !== undefined ? { onError: options.onError } : {}),
-        })
+      ? options.createForm(formHandleOrDef, pickDef(options, "id context initial draft submit onSuccess onError"))
       : createStandaloneHeadlessForm(formHandleOrDef, options)
     : formHandleOrDef;
 
@@ -2856,228 +2398,108 @@ export function createSolidForm(
 
   const submitting = bridgeReadableToSignal<boolean>(headless.pending, false, cleanups);
   const error = bridgeReadableToSignal<string | undefined>(headless.error, undefined, cleanups);
-  const errors = bridgeReadableToSignal<Readonly<Record<string, string | undefined>>>(
-    headless.errors,
-    {},
-    cleanups,
-  );
+  const errors = bridgeReadableToSignal<Readonly<Record<string, string | undefined>>>(headless.errors, {}, cleanups);
   const dirty = bridgeReadableToSignal<boolean>(headless.dirty, false, cleanups);
+  const isDisabled = (): boolean => (typeof options.disabled === "function" ? options.disabled() : Boolean(options.disabled)) || submitting();
 
-  const isDisabled = (): boolean => {
-    const ext =
-      typeof options.disabled === "function" ? options.disabled() : Boolean(options.disabled);
-    return ext || submitting();
-  };
-
-  // Root `<form {...form.props()}>` spread props
   const formProps: Accessor<SolidFormRootProps> = () => {
     const attrs = headless.attrs();
     return {
-      ...(attrs.id !== undefined ? { id: attrs.id } : {}),
+      ...pickDef(attrs, "id"),
       action: attrs.action ?? headless.def?.actionUrl ?? "",
       method: attrs.method ?? "post",
       noValidate: attrs.noValidate ?? true,
-      onSubmit: (event: Event) => {
-        void attrs.onSubmit?.(event);
-      },
+      onSubmit: (event: Event) => { void attrs.onSubmit?.(event); },
     };
   };
 
-  // Hidden context inputs (`<input {...form.context.projectId.props()} />`)
-  const contextKeySet = new Set<string>();
-  for (const k of headless.def?.context ?? []) contextKeySet.add(k);
-  for (const k of Object.keys(options.context ?? {})) contextKeySet.add(k);
-  for (const inp of untrack(() => headless.contextInputs?.() ?? [])) {
-    if (inp.name) contextKeySet.add(inp.name);
-  }
+  const contextKeySet = new Set<string>([
+    ...(headless.def?.context ?? []),
+    ...Object.keys(options.context ?? {}),
+  ]);
+  for (const inp of untrack(() => headless.contextInputs?.() ?? [])) if (inp.name) contextKeySet.add(inp.name);
 
-  const readContextValue = (ctxKey: string): string => {
-    if (options.context && ctxKey in options.context) {
-      const p = options.context[ctxKey];
-      const v = typeof p === "function" ? (p as () => unknown)() : p;
-      return v === undefined || v === null ? "" : String(v);
-    }
-    const vals = headless.contextValues?.();
-    if (vals && hasOwn.call(vals, ctxKey)) {
-      const v = vals[ctxKey];
-      return v === undefined || v === null ? "" : String(v);
-    }
-    const inputs = headless.contextInputs?.() ?? [];
-    for (const inp of inputs) {
-      if (inp.name === ctxKey) return inp.value;
-    }
-    return "";
+  const readContextValue = (k: string): string => {
+    const raw =
+      options.context && k in options.context
+        ? typeof options.context[k] === "function" ? (options.context[k] as () => unknown)() : options.context[k]
+        : (() => {
+            const vals = headless.contextValues?.();
+            return vals && hasOwn.call(vals, k) ? vals[k] : headless.contextInputs?.().find((i) => i.name === k)?.value;
+          })();
+    return raw == null ? "" : String(raw);
   };
 
   const contextRecord: Record<string, SolidFormContextHandle> = {};
   for (const ctxKey of contextKeySet) {
     const valueAcc: Accessor<string> = () => readContextValue(ctxKey);
-    contextRecord[ctxKey] = Object.freeze({
+    contextRecord[ctxKey] = freeze({
       name: ctxKey,
       value: valueAcc,
-      props: (): SolidHiddenContextInput => ({
-        type: "hidden",
-        name: ctxKey,
-        value: valueAcc(),
-      }),
+      props: (): SolidHiddenContextInput => ({ type: "hidden", name: ctxKey, value: valueAcc() }),
     });
   }
 
-  // Reactive field handles (`<input {...title.props()} />`, `<select {...priority.props()} />`)
   const fieldsRecord: Record<string, SolidFormFieldHandle<any>> = {};
-  for (const [name, rawField] of Object.entries(headless.fields)) {
-    const valSig = bridgeReadableToSignal<any>(rawField.value, undefined, cleanups);
-    const errSig = bridgeReadableToSignal<string | undefined>(rawField.error, undefined, cleanups);
-    const touchedSig = bridgeReadableToSignal<boolean>(rawField.touched, false, cleanups);
-    const dirtySig = bridgeReadableToSignal<boolean>(rawField.dirty, false, cleanups);
+  for (const [name, rf] of Object.entries(headless.fields)) {
+    const valSig = bridgeReadableToSignal<any>(rf.value, undefined, cleanups);
+    const errSig = bridgeReadableToSignal<string | undefined>(rf.error, undefined, cleanups);
+    const touchedSig = bridgeReadableToSignal<boolean>(rf.touched, false, cleanups);
+    const dirtySig = bridgeReadableToSignal<boolean>(rf.dirty, false, cleanups);
+    const ctrl = rf.control, isCheck = ctrl === "checkbox" || ctrl === "boolean", isSel = ctrl === "select" || ctrl === "enum", isNum = ctrl === "number";
 
-    const isCheckbox = rawField.control === "checkbox" || rawField.control === "boolean";
-    const isSelect = rawField.control === "select" || rawField.control === "enum";
-    const isNumber = rawField.control === "number";
-
-    const handleTextOrSelectEvent = (event: Event) => {
-      const target = (event?.currentTarget ?? event?.target) as
-        | { value?: string }
-        | null
-        | undefined;
-      const rawStr = target?.value ?? "";
-      if (isNumber) {
-        if (rawStr === "") {
-          rawField.set(rawField.nullable ? null : "");
-        } else {
-          const parsed = Number(rawStr);
-          rawField.set(Number.isFinite(parsed) ? parsed : rawStr);
-        }
-      } else {
-        rawField.set(rawStr);
-      }
+    const onText = (e: Event) => {
+      const raw = ((e?.currentTarget ?? e?.target) as { value?: string } | null)?.value ?? "";
+      if (!isNum) return rf.set(raw);
+      if (raw === "") return rf.set(rf.nullable ? null : "");
+      const n = Number(raw);
+      rf.set(Number.isFinite(n) ? n : raw);
     };
-
-    const handleCheckboxEvent = (event: Event) => {
-      const target = (event?.currentTarget ?? event?.target) as
-        | { checked?: boolean }
-        | null
-        | undefined;
-      rawField.set(Boolean(target?.checked));
-    };
-
-    const handleBlur = () => {
-      rawField.blur?.();
-    };
+    const onCheck = (e: Event) => rf.set(Boolean(((e?.currentTarget ?? e?.target) as { checked?: boolean } | null)?.checked));
+    const onBlur = () => rf.blur?.();
 
     const fieldProps: Accessor<SolidFormFieldProps> = () => {
-      const curVal = valSig();
-      const curErr = errSig();
-      const disabled = isDisabled();
-      const rawAttrs = untrack(() => rawField.attrs?.() ?? {});
-
+      const curVal = valSig(), curErr = errSig();
       const base: Record<string, unknown> = {
-        id: rawField.id,
-        name: rawField.name,
-        required: rawField.required,
-        disabled,
+        id: rf.id, name: rf.name, required: rf.required, disabled: isDisabled(),
         "aria-invalid": curErr ? "true" : "false",
-        ...(curErr ? { "aria-describedby": rawField.errorId } : {}),
-        ...(rawField.placeholder !== undefined ? { placeholder: rawField.placeholder } : {}),
-        ...(rawField.rows !== undefined ? { rows: rawField.rows } : {}),
-        ...(rawField.step !== undefined ? { step: rawField.step } : {}),
-        ...(rawAttrs.minLength !== undefined ? { minLength: rawAttrs.minLength } : {}),
-        ...(rawAttrs.maxLength !== undefined ? { maxLength: rawAttrs.maxLength } : {}),
-        ...(rawAttrs.min !== undefined ? { min: rawAttrs.min } : {}),
-        ...(rawAttrs.max !== undefined ? { max: rawAttrs.max } : {}),
-        ...(rawAttrs.pattern !== undefined ? { pattern: rawAttrs.pattern } : {}),
-        onBlur: handleBlur,
+        ...(curErr ? { "aria-describedby": rf.errorId } : {}),
+        ...pickDef(rf, "placeholder rows step"),
+        ...pickDef(untrack(() => rf.attrs?.()), "minLength maxLength min max pattern"),
+        onBlur,
       };
-
-      if (isCheckbox) {
-        base.type = "checkbox";
-        base.checked = Boolean(curVal);
-        base.onChange = handleCheckboxEvent;
-      } else if (isSelect) {
-        base.value = curVal === null || curVal === undefined ? "" : String(curVal);
-        base.onChange = handleTextOrSelectEvent;
-      } else {
-        if (rawField.control === "number") base.type = "number";
-        else if (rawField.control === "date") base.type = "date";
-        else if (rawField.control === "text" || rawField.control === "string") base.type = "text";
-        base.value = curVal === null || curVal === undefined ? "" : String(curVal);
-        base.onInput = handleTextOrSelectEvent;
-        base.onChange = handleTextOrSelectEvent;
+      if (isCheck) ((base.type = "checkbox"), (base.checked = Boolean(curVal)), (base.onChange = onCheck));
+      else {
+        base.value = curVal == null ? "" : String(curVal);
+        base.onChange = onText;
+        if (!isSel) {
+          if (ctrl === "number" || ctrl === "date") base.type = ctrl;
+          else if (ctrl === "text" || ctrl === "string") base.type = "text";
+          base.onInput = onText;
+        }
       }
-
       return base as unknown as SolidFormFieldProps;
     };
 
-    fieldsRecord[name] = Object.freeze({
-      id: rawField.id,
-      errorId: rawField.errorId,
-      name: rawField.name,
-      label: rawField.label,
-      ...(rawField.description !== undefined ? { description: rawField.description } : {}),
-      ...(rawField.placeholder !== undefined ? { placeholder: rawField.placeholder } : {}),
-      control: rawField.control,
-      ...(rawField.rows !== undefined ? { rows: rawField.rows } : {}),
-      ...(rawField.step !== undefined ? { step: rawField.step } : {}),
-      required: rawField.required,
-      ...(rawField.nullable !== undefined ? { nullable: rawField.nullable } : {}),
-      options: rawField.options,
-      value: valSig,
-      error: errSig,
-      touched: touchedSig,
-      dirty: dirtySig,
-      set(nextValue: any) {
-        rawField.set(nextValue);
-      },
-      blur() {
-        rawField.blur?.();
-      },
-      props: fieldProps,
+    fieldsRecord[name] = freeze({
+      id: rf.id, errorId: rf.errorId, name: rf.name, label: rf.label, control: ctrl, required: rf.required, options: rf.options,
+      ...pickDef(rf, "description placeholder rows step nullable"),
+      value: valSig, error: errSig, touched: touchedSig, dirty: dirtySig,
+      set: (v: any) => rf.set(v), blur: onBlur, props: fieldProps,
     });
   }
 
   let disposed = false;
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    for (const fn of cleanups) fn();
-    cleanups.length = 0;
-    if (owned) {
-      headless.dispose?.();
-    }
-  };
-
-  safeOnCleanup(() => dispose());
+  const dispose = () => { if (!disposed) { disposed = true; for (const fn of cleanups.splice(0)) fn(); if (owned) headless.dispose?.(); } };
+  safeOnCleanup(dispose);
 
   return {
-    id: headless.id,
-    props: formProps,
-    context: Object.freeze(contextRecord),
-    fields: Object.freeze(fieldsRecord),
-    submitting,
-    pending: submitting,
-    error,
-    errors,
-    dirty,
-    values() {
-      if (typeof headless.values === "function") return headless.values();
-      const out: Record<string, unknown> = {};
-      for (const [k, f] of Object.entries(fieldsRecord)) out[k] = untrack(() => f.value());
-      return out;
-    },
-    validate() {
-      return headless.validate?.();
-    },
-    submit(overrideSubmit?: any) {
-      if (typeof headless.submit === "function") {
-        return headless.submit(overrideSubmit);
-      }
-      const attrs = headless.attrs();
-      return Promise.resolve(attrs.onSubmit?.());
-    },
-    reset(overrides?: Record<string, unknown>) {
-      headless.reset?.(overrides);
-    },
-    dispose,
-    headless,
+    id: headless.id, props: formProps, context: freeze(contextRecord), fields: freeze(fieldsRecord),
+    submitting, pending: submitting, error, errors, dirty,
+    values: () => (typeof headless.values === "function" ? headless.values() : Object.fromEntries(Object.entries(fieldsRecord).map(([k, f]) => [k, untrack(f.value)]))),
+    validate: () => headless.validate?.(),
+    submit: (o?: any) => (typeof headless.submit === "function" ? headless.submit(o) : Promise.resolve(headless.attrs().onSubmit?.())),
+    reset: (o?: Record<string, unknown>) => headless.reset?.(o),
+    dispose, headless,
   };
 }

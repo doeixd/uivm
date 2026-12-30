@@ -1,4 +1,5 @@
 import {
+  and,
   count,
   defineDerivedValue,
   defineView,
@@ -102,6 +103,35 @@ export const projectIssuesView = view("projectIssues", {
       .limit(25),
 });
 
+/** Unbounded lean sibling index for `:projectId` so IssueDetailPage's stepper & j/k navigation can step across ALL issues in the project (including ones past the 25-row list page). */
+export const projectIssueIndexView = view("projectIssueIndex", {
+  from: { issues },
+  params: { projectId: param.string("p-core") },
+  query: (q, t, p) =>
+    q
+      .from({ issues: t.issues })
+      .where(({ issues: i }) => eq(i.projectId, p.projectId))
+      .select(({ issues: i }) => IssueRowFragment.select(q, i, t))
+      .orderBy(({ issues: i }) => i.createdAt, "desc"),
+});
+
+/** Client-derived filtered full-project sibling index for IssueDetailPage stepper (0 server round-trips on filter changes). */
+export const filteredIssueIndexView = view("filteredIssueIndex", {
+  from: projectIssueIndexView,
+  state: { filters },
+  filter: (row, { filters: f }) => {
+    if (f.status !== "all" && row.status !== f.status) return false;
+    if (f.priority !== "all" && row.priority !== f.priority) return false;
+    if (f.search) {
+      const q = f.search.trim().toLowerCase();
+      if (q && !row.title.toLowerCase().includes(q) && !row.key.toLowerCase().includes(q)) {
+        return false;
+      }
+    }
+    return true;
+  },
+});
+
 /** Live grouped aggregate: comment count per issueId (pure-server aggregate; full comments never cross the wire for list views!). */
 export const issueCommentCountsView = view("issueCommentCounts", {
   from: { comments },
@@ -157,13 +187,30 @@ export const pinnedIssuesView = defineView({
       .orderBy(({ pin }) => pin.position),
 });
 
-/** Parameterized single-row cut: full detail + comments thread for `:issueId`. */
+/** Parameterized single-row cut: full detail + comments thread scoped to `:projectId` + `:issueId`. */
 export const issueDetailView = view("issueDetail", {
   from: { issues, comments },
-  params: { issueId: param.string("") },
+  params: { projectId: param.string("p-core"), issueId: param.string("") },
   query: (q, t, p) =>
     q
       .from({ issues: t.issues })
-      .where(({ issues: i }) => eq(i.id, p.issueId))
+      .where(({ issues: i }) => and(eq(i.projectId, p.projectId), eq(i.id, p.issueId)))
       .select(({ issues: i }) => IssueDetailFragment.select(q, i, t)),
+});
+
+/**
+ * Project-scoped bulk detail cut for cooperative background warming (1 chunked cut
+ * instead of 300 individual cuts). Intentionally omitted from `globalViews` and
+ * foreground route `views`/`waitFor` so it NEVER blocks initial SSR or navigation.
+ */
+export const projectIssueDetailsView = view("projectIssueDetails", {
+  from: { issues, comments },
+  params: { projectId: param.string("p-core") },
+  query: (q, t, p) =>
+    q
+      .from({ issues: t.issues })
+      .where(({ issues: i }) => eq(i.projectId, p.projectId))
+      .select(({ issues: i }) => IssueDetailFragment.select(q, i, t))
+      .orderBy(({ issues: i }) => i.createdAt, "desc")
+      .limit(400),
 });

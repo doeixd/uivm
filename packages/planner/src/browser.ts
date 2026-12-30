@@ -45,6 +45,8 @@ export interface CreateBrowserClientOptions<
   readonly basePath?: string;
   /** Optional explicit SSE URL / controlUrl / SSE transport options overrides. */
   readonly sse?: Partial<SseClientTransportOptions>;
+  /** Optional transport wrapper/pipeline applied to the SSE transport before `createOfflineTransport`. */
+  readonly wrapTransport?: (transport: SseClientTransport) => Transport;
   /** Enable persistent offline queue (`true` uses `"uivm:offline-queue"`, string sets custom storageKey, or options object). Defaults to `true`. */
   readonly offline?:
     | boolean
@@ -132,32 +134,29 @@ export function createBrowserClient<
     ...(options?.sse ?? {}),
   });
 
+  let baseTransport: Transport;
+  try {
+    baseTransport = options?.wrapTransport ? options.wrapTransport(sse) : sse;
+  } catch (error) {
+    sse.close();
+    throw error;
+  }
   const offlineOpt = options?.offline ?? true;
   let offline: OfflineTransport | undefined;
-  let transport: Transport = sse;
+  let transport: Transport = baseTransport;
 
   if (offlineOpt !== false) {
-    if (offlineOpt === true) {
-      const storage = resolveBrowserStorage();
-      offline = createOfflineTransport(sse, {
-        storageKey: "uivm:offline-queue",
-        ...(storage ? { storage } : {}),
-      });
-    } else if (typeof offlineOpt === "string") {
-      const storage = resolveBrowserStorage();
-      offline = createOfflineTransport(sse, {
-        storageKey: offlineOpt,
-        ...(storage ? { storage } : {}),
-      });
-    } else {
-      const hasExplicitStorage = Object.prototype.hasOwnProperty.call(offlineOpt, "storage");
-      const storage = hasExplicitStorage ? offlineOpt.storage : resolveBrowserStorage();
-      offline = createOfflineTransport(sse, {
-        storageKey: "uivm:offline-queue",
-        ...offlineOpt,
-        ...(storage !== undefined ? { storage } : {}),
-      });
-    }
+    const optsObj =
+      typeof offlineOpt === "object"
+        ? offlineOpt
+        : { storageKey: typeof offlineOpt === "string" ? offlineOpt : "uivm:offline-queue" };
+    const hasExplicitStorage = Object.prototype.hasOwnProperty.call(optsObj, "storage");
+    const storage = hasExplicitStorage ? optsObj.storage : resolveBrowserStorage();
+    offline = createOfflineTransport(baseTransport, {
+      storageKey: "uivm:offline-queue",
+      ...optsObj,
+      ...(storage !== undefined ? { storage } : {}),
+    });
     transport = offline;
   }
 
@@ -231,10 +230,16 @@ export function createBrowserClient<
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      router?.dispose();
-      client.dispose();
-      offline?.close();
-      sse.close();
+      try {
+        router?.dispose();
+        client.dispose();
+        offline?.close();
+        if (baseTransport !== sse) {
+          (baseTransport as { close?: () => void }).close?.();
+        }
+      } finally {
+        sse.close();
+      }
     },
   };
 }

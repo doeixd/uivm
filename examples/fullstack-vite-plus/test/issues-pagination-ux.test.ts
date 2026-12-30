@@ -11,6 +11,7 @@ import {
 import { flush, mount } from "@doeixd/uivm/dom";
 import { createPulseRuntime } from "../src/server/runtime.js";
 import { createPulseApp } from "../src/client/App.js";
+import { NOOP_WARMING_COORDINATOR, type IssueWarmingCoordinator } from "../src/client/issue-warming.js";
 import { createPulseRouter, pulseClientRouterDef, type AppControls } from "../src/client/router.js";
 import { pulseDb } from "../src/shared/tables.js";
 
@@ -117,6 +118,7 @@ describe("IssuesPage pagination UX fixes (P1-12..14 & P2-2..7)", () => {
   function setup(
     initialUrl = "/projects/p-core/issues",
     configureTransport?: (transport: ControlledTransport) => void,
+    warming?: IssueWarmingCoordinator,
   ) {
     const dir = mkdtempSync(join(tmpdir(), "uivm-issues-ux-"));
     dirs.push(dir);
@@ -133,7 +135,9 @@ describe("IssuesPage pagination UX fixes (P1-12..14 & P2-2..7)", () => {
     const router = createPulseRouter(client, undefined, urlAdapter);
     const container = document.createElement("div");
     document.body.appendChild(container);
-    const handle = mount(container, () => createPulseApp(client, router, makeControls()));
+    const handle = mount(container, () =>
+      createPulseApp(client, router, makeControls(), warming ? { warming } : undefined),
+    );
 
     return {
       runtime,
@@ -294,7 +298,7 @@ describe("IssuesPage pagination UX fixes (P1-12..14 & P2-2..7)", () => {
     }
   });
 
-  it("P2-6 & P2-7: continuous intersection prefetch deduplicates per count, Load all hover is bounded to +25, and +100 has 60ms hover-intent", async () => {
+  it("P2-6 & P2-7: continuous intersection prefetch deduplicates per count at background priority, +100 has 60ms hover-intent, and Load all hover prefetches full remaining delta at user-visible", async () => {
     const callbacks: Array<(entries: Array<{ isIntersecting: boolean }>) => void> = [];
     class MockIntersectionObserver {
       constructor(cb: (entries: Array<{ isIntersecting: boolean }>) => void) {
@@ -306,59 +310,67 @@ describe("IssuesPage pagination UX fixes (P1-12..14 & P2-2..7)", () => {
     }
     globalThis.IntersectionObserver = MockIntersectionObserver as any;
 
-    const env = setup("/projects/p-core/issues");
+    // Disable background auto-warmer here so manual intersection + hover-intent
+    // timings are tested deterministically without racing `warmWindow` (covered in background-warming.test.ts).
+    const env = setup("/projects/p-core/issues", undefined, NOOP_WARMING_COORDINATOR);
     try {
       await env.transport.idle();
       await wait(40);
       flush();
 
-      const getSetLimits = () =>
-        env.transport.sentByClient
-          .filter((m: any) => m.type === "setLimit")
-          .map((m: any) => m.limit);
+      const getSetLimitMsgs = () =>
+        env.transport.sentByClient.filter(
+          (m): m is Extract<ClientMessage, { type: "setLimit" }> => m.type === "setLimit",
+        );
+      const getUserVisibleSetLimits = () =>
+        getSetLimitMsgs()
+          .filter((m) => m.priority === "user-visible")
+          .map((m) => m.limit);
 
-      // 1. Trigger intersection -> prefetches next 25 (limit 50) once without expanding visible count
+      // 1. Trigger intersection -> prefetches next 25 (limit 50) at background priority once without expanding visible count
       expect(callbacks.length).toBeGreaterThan(0);
       callbacks[callbacks.length - 1]!([{ isIntersecting: true }]);
       await env.transport.idle();
       flush();
       expect(env.container.querySelectorAll("[data-issue-row]").length).toBe(25);
-      expect(getSetLimits()).toEqual([50]);
+      expect(getSetLimitMsgs().map((m) => [m.limit, m.priority])).toEqual([[50, "background"]]);
 
       // Repeating intersection while count is still 25 does NOT prefetch again
       callbacks[callbacks.length - 1]!([{ isIntersecting: true }]);
       await env.transport.idle();
-      expect(getSetLimits()).toEqual([50]);
+      expect(getSetLimitMsgs().map((m) => m.limit)).toEqual([50]);
 
-      // 2. Click Load 25 more while footer stays intersecting -> advances 25 -> 50 and automatically prefetches next 25 (limit 75)!
+      // 2. Click Load 25 more while footer stays intersecting -> advances 25 -> 50 and automatically prefetches next 25 (limit 75) at background priority!
       const load25Btn = env.container.querySelector("[data-load-more]") as HTMLButtonElement;
       load25Btn.click();
       await env.transport.idle();
       await wait(40);
       flush();
       expect(env.container.querySelectorAll("[data-issue-row]").length).toBe(50);
-      expect(getSetLimits()).toEqual([50, 75]);
+      expect(getSetLimitMsgs().some((m) => m.limit === 75 && m.priority === "background")).toBe(
+        true,
+      );
 
-      // 3. Hovering Load all must NEVER prefetch all 299 rows (bounded to +25, already at 75)
-      const loadAllBtn = env.container.querySelector("[data-load-all]") as HTMLButtonElement;
-      loadAllBtn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
-      await env.transport.idle();
-      expect(Math.max(...getSetLimits())).toBeLessThanOrEqual(75);
-
-      // 4. Sweeping past +100 (leave within 20ms) does NOT trigger a 100-row prefetch
+      // 3. Sweeping past +100 (leave within 20ms) does NOT trigger a user-visible 100-row prefetch
       const load100Btn = env.container.querySelector("[data-load-more-100]") as HTMLButtonElement;
       load100Btn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
       await wait(20);
       load100Btn.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+      await wait(65);
+      await env.transport.idle();
+      expect(getUserVisibleSetLimits()).not.toContain(150);
+
+      // 4. Dwelling on +100 for > 60ms DOES trigger the +100 prefetch at user-visible (50 + 100 = 150)
+      load100Btn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
       await wait(70);
       await env.transport.idle();
-      expect(getSetLimits()).toEqual([50, 75]);
+      expect(getUserVisibleSetLimits()).toContain(150);
 
-      // Dwelling on +100 for > 60ms DOES trigger the +100 prefetch (50 + 100 = 150)
-      load100Btn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
-      await wait(80);
+      // 5. Hovering Load all prefetches the full remaining delta (299) at user-visible!
+      const loadAllBtn = env.container.querySelector("[data-load-all]") as HTMLButtonElement;
+      loadAllBtn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
       await env.transport.idle();
-      expect(getSetLimits()).toContain(150);
+      expect(getUserVisibleSetLimits()).toContain(299);
     } finally {
       env.dispose();
     }

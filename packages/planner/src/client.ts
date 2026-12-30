@@ -55,6 +55,7 @@ import {
   type ManualCollection,
 } from "./collections.js";
 import {
+  createExposedStream,
   entriesEqual,
   getClientDerivedSnapshots,
   isDerivedValue,
@@ -72,13 +73,16 @@ import {
 import {
   PreloadScheduler,
   WarmError,
+  compactObj,
   isScheduledPreloadOptions,
+  priorityRank,
   type ClientSchedulerConfig,
   type PreloadHandle,
   type PreloadOptions,
   type Priority,
   type PriorityScopeHandle,
   type ScheduledPreloadOptions,
+  warmCompletion,
   type SchedulerClock,
   type SchedulerCutRuntime,
   type SchedulerInspectSnapshot,
@@ -132,7 +136,8 @@ import {
   type SubmissionTracker,
 } from "./commands-and-tracking.js";
 import type { LocalPersistenceHandle } from "./sync.js";
-import type { BatchMutationOp, ServerMessage, Transport } from "./transport.js";
+import { canonicalParams } from "./canonical-params.js";
+import type { BatchMutationOp, ClientMessage, ServerMessage, Transport } from "./transport.js";
 
 type AnyRow = Record<string, any>;
 
@@ -284,6 +289,17 @@ export interface PresenceRoomHandle<TData extends Record<string, unknown> = Reco
   leave(): void;
 }
 
+export interface WindowPrefetchOptions {
+  readonly priority?: Priority;
+}
+
+export interface WarmWindowOptions {
+  readonly maxRows: number;
+  readonly chunkSize?: number;
+  readonly priority?: Priority;
+  readonly signal?: AbortSignal;
+}
+
 export interface MountedView<RowType = unknown> {
   readonly cutId: string;
   readonly view: ViewDef<any, any>;
@@ -325,7 +341,13 @@ export interface MountedView<RowType = unknown> {
    * client buffer at `"user-visible"` priority without expanding the visible window until
    * `loadMore(delta)` is called (ideal for button hover / focus preloading).
    */
-  prefetchMore(delta: number): void;
+  prefetchMore(delta: number, options?: WindowPrefetchOptions): void;
+  /**
+   * Cooperatively warms this mounted view's hidden buffer up to `maxRows` in `chunkSize`
+   * chunks (default 50) at `priority` (default `"background"`) without shifting visible rows
+   * or setting `expanding(true)` until `loadMore(delta)` is called.
+   */
+  warmWindow(options: WarmWindowOptions): PreloadHandle;
   /** Current live window limit (when the view uses `.limit(K)` or `loadMore`). */
   windowLimit(): number | undefined;
   /** Current window coverage & freshness snapshot (confirmed rows, target window, completeness). */
@@ -407,14 +429,23 @@ export interface ClientInspectSnapshot {
     readonly watermark: bigint;
     readonly plan: CutPlan;
     readonly stats: MountStats;
+    readonly confirmedRows: number;
+    readonly targetRows?: number;
+    readonly expanding: boolean;
+    readonly hasMore: boolean;
+    readonly freshness: "live" | "loading" | "stale";
+    readonly role: "foreground" | "preload" | "parked";
+    readonly error?: string;
     readonly sampleRows?: ReadonlyArray<unknown>;
   }>;
   readonly derivedViews: ReadonlyArray<DerivedInspectSnapshot>;
   readonly pendingMutations: ReadonlyArray<{
     readonly clientSeq: number;
+    readonly kind: "mutation" | "action";
     readonly table: string;
     readonly op: string;
     readonly key: string;
+    readonly createdAt: number;
   }>;
   readonly localTables: Readonly<Record<string, number>>;
   readonly localTableDetails: ReadonlyArray<{
@@ -533,6 +564,8 @@ export interface IvmClient {
   /** Subscribe to live client DevEvents (used by `@doeixd/uivm/devtools` and telemetry). */
   subscribeEvents(listener: (event: ClientDevEvent) => void): () => void;
   /** Snapshot active cuts, CutPlans, watermarks, pending mutations, and local tables for DevTools. */
+  /** Read a cached row without adopting the cut or extending its lifetime. */
+  peekParkedRow(cutId: string, key: string): unknown;
   inspect(): ClientInspectSnapshot;
   dispose(): void;
   /** Detach observers, cancel owned work, and await owned `DbClient.cleanup()` once. */
@@ -564,14 +597,25 @@ export interface ClientConfig {
 
 const clean = cleanRow;
 
-const unsubscribeOf = (sub: any): void => {
-  if (!sub) return;
+const tryCall = (fn?: () => void): void => {
+  if (!fn) return;
   try {
-    if (typeof sub === "function") sub();
-    else if (typeof sub.unsubscribe === "function") sub.unsubscribe();
+    fn();
   } catch {
     /* ignore */
   }
+};
+
+const notifySet = <T>(set: ReadonlySet<(v: T) => void>, value: T): void => {
+  for (const l of [...set]) tryCall(() => l(value));
+};
+
+const hasReactiveFn = (o?: ReactiveParamInput): boolean =>
+  Boolean(o && Object.values(o).some((v) => typeof v === "function"));
+
+const unsubscribeOf = (sub: any): void => {
+  if (!sub) return;
+  tryCall(typeof sub === "function" ? sub : typeof sub.unsubscribe === "function" ? () => sub.unsubscribe() : undefined);
 };
 
 function isCollectionLike(value: unknown): value is Collection<any, string> {
@@ -583,6 +627,12 @@ function isCollectionLike(value: unknown): value is Collection<any, string> {
     typeof (value as { cleanup?: unknown }).cleanup === "function"
   );
 }
+
+const setTimeoutUnref = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+  const timer = setTimeout(fn, ms);
+  (timer as { unref?: () => void }).unref?.();
+  return timer;
+};
 
 const sendSafe = (transport: Transport, msg: any): void => {
   try {
@@ -621,30 +671,6 @@ const causeError = (cause: Cause.Cause<unknown>): unknown => {
   }
   return new Error(Cause.pretty(cause as any));
 };
-
-function canonicalParams(params: Params): string {
-  let firstKey: string | undefined;
-  let count = 0;
-  for (const k in params) {
-    if (++count > 1) break;
-    firstKey = k;
-  }
-  if (!count) return "{}";
-  const norm = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.some((x) => x && typeof x === "object") ? v.map(norm) : v;
-    if (v && typeof v === "object") {
-      const out: AnyRow = {};
-      for (const k of Object.keys(v as AnyRow).sort()) out[k] = norm((v as AnyRow)[k]);
-      return out;
-    }
-    return v;
-  };
-  if (count === 1) {
-    const s = JSON.stringify(norm(params[firstKey!]));
-    return s === undefined ? "{}" : `{${JSON.stringify(firstKey!)}:${s}}`;
-  }
-  return JSON.stringify(norm(params));
-}
 
 function replaceDraft(draft: Record<string, any>, next: AnyRow): void {
   const cleaned = clean(next);
@@ -736,6 +762,29 @@ function prepareInsertRow(meta: TableMeta | undefined, row: AnyRow): AnyRow {
   return applyTableDefaults(meta, row);
 }
 
+const mapEntries = <A, E>(keys: readonly string[], map: ReadonlyMap<string, Entry<A, E>>) => {
+  const out = new Map<string, Entry<A, E>>();
+  for (const k of keys) {
+    const e = map.get(k);
+    if (e) out.set(k, e);
+  }
+  return out;
+};
+
+const mapValues = <A, E>(keys: readonly string[], map: ReadonlyMap<string, Entry<A, E>>) => {
+  const out: A[] = [];
+  for (const k of keys) {
+    const e = map.get(k);
+    if (e && AsyncResult.isSuccess(e)) out.push(e.value);
+  }
+  return out;
+};
+
+const mapValue = <A, E>(map: ReadonlyMap<string, Entry<A, E>>, key: string): A | undefined => {
+  const e = map.get(key);
+  return e && AsyncResult.isSuccess(e) ? e.value : undefined;
+};
+
 // ---------------------------------------------------------------------------
 // Stable child stream wrapping TanStack DB include() child collections (FR-3)
 // ---------------------------------------------------------------------------
@@ -797,31 +846,17 @@ class CollectionLiveStream<A = unknown, E = unknown> implements LiveStream<A, E>
 
   entries(): ReadonlyMap<string, Entry<A, E>> {
     trackLiveStream(this);
-    const out = new Map<string, Entry<A, E>>();
-    if (this.disposed) return out;
-    for (const key of this.keysFromCollection()) {
-      const entry = this.entriesMap.get(key);
-      if (entry) out.set(key, entry);
-    }
-    return out;
+    return this.disposed ? new Map() : mapEntries(this.keysFromCollection(), this.entriesMap);
   }
 
   values(): readonly A[] {
     trackLiveStream(this);
-    if (this.disposed) return [];
-    const out: A[] = [];
-    for (const key of this.keysFromCollection()) {
-      const entry = this.entriesMap.get(key);
-      if (entry && AsyncResult.isSuccess(entry)) out.push(entry.value);
-    }
-    return out;
+    return this.disposed ? [] : mapValues(this.keysFromCollection(), this.entriesMap);
   }
 
   value(key: string): A | undefined {
     trackLiveStream(this);
-    if (this.disposed) return undefined;
-    const entry = this.entriesMap.get(key);
-    return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
+    return this.disposed ? undefined : mapValue(this.entriesMap, key);
   }
 
   subscribe(listener: (deltas: readonly Delta<A, E>[]) => void): () => void {
@@ -878,9 +913,42 @@ interface FrameOp {
   retract?: unknown;
 }
 
+const getOr = <K, V>(map: Map<K, V>, key: K, make: () => V): V => {
+  let v = map.get(key);
+  if (v === undefined) map.set(key, (v = make()));
+  return v;
+};
+
+const actionResultOf = <Output>(settled: Promise<Output>): ActionResult<Output> => {
+  settled.catch(() => {});
+  return {
+    settled,
+    then: (f, r) => settled.then(f, r),
+    catch: (r) => settled.catch(r),
+  };
+};
+
+const EMPTY_STATS: MountStats = {
+  active: false,
+  entries: 0,
+  visible: 0,
+  nestedStreams: 0,
+  nestedEntries: 0,
+  mirrorRows: 0,
+  resultRows: 0,
+  fullScans: 0,
+};
+
+const STALE_COVERAGE: ViewCoverage = {
+  confirmedRows: 0,
+  hasMore: false,
+  complete: false,
+  freshness: "stale",
+  partial: false,
+};
+
 function recordFrameOp(map: Map<string, FrameOp>, key: string, delta: Delta<any, any>): void {
-  let op = map.get(key);
-  if (!op) map.set(key, (op = { weight: 0 }));
+  const op = getOr<string, FrameOp>(map, key, () => ({ weight: 0 }));
   op.weight += delta.weight;
   if (delta.weight === 1) {
     if (AsyncResult.isSuccess(delta.value)) op.insert = clean(delta.value.value as AnyRow);
@@ -889,14 +957,20 @@ function recordFrameOp(map: Map<string, FrameOp>, key: string, delta: Delta<any,
   }
 }
 
-function applyMirrorOps(mirror: ManualCollection | undefined, ops: Map<string, FrameOp>): void {
+function applyMirrorOps(
+  mirror: ManualCollection | undefined,
+  ops: Map<string, FrameOp>,
+  presentByMirror?: Map<ManualCollection, Set<string>>,
+): void {
   if (!mirror || ops.size === 0) return;
+  const present = presentByMirror ? getOr(presentByMirror, mirror, () => new Set()) : undefined;
   const changes: Array<
     | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
     | { readonly type: "delete"; readonly key: string }
   > = [];
   for (const [key, op] of ops) {
     if (op.weight >= 0 && op.insert !== undefined) {
+      present?.add(key);
       changes.push({ type: mirror.collection.has(key) ? "update" : "insert", key, value: op.insert });
     } else if (op.weight < 0 && op.retract !== undefined) {
       changes.push({ type: "delete", key });
@@ -945,78 +1019,83 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
   }
 
-  private readonly client: ClientRuntime;
-  private readonly aliasSideMirror = new Map<string, ManualCollection>();
-  private readonly fieldInclude = new Map<string, { mirror: ManualCollection; meta: TableMeta }>();
-  private readonly includeRefs = new Map<string, Map<string, Set<string>>>();
-  private readonly viewMirrors: Array<{
+  readonly #client: ClientRuntime;
+  readonly #_aSide = new Map<string, ManualCollection>();
+  readonly #_fInc = new Map<string, { mirror: ManualCollection; meta: TableMeta }>();
+  readonly #_iRef = new Map<string, Map<string, Set<string>>>();
+  readonly #_vMir: Array<{
     readonly manual: ManualCollection;
     readonly unsub: () => void;
     readonly ownedMount?: MountedView<any>;
   }> = [];
-  private paramObserverStop: (() => void) | undefined;
-  private privateParamsMirror?: {
+  #_pStop: (() => void) | undefined;
+  private _pm?: {
     readonly manual: ManualCollection;
     readonly tableName: string;
     readonly key: string;
     readonly keyColumn: string;
     readonly initial: AnyRow;
   };
-  private readonly resultSub: any;
-  private readonly rootSub: any;
-  private readonly exposed = new Map<string, Entry<RowType, unknown>>();
-  private readonly rKey2Key = new Map<string, string>();
-  private readonly key2RKey = new Map<string, string>();
-  private readonly key2Root = new Map<string, string>();
-  private readonly pendingKeys = new Set<string>();
-  private readonly bufChanges: any[] = [];
-  private readonly refreshSet = new Set<string>();
-  private readonly orderCols: readonly string[] | null;
-  private waitingKeys: readonly string[] | undefined;
-  private orderVer = 0;
-  private cachedOrderedKeys: readonly string[] | undefined;
-  private cachedOrderVer = -1;
-  private readonly listeners = new Set<(deltas: readonly Delta<RowType, unknown>[]) => void>();
-  private readonly oneListeners = new Set<(entry: Entry<RowType, unknown> | undefined) => void>();
-  private readonly countListeners = new Set<(count: number) => void>();
-  private readonly loadingListeners = new Set<(loading: boolean) => void>();
-  private readonly hasMoreListeners = new Set<(hasMore: boolean) => void>();
-  private readonly expandingListeners = new Set<(expanding: boolean) => void>();
-  private lastOneEntry: Entry<RowType, unknown> | undefined;
-  private lastCountValue = 0;
-  private loadingValue = false;
-  private hasMoreValue = false;
-  private readonly rejections = new Map<string, Cause.Cause<unknown>>();
-  private readonly nested = new Map<string, Map<string, CollectionLiveStream>>();
-  private nestedCount = 0;
+  readonly #resultSub: any;
+  readonly #rootSub: any;
+  readonly #exposed = new Map<string, Entry<RowType, unknown>>();
+  readonly #rKey2Key = new Map<string, string>();
+  readonly #key2RKey = new Map<string, string>();
+  readonly #key2Root = new Map<string, string>();
+  readonly #_pKeys = new Set<string>();
+  readonly #_bufC: any[] = [];
+  readonly #_refS = new Set<string>();
+  readonly #_oCol: readonly string[] | null;
+  #_wKeys: readonly string[] | undefined;
+  #orderVer = 0;
+  #_cKeys: readonly string[] | undefined;
+  #_cVer = -1;
+  readonly #listeners = new Set<(deltas: readonly Delta<RowType, unknown>[]) => void>();
+  readonly #_oLs = new Set<(entry: Entry<RowType, unknown> | undefined) => void>();
+  readonly #_cLs = new Set<(count: number) => void>();
+  readonly #_lLs = new Set<(loading: boolean) => void>();
+  readonly #_mLs = new Set<(hasMore: boolean) => void>();
+  readonly #_eLs = new Set<(expanding: boolean) => void>();
+  #_lOne: Entry<RowType, unknown> | undefined;
+  #_lCnt = 0;
+  #_lVal = false;
+  #_mVal = false;
+  readonly #rejections = new Map<string, Cause.Cause<unknown>>();
+  readonly #nested = new Map<string, Map<string, CollectionLiveStream>>();
+  #_nCnt = 0;
 
-  private currentParams: Params;
-  private paramEpoch = 0;
-  private currentLimit?: number;
-  private prefetchedLimit?: number;
-  private confirmedLimit?: number;
-  private requestedLimit?: number;
-  private serverHasMore = false;
-  private hasConfirmedFrame = false;
-  private needsInitialReconcile = false;
-  private inFlightWindowRequest = false;
-  private inFlightPrefetchRequest = false;
-  private windowRequestSeq = 0;
-  private followLocalTables = true;
-  private releaseSubscribeHold?: () => void;
-  private releaseParamHold?: () => void;
-  private releasePaginationHold?: () => void;
-  private paramWaiting = false;
-  private awaitingParamFrame = false;
-  private awaitingFreshSnapshot = false;
-  private lastWatermarkValue = 0n;
-  private disposed = false;
-  private applyingFrame = false;
+  #currentParams: Params;
+  #paramEpoch = 0;
+  #_lim?: number;
+  #_pLim?: number;
+  #_cLim?: number;
+  #_rLim?: number;
+  #_sMore = false;
+  #_conf = false;
+  #_initFl = false;
+  #_reconc = false;
+  #_flWin = false;
+  #_flPref = false;
+  #_pWin?: {
+    readonly requestId: number;
+    readonly paramEpoch: number;
+    readonly requestedLimit: number;
+    priority: Priority;
+  };
+  #_wSeq = 0;
+  #_follow = true;
+  #holds: Partial<Record<"sub" | "param" | "page", () => void>> = {};
+  #paramWaiting = false;
+  #_awP = false;
+  #_awS = false;
+  private _wm = 0n;
+  #disposed = false;
+  #_appF = false;
   private readonly sharedPhysical?: {
     readonly runtime: MountRuntime;
     readonly release: () => void;
   };
-  private readonly bypassCompiledPlan: boolean;
+  readonly #_bypP: boolean;
 
   constructor(
     client: ClientRuntime,
@@ -1035,13 +1114,14 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       readonly isWarmSpeculative?: boolean;
     },
   ) {
-    this.client = client;
+    this.#client = client;
     this.view = view;
     this.plan = view.plan;
     this.cutId = cutId;
     this.sharedPhysical = sharedPhysical;
-    this.bypassCompiledPlan = bypassCompiledPlan;
-    this.lastWatermarkValue = client.getHydratedWatermark();
+    this.#_bypP = bypassCompiledPlan;
+    this._wm = client.getHydratedWatermark();
+    this.#currentParams = initialParams ?? client.computeParamsFor(view);
 
     const baseRootMeta = client.tableMeta(view, this.plan.root);
     if (!baseRootMeta) throw new Error(`Unknown table "${this.plan.root}"`);
@@ -1054,84 +1134,66 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         }
       : baseRootMeta;
     this.rootMeta = rootMeta;
+    const allowHydration =
+      !sharedPhysical &&
+      client.canUseHydration(view, this.#currentParams, subscribeOpts?.isWarmSpeculative);
 
+    this.remote = !sharedPhysical && (this.plan.placement !== "local" || false);
     if (sharedPhysical) {
       this.rootMirror = sharedPhysical.runtime.rootMirror;
-      if (!this.plan.serverAggregate) {
-        for (const joinSpec of this.plan.server.joins) {
-          if (joinSpec.kind !== "server") continue;
-          const borrowed = sharedPhysical.runtime.sideMirrors.get(joinSpec.table);
-          if (borrowed) {
-            this.sideMirrors.set(joinSpec.table, borrowed);
-            this.aliasSideMirror.set(joinSpec.alias, borrowed);
-          }
-        }
-        for (const incSpec of this.plan.server.includes) {
-          if (incSpec.kind !== "server") continue;
-          const borrowed = sharedPhysical.runtime.includeMirrors.get(incSpec.table);
-          const meta = client.tableMeta(view, incSpec.table);
-          if (borrowed && meta) {
-            this.includeMirrors.set(incSpec.table, borrowed);
-            this.fieldInclude.set(incSpec.field, { mirror: borrowed, meta });
-          }
+    } else {
+      this.rootMirror = this.#createServerMirror(rootMeta, `ivm:${cutId}:root:${rootMeta.name}`, allowHydration);
+    }
+  const createMirror = (
+    tbl: string,
+    tag: string,
+    sharedMap: Map<string, ManualCollection> | undefined,
+    localMap: Map<string, ManualCollection>,
+  ): ManualCollection | undefined => {
+    if (sharedMap) return sharedMap.get(tbl);
+    const ex = localMap.get(tbl);
+    if (ex) return ex;
+    const meta = client.tableMeta(view, tbl);
+    if (!meta) return undefined;
+    const m = this.#createServerMirror(meta, `ivm:${cutId}:${tag}:${meta.name}`, allowHydration);
+    localMap.set(tbl, m);
+    return m;
+  };
+  if (!this.plan.serverAggregate) {
+      for (const j of this.plan.server.joins) {
+        if (j.kind !== "server") continue;
+        const m = createMirror(j.table, `side:${j.alias}`, sharedPhysical?.runtime.sideMirrors, this.sideMirrors);
+        if (m) {
+          this.sideMirrors.set(j.table, m);
+          this.#_aSide.set(j.alias, m);
         }
       }
-      this.remote = false;
-    } else {
-      this.rootMirror = this.createServerMirror(
-        rootMeta,
-        `ivm:${cutId}:root:${rootMeta.name}`,
-      );
-
-      if (!this.plan.serverAggregate) {
-        for (const joinSpec of this.plan.server.joins) {
-          if (joinSpec.kind !== "server") continue;
-          if (this.sideMirrors.has(joinSpec.table)) {
-            this.aliasSideMirror.set(joinSpec.alias, this.sideMirrors.get(joinSpec.table)!);
-            continue;
-          }
-          const meta = client.tableMeta(view, joinSpec.table);
-          if (!meta) continue;
-          const mirror = this.createServerMirror(
-            meta,
-            `ivm:${cutId}:side:${joinSpec.alias}:${meta.name}`,
-          );
-          this.sideMirrors.set(meta.name, mirror);
-          this.aliasSideMirror.set(joinSpec.alias, mirror);
+      for (const inc of this.plan.server.includes) {
+        if (inc.kind !== "server") continue;
+        const meta = client.tableMeta(view, inc.table);
+        const m = meta ? createMirror(inc.table, `include:${inc.field}`, sharedPhysical?.runtime.includeMirrors, this.includeMirrors) : undefined;
+        if (m && meta) {
+          this.includeMirrors.set(inc.table, m);
+          this.#_fInc.set(inc.field, { mirror: m, meta });
         }
-
-        for (const incSpec of this.plan.server.includes) {
-          if (incSpec.kind !== "server") continue;
-          let mirror = this.includeMirrors.get(incSpec.table);
-          const meta = client.tableMeta(view, incSpec.table);
-          if (!meta) continue;
-          if (!mirror) {
-            mirror = this.createServerMirror(
-              meta,
-              `ivm:${cutId}:include:${incSpec.field}:${meta.name}`,
-            );
-            this.includeMirrors.set(meta.name, mirror);
-          }
-          this.fieldInclude.set(incSpec.field, { mirror, meta });
-        }
-
+      }
+      if (!sharedPhysical) {
         for (const tableDef of Object.values(view.tables) as unknown[]) {
           const meta = getTableMeta(tableDef as Table<any, any, any>);
-          if (meta.kind !== "server" || meta.name === rootMeta.name) continue;
-          if (this.sideMirrors.has(meta.name) || this.includeMirrors.has(meta.name) || this.extraMirrors.has(meta.name)) continue;
-          this.extraMirrors.set(meta.name, this.createServerMirror(meta, `ivm:${cutId}:extra:${meta.name}`));
+          if (meta.kind !== "server" || meta.name === rootMeta.name || this.sideMirrors.has(meta.name) || this.includeMirrors.has(meta.name) || this.extraMirrors.has(meta.name)) continue;
+          this.extraMirrors.set(meta.name, this.#createServerMirror(meta, `ivm:${cutId}:extra:${meta.name}`, allowHydration));
         }
       }
-
-      this.remote =
-        this.plan.placement !== "local" ||
-        !!(this.sideMirrors.size + this.includeMirrors.size + this.extraMirrors.size);
     }
+    this.remote =
+      !sharedPhysical &&
+      (this.plan.placement !== "local" ||
+        !!(this.sideMirrors.size + this.includeMirrors.size + this.extraMirrors.size));
 
     const bound: Record<string, Collection<any, any>> = {};
     for (const [key, tableDef] of Object.entries(view.tables) as Array<[string, AnyTableSource]>) {
       if (isComposableViewSource(tableDef)) {
-        const vm = this.attachComposableViewSource(tableDef, key);
+        const vm = this.#_attachView(tableDef, key);
         bound[key] = vm.manual.collection;
         continue;
       }
@@ -1143,7 +1205,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         (key === "$params" || this.plan.params.some((s) => s.table === meta.name))
       ) {
         const sMeta = getSingletonMeta(tableDef);
-        const seedRow = this.buildPrivateParamRow(
+        const seedRow = this.#_pmRow(
           meta.name,
           sMeta.key,
           meta.keyColumn,
@@ -1154,7 +1216,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
           id: `ivm:${cutId}:params:${meta.name}`,
           initialRows: [seedRow],
         });
-        this.privateParamsMirror = {
+        this._pm = {
           manual,
           tableName: meta.name,
           key: sMeta.key,
@@ -1176,10 +1238,15 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       if (coll) bound[key] = coll;
     }
 
-    this.followLocalTables = !isolateParams;
-    this.currentLimit = subscribeOpts?.window?.limit ?? this.plan.server.limit?.count;
-    this.requestedLimit = subscribeOpts?.window?.limit ?? this.currentLimit;
+    this.#_follow = !isolateParams;
+    this.#_lim = subscribeOpts?.window?.limit ?? this.plan.server.limit?.count;
+    this.#_rLim = subscribeOpts?.window?.limit ?? this.#_lim;
 
+    const makeLive = (id: string, query: any) => {
+      const c = createLiveQueryCollection({ id, query, autoIndex: "eager", defaultIndexType: BasicIndex } as any) as unknown as Collection<any, string>;
+      (c as any).startSyncImmediate?.();
+      return c;
+    };
     let capturedOrderBy: any[] = [];
     if (this.plan.serverAggregate) {
       if (this.plan.client.orderBy.length === 0) {
@@ -1188,70 +1255,51 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         const aggRef = new IR.CollectionRef(this.rootMirror.collection as never, this.plan.rootAlias);
         const aggOrder = this.plan.client.orderBy.map((o: any) => {
           const path = o.expression?.path ?? [];
-          const col = String(path[path.length - 1]);
           return {
-            expression: new IR.PropRef([this.plan.rootAlias, col], this.plan.rootAlias, aggRef.bindingId),
+            expression: new IR.PropRef([this.plan.rootAlias, String(path[path.length - 1])], this.plan.rootAlias, aggRef.bindingId),
             compareOptions: o.compareOptions,
           };
         });
         capturedOrderBy = aggOrder;
-        this.result = createLiveQueryCollection({
-          id: `ivm:${cutId}:agg`,
-          query: new BaseQueryBuilder({ from: aggRef, orderBy: aggOrder } as never),
-          autoIndex: "eager",
-          defaultIndexType: BasicIndex,
-        } as any) as unknown as Collection<any, string>;
-        (this.result as any).startSyncImmediate?.();
+        this.result = makeLive(`ivm:${cutId}:agg`, new BaseQueryBuilder({ from: aggRef, orderBy: aggOrder } as never));
       }
     } else {
-      this.result = createLiveQueryCollection({
-        id: `ivm:${cutId}:result`,
-        query: (q: InitialQueryBuilder) => {
-          const builder = (view.query as any)(q, bound);
-          try {
-            const ir = (builder as { _getQuery?: () => any })._getQuery?.();
-            if (ir) {
-              const hasOrder = Boolean(ir.orderBy && ir.orderBy.length > 0);
-              if (hasOrder) capturedOrderBy = ir.orderBy;
-              if (ir.limit != null) {
-                const rootAlias = ir.from?.alias ?? this.plan.rootAlias;
-                const bindingId = ir.from?.bindingId;
-                const serverEnforcesLimit =
-                  this.plan.server.limit !== undefined &&
-                  this.plan.client.where.length === 0 &&
-                  this.plan.server.joins.length === 0 &&
-                  ir.offset == null;
-                if (!hasOrder || serverEnforcesLimit) {
-                  const effectiveOrderBy = hasOrder
-                    ? ir.orderBy
-                    : [
-                        {
-                          expression: new IR.PropRef(
-                            [rootAlias, this.rootMeta.keyColumn],
-                            rootAlias,
-                            bindingId,
-                          ),
-                          compareOptions: { direction: "asc", nulls: "first" },
-                        },
-                      ];
-                  capturedOrderBy = effectiveOrderBy;
-                  return new BaseQueryBuilder({
-                    ...ir,
-                    limit: serverEnforcesLimit ? undefined : ir.limit,
-                    orderBy: effectiveOrderBy,
-                  });
-                }
+      this.result = makeLive(`ivm:${cutId}:result`, (q: InitialQueryBuilder) => {
+        const builder = (view.query as any)(q, bound);
+        try {
+          const ir = (builder as { _getQuery?: () => any })._getQuery?.();
+          if (ir) {
+            const hasOrder = Boolean(ir.orderBy?.length);
+            if (hasOrder) capturedOrderBy = ir.orderBy;
+            if (ir.limit != null) {
+              const rootAlias = ir.from?.alias ?? this.plan.rootAlias;
+              const serverEnforcesLimit =
+                this.plan.server.limit !== undefined &&
+                this.plan.client.where.length === 0 &&
+                this.plan.server.joins.length === 0 &&
+                ir.offset == null;
+              if (!hasOrder || serverEnforcesLimit) {
+                capturedOrderBy = hasOrder
+                  ? ir.orderBy
+                  : [
+                      {
+                        expression: new IR.PropRef([rootAlias, this.rootMeta.keyColumn], rootAlias, ir.from?.bindingId),
+                        compareOptions: { direction: "asc", nulls: "first" },
+                      },
+                    ];
+                return new BaseQueryBuilder({
+                  ...ir,
+                  limit: serverEnforcesLimit ? undefined : ir.limit,
+                  orderBy: capturedOrderBy,
+                });
               }
             }
-          } catch {
-            /* fall through to the original builder */
           }
-          return builder;
-        },
-        autoIndex: "eager",
-        defaultIndexType: BasicIndex,
-      } as any) as unknown as Collection<any, string>;
-      (this.result as any).startSyncImmediate?.();
+        } catch {
+          /* fall through */
+        }
+        return builder;
+      });
     }
 
     let orderCols: string[] | null = [];
@@ -1264,180 +1312,145 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         break;
       }
     }
-    this.orderCols = orderCols;
+    this.#_oCol = orderCols;
 
-    const rowsStream: LiveStream<RowType> & {
-      values(): readonly RowType[];
-      value(key: string): RowType | undefined;
-      dispose(): void;
-      orderVersion(): number;
-    } = Object.assign(
-      {
-        keys: () => {
-          trackLiveStream(rowsStream);
-          return this.disposed ? [] : this.orderedKeys();
-        },
-        get: (key: string) => {
-          trackLiveStream(rowsStream);
-          return this.disposed ? undefined : this.exposed.get(key);
-        },
-        entries: () => {
-          trackLiveStream(rowsStream);
-          const out = new Map<string, Entry<RowType, unknown>>();
-          if (this.disposed) return out;
-          for (const key of this.orderedKeys()) {
-            const entry = this.exposed.get(key);
-            if (entry) out.set(key, entry);
-          }
-          return out;
-        },
-        values: () => {
-          trackLiveStream(rowsStream);
-          if (this.disposed) return [];
-          const out: RowType[] = [];
-          for (const key of this.orderedKeys()) {
-            const entry = this.exposed.get(key);
-            if (entry && AsyncResult.isSuccess(entry)) out.push(entry.value);
-          }
-          return out;
-        },
-        value: (key: string) => {
-          trackLiveStream(rowsStream);
-          if (this.disposed) return undefined;
-          const entry = this.exposed.get(key);
-          return entry && AsyncResult.isSuccess(entry) ? entry.value : undefined;
-        },
-        subscribe: (listener: (deltas: readonly Delta<RowType, unknown>[]) => void) => {
-          this.listeners.add(listener);
-          return () => this.listeners.delete(listener);
-        },
-        dispose: () => this.dispose(),
-      },
-      { orderVersion: () => this.orderVer },
+    this.rows = createExposedStream<RowType>(
+      () => this.#orderedKeys(),
+      (key) => this.#exposed.get(key),
+      () => this.#disposed,
+      this.#listeners,
+      () => this.dispose(),
+      undefined,
+      () => this.#orderVer,
     );
-    this.rows = rowsStream;
 
     const lv = <T>(read: () => T, fb: T, set: Set<(v: T) => void>) =>
-      createLiveValue<T>(() => (this.disposed ? fb : read()), (l) => (set.add(l), () => set.delete(l)));
-    this.one = lv(() => this.firstEntry(), undefined, this.oneListeners);
-    this.count = lv(() => this.exposed.size, 0, this.countListeners);
+      createLiveValue<T>(() => (this.#disposed ? fb : read()), (l) => (set.add(l), () => set.delete(l)));
+    this.one = lv(() => this.#firstEntry(), undefined, this.#_oLs);
+    this.count = lv(() => this.#exposed.size, 0, this.#_cLs);
 
-    const hydratedRoot = this.remote && client.isTableHydrated(this.rootMeta.name);
-    this.hasConfirmedFrame = !this.remote;
-    this.needsInitialReconcile = hydratedRoot;
-    this.loadingValue = this.remote && !hydratedRoot;
-    this.serverHasMore =
-      this.currentLimit !== undefined && this.rootMirror.collection.size > this.currentLimit;
-    this.hasMoreValue = this.serverHasMore;
+    const hydratedRoot = this.remote && allowHydration && client.isTableHydrated(this.rootMeta.name);
+    this.#_conf = !this.remote;
+    this.#_reconc = hydratedRoot;
+    this.#_lVal = this.remote && !hydratedRoot;
+    this.#_sMore =
+      this.#_lim !== undefined && this.rootMirror.collection.size > this.#_lim;
+    this.#_mVal = this.#_sMore;
 
     this.loading = sharedPhysical
       ? sharedPhysical.runtime.loading
-      : lv(() => this.loadingValue, false, this.loadingListeners);
-    this.hasMore = lv(() => this.hasMoreValue, false, this.hasMoreListeners);
+      : lv(() => this.#_lVal, false, this.#_lLs);
+    this.hasMore = lv(() => this.#_mVal, false, this.#_mLs);
     this.expanding = sharedPhysical
       ? sharedPhysical.runtime.expanding
-      : lv(() => this.inFlightWindowRequest, false, this.expandingListeners);
+      : lv(() => this.#_flWin, false, this.#_eLs);
 
     this.tx = client.txFor(sharedPhysical ? sharedPhysical.runtime : this);
-    this.currentParams = initialParams ?? client.computeParamsFor(view);
 
     // Track `$hasPendingWrites` transitions incrementally in O(Δ) on rootMirror
-    this.rootSub = this.rootMirror.collection.subscribeChanges((changes: any[]) => {
-      if (this.disposed) return;
+    this.#rootSub = this.rootMirror.collection.subscribeChanges((changes: any[]) => {
+      if (this.#disposed) return;
       const settled: string[] = [];
       for (const change of changes) {
         const key = String(change.key);
         if (change.type !== "delete" && (change.value as AnyRow | undefined)?.$hasPendingWrites === true) {
-          this.pendingKeys.add(key);
-        } else if (this.pendingKeys.delete(key)) {
+          this.#_pKeys.add(key);
+        } else if (this.#_pKeys.delete(key)) {
           settled.push(key);
         }
       }
       if (settled.length === 0) return;
-      if (this.applyingFrame) {
-        for (const key of settled) this.refreshSet.add(key);
-      } else if (!this.awaitingParamFrame) {
-        this.refreshKeys(settled);
+      if (this.#_appF) {
+        for (const key of settled) this.#_refS.add(key);
+      } else if (!this.#_awP) {
+        this.#refreshKeys(settled);
       }
     });
 
     // Consume TanStack DB live query deltas directly in O(Δ) instead of scanning `result.toArray`!
-    this.resultSub = this.result.subscribeChanges(
+    this.#resultSub = this.result.subscribeChanges(
       (changes: any[]) => {
-        if (this.disposed) return;
-        if (this.applyingFrame || this.awaitingParamFrame) {
-          for (const ch of changes) this.bufChanges.push(ch);
+        if (this.#disposed) return;
+        if (this.#_appF || this.#_awP) {
+          for (const ch of changes) this.#_bufC.push(ch);
           return;
         }
-        this.applyChanges(changes);
+        this.#applyChanges(changes);
       },
       { includeInitialState: true },
     );
 
-    if (hydratedRoot && this.currentLimit !== undefined && this.result.size > this.currentLimit) {
-      this.syncVisibleCap();
+    if (hydratedRoot && this.#_lim !== undefined && this.result.size > this.#_lim) {
+      this.#syncVisibleCap();
     }
 
     if (this.remote) {
-      const planFingerprint = this.bypassCompiledPlan
+      const planFingerprint = this.#_bypP
         ? undefined
-        : client.compiledPlanFingerprintFor(this.view.name);
+        : client._planFp(this.view.name);
       if (!subscribeOpts?.isWarmSpeculative) {
-        this.releaseSubscribeHold = client.acquireForegroundHold(
-          "foreground-subscribe",
-          subscribeOpts?.priority ?? "user-visible",
-        );
+        this.#setHold("sub", "foreground-subscribe", subscribeOpts?.priority ?? "user-visible");
       }
+      this.#_initFl = true;
       if (subscribeOpts?.window) {
-        this.inFlightWindowRequest = true;
+        this.#_wSeq = Math.max(this.#_wSeq, subscribeOpts.window.requestId);
+        this.#_flWin = true;
       }
-      sendSafe(client.transport, {
-        type: "subscribe",
-        cutId: this.cutId,
-        view: this.view.name,
-        params: this.currentParams,
-        paramEpoch: this.paramEpoch,
-        ...(planFingerprint ? { planFingerprint } : {}),
-        ...(subscribeOpts?.priority ? { priority: subscribeOpts.priority } : {}),
-        ...(subscribeOpts?.window ? { window: subscribeOpts.window } : {}),
-      });
+      try {
+        client.sendControl(
+          compactObj({
+            type: "subscribe" as const,
+            cutId: this.cutId,
+            view: this.view.name,
+            params: this.#currentParams,
+            paramEpoch: this.#paramEpoch,
+            planFingerprint,
+            priority: subscribeOpts?.priority,
+            window: subscribeOpts?.window,
+          }),
+          true,
+        );
+      } catch (err) {
+        this.dispose();
+        throw err;
+      }
     }
   }
 
   get hasPrivateParamsMirror(): boolean {
-    return Boolean(this.privateParamsMirror);
+    return Boolean(this._pm);
   }
 
   get watermark(): bigint {
-    return this.sharedPhysical ? this.sharedPhysical.runtime.watermark : this.lastWatermarkValue;
+    return this.sharedPhysical ? this.sharedPhysical.runtime.watermark : this._wm;
   }
 
-  private createServerMirror(meta: TableMeta, id: string): ManualCollection {
+  #createServerMirror(meta: TableMeta, id: string, useHydration = true): ManualCollection {
     const handler = (op: "insert" | "update" | "delete") => async ({
       transaction,
     }: {
       transaction: { mutations: Array<any> };
     }) => {
-      if (this.client.activeBatchPromise) {
-        await this.client.activeBatchPromise;
+      if (this.#client.activeBatchPromise) {
+        await this.#client.activeBatchPromise;
         return;
       }
       await Promise.all(
         (transaction.mutations ?? []).map((m: any) => {
           const effOp = (m.type ?? op) as "insert" | "update" | "delete";
           const baseVersion = effOp !== "insert" ? baseVersionOf(meta, m.original as AnyRow | undefined) : undefined;
-          return this.client.sendMutation(this, meta, {
+          return this.#client.sendMutation(this, meta, compactObj({
             op: effOp,
             key: String(m.key),
             row: effOp === "delete" ? undefined : cleanRow((m.modified ?? {}) as AnyRow),
-            ...(baseVersion !== undefined ? { baseVersion } : {}),
-          });
+            baseVersion,
+          }) as any);
         }),
       );
     };
     return createManualCollection(meta, {
       id,
-      initialRows: this.client.getHydratedRows(meta.name) ?? [],
+      initialRows: useHydration ? (this.#client.getHydratedRows(meta.name) ?? []) : [],
       withSchema: false,
       onInsert: handler("insert"),
       onUpdate: handler("update"),
@@ -1447,43 +1460,43 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   // ---- nested registry ----------------------------------------------------
 
-  private ensureChild(
+  #ensureChild(
     parentKey: string,
     field: string,
     collection: Collection<any, string>,
   ): CollectionLiveStream {
-    let byField = this.nested.get(parentKey);
-    if (!byField) this.nested.set(parentKey, (byField = new Map()));
+    let byField = this.#nested.get(parentKey);
+    if (!byField) this.#nested.set(parentKey, (byField = new Map()));
     let stream = byField.get(field);
     if (!stream) {
       stream = new CollectionLiveStream(this, parentKey, field, collection);
       byField.set(field, stream);
-      this.nestedCount++;
+      this.#_nCnt++;
     }
     return stream;
   }
 
-  private dropNested(parentKey: string): void {
-    const byField = this.nested.get(parentKey);
+  #dropNested(parentKey: string): void {
+    const byField = this.#nested.get(parentKey);
     if (!byField) return;
-    this.nested.delete(parentKey);
+    this.#nested.delete(parentKey);
     for (const stream of byField.values()) {
       stream.dispose();
-      this.nestedCount = Math.max(0, this.nestedCount - 1);
+      this.#_nCnt = Math.max(0, this.#_nCnt - 1);
     }
   }
 
-  private disposeAllNested(): void {
-    for (const byField of [...this.nested.values()]) {
+  #disposeAllNested(): void {
+    for (const byField of [...this.#nested.values()]) {
       for (const stream of byField.values()) stream.dispose();
     }
-    this.nested.clear();
-    this.nestedCount = 0;
+    this.#nested.clear();
+    this.#_nCnt = 0;
   }
 
   // ---- result -> exposed rows ---------------------------------------------
 
-  private resultRowKey(row: AnyRow): string {
+  #resultRowKey(row: AnyRow): string {
     try {
       const k = String(this.rootMeta.getKey(row));
       if (k && k !== "undefined") return k;
@@ -1503,15 +1516,15 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     return typeof vk === "string" || typeof vk === "number" ? String(vk) : JSON.stringify(vk ?? "");
   }
 
-  private exposedKey(rKey: string, raw: AnyRow): { readonly key: string; readonly rootKey: string } {
-    const rootKey = this.resultRowKey(raw);
-    const existing = this.rKey2Key.get(rKey);
+  #exposedKey(rKey: string, raw: AnyRow): { readonly key: string; readonly rootKey: string } {
+    const rootKey = this.#resultRowKey(raw);
+    const existing = this.#rKey2Key.get(rKey);
     if (existing !== undefined) return { key: existing, rootKey };
-    const owner = this.key2RKey.get(rootKey);
+    const owner = this.#key2RKey.get(rootKey);
     return { key: owner !== undefined && owner !== rKey ? rKey : rootKey, rootKey };
   }
 
-  private materializeRow(
+  #materializeRow(
     parentKey: string,
     raw: AnyRow,
   ): { value: RowType; pending: boolean } {
@@ -1521,7 +1534,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       if (key.startsWith("$") || key === "__ivmAggKey") continue;
       const fieldValue = raw[key];
       if (isCollectionLike(fieldValue)) {
-        value[key] = this.ensureChild(parentKey, key, fieldValue);
+        value[key] = this.#ensureChild(parentKey, key, fieldValue);
       } else {
         value[key] = fieldValue;
       }
@@ -1529,13 +1542,13 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     return { value: value as RowType, pending };
   }
 
-  private isRootPending(key: string, resultRow?: AnyRow): boolean {
-    if (resultRow?.$hasPendingWrites === true || this.pendingKeys.has(key)) return true;
+  #isRootPending(key: string, resultRow?: AnyRow): boolean {
+    if (resultRow?.$hasPendingWrites === true || this.#_pKeys.has(key)) return true;
     try {
       if ((this.rootMirror.collection.get(key) as AnyRow | undefined)?.$hasPendingWrites === true) {
         return true;
       }
-      if ((this.client.nativeCollection(this.rootMeta.name)?.get(key) as AnyRow | undefined)?.$hasPendingWrites === true) {
+      if ((this.#client.nativeCollection(this.rootMeta.name)?.get(key) as AnyRow | undefined)?.$hasPendingWrites === true) {
         return true;
       }
     } catch {
@@ -1544,10 +1557,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     return false;
   }
 
-  private buildEntry(key: string, raw: AnyRow, rootKey = key): Entry<RowType, unknown> {
-    const { value, pending: resultPending } = this.materializeRow(key, raw);
-    const pending = resultPending || this.isRootPending(rootKey, raw);
-    const rejection = this.rejections.get(rootKey);
+  #buildEntry(key: string, raw: AnyRow, rootKey = key): Entry<RowType, unknown> {
+    const { value, pending: resultPending } = this.#materializeRow(key, raw);
+    const pending = resultPending || this.#isRootPending(rootKey, raw);
+    const rejection = this.#rejections.get(rootKey);
     if (rejection && !pending) {
       return AsyncResult.failure<RowType, unknown>(rejection as Cause.Cause<unknown>, {
         previousSuccess: Option.some(
@@ -1556,295 +1569,302 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         waiting: false,
       }) as Entry<RowType, unknown>;
     }
-    return AsyncResult.success(value, { waiting: pending || this.paramWaiting }) as Entry<RowType, unknown>;
+    return AsyncResult.success(value, { waiting: pending || this.#paramWaiting }) as Entry<RowType, unknown>;
   }
 
   /** Ordered keys read directly from TanStack DB's incrementally maintained B-tree (no toArray). */
-  private orderedKeys(): readonly string[] {
-    if (this.waitingKeys) return this.waitingKeys;
-    if (this.cachedOrderedKeys !== undefined && this.cachedOrderVer === this.orderVer) {
-      return this.cachedOrderedKeys;
+  #orderedKeys(): readonly string[] {
+    if (this.#_wKeys) return this.#_wKeys;
+    if (this.#_cKeys !== undefined && this.#_cVer === this.#orderVer) {
+      return this.#_cKeys;
     }
     const out: string[] = [];
     const seen = new Set<string>();
     for (const rawKey of this.result.keys()) {
       const rKey = String(rawKey);
-      const key = this.rKey2Key.get(rKey) ?? rKey;
-      if (this.exposed.has(key) && !seen.has(key)) {
+      const key = this.#rKey2Key.get(rKey) ?? rKey;
+      if (this.#exposed.has(key) && !seen.has(key)) {
         seen.add(key);
         out.push(key);
       }
     }
-    this.cachedOrderedKeys = out;
-    this.cachedOrderVer = this.orderVer;
+    this.#_cKeys = out;
+    this.#_cVer = this.#orderVer;
     return out;
   }
 
   /** O(1) first visible entry from TanStack DB's ordered `result.keys()` iterator. */
-  private firstEntry(): Entry<RowType, unknown> | undefined {
-    if (this.waitingKeys) {
-      const first = this.waitingKeys[0];
-      return first !== undefined ? this.exposed.get(first) : undefined;
+  #firstEntry(): Entry<RowType, unknown> | undefined {
+    if (this.#_wKeys) {
+      const first = this.#_wKeys[0];
+      return first !== undefined ? this.#exposed.get(first) : undefined;
     }
     for (const rawKey of this.result.keys()) {
       const rKey = String(rawKey);
-      const entry = this.exposed.get(this.rKey2Key.get(rKey) ?? rKey);
+      const entry = this.#exposed.get(this.#rKey2Key.get(rKey) ?? rKey);
       if (entry !== undefined) return entry;
     }
     return undefined;
   }
 
-  private hasBufferedCap(): boolean {
+  #hasBufferedCap(): boolean {
     return (
-      this.prefetchedLimit !== undefined &&
-      this.currentLimit !== undefined &&
-      this.prefetchedLimit > this.currentLimit
+      this.#_pLim !== undefined &&
+      this.#_lim !== undefined &&
+      this.#_pLim > this.#_lim
     );
   }
 
-  private computeEffectiveHasMore(): boolean {
-    if (this.serverHasMore) return true;
-    return this.currentLimit !== undefined && this.result.size > this.currentLimit;
+  #_effMore(): boolean {
+    if (this.#_sMore) return true;
+    return this.#_lim !== undefined && this.result.size > this.#_lim;
+  }
+
+  #pushDelta(deltas: Delta<RowType, unknown>[], key: string, value: Entry<RowType, unknown>, weight: 1 | -1): void {
+    deltas.push({ path: [key], value, weight, clock: clock(this._wm, 0) });
+  }
+
+  #linkKey(rKey: string, raw: AnyRow): { readonly key: string; readonly rootKey: string } {
+    const res = this.#exposedKey(rKey, raw);
+    this.#rKey2Key.set(rKey, res.key);
+    this.#key2RKey.set(res.key, rKey);
+    if (res.key !== res.rootKey) this.#key2Root.set(res.key, res.rootKey);
+    return res;
+  }
+
+  #upsertExposed(
+    key: string,
+    raw: AnyRow,
+    rootKey: string,
+    deltas: Delta<RowType, unknown>[],
+  ): boolean {
+    const entry = this.#buildEntry(key, raw, rootKey);
+    const prev = this.#exposed.get(key);
+    if (!prev || !entryEqual(prev, entry)) {
+      this.#exposed.set(key, entry);
+      this.#pushDelta(deltas, key, entry, 1);
+    }
+    return prev === undefined;
+  }
+
+  #removeExposed(key: string, deltas: Delta<RowType, unknown>[]): boolean {
+    const old = this.#exposed.get(key);
+    if (!old) return false;
+    this.#exposed.delete(key);
+    this.#dropNested(key);
+    this.#pushDelta(deltas, key, old, -1);
+    return true;
   }
 
   /**
-   * Reconcile `this.exposed` to the top `this.currentLimit` ordered keys from `this.result`
+   * Reconcile `this.#exposed` to the top `this.#_lim` ordered keys from `this.result`
    * when `prefetchMore()` has buffered extra rows ahead of the visible window.
    */
-  private syncVisibleCap(forceOrderDirty = false): void {
-    if (this.disposed || this.awaitingParamFrame) return;
-    const cap = this.currentLimit;
+  #syncVisibleCap(forceOrderDirty = false): void {
+    if (this.#disposed || this.#_awP) return;
+    const cap = this.#_lim;
     if (cap === undefined) return;
-    const visibleOrder: Array<{ readonly key: string; readonly rKey: string; readonly raw: AnyRow }> = [];
+    const visibleOrder: Array<{ readonly key: string; readonly raw: AnyRow }> = [];
     const visibleSet = new Set<string>();
     for (const rawKey of this.result.keys()) {
       if (visibleOrder.length >= cap) break;
-      const rKey = String(rawKey);
       const raw = this.result.get(rawKey) as AnyRow | undefined;
       if (!raw) continue;
-      const { key, rootKey } = this.exposedKey(rKey, raw);
-      this.rKey2Key.set(rKey, key);
-      this.key2RKey.set(key, rKey);
-      if (key !== rootKey) this.key2Root.set(key, rootKey);
+      const { key } = this.#linkKey(String(rawKey), raw);
       if (!visibleSet.has(key)) {
         visibleSet.add(key);
-        visibleOrder.push({ key, rKey, raw });
+        visibleOrder.push({ key, raw });
       }
     }
     const deltas: Delta<RowType, unknown>[] = [];
     let orderDirty = forceOrderDirty;
-    for (const [key, old] of [...this.exposed]) {
-      if (!visibleSet.has(key)) {
-        this.exposed.delete(key);
-        this.dropNested(key);
-        orderDirty = true;
-        deltas.push({ path: [key], value: old, weight: -1, clock: clock(this.lastWatermarkValue, 0) });
-      }
+    for (const key of [...this.#exposed.keys()]) {
+      if (!visibleSet.has(key) && this.#removeExposed(key, deltas)) orderDirty = true;
     }
     for (const { key, raw } of visibleOrder) {
-      const rootKey = this.key2Root.get(key) ?? key;
-      const entry = this.buildEntry(key, raw, rootKey);
-      const prev = this.exposed.get(key);
-      if (prev === undefined) orderDirty = true;
-      if (prev && entryEqual(prev, entry)) continue;
-      this.exposed.set(key, entry);
-      deltas.push({ path: [key], value: entry, weight: 1, clock: clock(this.lastWatermarkValue, 0) });
+      if (this.#upsertExposed(key, raw, this.#key2Root.get(key) ?? key, deltas)) orderDirty = true;
     }
-    if (orderDirty) this.orderVer++;
-    this.setHasMore(this.computeEffectiveHasMore());
-    this.emitDeltas(deltas, true);
+    if (orderDirty) this.#orderVer++;
+    this.#setHasMore(this.#_effMore());
+    this.#emitDeltas(deltas, true);
   }
 
-  private unlinkKey(rKey: string, prev: unknown): string {
-    const key = this.rKey2Key.get(rKey) ?? (prev ? this.resultRowKey(prev as AnyRow) : rKey);
-    this.rKey2Key.delete(rKey);
-    if (this.key2RKey.get(key) === rKey) this.key2RKey.delete(key);
-    this.key2Root.delete(key);
+  #unlinkKey(rKey: string, prev: unknown): string {
+    const key = this.#rKey2Key.get(rKey) ?? (prev ? this.#resultRowKey(prev as AnyRow) : rKey);
+    this.#rKey2Key.delete(rKey);
+    if (this.#key2RKey.get(key) === rKey) this.#key2RKey.delete(key);
+    this.#key2Root.delete(key);
     return key;
   }
 
-  private isOrderChange(raw: AnyRow | undefined, pv: AnyRow | undefined): boolean {
+  #isOrderChange(raw: AnyRow | undefined, pv: AnyRow | undefined): boolean {
     return (
-      this.orderCols === null ||
+      this.#_oCol === null ||
       (Boolean(raw) &&
-        this.orderCols.length > 0 &&
-        (!pv || this.orderCols.some((c) => !(c in raw!) || !Object.is(pv[c], raw![c]))))
+        this.#_oCol.length > 0 &&
+        (!pv || this.#_oCol.some((c) => !(c in raw!) || !Object.is(pv[c], raw![c]))))
     );
   }
 
-  private applyChanges(changes: readonly any[]): void {
-    if (this.disposed || this.awaitingParamFrame || changes.length === 0) return;
-    if (this.hasBufferedCap()) {
+  #applyChanges(changes: readonly any[]): void {
+    if (this.#disposed || this.#_awP || changes.length === 0) return;
+    const deltas: Delta<RowType, unknown>[] = [];
+    if (this.#hasBufferedCap()) {
+      if (changes.every((c) => c.type === "update" && !this.#isOrderChange(c.value, c.previousValue))) {
+        for (const c of changes) {
+          const raw = c.value as AnyRow | undefined;
+          if (!raw) continue;
+          const { key, rootKey } = this.#exposedKey(String(c.key), raw);
+          if (this.#exposed.has(key)) this.#upsertExposed(key, raw, rootKey, deltas);
+        }
+        this.#emitDeltas(deltas, true);
+        return;
+      }
       let forceOrderDirty = false;
       for (const change of changes) {
         if (change.type === "delete") {
-          this.unlinkKey(String(change.key), change.previousValue);
+          this.#unlinkKey(String(change.key), change.previousValue);
           forceOrderDirty = true;
-        } else if (!forceOrderDirty && this.isOrderChange(change.value, change.previousValue)) {
+        } else if (!forceOrderDirty && this.#isOrderChange(change.value, change.previousValue)) {
           forceOrderDirty = true;
         }
       }
-      this.syncVisibleCap(forceOrderDirty);
+      this.#syncVisibleCap(forceOrderDirty);
       return;
     }
-    const deltas: Delta<RowType, unknown>[] = [];
     let orderDirty = false;
 
     for (const change of changes) {
       const rKey = String(change.key);
       if (change.type === "delete") {
-        const key = this.unlinkKey(rKey, change.previousValue);
-        const old = this.exposed.get(key);
-        if (!old) continue;
-        this.exposed.delete(key);
-        this.dropNested(key);
-        orderDirty = true;
-        deltas.push({ path: [key], value: old, weight: -1, clock: clock(this.lastWatermarkValue, 0) });
+        if (this.#removeExposed(this.#unlinkKey(rKey, change.previousValue), deltas)) orderDirty = true;
         continue;
       }
-
       const raw = change.value as AnyRow | undefined;
       if (!raw) continue;
-      const { key, rootKey } = this.exposedKey(rKey, raw);
-      this.rKey2Key.set(rKey, key);
-      this.key2RKey.set(key, rKey);
-      if (key !== rootKey) this.key2Root.set(key, rootKey);
-
-      const entry = this.buildEntry(key, raw, rootKey);
-      const prev = this.exposed.get(key);
-      if (prev === undefined || (!orderDirty && this.isOrderChange(raw, change.previousValue))) {
+      const { key, rootKey } = this.#linkKey(rKey, raw);
+      if (this.#upsertExposed(key, raw, rootKey, deltas) || (!orderDirty && this.#isOrderChange(raw, change.previousValue))) {
         orderDirty = true;
       }
-
-      if (prev && entryEqual(prev, entry)) continue;
-      this.exposed.set(key, entry);
-      deltas.push({ path: [key], value: entry, weight: 1, clock: clock(this.lastWatermarkValue, 0) });
     }
 
-    if (orderDirty) this.orderVer++;
-    this.emitDeltas(deltas, true);
+    if (orderDirty) this.#orderVer++;
+    this.#emitDeltas(deltas, true);
   }
 
-  private emitDeltas(deltas: readonly Delta<RowType, unknown>[], alwaysNotify = false): void {
+  #emitDeltas(deltas: readonly Delta<RowType, unknown>[], alwaysNotify = false): void {
     if (deltas.length > 0) {
-      for (const listener of [...this.listeners]) listener(deltas);
-      this.notifyLive();
+      notifySet(this.#listeners, deltas);
+      this.#notifyLive();
     } else if (alwaysNotify) {
-      this.notifyLive();
+      this.#notifyLive();
     }
   }
 
-  private refreshKeys(keys: Iterable<string>): void {
-    if (this.disposed || this.awaitingParamFrame) return;
+  #refreshKeys(keys: Iterable<string>): void {
+    if (this.#disposed || this.#_awP) return;
     const targets = new Set<string>(keys);
-    if (this.key2Root.size > 0) {
-      for (const [expKey, rk] of this.key2Root) {
-        if (targets.has(rk)) targets.add(expKey);
-      }
+    for (const [expKey, rk] of this.#key2Root) {
+      if (targets.has(rk)) targets.add(expKey);
     }
     const deltas: Delta<RowType, unknown>[] = [];
     for (const key of targets) {
-      if (this.hasBufferedCap() && !this.exposed.has(key)) continue;
-      const rKey = this.key2RKey.get(key) ?? key;
-      const raw = (this.result.get(rKey) ?? this.result.get(key)) as AnyRow | undefined;
+      if (this.#hasBufferedCap() && !this.#exposed.has(key)) continue;
+      const raw = (this.result.get(this.#key2RKey.get(key) ?? key) ?? this.result.get(key)) as AnyRow | undefined;
       if (!raw) continue;
-      const rootKey = this.key2Root.get(key) ?? key;
-      const entry = this.buildEntry(key, raw, rootKey);
-      const prev = this.exposed.get(key);
-      if (prev && entryEqual(prev, entry)) continue;
-      if (prev === undefined) this.orderVer++;
-      this.exposed.set(key, entry);
-      deltas.push({ path: [key], value: entry, weight: 1, clock: clock(this.lastWatermarkValue, 0) });
+      if (this.#upsertExposed(key, raw, this.#key2Root.get(key) ?? key, deltas)) this.#orderVer++;
     }
-    this.emitDeltas(deltas);
+    this.#emitDeltas(deltas);
   }
 
-  private clearWaiting(): void {
+  #clearWaiting(): void {
     const deltas: Delta<RowType, unknown>[] = [];
-    for (const [key, prev] of this.exposed) {
-      if (AsyncResult.isSuccess(prev) && prev.waiting && !this.isRootPending(key)) {
+    for (const [key, prev] of this.#exposed) {
+      if (AsyncResult.isSuccess(prev) && prev.waiting && !this.#isRootPending(key)) {
         const next = AsyncResult.success(prev.value, { waiting: false }) as Entry<RowType, unknown>;
-        this.exposed.set(key, next);
-        deltas.push({ path: [key], value: next, weight: 1, clock: clock(this.lastWatermarkValue, 0) });
+        this.#exposed.set(key, next);
+        this.#pushDelta(deltas, key, next, 1);
       }
     }
-    this.emitDeltas(deltas);
+    this.#emitDeltas(deltas);
   }
 
-  private notifyLive(): void {
-    const nextCount = this.exposed.size;
-    if (nextCount !== this.lastCountValue) {
-      this.lastCountValue = nextCount;
-      for (const listener of [...this.countListeners]) listener(nextCount);
+  #notifyLive(): void {
+    const nextCount = this.#exposed.size;
+    if (nextCount !== this.#_lCnt) {
+      notifySet(this.#_cLs, (this.#_lCnt = nextCount));
     }
-    const nextOne = this.firstEntry();
+    const nextOne = this.#firstEntry();
     const sameOne =
-      nextOne === this.lastOneEntry ||
+      nextOne === this.#_lOne ||
       (nextOne !== undefined &&
-        this.lastOneEntry !== undefined &&
-        entryEqual(nextOne, this.lastOneEntry));
+        this.#_lOne !== undefined &&
+        entryEqual(nextOne, this.#_lOne));
     if (!sameOne) {
-      this.lastOneEntry = nextOne;
-      for (const listener of [...this.oneListeners]) listener(nextOne);
+      notifySet(this.#_oLs, (this.#_lOne = nextOne));
     }
   }
 
   // ---- params & FR-6 waiting ----------------------------------------------
 
   computeParams(): Params {
-    return this.client.computeParamsFor(this.view);
+    return this.#client.computeParamsFor(this.view);
   }
 
   params(): Params {
-    return this.currentParams;
+    return this.#currentParams;
   }
 
-  private markWaiting(): void {
-    this.waitingKeys ??= this.orderedKeys();
-    this.paramWaiting = true;
-    this.awaitingParamFrame = true;
+  #markWaiting(): void {
+    this.#_wKeys ??= this.#orderedKeys();
+    this.#paramWaiting = true;
+    this.#_awP = true;
     const deltas: Delta<RowType, unknown>[] = [];
-    for (const [key, entry] of this.exposed) {
+    for (const [key, entry] of this.#exposed) {
       if (AsyncResult.isSuccess(entry) && !entry.waiting) {
         const next = AsyncResult.success(entry.value, { waiting: true }) as Entry<RowType, unknown>;
-        this.exposed.set(key, next);
-        deltas.push({ path: [key], value: next, weight: 1, clock: clock(this.lastWatermarkValue, 0) });
+        this.#exposed.set(key, next);
+        deltas.push({ path: [key], value: next, weight: 1, clock: clock(this._wm, 0) });
       }
     }
-    this.emitDeltas(deltas);
+    this.#emitDeltas(deltas);
   }
 
-  private sendParams(next: Params): void {
-    this.currentParams = next;
-    this.paramEpoch += 1;
-    this.releasePaginationHold?.();
-    this.releasePaginationHold = undefined;
-    this.prefetchedLimit = undefined;
-    this.confirmedLimit = undefined;
-    this.requestedLimit = this.currentLimit;
-    this.setExpanding(false);
-    this.inFlightPrefetchRequest = false;
-    this.serverHasMore = false;
-    if (this.client.hasForegroundLease(this.cutId)) {
-      this.releaseParamHold?.();
-      this.releaseParamHold = this.client.acquireForegroundHold("foreground-subscribe", "user-visible");
+  #sendParams(next: Params): void {
+    this.#currentParams = next;
+    this.#paramEpoch += 1;
+    this.#_initFl = false;
+    this.#_conf = false;
+    this.#dropHold("page");
+    this.#_pLim = undefined;
+    this.#_cLim = undefined;
+    this.#_rLim = this.#_lim;
+    this.#setExpanding(false);
+    this.#_flPref = false;
+    this.#_pWin = undefined;
+    this.#_sMore = false;
+    this.#client.cancelBorrowedWarm(this.cutId, "params-changed");
+    if (this.#client.hasForegroundLease(this.cutId)) {
+      this.#setHold("param", "params");
     }
-    this.client.emitEvent({
+    this.#client.emitEvent({
       type: "cut:params",
       cutId: this.cutId,
       view: this.view.name,
       params: next,
     });
-    sendSafe(this.client.transport, {
-      type: "updateParams",
-      cutId: this.cutId,
-      params: next,
-      paramEpoch: this.paramEpoch,
-      ...(this.currentLimit !== undefined ? { limit: this.currentLimit } : {}),
-    } as any);
+    this.#client.sendControl(
+      compactObj({
+        type: "updateParams" as const,
+        cutId: this.cutId,
+        params: next,
+        paramEpoch: this.#paramEpoch,
+        limit: this.#_lim,
+      }),
+    );
   }
 
-  private buildPrivateParamRow(
+  #_pmRow(
     tableName: string,
     key: string,
     keyColumn: string,
@@ -1860,53 +1880,53 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     return row;
   }
 
-  private syncPrivateParams(params: Params): void {
-    const pm = this.privateParamsMirror;
+  #_syncPm(params: Params): void {
+    const pm = this._pm;
     if (pm) {
       pm.manual.apply([
-        { type: "update", key: pm.key, value: this.buildPrivateParamRow(pm.tableName, pm.key, pm.keyColumn, pm.initial, params) },
+        { type: "update", key: pm.key, value: this.#_pmRow(pm.tableName, pm.key, pm.keyColumn, pm.initial, params) },
       ]);
     }
   }
 
   applyLocalParams(): void {
-    if (this.disposed || !this.remote) return;
-    if (this.privateParamsMirror && !this.followLocalTables) return;
+    if (this.#disposed || !this.remote) return;
+    if (this._pm && !this.#_follow) return;
     const next = this.computeParams();
-    if (canonicalParams(next) === canonicalParams(this.currentParams)) return;
-    this.syncPrivateParams(next);
-    this.markWaiting();
-    this.sendParams(next);
+    if (canonicalParams(next) === canonicalParams(this.#currentParams)) return;
+    this.#_syncPm(next);
+    this.#markWaiting();
+    this.#sendParams(next);
   }
 
   updateParams(params: Params): void {
-    if (this.disposed || !this.remote) return;
-    this.syncPrivateParams(params);
-    this.markWaiting();
-    this.sendParams(params);
+    if (this.#disposed || !this.remote) return;
+    this.#_syncPm(params);
+    this.#markWaiting();
+    this.#sendParams(params);
   }
 
   // ---- frames --------------------------------------------------------------
 
   handleFrame(frame: DeltaFrame): void {
-    if (this.disposed) return;
+    if (this.#disposed) return;
     const frameEpoch = frame.paramEpoch ?? 0;
-    const isEarlierEpoch = frameEpoch < this.paramEpoch;
-    if (isEarlierEpoch && (this.awaitingFreshSnapshot || !this.awaitingParamFrame)) return;
-    this.lastWatermarkValue = frame.watermark;
-    this.client.noteWatermark(frame.watermark);
-    this.client.emitEvent({
+    const isEarlierEpoch = frameEpoch < this.#paramEpoch;
+    if (isEarlierEpoch && (this.#_awS || !this.#_awP)) return;
+    this._wm = frame.watermark;
+    this.#client.noteWatermark(frame.watermark);
+    this.#client.emitEvent({
       type: "cut:frame",
       cutId: this.cutId,
       view: this.view.name,
       watermark: frame.watermark,
       deltaCount: frame.deltas.length,
     });
-    const settledParam = this.awaitingParamFrame && !isEarlierEpoch;
+    const settledParam = this.#_awP && !isEarlierEpoch;
     if (settledParam) {
-      this.awaitingParamFrame = false;
-      this.paramWaiting = false;
-      this.waitingKeys = this.cachedOrderedKeys = undefined;
+      this.#_awP = false;
+      this.#paramWaiting = false;
+      this.#_wKeys = this.#_cKeys = undefined;
     }
 
     const rootOps = new Map<string, FrameOp>();
@@ -1920,35 +1940,27 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       if (path.length === 1) {
         recordFrameOp(rootOps, path[0]!, delta);
       } else if (path.length === 3 && path[0] === "__tables") {
-        let byKey = sideOps.get(path[1]!);
-        if (!byKey) sideOps.set(path[1]!, (byKey = new Map()));
-        recordFrameOp(byKey, path[2]!, delta);
+        recordFrameOp(getOr(sideOps, path[1]!, () => new Map()), path[2]!, delta);
       } else if (path.length === 3) {
         const [parentKey, field, childKey] = path as [string, string, string];
-        let byKey = includeOps.get(field);
-        if (!byKey) includeOps.set(field, (byKey = new Map()));
-        recordFrameOp(byKey, childKey, delta);
-        let weightsByChild = includeParentWeights.get(field);
-        if (!weightsByChild) includeParentWeights.set(field, (weightsByChild = new Map()));
-        let weightsByParent = weightsByChild.get(childKey);
-        if (!weightsByParent) weightsByChild.set(childKey, (weightsByParent = new Map()));
+        recordFrameOp(getOr(includeOps, field, () => new Map()), childKey, delta);
+        const weightsByParent = getOr(
+          getOr(includeParentWeights, field, () => new Map()),
+          childKey,
+          () => new Map(),
+        );
         weightsByParent.set(parentKey, (weightsByParent.get(parentKey) ?? 0) + delta.weight);
       }
     }
 
     for (const [field, weightsByChild] of includeParentWeights) {
-      let refsByChild = this.includeRefs.get(field);
-      if (!refsByChild) this.includeRefs.set(field, (refsByChild = new Map()));
+      const refsByChild = getOr(this.#_iRef, field, () => new Map());
       const byKey = includeOps.get(field)!;
       for (const [childKey, weightsByParent] of weightsByChild) {
         let parents = refsByChild.get(childKey);
         for (const [parentKey, netWeight] of weightsByParent) {
-          if (netWeight > 0) {
-            if (!parents) refsByChild.set(childKey, (parents = new Set()));
-            parents.add(parentKey);
-          } else if (netWeight < 0) {
-            parents?.delete(parentKey);
-          }
+          if (netWeight > 0) (parents ?? (refsByChild.set(childKey, (parents = new Set())), parents)).add(parentKey);
+          else if (netWeight < 0) parents?.delete(parentKey);
         }
         const op = byKey.get(childKey)!;
         if (parents && parents.size > 0) {
@@ -1964,173 +1976,184 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
     }
 
-    const shouldReconcile = this.needsInitialReconcile && !isEarlierEpoch;
-    if (shouldReconcile) {
-      this.needsInitialReconcile = false;
-    }
+    const shouldReconcile = this.#_reconc && !isEarlierEpoch;
+    if (shouldReconcile) this.#_reconc = false;
 
-    this.applyingFrame = true;
+    this.#_appF = true;
     try {
-      applyMirrorOps(this.rootMirror, rootOps);
-      for (const [alias, ops] of sideOps) applyMirrorOps(this.aliasSideMirror.get(alias), ops);
-      for (const [field, ops] of includeOps) applyMirrorOps(this.fieldInclude.get(field)?.mirror, ops);
-      if (shouldReconcile) {
-        const presentByMirror = new Map<ManualCollection, Set<string>>();
-        const recordPresent = (mirror: ManualCollection | undefined, ops: Map<string, FrameOp>) => {
-          if (!mirror) return;
-          let set = presentByMirror.get(mirror);
-          if (!set) presentByMirror.set(mirror, (set = new Set()));
-          for (const [key, op] of ops) {
-            if (op.weight >= 0 && op.insert !== undefined) set.add(key);
-          }
-        };
-        recordPresent(this.rootMirror, rootOps);
-        for (const [alias, ops] of sideOps) recordPresent(this.aliasSideMirror.get(alias), ops);
-        for (const [field, ops] of includeOps) recordPresent(this.fieldInclude.get(field)?.mirror, ops);
+      const presentByMirror = shouldReconcile ? new Map<ManualCollection, Set<string>>() : undefined;
+      applyMirrorOps(this.rootMirror, rootOps, presentByMirror);
+      for (const [alias, ops] of sideOps) applyMirrorOps(this.#_aSide.get(alias), ops, presentByMirror);
+      for (const [field, ops] of includeOps) applyMirrorOps(this.#_fInc.get(field)?.mirror, ops, presentByMirror);
+      if (presentByMirror) {
         for (const mirror of this.allMirrors()) {
           const present = presentByMirror.get(mirror);
           const removals: Array<{ readonly type: "delete"; readonly key: string }> = [];
           for (const row of mirror.collection.toArray as AnyRow[]) {
             if (row.$hasPendingWrites === true) continue;
             const key = String(mirror.meta.getKey(row));
-            if (!present || !present.has(key)) {
-              removals.push({ type: "delete", key });
-            }
+            if (!present?.has(key)) removals.push({ type: "delete", key });
           }
           if (removals.length > 0) mirror.apply(removals);
         }
       }
     } finally {
-      this.applyingFrame = false;
+      this.#_appF = false;
     }
 
-    if (!this.awaitingParamFrame) {
-      if (this.bufChanges.length > 0) {
-        this.applyChanges(this.bufChanges.splice(0));
+    if (!this.#_awP) {
+      if (this.#_bufC.length > 0) {
+        this.#applyChanges(this.#_bufC.splice(0));
       }
-      if (this.currentLimit !== undefined && this.exposed.size < Math.min(this.currentLimit, this.result.size)) {
-        this.syncVisibleCap();
+      if (this.#_lim !== undefined && this.#exposed.size < Math.min(this.#_lim, this.result.size)) {
+        this.#syncVisibleCap();
       }
-      if (settledParam) this.clearWaiting();
-      if (this.refreshSet.size > 0) {
-        const keys = [...this.refreshSet];
-        this.refreshSet.clear();
-        this.refreshKeys(keys);
+      if (settledParam) this.#clearWaiting();
+      if (this.#_refS.size > 0) {
+        const keys = [...this.#_refS];
+        this.#_refS.clear();
+        this.#refreshKeys(keys);
       }
     }
 
     if (!isEarlierEpoch) {
-      this.awaitingFreshSnapshot = false;
-      this.hasConfirmedFrame = true;
-      if (settledParam) {
-        this.releaseParamHold?.();
-        this.releaseParamHold = undefined;
-      }
+      this.#_awS = false;
+      this.#_conf = true;
+      this.#_initFl = false;
+      if (settledParam) this.#dropHold("param");
       if (frame.windowReady) {
         const wr = frame.windowReady;
-        this.confirmedLimit = wr.appliedLimit;
-        this.serverHasMore = wr.hasMore;
-        this.setHasMore(this.computeEffectiveHasMore());
-        const done = wr.exhausted === true || wr.hasMore === false;
+        this.#_cLim = wr.appliedLimit;
+        this.#_sMore = wr.hasMore;
+        this.#setHasMore(this.#_effMore());
+        const done = wr.exhausted === true || wr.hasMore === false || wr.rejected === true;
         const reached = (lim: number | undefined) =>
-          done || (lim === undefined ? !this.inFlightWindowRequest : wr.appliedLimit >= lim);
-        if (reached(this.currentLimit)) {
-          this.setExpanding(false);
-          this.clearHolds(false);
+          done || (lim === undefined ? !this.#_flWin : wr.appliedLimit >= lim);
+        if (reached(this.#_lim)) {
+          this.#setExpanding(false);
+          this.#clearHolds(false);
         }
-        if (reached(this.requestedLimit)) {
-          this.inFlightPrefetchRequest = false;
+        if (reached(this.#_rLim)) {
+          this.#_flPref = false;
+        }
+        if (
+          this.#_pWin &&
+          this.#_pWin.paramEpoch === frameEpoch &&
+          wr.requestId >= this.#_pWin.requestId
+        ) {
+          // Terminal replies can clamp the requested limit even with hasMore=true.
+          this.#_flPref = false;
+          this.#_rLim = wr.appliedLimit;
+          this.#_pLim = wr.appliedLimit > (this.#_lim ?? 0) ? wr.appliedLimit : undefined;
+          this.#setExpanding(false);
+          this.#clearHolds(false);
+          this.#_pWin = undefined;
         }
       } else {
         if (frame.hasMore !== undefined) {
-          this.serverHasMore = frame.hasMore;
-        } else if (this.currentLimit !== undefined) {
-          this.serverHasMore = this.rootMirror.collection.size > (this.prefetchedLimit ?? this.currentLimit);
+          this.#_sMore = frame.hasMore;
+        } else if (this.#_lim !== undefined) {
+          this.#_sMore = this.rootMirror.collection.size > (this.#_pLim ?? this.#_lim);
         }
-        this.setHasMore(this.computeEffectiveHasMore());
-        const unsupported = this.client.isScheduledWindowsUnsupported();
-        if (!this.inFlightWindowRequest || unsupported) {
-          this.setExpanding(false);
+        this.#setHasMore(this.#_effMore());
+        const unsupported = this.#client.isScheduledWindowsUnsupported();
+        if (!this.#_flWin || unsupported) {
+          this.#setExpanding(false);
           if (unsupported) {
-            this.inFlightPrefetchRequest = false;
-            this.confirmedLimit = this.requestedLimit ?? this.currentLimit;
-          } else if (!this.inFlightPrefetchRequest) {
-            this.confirmedLimit = this.requestedLimit ?? this.currentLimit;
+            this.#_flPref = false;
+            this.#_pWin = undefined;
+            this.#_cLim = this.#_rLim ?? this.#_lim;
+          } else if (!this.#_flPref) {
+            this.#_pWin = undefined;
+            this.#_cLim = this.#_rLim ?? this.#_lim;
           }
-          this.clearHolds(false);
+          this.#clearHolds(false);
         }
       }
-      const targetRows = this.currentLimit ?? this.plan.server.limit?.count;
+      const targetRows = this.#_lim ?? this.plan.server.limit?.count;
       const isPartialEmptyPrefix =
-        this.exposed.size === 0 &&
-        this.hasMoreValue &&
+        this.#exposed.size === 0 &&
+        this.#_mVal &&
         targetRows !== undefined &&
-        this.confirmedLimit !== undefined &&
-        this.confirmedLimit < targetRows;
+        this.#_cLim !== undefined &&
+        this.#_cLim < targetRows;
       if (!isPartialEmptyPrefix) {
-        this.setLoading(false);
+        this.#setLoading(false);
       }
     }
   }
 
-  private notifyBool(set: ReadonlySet<(v: boolean) => void>, next: boolean): void {
-    for (const l of [...set]) {
-      try {
-        l(next);
-      } catch {
-        /* ignore */
-      }
-    }
+  #setLoading(next: boolean): void {
+    if (this.#_lVal !== next) notifySet(this.#_lLs, (this.#_lVal = next));
   }
 
-  private setLoading(next: boolean): void {
-    if (this.loadingValue === next) return;
-    this.loadingValue = next;
-    this.notifyBool(this.loadingListeners, next);
+  #setHasMore(next: boolean): void {
+    if (this.#_mVal !== next) notifySet(this.#_mLs, (this.#_mVal = next));
   }
 
-  private setHasMore(next: boolean): void {
-    if (this.hasMoreValue === next) return;
-    this.hasMoreValue = next;
-    this.notifyBool(this.hasMoreListeners, next);
+  #setExpanding(next: boolean): void {
+    if (this.#_flWin !== next) notifySet(this.#_eLs, (this.#_flWin = next));
   }
 
-  private setExpanding(next: boolean): void {
-    if (this.inFlightWindowRequest === next) return;
-    this.inFlightWindowRequest = next;
-    this.notifyBool(this.expandingListeners, next);
+  #setHold(slot: "sub" | "param" | "page", reason: string, priority: Priority = "user-visible"): void {
+    this.#holds[slot]?.();
+    this.#holds[slot] = this.#client.acquireForegroundHold(reason, priority);
   }
 
-  private clearHolds(all = true): void {
-    this.releaseSubscribeHold?.();
-    this.releaseSubscribeHold = undefined;
-    this.releasePaginationHold?.();
-    this.releasePaginationHold = undefined;
-    if (all) {
-      this.releaseParamHold?.();
-      this.releaseParamHold = undefined;
-    }
+  #dropHold(slot: "sub" | "param" | "page"): void {
+    this.#holds[slot]?.();
+    this.#holds[slot] = undefined;
+  }
+
+  #clearHolds(all = true): void {
+    this.#dropHold("sub");
+    this.#dropHold("page");
+    if (all) this.#dropHold("param");
   }
 
   onOffline(): void {
-    this.releasePaginationHold?.();
-    this.releasePaginationHold = undefined;
-    this.setExpanding(false);
-    this.inFlightPrefetchRequest = false;
+    this.#dropHold("page");
+    this.#setExpanding(false);
+    this.#_flPref = false;
+    this.#_pWin = undefined;
+  }
+
+  onControlError(msgType?: string, epoch?: string, requestId?: string): boolean {
+    if (this.#disposed || (epoch && Number(epoch) !== this.#paramEpoch)) return false;
+    if (msgType === "setLimit" && requestId && Number(requestId) !== this.#_pWin?.requestId) return false;
+    if (msgType === "subscribe" && !this.#_initFl) return false;
+    if (msgType === "updateParams" && !this.#_awP) return false;
+    this.#_rLim = this.#_cLim;
+    this.#_pLim = (this.#_cLim ?? 0) > (this.#_lim ?? 0) ? this.#_cLim : undefined;
+    this.#_pWin = undefined;
+    this.#_flPref = false;
+    this.#setExpanding(false);
+    if ((msgType === "updateParams" || !msgType) && this.#_awP) {
+      this.#_awP = this.#paramWaiting = false;
+      this.#_wKeys = this.#_cKeys = undefined;
+      this.#clearWaiting();
+    }
+    if (msgType === "setLimit") this.#dropHold("page");
+    else this.#clearHolds(true);
+    if (msgType === "subscribe") {
+      this.#_initFl = this.#_awS = false;
+      this.#setLoading(false);
+    }
+    return true;
   }
 
   // ---- rejections ---------------------------------------------------------
 
   clearRejection(key: string): void {
-    if (this.rejections.delete(key) && !this.applyingFrame) {
-      this.refreshKeys([key]);
+    if (this.#rejections.delete(key) && !this.#_appF) {
+      this.#refreshKeys([key]);
     }
   }
 
   markRejected(key: string, cause: Cause.Cause<unknown>): void {
-    this.rejections.set(key, cause);
-    if (!this.applyingFrame && !this.isRootPending(key)) {
-      this.refreshKeys([key]);
+    this.#rejections.set(key, cause);
+    if (!this.#_appF && !this.#isRootPending(key)) {
+      this.#refreshKeys([key]);
     }
   }
 
@@ -2141,7 +2164,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   snapshotConfirmedTables(): Record<string, ReadonlyArray<AnyRow>> {
-    if (this.disposed) return {};
+    if (this.#disposed) return {};
     const out: Record<string, Array<AnyRow>> = {};
     for (const mirror of this.allMirrors()) {
       const list = (out[mirror.meta.name] ??= []);
@@ -2161,7 +2184,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     tables: ReadonlyMap<string, ReadonlyArray<AnyRow>>,
     options?: { readonly hasMore?: boolean },
   ): void {
-    if (this.disposed || this.awaitingParamFrame) return;
+    if (this.#disposed || this.#_awP) return;
     let populated = false;
     for (const mirror of this.allMirrors()) {
       const rows = tables.get(mirror.meta.name);
@@ -2182,127 +2205,217 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
       if (changes.length) mirror.apply(changes);
     }
-    if (populated && !this.hasConfirmedFrame) {
-      this.needsInitialReconcile = true;
+    if (populated && !this.#_conf) {
+      this.#_reconc = true;
     }
-    if (this.currentLimit !== undefined && this.result.size > this.currentLimit) {
-      this.syncVisibleCap();
+    if (this.#_lim !== undefined && this.result.size > this.#_lim) {
+      this.#syncVisibleCap();
     }
     if (options?.hasMore !== undefined) {
-      this.serverHasMore = options.hasMore;
-      this.setHasMore(this.computeEffectiveHasMore());
+      this.#_sMore = options.hasMore;
+      this.#setHasMore(this.#_effMore());
     }
     if (tables.has(this.rootMeta.name)) {
-      this.setLoading(false);
+      this.#setLoading(false);
     }
   }
 
-  private sendLimit(limit: number, priority: Priority = "user-visible", requestId = ++this.windowRequestSeq): void {
-    sendSafe(this.client.transport, {
+  nextWindowRequestId(): number {
+    return ++this.#_wSeq;
+  }
+
+  #sendLimit(limit: number, priority: Priority = "user-visible", requestId = this.nextWindowRequestId(), scheduled = false): void {
+    this.#_pWin = { requestId, paramEpoch: this.#paramEpoch, requestedLimit: limit, priority };
+    this.#client.sendControl({
       type: "setLimit",
       cutId: this.cutId,
       limit,
-      paramEpoch: this.paramEpoch,
+      paramEpoch: this.#paramEpoch,
       requestId,
       priority,
-    });
+    }, scheduled);
   }
 
-  prefetchMore(delta: number): void {
-    if (this.disposed || !this.remote || !this.client.isOnline || !Number.isFinite(delta) || delta <= 0) return;
-    const base = this.currentLimit ?? this.exposed.size;
+  prefetchMore(delta: number, options?: WindowPrefetchOptions): void {
+    if (this.#disposed || !this.remote || !this.#client.isOnline || !Number.isFinite(delta) || delta <= 0) return;
+    const priority: Priority = options?.priority ?? "user-visible";
+    const base = this.#_lim ?? this.#exposed.size;
     const target = base + Math.floor(delta);
-    const alreadyRequested = this.prefetchedLimit ?? this.currentLimit ?? 0;
-    if (target <= alreadyRequested) return;
     if (
-      !this.awaitingParamFrame &&
-      !this.serverHasMore &&
-      this.hasConfirmedFrame &&
-      this.confirmedLimit !== undefined &&
-      this.confirmedLimit >= alreadyRequested
+      !this.#_awP &&
+      ((this.#_cLim !== undefined && this.#_cLim >= target) ||
+        (!this.#_sMore && !this.#_pWin && this.#_conf))
     ) {
       return;
     }
-    this.prefetchedLimit = target;
-    this.requestedLimit = Math.max(this.requestedLimit ?? 0, target);
-    this.inFlightPrefetchRequest = true;
-    this.sendLimit(target);
+    const pending = this.#_pWin;
+    if (pending && pending.paramEpoch === this.#paramEpoch && pending.requestedLimit >= target) {
+      this.promotePendingWindow(priority);
+      this.#_pLim = Math.max(this.#_pLim ?? 0, target);
+      return;
+    }
+    const alreadyRequested = this.#_pLim ?? this.#_lim ?? 0;
+    if (
+      !this.#_awP &&
+      !this.#_sMore &&
+      this.#_conf &&
+      this.#_cLim !== undefined &&
+      this.#_cLim >= alreadyRequested
+    ) {
+      return;
+    }
+    this.#_pLim = Math.max(this.#_pLim ?? 0, target);
+    this.#_rLim = Math.max(this.#_rLim ?? 0, target);
+    this.#_flPref = true;
+    this.#sendLimit(target, priority);
+  }
+
+  warmWindow(options: WarmWindowOptions): PreloadHandle {
+    if (this.sharedPhysical) return this.sharedPhysical.runtime.warmWindow(options);
+    if (this.#disposed) return this.#client.createCancelledWarmHandle(this.view, "disposed");
+    return this.#client.warmMountedWindow(this, options);
   }
 
   loadMore(delta: number): void {
-    if (this.disposed || !this.remote || !Number.isFinite(delta) || delta <= 0) return;
-    const base = this.currentLimit ?? this.exposed.size;
+    if (this.#disposed || !this.remote || !Number.isFinite(delta) || delta <= 0) return;
+    const base = this.#_lim ?? this.#exposed.size;
     const nextLimit = base + Math.floor(delta);
-    this.currentLimit = nextLimit;
+    this.#_lim = nextLimit;
 
-    // Reveal any buffered rows synchronously whenever currentLimit increases.
-    this.syncVisibleCap();
-    if (this.prefetchedLimit !== undefined && this.currentLimit >= this.prefetchedLimit) {
-      this.prefetchedLimit = undefined;
+    // Reveal any buffered rows synchronously only when hidden rows exist in `result`.
+    if (this.result.size > this.#exposed.size) {
+      this.#syncVisibleCap();
+    }
+    if (this.#_pLim !== undefined && this.#_lim >= this.#_pLim) {
+      this.#_pLim = undefined;
     }
 
-    // If `prefetchMore()` already confirmed `nextLimit` (or exhausted the server), zero wire round-trip needed!
+    // If `prefetchMore()` / `warmWindow()` already confirmed `nextLimit` (or exhausted the server), zero wire round-trip needed!
     const alreadyConfirmed =
-      !this.awaitingParamFrame &&
-      ((this.confirmedLimit !== undefined && this.confirmedLimit >= nextLimit) ||
-        (!this.serverHasMore && !this.inFlightPrefetchRequest && this.hasConfirmedFrame));
+      !this.#_awP &&
+      ((this.#_cLim !== undefined && this.#_cLim >= nextLimit) ||
+        (!this.#_sMore && !this.#_flPref && !this.#_pWin && this.#_conf));
     if (alreadyConfirmed) {
-      this.setHasMore(this.computeEffectiveHasMore());
+      this.#setHasMore(this.#_effMore());
       return;
     }
 
     const beginExpand = () => {
-      if (!this.client.isOnline) return this.setExpanding(false);
-      this.setExpanding(true);
-      if (this.client.hasForegroundLease(this.cutId)) {
-        this.releasePaginationHold?.();
-        this.releasePaginationHold = this.client.acquireForegroundHold("pagination", "user-visible");
-      }
+      if (!this.#client.isOnline) return this.#setExpanding(false);
+      this.#setExpanding(true);
+      if (this.#client.hasForegroundLease(this.cutId)) this.#setHold("page", "pagination");
     };
 
-    // If an in-flight `prefetchMore()` already requested >= `nextLimit`, promote it to foreground
-    // without restarting a duplicate server request (preserves all hover lead time!).
-    if (this.inFlightPrefetchRequest && (this.requestedLimit ?? 0) >= nextLimit) {
-      if (this.client.isOnline) beginExpand();
+    // If an in-flight window request already covers `nextLimit`, promote it on the wire
+    // without issuing a duplicate setLimit (preserving requestId & elapsed lead time!).
+    const pending = this.#_pWin;
+    if (pending && pending.paramEpoch === this.#paramEpoch && pending.requestedLimit >= nextLimit) {
+      if (this.#client.isOnline) {
+        this.promotePendingWindow("user-visible");
+        beginExpand();
+      }
+      return;
+    }
+    if (this.#_flPref && (this.#_rLim ?? 0) >= nextLimit) {
+      if (this.#client.isOnline) beginExpand();
       return;
     }
 
-    this.requestedLimit = Math.max(this.requestedLimit ?? 0, nextLimit);
+    this.#_rLim = Math.max(this.#_rLim ?? 0, nextLimit);
     beginExpand();
-    this.sendLimit(nextLimit);
+    this.#sendLimit(nextLimit, "user-visible");
   }
 
   windowLimit(): number | undefined {
-    return this.currentLimit;
+    return this.#_lim;
+  }
+
+  confirmedWindowState() {
+    return compactObj({
+      confirmedLimit: this.#_cLim,
+      hasMore: this.#_mVal,
+      hasConfirmedFrame: this.#_conf && !this.#_awP && !this.#_awS,
+      exhausted: !this.#_sMore && !this.#_flPref && !this.#_pWin && this.#_conf && !this.#_awP && !this.#_awS,
+    }) as {
+      readonly confirmedLimit?: number;
+      readonly hasMore: boolean;
+      readonly hasConfirmedFrame: boolean;
+      readonly exhausted: boolean;
+    };
   }
 
   getParamEpoch(): number {
-    return this.paramEpoch;
+    return this.#paramEpoch;
   }
 
   confirmedRowCount(): number {
-    if (this.disposed) return 0;
+    if (this.#disposed) return 0;
     return this.remote && !this.plan.serverAggregate
       ? this.rootMirror.collection.size
-      : this.exposed.size;
+      : this.#exposed.size;
   }
 
   requestWindowLimit(limit: number, requestId: number, priority: Priority): void {
-    if (this.disposed || !this.remote) return;
-    this.currentLimit = limit > 0 ? limit : undefined;
-    this.requestedLimit = limit > 0 ? limit : undefined;
-    this.setExpanding(true);
-    this.sendLimit(limit, priority, requestId);
+    if (this.#disposed || !this.remote) return;
+    this.#_wSeq = Math.max(this.#_wSeq, requestId);
+    this.#_lim = limit > 0 ? limit : undefined;
+    this.#_rLim = limit > 0 ? limit : undefined;
+    this.#setExpanding(true);
+    try {
+      this.#sendLimit(limit, priority, requestId, true);
+    } catch (err) {
+      this.onControlError("setLimit");
+      throw err;
+    }
+  }
+
+  pendingWindow() {
+    return this.#_pWin;
+  }
+
+  promotePendingWindow(priority: Priority): void {
+    const pending = this.#_pWin;
+    if (pending && priorityRank(priority) > priorityRank(pending.priority)) {
+      this.sendPriority(priority);
+      pending.priority = priority;
+    }
+  }
+
+  requestHiddenWindowLimit(limit: number, requestId: number, priority: Priority): void {
+    if (this.#disposed || !this.remote) return;
+    this.#_wSeq = Math.max(this.#_wSeq, requestId);
+    if (this.#_pWin && this.#_pWin.requestedLimit >= limit) {
+      this.promotePendingWindow(priority);
+      return;
+    }
+    this.#_pLim = Math.max(this.#_pLim ?? 0, limit);
+    this.#_rLim = Math.max(this.#_rLim ?? 0, limit);
+    this.#_flPref = true;
+    try {
+      this.#sendLimit(limit, priority, requestId, true);
+    } catch (err) {
+      this.onControlError("setLimit");
+      throw err;
+    }
   }
 
   sendPriority(priority: Priority): void {
-    if (this.disposed || !this.remote) return;
-    sendSafe(this.client.transport, {
+    if (this.#disposed || !this.remote) return;
+    this.#client.sendControl({
       type: "setPriority",
       cutId: this.cutId,
-      paramEpoch: this.paramEpoch,
+      paramEpoch: this.#paramEpoch,
       priority,
     });
+  }
+
+  demoteToParked(): void {
+    if (this.#disposed) return;
+    this.#client.cancelBorrowedWarm(this.cutId, "parked");
+    this.#clearHolds(true);
+    tryCall(this.#_pStop);
+    this.#_pStop = undefined;
+    this.#_follow = false;
   }
 
   promoteToForeground(options: {
@@ -2310,113 +2423,118 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     readonly confirmedLimit?: number;
     readonly requestedLimit?: number;
     readonly exhausted?: boolean;
+    readonly hadInFlightBackgroundWindow?: boolean;
     readonly followLocalTables: boolean;
     readonly reactiveParams?: ReactiveParamInput;
   }): void {
-    if (this.disposed) return;
-    this.followLocalTables = options.followLocalTables;
-    if (options.confirmedLimit !== undefined) {
-      this.confirmedLimit = options.confirmedLimit;
-    }
+    if (this.#disposed) return;
+    this.#_follow = options.followLocalTables;
+    if (options.confirmedLimit !== undefined) this.#_cLim = options.confirmedLimit;
     if (this.remote) {
       this.sendPriority("user-visible");
-      const supportsWindowed = !this.client.isScheduledWindowsUnsupported();
-      let needSubscribeHold = !this.hasConfirmedFrame;
+      const supportsWindowed = !this.#client.isScheduledWindowsUnsupported();
+      let needSubscribeHold = !this.#_conf;
+      const declared = options.declaredLimit;
 
-      if (options.declaredLimit !== undefined) {
-        const alreadyRequested =
-          options.requestedLimit ?? this.requestedLimit ?? this.confirmedLimit ?? 0;
-        const effectiveWindow = options.exhausted
-          ? (this.currentLimit ?? 0)
-          : alreadyRequested;
-        if (effectiveWindow < options.declaredLimit) {
-          this.currentLimit = options.declaredLimit;
-          this.requestedLimit = options.declaredLimit;
-          if (!options.exhausted) {
-            if (supportsWindowed) this.setExpanding(true);
-            needSubscribeHold = true;
-          }
-          this.sendLimit(options.declaredLimit);
-        } else if (
-          !options.exhausted &&
-          (!this.hasConfirmedFrame ||
-            (this.confirmedLimit !== undefined && this.confirmedLimit < options.declaredLimit))
-        ) {
-          this.currentLimit = options.declaredLimit;
-          this.requestedLimit = options.declaredLimit;
-          if (this.inFlightWindowRequest && !supportsWindowed) {
-            this.setExpanding(false);
-          }
-          needSubscribeHold = true;
-        }
-      } else if (this.currentLimit !== undefined) {
-        this.currentLimit = undefined;
-        this.requestedLimit = undefined;
-        if (!options.exhausted) {
-          if (supportsWindowed) this.setExpanding(true);
-          needSubscribeHold = true;
-        }
-        this.sendLimit(0);
-      }
-
-      if (needSubscribeHold) {
-        this.releaseSubscribeHold?.();
-        this.releaseSubscribeHold = this.client.acquireForegroundHold(
-          "foreground-subscribe",
-          "user-visible",
+      if (declared !== undefined) {
+        const bufferedMax = Math.max(
+          this.#_pLim ?? 0,
+          this.#_cLim ?? 0,
+          options.requestedLimit ?? 0,
+          this.#_rLim ?? 0,
         );
+        const alreadySatisfied =
+          options.exhausted || (this.#_cLim !== undefined && this.#_cLim >= declared);
+        const sameLimitInitial =
+          !alreadySatisfied &&
+          !this.#_conf &&
+          this.#_initFl &&
+          !options.hadInFlightBackgroundWindow &&
+          (this.#_rLim ?? this.#_lim) === declared;
+        const prevWindow = this.#_cLim ?? this.#_lim ?? 0;
+        this.#_lim = declared;
+        if (alreadySatisfied) {
+          if (options.exhausted && prevWindow < declared) {
+            this.#_rLim = declared;
+            this.#sendLimit(declared, "user-visible");
+          } else if (bufferedMax > declared) {
+            this.#_pLim = this.#_rLim = bufferedMax;
+            if (this.#exposed.size !== Math.min(declared, this.result.size)) this.#syncVisibleCap();
+            else this.#setHasMore(this.#_effMore());
+          } else {
+            this.#setHasMore(this.#_effMore());
+          }
+          this.#setExpanding(false);
+        } else if (sameLimitInitial) {
+          this.#_rLim = declared;
+          if (this.#_flWin && !supportsWindowed) this.#setExpanding(false);
+          needSubscribeHold = true;
+        } else {
+          this.#_rLim = Math.max(bufferedMax, declared);
+          if (bufferedMax > declared) this.#_pLim = bufferedMax;
+          if (supportsWindowed) this.#setExpanding(true);
+          needSubscribeHold = true;
+          this.#sendLimit(declared, "user-visible");
+        }
+      } else if (this.#_lim !== undefined) {
+        this.#_lim = this.#_rLim = this.#_pLim = undefined;
+        if (!options.exhausted) {
+          if (supportsWindowed) this.#setExpanding(true);
+          needSubscribeHold = true;
+        }
+        this.#sendLimit(0, "user-visible");
       }
+
+      if (needSubscribeHold) this.#setHold("sub", "foreground-subscribe");
+      else if (this.#_flWin) this.#setHold("page", "pagination");
+      if (this.#_awP) this.#setHold("param", "params");
     }
-    if (
-      options.reactiveParams &&
-      Object.values(options.reactiveParams).some((v) => typeof v === "function")
-    ) {
-      this.attachReactiveParams(options.reactiveParams);
-    }
+    if (hasReactiveFn(options.reactiveParams)) this.attachReactiveParams(options.reactiveParams!);
+  }
+
+  inspectMeta() {
+    const cov = this.coverage();
+    const firstCause = this.#rejections.values().next().value;
+    const err = firstCause !== undefined ? causeError(firstCause) : undefined;
+    return compactObj({
+      confirmedRows: cov.confirmedRows,
+      targetRows: cov.targetRows,
+      expanding: (this.sharedPhysical?.runtime ?? this).#_flWin,
+      hasMore: cov.hasMore,
+      freshness: (cov.freshness === "warming" ? "loading" : cov.freshness) as "live" | "loading" | "stale",
+      error: err !== undefined ? (err instanceof Error ? err.message : String(err)) : undefined,
+    });
   }
 
   coverage(): ViewCoverage {
     if (this.sharedPhysical) return this.sharedPhysical.runtime.coverage();
     const confirmedRows = this.confirmedRowCount();
-    const targetRows = this.currentLimit ?? this.plan.server.limit?.count;
+    const targetRows = this.#_lim ?? this.plan.server.limit?.count;
     if (!this.remote) {
-      return {
+      return compactObj({
         confirmedRows,
-        ...(targetRows !== undefined ? { targetRows } : {}),
+        targetRows,
         hasMore: false,
-        complete: !this.disposed,
-        freshness: "live",
+        complete: !this.#disposed,
+        freshness: "live" as const,
         partial: false,
-      };
+      }) as ViewCoverage;
     }
     const isPartial =
-      this.hasConfirmedFrame &&
-      this.hasMoreValue &&
+      this.#_conf &&
+      this.#_mVal &&
       targetRows !== undefined &&
-      this.confirmedLimit !== undefined &&
-      this.confirmedLimit < targetRows;
-    const complete =
-      !this.disposed &&
-      this.hasConfirmedFrame &&
-      !this.awaitingParamFrame &&
-      !isPartial &&
-      !this.inFlightWindowRequest;
-    const freshness: "live" | "warming" | "stale" = !this.client.isOnline
-      ? "stale"
-      : !this.hasConfirmedFrame ||
-          isPartial ||
-          this.inFlightWindowRequest ||
-          this.awaitingParamFrame
-        ? "warming"
-        : "live";
-    return {
+      this.#_cLim !== undefined &&
+      this.#_cLim < targetRows;
+    const busy = !this.#_conf || isPartial || this.#_flWin || this.#_awP;
+    return compactObj({
       confirmedRows,
-      ...(targetRows !== undefined ? { targetRows } : {}),
-      hasMore: this.hasMoreValue,
-      complete,
-      freshness,
+      targetRows,
+      hasMore: this.#_mVal,
+      complete: !this.#disposed && !busy,
+      freshness: (!this.#client.isOnline ? "stale" : busy ? "warming" : "live") as "live" | "warming" | "stale",
       partial: isPartial,
-    };
+    }) as ViewCoverage;
   }
 
   getConfirmedMeta(): {
@@ -2425,110 +2543,99 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     readonly hasMore: boolean;
     readonly exhausted: boolean;
   } {
-    const effectiveRequestedLimit =
-      this.requestedLimit !== undefined && this.currentLimit !== undefined
-        ? Math.max(this.requestedLimit, this.currentLimit)
-        : (this.requestedLimit ?? this.currentLimit);
-    return {
-      ...(this.confirmedLimit !== undefined ? { confirmedLimit: this.confirmedLimit } : {}),
-      ...(effectiveRequestedLimit !== undefined
-        ? { requestedLimit: effectiveRequestedLimit }
-        : {}),
-      hasMore: this.hasMoreValue,
-      exhausted: !this.hasMoreValue && this.hasConfirmedFrame,
-    };
+    const requestedLimit =
+      this.#_rLim !== undefined && this.#_lim !== undefined
+        ? Math.max(this.#_rLim, this.#_lim)
+        : (this.#_rLim ?? this.#_lim);
+    return compactObj({
+      confirmedLimit: this.#_cLim,
+      requestedLimit,
+      hasMore: this.#_mVal,
+      exhausted: !this.#_mVal && this.#_conf,
+    });
   }
 
   resetForSession(): void {
-    if (this.disposed || !this.remote) return;
-    this.clearHolds();
-    this.awaitingParamFrame = false;
-    this.paramWaiting = false;
-    this.waitingKeys = this.cachedOrderedKeys = undefined;
-    this.needsInitialReconcile = false;
-    this.includeRefs.clear();
-    this.setExpanding(false);
-    this.inFlightPrefetchRequest = false;
-    this.prefetchedLimit = undefined;
-    this.currentLimit = this.plan.server.limit?.count;
-    this.hasConfirmedFrame = false;
-    this.confirmedLimit = undefined;
-    this.requestedLimit = this.currentLimit;
-    this.serverHasMore = false;
-    this.setHasMore(false);
-    this.applyingFrame = true;
+    if (this.#disposed || !this.remote) return;
+    this.#client.cancelBorrowedWarm(this.cutId, "session-reset");
+    this._wm = 0n;
+    this.#_awP = this.#paramWaiting = false;
+    this.#_wKeys = this.#_cKeys = undefined;
+    this.#_lim = this.plan.server.limit?.count;
+    this.#setHasMore(false);
+    this.#_appF = true;
     try {
       for (const mirror of this.allMirrors()) {
-        const removals: Array<{ readonly type: "delete"; readonly key: string }> = [];
-        for (const row of mirror.collection.toArray as AnyRow[]) {
-          removals.push({ type: "delete", key: String(mirror.meta.getKey(row)) });
-        }
+        const removals = (mirror.collection.toArray as AnyRow[]).map((row) => ({
+          type: "delete" as const,
+          key: String(mirror.meta.getKey(row)),
+        }));
         if (removals.length > 0) mirror.apply(removals);
       }
     } finally {
-      this.applyingFrame = false;
+      this.#_appF = false;
     }
-    this.rejections.clear();
-    this.pendingKeys.clear();
-    this.refreshSet.clear();
-    if (this.bufChanges.length > 0) {
-      this.applyChanges(this.bufChanges.splice(0));
-    }
-    this.setLoading(true);
+    this.#rejections.clear();
+    this.#_pKeys.clear();
+    this.#_refS.clear();
+    if (this.#_bufC.length > 0) this.#applyChanges(this.#_bufC.splice(0));
+    this.#setLoading(true);
     this.resubscribe();
   }
 
   resubscribe(): void {
-    if (this.disposed || !this.remote) return;
-    this.clearHolds();
-    this.prefetchedLimit = undefined;
-    this.inFlightPrefetchRequest = false;
-    this.setExpanding(false);
-    this.confirmedLimit = undefined;
-    this.requestedLimit = this.currentLimit;
-    this.hasConfirmedFrame = false;
-    this.serverHasMore = false;
-    this.paramEpoch += 1;
-    this.awaitingParamFrame = true;
-    this.awaitingFreshSnapshot = true;
-    this.needsInitialReconcile = true;
-    this.includeRefs.clear();
-    if (this.client.hasForegroundLease(this.cutId)) {
-      this.releaseSubscribeHold = this.client.acquireForegroundHold(
-        "foreground-subscribe",
-        "user-visible",
-      );
+    if (this.#disposed || !this.remote) return;
+    this.#client.cancelBorrowedWarm(this.cutId, "resync");
+    this.#clearHolds();
+    this.#_pLim = undefined;
+    this.#_flPref = false;
+    this.#_pWin = undefined;
+    this.#setExpanding(false);
+    this.#_cLim = undefined;
+    this.#_rLim = this.#_lim;
+    this.#_conf = false;
+    this.#_initFl = true;
+    this.#_sMore = false;
+    this.#paramEpoch += 1;
+    this.#_awP = true;
+    this.#_awS = true;
+    this.#_reconc = true;
+    this.#_iRef.clear();
+    if (this.#client.hasForegroundLease(this.cutId)) {
+      this.#setHold("sub", "foreground-subscribe");
     }
-    const planFingerprint = this.bypassCompiledPlan
+    const planFingerprint = this.#_bypP
       ? undefined
-      : this.client.compiledPlanFingerprintFor(this.view.name);
-    sendSafe(this.client.transport, {
-      type: "subscribe",
-      cutId: this.cutId,
-      view: this.view.name,
-      params: this.currentParams,
-      paramEpoch: this.paramEpoch,
-      ...(planFingerprint ? { planFingerprint } : {}),
-    });
-    if (this.currentLimit !== undefined && this.currentLimit !== this.plan.server.limit?.count) {
-      if (!this.client.isScheduledWindowsUnsupported()) {
-        this.setExpanding(true);
+      : this.#client._planFp(this.view.name);
+    this.#client.sendControl(
+      compactObj({
+        type: "subscribe" as const,
+        cutId: this.cutId,
+        view: this.view.name,
+        params: this.#currentParams,
+        paramEpoch: this.#paramEpoch,
+        planFingerprint,
+      }),
+    );
+    if (this.#_lim !== undefined && this.#_lim !== this.plan.server.limit?.count) {
+      if (!this.#client.isScheduledWindowsUnsupported()) {
+        this.#setExpanding(true);
       }
-      this.sendLimit(this.currentLimit);
+      this.#sendLimit(this.#_lim);
     }
   }
 
   sampleRows(limit = 25): ReadonlyArray<unknown> {
-    if (this.disposed) return [];
+    if (this.#disposed) return [];
     const out: unknown[] = [];
-    const keys = this.orderedKeys();
+    const keys = this.#orderedKeys();
     const max = Math.min(keys.length, limit);
     for (let i = 0; i < max; i++) {
       const key = keys[i]!;
-      const entry = this.exposed.get(key);
+      const entry = this.#exposed.get(key);
       if (!entry || !AsyncResult.isSuccess(entry)) continue;
       const val = entry.value;
-      const byField = this.nested.get(key);
+      const byField = this.#nested.get(key);
       if (val && typeof val === "object" && !Array.isArray(val) && byField && byField.size > 0) {
         const copy: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
@@ -2544,34 +2651,33 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   stats(): MountStats {
+    if (this.#disposed) return EMPTY_STATS;
     let nestedEntries = 0;
-    if (!this.disposed) {
-      for (const byField of this.nested.values()) {
-        for (const stream of byField.values()) nestedEntries += stream.arrangementSize;
-      }
+    for (const byField of this.#nested.values()) {
+      for (const stream of byField.values()) nestedEntries += stream.arrangementSize;
     }
     return {
-      active: !this.disposed,
-      entries: this.disposed ? 0 : this.exposed.size,
-      visible: this.disposed ? 0 : this.exposed.size,
-      nestedStreams: this.disposed ? 0 : this.nestedCount,
+      active: true,
+      entries: this.#exposed.size,
+      visible: this.#exposed.size,
+      nestedStreams: this.#_nCnt,
       nestedEntries,
-      mirrorRows: this.disposed ? 0 : ((this.rootMirror.collection as any).size ?? this.rootMirror.collection.toArray.length),
-      resultRows: this.disposed ? 0 : ((this.result as any).size ?? this.result.toArray.length),
+      mirrorRows: (this.rootMirror.collection as any).size ?? this.rootMirror.collection.toArray.length,
+      resultRows: (this.result as any).size ?? this.result.toArray.length,
       fullScans: 0,
     };
   }
 
-  private attachComposableViewSource(source: ComposableViewSource, alias: string): {
+  #_attachView(source: ComposableViewSource, alias: string): {
     readonly manual: ManualCollection;
     readonly unsub: () => void;
     readonly ownedMount?: MountedView<any>;
   } {
-    const reuse = this.client.activeMountsByViewName();
+    const reuse = this.#client.activeMountsByViewName();
     let parent: MountedView<any>;
     let ownedMount: MountedView<any> | undefined;
     if (isDerivedView(source)) {
-      const d = mountDerivedView(this.client, source, { reuse, owned: false });
+      const d = mountDerivedView(this.#client, source, { reuse, owned: false });
       parent = d;
       ownedMount = d;
     } else {
@@ -2579,7 +2685,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       if (existing) {
         parent = existing;
       } else {
-        parent = this.client.mount(source);
+        parent = this.#client.mount(source);
         ownedMount = parent;
       }
     }
@@ -2609,7 +2715,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     if (seedOps.length > 0) manual.apply(seedOps);
     const unsub = parent.rows.subscribe((deltas) => {
-      if (this.disposed) return;
+      if (this.#disposed) return;
       const changes: Array<
         | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
         | { readonly type: "delete"; readonly key: string }
@@ -2629,99 +2735,92 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
       if (changes.length > 0) manual.apply(changes);
     });
-    const record = { manual, unsub, ...(ownedMount ? { ownedMount } : {}) };
-    this.viewMirrors.push(record);
+    const record = compactObj({ manual, unsub, ownedMount }) as {
+      readonly manual: ManualCollection;
+      readonly unsub: () => void;
+      readonly ownedMount?: MountedView<any>;
+    };
+    this.#_vMir.push(record);
     return record;
   }
 
   attachReactiveParams(paramInput: ReactiveParamInput): void {
-    this.paramObserverStop = watchReactive(
-      () => this.client.normalizeViewParams(this.view, paramInput),
-      this.currentParams,
-      () => this.disposed,
+    tryCall(this.#_pStop);
+    this.#_pStop = watchReactive(
+      () => this.#client.normalizeViewParams(this.view, paramInput),
+      this.#currentParams,
+      () => this.#disposed,
       (next) => {
-        this.syncPrivateParams(next);
+        this.#_syncPm(next);
         this.updateParams(next);
       },
     );
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.clearHolds();
-    if (this.paramObserverStop) {
-      try {
-        this.paramObserverStop();
-      } catch {
-        /* ignore */
-      }
-      this.paramObserverStop = undefined;
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#_pWin = undefined;
+    this.#client.cancelBorrowedWarm(this.cutId, "disposed");
+    this.#clearHolds();
+    tryCall(this.#_pStop);
+    this.#_pStop = undefined;
+    if (this._pm) {
+      this._pm.manual.cleanup();
+      this._pm = undefined;
     }
-    if (this.privateParamsMirror) {
-      this.privateParamsMirror.manual.cleanup();
-      this.privateParamsMirror = undefined;
-    }
-    for (const vm of this.viewMirrors.splice(0)) {
-      try {
-        vm.unsub();
-      } catch {
-        /* ignore */
-      }
+    for (const vm of this.#_vMir.splice(0)) {
+      tryCall(vm.unsub);
       vm.manual.cleanup();
       vm.ownedMount?.dispose();
     }
-    if (this.remote) sendSafe(this.client.transport, { type: "unsubscribe", cutId: this.cutId });
-    this.client.unregisterMount(this);
-    this.client.emitEvent({
+    if (this.remote) this.#client.sendControl({ type: "unsubscribe", cutId: this.cutId });
+    this.#client.unregisterMount(this);
+    this.#client.emitEvent({
       type: "cut:dispose",
       cutId: this.cutId,
       view: this.view.name,
     });
-    unsubscribeOf(this.resultSub);
-    unsubscribeOf(this.rootSub);
-    this.disposeAllNested();
-    this.listeners.clear();
-    this.oneListeners.clear();
-    this.countListeners.clear();
-    this.loadingListeners.clear();
-    this.hasMoreListeners.clear();
-    this.expandingListeners.clear();
-    this.exposed.clear();
-    this.waitingKeys = this.cachedOrderedKeys = undefined;
-    this.rKey2Key.clear();
-    this.key2RKey.clear();
-    this.key2Root.clear();
-    this.pendingKeys.clear();
-    this.bufChanges.length = 0;
-    this.refreshSet.clear();
-    this.rejections.clear();
-    if (this.result !== this.rootMirror.collection) {
-      try {
-        safeCleanupCollection(this.result as any);
-      } catch {
-        /* ignore */
-      }
+    unsubscribeOf(this.#resultSub);
+    unsubscribeOf(this.#rootSub);
+    this.#disposeAllNested();
+    for (const c of [
+      this.#listeners,
+      this.#_oLs,
+      this.#_cLs,
+      this.#_lLs,
+      this.#_mLs,
+      this.#_eLs,
+      this.#exposed,
+      this.#rKey2Key,
+      this.#key2RKey,
+      this.#key2Root,
+      this.#_pKeys,
+      this.#_refS,
+      this.#rejections,
+    ]) {
+      c.clear();
     }
-    if (this.sharedPhysical) {
-      const release = this.sharedPhysical.release;
-      this.sideMirrors.clear();
-      this.includeMirrors.clear();
-      this.extraMirrors.clear();
-      this.aliasSideMirror.clear();
-      this.fieldInclude.clear();
-      this.includeRefs.clear();
-      release();
-    } else {
+    this.#_wKeys = this.#_cKeys = undefined;
+    this.#_bufC.length = 0;
+    if (this.result !== this.rootMirror.collection) {
+      tryCall(() => safeCleanupCollection(this.result as any));
+    }
+    if (!this.sharedPhysical) {
       this.rootMirror.cleanup();
       for (const mirror of [...this.allMirrors(), ...this.extraMirrors.values()]) mirror.cleanup();
-      this.sideMirrors.clear();
-      this.includeMirrors.clear();
-      this.extraMirrors.clear();
-      this.aliasSideMirror.clear();
-      this.fieldInclude.clear();
-      this.includeRefs.clear();
     }
+    for (const m of [
+      this.sideMirrors,
+      this.includeMirrors,
+      this.extraMirrors,
+      this.#_aSide,
+      this.#_fInc,
+      this.#_iRef,
+    ]) {
+      m.clear();
+    }
+    this.sharedPhysical?.release();
   }
 }
 
@@ -2738,6 +2837,7 @@ interface PendingAck {
   key: string;
   op: string;
   epoch: number;
+  createdAt: number;
 }
 
 interface PreloadEntry {
@@ -2756,7 +2856,7 @@ interface PhysicalPoolEntry {
 }
 
 interface ManagedMountController {
-  park(ttlMs: number, maxParked: number): void;
+  park(ttlMs: number, maxParked?: number): void;
   dispose(): void;
 }
 
@@ -2773,45 +2873,47 @@ let clientCounter = 0;
 class ClientRuntime implements IvmClient {
   readonly transport: Transport;
   readonly dbClient: DbClient;
-  private readonly ownsDbClient: boolean;
-  private readonly collectionOverrides = new Map<string, AnyCollection>();
-  private readonly sourceOwnership = new Map<string, SourceOwnership>();
-  private readonly sourceObjects = new Map<string, AnyTableSource>();
-  private readonly observedCollections = new WeakSet<object>();
+  readonly #_oDb: boolean;
+  readonly #_ov = new Map<string, AnyCollection>();
+  readonly #_own = new Map<string, SourceOwnership>();
+  readonly #_srcs = new Map<string, AnyTableSource>();
+  readonly #_obs = new WeakSet<object>();
   readonly views = new Map<string, ViewDef<any, any>>();
   readonly localCollections = new Map<string, Collection<any, any>>();
   readonly localMetas = new Map<string, TableMeta>();
   readonly tableMetas = new Map<string, TableMeta>();
   readonly mounts = new Map<string, MountRuntime>();
-  private readonly nativeCollections = new Map<string, Collection<any, string>>();
-  private readonly preloads = new Map<string, PreloadEntry>();
-  private readonly hydratedTables = new Map<string, ReadonlyArray<AnyRow>>();
-  private hydratedWatermark = 0n;
-  private lastWatermarkValue = 0n;
-  private readonly knownServerTables = new Set<string>();
+  readonly #_nCol = new Map<string, Collection<any, string>>();
+  readonly #preloads = new Map<string, PreloadEntry>();
+  readonly #_hyd = new Map<string, ReadonlyArray<AnyRow>>();
+  readonly #_hydK = new Map<string, string>();
+  #_hydWm = 0n;
+  #_wm = 0n;
+  readonly #_srvT = new Set<string>();
 
-  private readonly pendingAcks = new Map<number, PendingAck>();
-  private readonly pendingVersionChain = new Map<
+  readonly #_pAck = new Map<number, PendingAck>();
+  readonly #_vCh = new Map<
     string,
     { readonly expectedVersion: number; readonly lastClientSeq: number }
   >();
-  private readonly pendingActions = new Map<
+  readonly #_pAct = new Map<
     number,
     {
       readonly action: string;
       readonly epoch: number;
+      readonly createdAt: number;
       readonly resolve: (value: any) => void;
       readonly reject: (error: unknown) => void;
     }
   >();
-  private readonly persistenceHandles = new Map<string, LocalPersistenceHandle>();
-  private readonly singletonHandles = new Map<string, SingletonHandle<any>>();
-  private ownSubmissionTracker?: SubmissionTracker;
-  private readonly localSingletonInitials = new Map<string, { readonly key: string; readonly keyColumn: string; readonly initial: AnyRow }>();
-  private readonly externalLocalNames = new Set<string>();
-  private readonly localInsertionOrder = new Map<string, Set<string>>();
-  private readonly localTtlTimers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
-  private readonly presenceRooms = new Map<
+  readonly #_pers = new Map<string, LocalPersistenceHandle>();
+  readonly #_sng = new Map<string, SingletonHandle<any>>();
+  #_subT?: SubmissionTracker;
+  readonly #_sInit = new Map<string, { readonly key: string; readonly keyColumn: string; readonly initial: AnyRow }>();
+  readonly #_extL = new Set<string>();
+  readonly #_lOrd = new Map<string, Set<string>>();
+  readonly #_lTtl = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
+  readonly #_pres = new Map<
     string,
     {
       readonly peers: Map<string, Record<string, unknown>>;
@@ -2820,53 +2922,51 @@ class ClientRuntime implements IvmClient {
       joined: boolean;
     }
   >();
-  private clientSeq = 0;
-  private cutCounter = 0;
-  private sessionEpoch = 0;
-  private readonly clientInstanceId: string;
-  private readonly cutIdPrefix: string;
-  private readonly eventListeners = new Set<(event: ClientDevEvent) => void>();
-  private readonly statusListeners = new Set<(status: ClientStatus) => void>();
-  private readonly localStreams = new Map<string, CollectionLiveStream>();
-  private readonly disposeHooks: Array<() => void> = [];
-  private readonly compiledPlans?: CompiledPlanBundle;
-  private readonly mergedByLogicalView?: Map<string, MergedCutPlan>;
-  private readonly rejectedCompiledViews = new Set<string>();
-  private readonly physicalCutPool = new Map<string, PhysicalPoolEntry>();
-  private readonly managedHandles = new WeakMap<MountedView<any>, ManagedMountController>();
-  private readonly activeManagedControllers = new Set<ManagedMountController>();
-  private readonly mergedAdapters = new Set<MountRuntime>();
-  private readonly scheduler: PreloadScheduler;
-  private readonly foregroundCuts = new Set<string>();
-  private readonly activeMutationHolds = new Map<number, () => void>();
-  private readonly activeActionHolds = new Map<number, () => void>();
-  private readonly transportUnsub: () => void;
-  private localUnsubs: Array<() => void> = [];
-  private disposed = false;
-  private cleanupPromise: Promise<void> | undefined;
-  private transportOnline = true;
-  private transportQueued = 0;
+  #_cSeq = 0;
+  #_cCnt = 0;
+  #_sEp = 0;
+  readonly #_cid: string;
+  readonly #_cPfx: string;
+  readonly #_evLs = new Set<(event: ClientDevEvent) => void>();
+  readonly #_stLs = new Set<(status: ClientStatus) => void>();
+  readonly #_lStr = new Map<string, CollectionLiveStream>();
+  readonly #_dHks: Array<() => void> = [];
+  readonly #_cPln?: CompiledPlanBundle;
+  readonly #_mByV?: Map<string, MergedCutPlan>;
+  readonly #_rejV = new Set<string>();
+  readonly #_pool = new Map<string, PhysicalPoolEntry>();
+  readonly #_mH = new WeakMap<MountedView<any>, ManagedMountController>();
+  readonly #_mC = new Set<ManagedMountController>();
+  readonly #_mA = new Set<MountRuntime>();
+  readonly #scheduler: PreloadScheduler;
+  readonly #_fg = new Set<string>();
+  readonly #_mHld = new Map<number, () => void>();
+  readonly #_aHld = new Map<number, () => void>();
+  readonly #_tUns: () => void;
+  #_lUns: Array<() => void> = [];
+  #disposed = false;
+  #_clPr: Promise<void> | undefined;
+  #_tOn = true;
+  #_tQ = 0;
   activeBatchPromise: Promise<unknown> | undefined;
   readonly tx: ClientTx;
   readonly status: LiveValue<ClientStatus>;
 
   constructor(config: ClientConfig) {
     this.transport = config.transport;
-    this.ownsDbClient = !config.dbClient;
+    this.#_oDb = !config.dbClient;
     this.dbClient = config.dbClient ?? new DbClient();
-    if (config.onEvent) this.eventListeners.add(config.onEvent);
+    if (config.onEvent) this.#_evLs.add(config.onEvent);
     const clientId = ++clientCounter;
-    this.clientInstanceId = `c${clientId}-${Math.random().toString(36).slice(2, 7)}`;
-    this.cutIdPrefix = config.cutIdPrefix ?? `cut:${this.clientInstanceId}`;
+    this.#_cid = `c${clientId}-${Math.random().toString(36).slice(2, 7)}`;
+    this.#_cPfx = config.cutIdPrefix ?? `cut:${this.#_cid}`;
 
     if (config.collections) {
       for (const [key, coll] of Object.entries(config.collections)) {
         if (!isCollection(coll)) {
-          throw new TypeError(
-            `createClient: collections["${key}"] must be a live TanStack DB Collection instance.`,
-          );
+          throw new TypeError(`createClient: collections["${key}"] must be a live TanStack DB Collection.`);
         }
-        this.collectionOverrides.set(key, coll);
+        this.#_ov.set(key, coll);
       }
     }
 
@@ -2877,7 +2977,7 @@ class ClientRuntime implements IvmClient {
         : Object.values(config.views);
     for (const v of viewList) {
       this.views.set(v.name, v);
-      this.registerViewTables(v);
+      this.#registerViewTables(v);
     }
 
     if (
@@ -2888,41 +2988,41 @@ class ClientRuntime implements IvmClient {
       config.compiledPlans.views &&
       typeof config.compiledPlans.views === "object"
     ) {
-      this.compiledPlans = config.compiledPlans;
+      this.#_cPln = config.compiledPlans;
       if (config.compiledPlans.mergedCuts && config.compiledPlans.mergedCuts.length > 0) {
         const map = new Map<string, MergedCutPlan>();
         for (const mc of config.compiledPlans.mergedCuts) {
           map.set(mc.physicalCutName, mc);
           for (const sub of mc.subsumedViews) map.set(sub, mc);
         }
-        this.mergedByLogicalView = map;
+        this.#_mByV = map;
       }
     }
 
     for (const [name, collection] of Object.entries(config.nativeCollections ?? {})) {
-      this.nativeCollections.set(name, collection);
+      this.#_nCol.set(name, collection);
     }
 
     const declaredSources: Array<readonly [string, AnyTableSource]> = [];
     const localSources = new Map<string, { readonly source: AnyTableSource; readonly alias?: string }>();
-    const aliasesBySourceId = new Map<string, Set<string>>();
     const singletonSeeds = new Map<string, AnyRow>();
     const registerLocalSource = (tableDef: AnyTableSource, alias?: string) => {
       if (isComposableViewSource(tableDef)) return;
       const meta = getSourceMeta(tableDef, alias);
       if (meta.kind !== "local") return;
       declaredSources.push([alias ?? meta.name, tableDef]);
-      if (alias) {
-        let set = aliasesBySourceId.get(meta.name);
-        if (!set) aliasesBySourceId.set(meta.name, (set = new Set()));
-        set.add(alias);
+      // Normalize aliases before creating any collections. Later aliases also
+      // check against the canonical override, without a second pass over views.
+      if (alias && this.#_ov.has(alias)) {
+        const resolved = this.#findOverride(meta.name, alias);
+        if (resolved) this.#_ov.set(meta.name, resolved);
       }
       if (!localSources.has(meta.name)) {
         localSources.set(meta.name, { source: tableDef, alias });
       }
       if (isLocalSingleton(tableDef)) {
         const s = getSingletonMeta(tableDef);
-        this.localSingletonInitials.set(meta.name, {
+        this.#_sInit.set(meta.name, {
           key: s.key,
           keyColumn: meta.keyColumn,
           initial: { ...s.initial },
@@ -2939,26 +3039,9 @@ class ClientRuntime implements IvmClient {
       registerLocalSource(tableDef);
     }
     assertNoDuplicateSourceIds(declaredSources, "createClient", { allowSharedUivmTables: true });
-    // Normalize alias-keyed collection overrides to canonical sourceId upfront so view order never matters.
-    if (this.collectionOverrides.size > 0) {
-      for (const [sourceId, aliases] of aliasesBySourceId) {
-        let resolved: AnyCollection | undefined = this.collectionOverrides.get(sourceId);
-        for (const alias of aliases) {
-          const byAlias = this.collectionOverrides.get(alias);
-          if (!byAlias) continue;
-          if (resolved && resolved !== byAlias) {
-            throw new Error(
-              `Conflicting collection overrides for "${sourceId}" (alias "${alias}").`,
-            );
-          }
-          resolved = byAlias;
-        }
-        if (resolved) this.collectionOverrides.set(sourceId, resolved);
-      }
-    }
     for (const [name, entry] of localSources) {
       const singletonSeed = singletonSeeds.get(name);
-      this.resolveAndRegisterLocal(
+      this.#_resLoc(
         entry.source,
         entry.alias,
         config.localData?.[name] ?? (singletonSeed ? [singletonSeed] : []),
@@ -2972,44 +3055,38 @@ class ClientRuntime implements IvmClient {
       onStatusChange?: (l: (status: string) => void) => () => void;
       onQueueChange?: (l: (count: number) => void) => () => void;
     };
-    this.transportOnline = obs.status !== "reconnecting" && obs.status !== "closed";
-    this.transportQueued = typeof obs.queuedCount === "function" ? obs.queuedCount() : 0;
+    this.#_tOn = obs.status !== "reconnecting" && obs.status !== "closed";
+    this.#_tQ = typeof obs.queuedCount === "function" ? obs.queuedCount() : 0;
     this.status = createLiveValue<ClientStatus>(
-      () => ({
-        online: this.transportOnline,
-        queuedMutations: this.transportQueued,
-        pendingMutations: this.pendingAcks.size + this.pendingActions.size,
-        activeCuts: this.mounts.size,
-        watermark: this.lastWatermark,
-      }),
+      () => this.#currentStatus(),
       (listener) => {
-        this.statusListeners.add(listener);
-        return () => this.statusListeners.delete(listener);
+        this.#_stLs.add(listener);
+        return () => this.#_stLs.delete(listener);
       },
       undefined,
       true,
     );
     const unsubTStatus = obs.onStatusChange?.((s) => {
       const nextOnline = s !== "reconnecting" && s !== "closed";
-      this.transportOnline = nextOnline;
+      this.#_tOn = nextOnline;
       if (!nextOnline) {
-        this.releaseAllPendingNetworkHolds();
+        this.#_relNetH();
       }
-      this.scheduler.onOnlineChange(nextOnline);
+      this.#scheduler.onOnlineChange(nextOnline);
       this.notifyStatus();
     });
-    if (unsubTStatus) this.disposeHooks.push(unsubTStatus);
+    if (unsubTStatus) this.#_dHks.push(unsubTStatus);
     const unsubTQueue = obs.onQueueChange?.((q) => {
-      this.transportQueued = q;
+      this.#_tQ = q;
       this.notifyStatus();
     });
-    if (unsubTQueue) this.disposeHooks.push(unsubTQueue);
+    if (unsubTQueue) this.#_dHks.push(unsubTQueue);
 
-    this.scheduler = new PreloadScheduler(
+    this.#scheduler = new PreloadScheduler(
       {
-        isOnline: () => this.transportOnline,
+        isOnline: () => this.#_tOn,
         createWarmRuntime: (view, params, opts) => {
-          const cutId = `${this.cutIdPrefix}:warm:${view.name}:${++this.cutCounter}`;
+          const cutId = `${this.#_cPfx}:warm:${view.name}:${++this.#_cCnt}`;
           const runtime = new MountRuntime(
             this,
             view,
@@ -3018,32 +3095,28 @@ class ClientRuntime implements IvmClient {
             true,
             undefined,
             false,
-            {
-              priority: opts.priority,
-              ...(opts.window ? { window: opts.window } : {}),
-              isWarmSpeculative: true,
-            },
+            compactObj({ priority: opts.priority, window: opts.window, isWarmSpeculative: true }) as any,
           );
           this.mounts.set(cutId, runtime);
           this.notifyStatus();
           return runtime as SchedulerCutRuntime;
         },
-        hasForegroundLease: (cutId) => this.foregroundCuts.has(cutId),
-        canonicalKey: (viewName, params) => this.preloadKey(viewName, params),
+        hasForegroundLease: (cutId) => this.#_fg.has(cutId),
+        canonicalKey: (viewName, params) => this.#preloadKey(viewName, params),
       },
       config.scheduler,
     );
 
-    this.transportUnsub = this.transport.onMessage((message: ServerMessage) => {
-      this.onServerMessage(message);
+    this.#_tUns = this.transport.onMessage((message: ServerMessage) => {
+      this.#onServerMessage(message);
     });
 
-    this.tx = this.makeTx();
+    this.tx = this.#makeTx();
 
     const access: ClientHydrationAccess = {
-      knownServerTables: this.knownServerTables,
-      seed: (watermark, tables) => this.seedHydration(watermark, tables),
-      snapshot: () => this.snapshotHydration(),
+      knownServerTables: this.#_srvT,
+      seed: (watermark, tables) => this.#seedHydration(watermark, tables),
+      snapshot: () => this.#snapshotHydration(),
     };
     clientHydration.set(this, access);
     Object.defineProperty(this, "__ivmHydrationAccess", {
@@ -3052,25 +3125,25 @@ class ClientRuntime implements IvmClient {
     });
     Object.defineProperty(this, "__ivmRegisterPersistence", {
       value: (name: string, handle: LocalPersistenceHandle) => {
-        this.persistenceHandles.set(name, handle);
+        this.#_pers.set(name, handle);
       },
       enumerable: false,
     });
   }
 
-  private registerViewTables(view: ViewDef<any, any>): void {
+  #registerViewTables(view: ViewDef<any, any>): void {
     for (const [alias, tableDef] of Object.entries(view.tables) as Array<[string, AnyTableSource]>) {
       const meta = getSourceMeta(tableDef, alias);
       this.tableMetas.set(meta.name, meta);
-      if (meta.kind === "server") this.knownServerTables.add(meta.name);
+      if (meta.kind === "server") this.#_srvT.add(meta.name);
     }
     // Plans also know server table names even if a view's tables object is
     // unusually shaped; register those too.
     if (view.plan) {
-      if (view.plan.placement === "server") this.knownServerTables.add(view.plan.root);
-      if (view.plan.serverAggregate) this.knownServerTables.add(`__agg:${view.name}`);
+      if (view.plan.placement === "server") this.#_srvT.add(view.plan.root);
+      if (view.plan.serverAggregate) this.#_srvT.add(`__agg:${view.name}`);
       for (const s of [...view.plan.server.joins, ...view.plan.server.includes]) {
-        if (s.kind === "server") this.knownServerTables.add(s.table);
+        if (s.kind === "server") this.#_srvT.add(s.table);
       }
     }
   }
@@ -3083,84 +3156,113 @@ class ClientRuntime implements IvmClient {
     return this.tableMetas.get(tableName);
   }
 
-  // ---- hydration ----------------------------------------------------------
+  // ---- hydration & control wire -------------------------------------------
 
-  getHydratedRows(tableName: string): readonly AnyRow[] | undefined {
-    return this.hydratedTables.get(tableName);
-  }
-
-  isTableHydrated(tableName: string): boolean {
-    return this.hydratedTables.has(tableName);
-  }
-
-  expireHydration(): void {
-    this.hydratedTables.clear();
-  }
-
-  getHydratedWatermark(): bigint {
-    return this.hydratedWatermark;
-  }
-
-  noteWatermark(watermark: bigint): void {
-    if (watermark > this.lastWatermarkValue) {
-      this.lastWatermarkValue = watermark;
-      this.notifyStatus();
-    }
-  }
-
-  notifyStatus(): void {
-    if (this.disposed || this.statusListeners.size === 0) return;
-    const snap: ClientStatus = {
-      online: this.transportOnline,
-      queuedMutations: this.transportQueued,
-      pendingMutations: this.pendingAcks.size,
-      activeCuts: this.mounts.size,
-      watermark: this.lastWatermark,
-    };
-    for (const l of [...this.statusListeners]) {
-      try {
-        l(snap);
-      } catch {
-        /* ignore observer errors */
+  sendControl(msg: {
+    readonly type: "subscribe" | "updateParams" | "setLimit" | "setPriority" | "unsubscribe";
+    readonly cutId: string;
+    readonly [key: string]: unknown;
+  }, propagate = false): void {
+    try {
+      this.transport.send({ ...msg, clientId: this.#_cid } as ClientMessage);
+    } catch (err) {
+      if (propagate) throw err;
+      if (msg.type === "subscribe" || msg.type === "updateParams" || msg.type === "setLimit") {
+        this.mounts.get(msg.cutId)?.onControlError(msg.type);
+        this.#scheduler.onControlError(msg.cutId, String(err));
       }
     }
   }
 
+  canUseHydration(view: ViewDef<any, any>, params: Params, isWarmSpeculative?: boolean): boolean {
+    if (isWarmSpeculative || this.#_hyd.size === 0) return false;
+    if (view.plan.params.length === 0) return true;
+    const canon = canonicalParams(params);
+    const existing = this.#_hydK.get(view.name);
+    if (existing === undefined) {
+      this.#_hydK.set(view.name, canon);
+      return true;
+    }
+    return existing === canon;
+  }
+
+  getHydratedRows(tableName: string): readonly AnyRow[] | undefined {
+    return this.#_hyd.get(tableName);
+  }
+
+  isTableHydrated(tableName: string): boolean {
+    return this.#_hyd.has(tableName);
+  }
+
+  expireHydration(): void {
+    this.#_hyd.clear();
+    this.#_hydK.clear();
+  }
+
+  getHydratedWatermark(): bigint {
+    return this.#_hydWm;
+  }
+
+  noteWatermark(watermark: bigint): void {
+    if (watermark > this.#_wm) {
+      this.#_wm = watermark;
+      this.notifyStatus();
+    }
+  }
+
+  #currentStatus(): ClientStatus {
+    return {
+      online: this.#_tOn,
+      queuedMutations: this.#_tQ,
+      pendingMutations: this.#_pAck.size + this.#_pAct.size,
+      activeCuts: this.mounts.size,
+      watermark: this.lastWatermark,
+    };
+  }
+
+  notifyStatus(): void {
+    if (!this.#disposed && this.#_stLs.size > 0) notifySet(this.#_stLs, this.#currentStatus());
+  }
+
   onDispose(fn: () => void): void {
-    if (this.disposed) {
+    if (this.#disposed) {
       fn();
       return;
     }
-    this.disposeHooks.push(fn);
+    this.#_dHks.push(fn);
   }
 
   get lastWatermark(): bigint {
-    let max = this.lastWatermarkValue;
+    let max = this.#_wm;
     for (const runtime of this.mounts.values()) {
       if (runtime.watermark > max) max = runtime.watermark;
     }
     return max;
   }
 
-  private seedHydration(watermark: bigint, tables: Record<string, readonly AnyRow[]>): void {
-    this.hydratedWatermark = watermark;
-    this.lastWatermarkValue = watermark;
+  #seedHydration(watermark: bigint, tables: Record<string, readonly AnyRow[]>): void {
+    this.#_hydWm = watermark;
+    this.#_wm = watermark;
+    this.#_hydK.clear();
     for (const [name, rows] of Object.entries(tables)) {
-      if (this.knownServerTables.has(name)) this.hydratedTables.set(name, rows.map(clean));
+      if (this.#_srvT.has(name)) this.#_hyd.set(name, rows.map(clean));
     }
-    // If runtimes are already mounted, seed their matching mirrors too.
+    // If foreground runtimes are already mounted, seed their matching mirrors too.
     for (const runtime of this.mounts.values()) {
-      runtime.seedFromHydration(this.hydratedTables);
+      if (this.#_isPre(runtime)) continue;
+      if (this.canUseHydration(runtime.view, runtime.params(), false)) {
+        runtime.seedFromHydration(this.#_hyd);
+      }
     }
   }
 
-  private snapshotHydration(): {
+  #snapshotHydration(): {
     readonly watermark: bigint;
     readonly tables: Record<string, ReadonlyArray<AnyRow>>;
   } {
     const tables: Record<string, Map<string, AnyRow>> = {};
     for (const runtime of this.mounts.values()) {
-      if (this.isUnadoptedPreload(runtime)) continue;
+      if (this.#_isPre(runtime)) continue;
       const snap = runtime.snapshotConfirmedTables();
       for (const [name, rows] of Object.entries(snap)) {
         let map = tables[name];
@@ -3180,138 +3282,100 @@ class ClientRuntime implements IvmClient {
     const out: Record<string, ReadonlyArray<AnyRow>> = {};
     for (const [name, map] of Object.entries(tables)) out[name] = [...map.values()];
     if (Object.keys(out).length === 0) {
-      for (const [name, rows] of this.hydratedTables) out[name] = [...rows];
+      for (const [name, rows] of this.#_hyd) out[name] = [...rows];
     }
     return { watermark: this.lastWatermark, tables: out };
   }
 
   // ---- local tables -------------------------------------------------------
 
-  private getLocalOrder(name: string): Set<string> {
-    let set = this.localInsertionOrder.get(name);
-    if (!set) {
-      set = new Set<string>();
-      this.localInsertionOrder.set(name, set);
-    }
-    return set;
+  #getLocalOrder(name: string): Set<string> {
+    return getOr(this.#_lOrd, name, () => new Set());
   }
 
-  private getLocalTimers(name: string): Map<string, ReturnType<typeof setTimeout>> {
-    let map = this.localTtlTimers.get(name);
-    if (!map) {
-      map = new Map<string, ReturnType<typeof setTimeout>>();
-      this.localTtlTimers.set(name, map);
-    }
-    return map;
-  }
-
-  private cancelLocalTimer(name: string, key: string): void {
-    const map = this.localTtlTimers.get(name);
-    if (!map) return;
-    const timer = map.get(key);
+  #cancelLocalTimer(name: string, key: string): void {
+    const map = this.#_lTtl.get(name);
+    const timer = map?.get(key);
     if (timer !== undefined) {
       clearTimeout(timer);
-      map.delete(key);
+      map!.delete(key);
     }
   }
 
-  private clearLocalTimers(name?: string): void {
-    if (name !== undefined) {
-      const map = this.localTtlTimers.get(name);
-      if (!map) return;
-      for (const timer of map.values()) clearTimeout(timer);
-      map.clear();
-      return;
-    }
-    for (const map of this.localTtlTimers.values()) {
+  #clearLocalTimers(name?: string): void {
+    const maps = name !== undefined ? [this.#_lTtl.get(name)] : this.#_lTtl.values();
+    for (const map of maps) {
+      if (!map) continue;
       for (const timer of map.values()) clearTimeout(timer);
       map.clear();
     }
-    this.localTtlTimers.clear();
+    if (name === undefined) this.#_lTtl.clear();
   }
 
-  private scheduleLocalTtl(meta: TableMeta | undefined, key: string, row: AnyRow): void {
+  #scheduleLocalTtl(meta: TableMeta | undefined, key: string, row: AnyRow): void {
     if (!meta || meta.kind !== "local") return;
-    this.cancelLocalTimer(meta.name, key);
-    if (this.disposed || meta.ttlMs === undefined) return;
+    this.#cancelLocalTimer(meta.name, key);
+    if (this.#disposed || meta.ttlMs === undefined) return;
     const rawMs = typeof meta.ttlMs === "function" ? meta.ttlMs(row) : meta.ttlMs;
     if (typeof rawMs !== "number" || !Number.isFinite(rawMs) || rawMs < 0) return;
-    const timer = setTimeout(() => {
-      const map = this.localTtlTimers.get(meta.name);
+    const timer = setTimeoutUnref(() => {
+      const map = this.#_lTtl.get(meta.name);
       if (map?.get(key) === timer) map.delete(key);
-      if (this.disposed) return;
-      const coll = this.localCollections.get(meta.name);
-      if (!coll || !coll.has(key)) return;
-      try {
-        this.txDelete(meta.name, key);
-      } catch {
-        /* ignore */
-      }
+      if (this.#disposed) return;
+      if (this.localCollections.get(meta.name)?.has(key)) tryCall(() => this.#txDelete(meta.name, key));
     }, rawMs);
-    (timer as { unref?: () => void }).unref?.();
-    this.getLocalTimers(meta.name).set(key, timer);
+    getOr(this.#_lTtl, meta.name, () => new Map()).set(key, timer);
   }
 
-  private evictLocalMaxRowsBeforeInsert(
+  #_evictMax(
     meta: TableMeta,
     coll: Collection<any, string>,
     incomingKey: string,
     incomingRow: AnyRow,
   ): void {
-    if (meta.maxRows === undefined || meta.maxRows < 1) return;
-    if (coll.has(incomingKey)) return;
-    const order = this.getLocalOrder(meta.name);
-    if (order.size < meta.maxRows) return;
-    // Do not evict existing rows if the incoming row will fail schema validation
-    if (meta.schema && !validateTableRow(meta, incomingRow).ok) return;
+    if (meta.maxRows === undefined || meta.maxRows < 1 || coll.has(incomingKey)) return;
+    const order = this.#getLocalOrder(meta.name);
+    if (order.size < meta.maxRows || (meta.schema && !validateTableRow(meta, incomingRow).ok)) return;
     while (order.size >= meta.maxRows) {
       const oldestKey = order.values().next().value;
       if (oldestKey === undefined) break;
       order.delete(oldestKey);
-      this.cancelLocalTimer(meta.name, oldestKey);
-      if (coll.has(oldestKey)) {
-        try {
-          coll.delete(oldestKey);
-        } catch {
-          /* ignore */
-        }
-      }
+      this.#cancelLocalTimer(meta.name, oldestKey);
+      if (coll.has(oldestKey)) tryCall(() => coll.delete(oldestKey));
     }
   }
 
-  private findOverride(sourceId: string, alias?: string): AnyCollection | undefined {
-    const byId = this.collectionOverrides.get(sourceId);
-    const byAlias = alias && alias !== sourceId ? this.collectionOverrides.get(alias) : undefined;
+  #findOverride(sourceId: string, alias?: string): AnyCollection | undefined {
+    const byId = this.#_ov.get(sourceId);
+    const byAlias = alias && alias !== sourceId ? this.#_ov.get(alias) : undefined;
     if (byId && byAlias && byId !== byAlias) {
-      throw new Error(
-        `Conflicting collection overrides for "${sourceId}" (alias "${alias}"): different Collection instances were supplied under both alias and source ID.`,
-      );
+      throw new Error(`Conflicting collection overrides for "${sourceId}" (alias "${alias}").`);
     }
     return byId ?? byAlias;
   }
 
-  private attachLocalObserver(sourceId: string, collection: AnyCollection): void {
-    if (this.observedCollections.has(collection as object)) return;
-    this.observedCollections.add(collection as object);
+  #attachLocalObserver(sourceId: string, collection: AnyCollection): void {
+    if (this.#_obs.has(collection as object)) return;
+    this.#_obs.add(collection as object);
     const sub = collection.subscribeChanges((changes: any[]) => {
-      if (this.disposed) return;
+      if (this.#disposed) return;
       for (const ch of changes) {
         const key = encodeStreamKey(ch.key as string | number);
         if (ch.type === "delete") {
-          this.localInsertionOrder.get(sourceId)?.delete(key);
-          this.cancelLocalTimer(sourceId, key);
+          this.#_lOrd.get(sourceId)?.delete(key);
+          this.#cancelLocalTimer(sourceId, key);
         }
       }
-      this.onLocalChange(sourceId);
+      this.#onLocalChange(sourceId);
     });
-    this.localUnsubs.push(() => unsubscribeOf(sub));
+    this.#_lUns.push(() => unsubscribeOf(sub));
   }
 
-  private ensureStarted(c: AnyCollection): void {
+  #ensureStarted(c: AnyCollection): void {
     if ((c as any).status === "idle") (c as any).startSyncImmediate?.();
   }
 
-  private resolveAndRegisterLocal(
+  #_resLoc(
     source: AnyTableSource,
     alias?: string,
     seed: readonly AnyRow[] = [],
@@ -3319,14 +3383,14 @@ class ClientRuntime implements IvmClient {
   ): AnyCollection {
     const meta = getSourceMeta(source, alias);
     const sourceId = meta.name;
-    const prev = this.sourceObjects.get(sourceId);
+    const prev = this.#_srcs.get(sourceId);
     if (prev && prev !== source && (isNativeSource(prev) || isNativeSource(source))) {
       throw new Error(`Duplicate source ID "${sourceId}" registered with incompatible sources.`);
     }
-    if (!prev) this.sourceObjects.set(sourceId, source);
+    if (!prev) this.#_srcs.set(sourceId, source);
 
     const existing = this.localCollections.get(sourceId);
-    const override = this.findOverride(sourceId, alias);
+    const override = this.#findOverride(sourceId, alias);
     if (existing) {
       if (override && override !== existing) {
         throw new Error(`Conflicting collection override for "${sourceId}" (alias "${alias}").`);
@@ -3338,67 +3402,48 @@ class ClientRuntime implements IvmClient {
     let collection: AnyCollection;
     let ownership: SourceOwnership;
     if (override || isNativeCollection(source)) {
-      if (!this.ownsDbClient && override && isNativeCollectionOptions(source)) {
-        let existingInDb: unknown;
+      if (!this.#_oDb && override && isNativeCollectionOptions(source)) {
         for (const val of Object.values(this.dbClient as unknown as Record<string, unknown>)) {
-          if (val instanceof Map && val.has(source.id)) {
-            const entry = val.get(source.id) as { collection?: unknown } | undefined;
-            if (entry && isCollection(entry.collection)) {
-              existingInDb = entry.collection;
-              break;
-            }
-            if (isCollection(entry)) {
-              existingInDb = entry;
-              break;
-            }
+          const entry = val instanceof Map ? (val.get(source.id) as any) : undefined;
+          const existingInDb = entry && isCollection(entry.collection) ? entry.collection : isCollection(entry) ? entry : undefined;
+          if (existingInDb && existingInDb !== override) {
+            throw new Error(`Conflicting collection override for "${source.id}": already materialized in DbClient.`);
           }
-        }
-        if (existingInDb && existingInDb !== override) {
-          throw new Error(
-            `Conflicting collection override for "${source.id}": descriptor is already materialized to a different Collection in the injected DbClient.`,
-          );
         }
       }
       collection = override ?? (source as AnyCollection);
       ownership = "borrowed";
     } else if (isNativeCollectionOptions(source)) {
       collection = this.dbClient.collection(source as any);
-      ownership = this.ownsDbClient ? "owned-dbclient" : "injected-dbclient";
+      ownership = this.#_oDb ? "owned-dbclient" : "injected-dbclient";
     } else {
-      return this.registerLocal(meta, seed, idPrefix);
+      return this.#registerLocal(meta, seed, idPrefix);
     }
-    this.externalLocalNames.add(sourceId);
-    this.ensureStarted(collection);
-    this.sourceOwnership.set(sourceId, ownership);
+    this.#_extL.add(sourceId);
+    this.#ensureStarted(collection);
+    this.#_own.set(sourceId, ownership);
     this.localCollections.set(sourceId, collection);
-    this.attachLocalObserver(sourceId, collection);
+    this.#attachLocalObserver(sourceId, collection);
     return collection;
   }
 
   resolveCollection<S extends AnyTableSource>(source: S, alias?: string): CollectionOfSource<S> {
     const meta = getSourceMeta(source, alias);
     if (meta.kind === "server") {
-      throw new Error(
-        `resolveCollection("${meta.name}"): cannot resolve a server table as a local Collection. Mount a view or use client.tx / client.db.${alias ?? meta.name}.`,
-      );
+      throw new Error(`resolveCollection("${meta.name}"): cannot resolve a server table.`);
     }
-    return this.resolveAndRegisterLocal(source, alias) as CollectionOfSource<S>;
+    return this.#_resLoc(source, alias) as CollectionOfSource<S>;
   }
 
-  private registerLocal(meta: TableMeta, seed: readonly AnyRow[], idPrefix: string): Collection<any, string> {
+  #registerLocal(meta: TableMeta, seed: readonly AnyRow[], idPrefix: string): Collection<any, string> {
     this.localMetas.set(meta.name, meta);
     const external = meta.collection as Collection<any, string> | undefined;
     let collection: Collection<any, string>;
     if (external) {
       collection = external;
-      this.externalLocalNames.add(meta.name);
-      this.sourceOwnership.set(meta.name, "borrowed");
-      if (
-        (collection as { status?: string }).status === "idle" &&
-        typeof (collection as { startSyncImmediate?: () => void }).startSyncImmediate === "function"
-      ) {
-        (collection as { startSyncImmediate: () => void }).startSyncImmediate();
-      }
+      this.#_extL.add(meta.name);
+      this.#_own.set(meta.name, "borrowed");
+      this.#ensureStarted(collection);
       this.localCollections.set(meta.name, collection);
     } else {
       const boundedSeed =
@@ -3406,19 +3451,19 @@ class ClientRuntime implements IvmClient {
           ? seed.slice(seed.length - meta.maxRows)
           : seed;
       collection = createLocalCollection(meta, boundedSeed, `${idPrefix}:${meta.name}`);
-      this.sourceOwnership.set(meta.name, "owned");
+      this.#_own.set(meta.name, "owned");
       this.localCollections.set(meta.name, collection);
-      const order = this.getLocalOrder(meta.name);
+      const order = this.#getLocalOrder(meta.name);
       for (const rawRow of boundedSeed) {
         const row = clean(rawRow);
         const key = String(meta.getKey(row));
         order.add(key);
         if (meta.ttlMs !== undefined) {
-          this.scheduleLocalTtl(meta, key, row);
+          this.#scheduleLocalTtl(meta, key, row);
         }
       }
     }
-    this.attachLocalObserver(meta.name, collection);
+    this.#attachLocalObserver(meta.name, collection);
     return collection;
   }
 
@@ -3443,15 +3488,15 @@ class ClientRuntime implements IvmClient {
     value(key: string): Row | undefined;
   } {
     const name = tableNameOf(table);
-    let inner = this.localStreams.get(name);
+    let inner = this.#_lStr.get(name);
     if (!inner) {
       let coll = this.localCollections.get(name);
       if (!coll && typeof table !== "string") {
-        coll = this.registerLocal(getTableMeta(table), [], "ivm:local:dyn");
+        coll = this.#registerLocal(getTableMeta(table), [], "ivm:local:dyn");
       }
       if (!coll) throw new Error(`Unknown local table "${name}"`);
       inner = new CollectionLiveStream(undefined, undefined, undefined, coll);
-      this.localStreams.set(name, inner);
+      this.#_lStr.set(name, inner);
     }
     // Wrap with no-op dispose so mounting/unmounting `h.list(client.db.x)` never kills the client-owned table stream.
     return Object.create(inner, { dispose: { value() {} } }) as LiveStream<Row> & {
@@ -3462,12 +3507,12 @@ class ClientRuntime implements IvmClient {
 
   singleton<State extends object>(tableDef: LocalSingleton<State>): SingletonHandle<State> {
     const meta = getTableMeta(tableDef);
-    const cached = this.singletonHandles.get(meta.name);
+    const cached = this.#_sng.get(meta.name);
     if (cached) return cached as SingletonHandle<State>;
     const { key, initial } = getSingletonMeta(tableDef);
     const ensure = () =>
       this.localCollections.get(meta.name) ??
-      this.registerLocal(meta, [{ ...initial, [meta.keyColumn]: key }], "ivm:local:dyn");
+      this.#registerLocal(meta, [{ ...initial, [meta.keyColumn]: key }], "ivm:local:dyn");
     const readRaw = (): Readonly<State> => {
       const row = ensure().get(key) as AnyRow | undefined;
       if (!row) return { ...initial };
@@ -3483,7 +3528,7 @@ class ClientRuntime implements IvmClient {
     const read = (): Readonly<State> => trackLiveValue(rawSub, ensure(), true);
     const write = (next: AnyRow) => {
       ensure();
-      return this.txUpsert(tableDef, { ...next, [meta.keyColumn]: key });
+      return this.#txUpsert(tableDef, { ...next, [meta.keyColumn]: key });
     };
     const handle = Object.assign(read, {
       get: read,
@@ -3500,7 +3545,7 @@ class ClientRuntime implements IvmClient {
         };
       },
     }) as SingletonHandle<State>;
-    this.singletonHandles.set(meta.name, handle);
+    this.#_sng.set(meta.name, handle);
     return handle;
   }
 
@@ -3521,22 +3566,34 @@ class ClientRuntime implements IvmClient {
   }
 
   get isOnline(): boolean {
-    return this.transportOnline;
+    return this.#_tOn;
   }
 
   hasForegroundLease(cutId: string): boolean {
-    return this.foregroundCuts.has(cutId);
+    return this.#_fg.has(cutId);
+  }
+
+  warmMountedWindow(runtime: MountRuntime, options: WarmWindowOptions): PreloadHandle {
+    return this.#scheduler.scheduleMountedWarm(runtime as SchedulerCutRuntime, options);
+  }
+
+  cancelBorrowedWarm(cutId: string, reason: string): void {
+    this.#scheduler.cancelBorrowedCut(cutId, reason);
+  }
+
+  createCancelledWarmHandle(view: ViewDef<any, any>, reason: string): PreloadHandle {
+    return this.#scheduler.createSettledHandle(view, "cancelled", { state: "cancelled", reason });
   }
 
   isScheduledWindowsUnsupported(): boolean {
-    return this.scheduler.isScheduledWindowsUnsupported();
+    return this.#scheduler.isScheduledWindowsUnsupported();
   }
 
   hasForegroundCut(
     viewOrName: AnyViewDef<any> | string,
     params?: Params | ReactiveParamInput,
   ): boolean {
-    if (this.disposed) return false;
+    if (this.#disposed) return false;
     if (isDerivedView(viewOrName)) {
       const bases = unwrapViewDefs(viewOrName);
       return bases.length > 0 && bases.every((base) => this.hasForegroundCut(base, params));
@@ -3546,13 +3603,13 @@ class ClientRuntime implements IvmClient {
         ? this.views.get(viewOrName)
         : (this.views.get(viewOrName.name) ?? viewOrName);
     if (!view || !("plan" in view)) return false;
-    const targetKey = this.preloadKey(view.name, this.normalizeViewParams(view, params));
-    for (const cutId of this.foregroundCuts) {
+    const targetKey = this.#preloadKey(view.name, this.normalizeViewParams(view, params));
+    for (const cutId of this.#_fg) {
       const runtime = this.mounts.get(cutId);
       if (
         runtime &&
         runtime.view.name === view.name &&
-        this.preloadKey(runtime.view.name, runtime.params()) === targetKey
+        this.#preloadKey(runtime.view.name, runtime.params()) === targetKey
       ) {
         return true;
       }
@@ -3561,38 +3618,38 @@ class ClientRuntime implements IvmClient {
   }
 
   acquireForegroundHold(reason: string, priority: Priority = "user-visible"): () => void {
-    return this.scheduler.acquireHold(reason, priority, false);
+    return this.#scheduler.acquireHold(reason, priority, false);
   }
 
   enterPriorityScope(priority: Priority): PriorityScopeHandle {
-    return this.scheduler.enterPriorityScope(priority);
+    return this.#scheduler.enterPriorityScope(priority);
   }
 
   withPriority<T>(priority: Priority, fn: () => T): T {
-    return this.scheduler.withPriority(priority, fn);
+    return this.#scheduler.withPriority(priority, fn);
   }
 
-  private releaseAllPendingNetworkHolds(): void {
-    for (const release of this.activeMutationHolds.values()) release();
-    this.activeMutationHolds.clear();
-    for (const release of this.activeActionHolds.values()) release();
-    this.activeActionHolds.clear();
+  #_relNetH(): void {
+    for (const release of this.#_mHld.values()) release();
+    this.#_mHld.clear();
+    for (const release of this.#_aHld.values()) release();
+    this.#_aHld.clear();
     for (const runtime of this.mounts.values()) runtime.onOffline();
   }
 
-  private isUnadoptedPreload(runtime: MountRuntime): boolean {
-    if (this.foregroundCuts.has(runtime.cutId)) return false;
-    if (this.scheduler.isUnadoptedWarmCut(runtime.cutId)) return true;
-    for (const entry of this.preloads.values()) {
+  #_isPre(runtime: MountRuntime): boolean {
+    if (this.#_fg.has(runtime.cutId)) return false;
+    if (this.#scheduler.isUnadoptedWarmCut(runtime.cutId)) return true;
+    for (const entry of this.#preloads.values()) {
       if (!entry.adopted && entry.runtime === runtime) return true;
     }
     return false;
   }
 
-  private onLocalChange(_name: string): void {
-    if (this.disposed) return;
+  #onLocalChange(_name: string): void {
+    if (this.#disposed) return;
     for (const runtime of [...this.mounts.values()]) {
-      if (this.isUnadoptedPreload(runtime)) continue;
+      if (this.#_isPre(runtime)) continue;
       runtime.applyLocalParams();
     }
   }
@@ -3602,18 +3659,18 @@ class ClientRuntime implements IvmClient {
   activeMountsByViewName(): Map<string, MountedView<any>> {
     const out = new Map<string, MountedView<any>>();
     for (const runtime of this.mounts.values()) {
-      if (this.isUnadoptedPreload(runtime)) continue;
+      if (this.#_isPre(runtime)) continue;
       if (!out.has(runtime.view.name)) out.set(runtime.view.name, runtime);
     }
     return out;
   }
 
-  private resolveView(viewOrName: ViewDef<any, any> | string): ViewDef<any, any> {
+  #resolveView(viewOrName: ViewDef<any, any> | string): ViewDef<any, any> {
     const view = typeof viewOrName === "string" ? this.views.get(viewOrName) : viewOrName;
     if (!view) throw new Error(`Unknown view "${String(viewOrName)}"`);
     if (typeof viewOrName !== "string" && !this.views.has(view.name)) {
       this.views.set(view.name, view);
-      this.registerViewTables(view);
+      this.#registerViewTables(view);
     }
     for (const [alias, tableDef] of Object.entries(view.tables) as Array<[string, AnyTableSource]>) {
       if (isComposableViewSource(tableDef)) continue;
@@ -3622,31 +3679,24 @@ class ClientRuntime implements IvmClient {
         const seed = isLocalSingleton(tableDef)
           ? [{ ...getSingletonMeta(tableDef).initial, [meta.keyColumn]: getSingletonMeta(tableDef).key }]
           : [];
-        this.resolveAndRegisterLocal(tableDef, alias, seed, "ivm:local:dyn");
+        this.#_resLoc(tableDef, alias, seed, "ivm:local:dyn");
       }
     }
     return view;
   }
 
   subscribeEvents(listener: (event: ClientDevEvent) => void): () => void {
-    this.eventListeners.add(listener);
-    return () => this.eventListeners.delete(listener);
+    this.#_evLs.add(listener);
+    return () => this.#_evLs.delete(listener);
   }
 
   emitEvent(event: ClientDevEvent): void {
-    if (this.eventListeners.size === 0) return;
-    for (const listener of [...this.eventListeners]) {
-      try {
-        listener(event);
-      } catch {
-        /* ignore observer errors */
-      }
-    }
+    if (this.#_evLs.size > 0) notifySet(this.#_evLs, event);
   }
 
-  compiledPlanFingerprintFor(viewName: string): string | undefined {
-    if (!this.compiledPlans || this.rejectedCompiledViews.has(viewName)) return undefined;
-    const cv = this.compiledPlans.views?.[viewName];
+  _planFp(viewName: string): string | undefined {
+    if (!this.#_cPln || this.#_rejV.has(viewName)) return undefined;
+    const cv = this.#_cPln.views?.[viewName];
     if (!cv || cv.viewName !== viewName) return undefined;
     if (typeof cv.planFingerprint !== "string" || cv.planFingerprint.length === 0) return undefined;
     return cv.planFingerprint;
@@ -3682,50 +3732,38 @@ class ClientRuntime implements IvmClient {
     return out;
   }
 
-  private normalizeExplicitParams(view: ViewDef<any, any>, rawParams: Params): Params {
+  #normalizeExplicitParams(view: ViewDef<any, any>, rawParams: Params): Params {
     return this.normalizeViewParams(view, rawParams, {});
   }
 
-  private validateMergedCutCandidate(
+  #_valMerged(
     view: ViewDef<any, any>,
     mergedCut: MergedCutPlan,
     physicalView: ViewDef<any, any>,
   ): { readonly ok: true; readonly physFingerprint: string } | { readonly ok: false } {
-    if (!this.compiledPlans) return { ok: false };
+    const views = this.#_cPln?.views;
+    const physPlan = views?.[physicalView.name];
+    const viewPlan = views?.[view.name];
     if (
-      this.rejectedCompiledViews.has(physicalView.name) ||
-      this.rejectedCompiledViews.has(view.name)
+      !physPlan ||
+      !viewPlan ||
+      this.#_rejV.has(physicalView.name) ||
+      this.#_rejV.has(view.name) ||
+      physPlan.viewName !== physicalView.name ||
+      viewPlan.viewName !== view.name ||
+      !physPlan.planFingerprint ||
+      !viewPlan.planFingerprint ||
+      (physPlan.rootTable !== undefined && physPlan.rootTable !== physicalView.plan.root) ||
+      (viewPlan.rootTable !== undefined && viewPlan.rootTable !== view.plan.root) ||
+      view.plan.root !== physicalView.plan.root ||
+      (view.name !== physicalView.name && viewPlan.mergedInto !== mergedCut.physicalCutName)
     ) {
-      return { ok: false };
-    }
-    const physPlan = this.compiledPlans.views?.[physicalView.name];
-    const viewPlan = this.compiledPlans.views?.[view.name];
-    if (!physPlan || !viewPlan) return { ok: false };
-    if (physPlan.viewName !== physicalView.name || viewPlan.viewName !== view.name) {
-      return { ok: false };
-    }
-    if (
-      typeof physPlan.planFingerprint !== "string" ||
-      physPlan.planFingerprint.length === 0 ||
-      typeof viewPlan.planFingerprint !== "string" ||
-      viewPlan.planFingerprint.length === 0
-    ) {
-      return { ok: false };
-    }
-    if (physPlan.rootTable !== undefined && physPlan.rootTable !== physicalView.plan.root) {
-      return { ok: false };
-    }
-    if (viewPlan.rootTable !== undefined && viewPlan.rootTable !== view.plan.root) {
-      return { ok: false };
-    }
-    if (view.plan.root !== physicalView.plan.root) return { ok: false };
-    if (view.name !== physicalView.name && viewPlan.mergedInto !== mergedCut.physicalCutName) {
       return { ok: false };
     }
     return { ok: true, physFingerprint: physPlan.planFingerprint };
   }
 
-  private createManagedPoolHandle<RowType = any>(
+  #_mkPoolH<RowType = any>(
     view: ViewDef<any, any>,
     physicalView: ViewDef<any, any>,
     poolEntry: PhysicalPoolEntry,
@@ -3739,21 +3777,15 @@ class ClientRuntime implements IvmClient {
     let orderVerOffset = 0;
     let paramObserverStop: (() => void) | undefined;
     const stopParamObserver = () => {
-      if (paramObserverStop) {
-        try {
-          paramObserverStop();
-        } catch {
-          /* ignore */
-        }
-        paramObserverStop = undefined;
-      }
+      tryCall(paramObserverStop);
+      paramObserverStop = undefined;
     };
 
     let delegate: MountRuntime<RowType>;
     if (isPhysical) {
       delegate = poolEntry.runtime as MountRuntime<RowType>;
     } else {
-      const adapterCutId = `${this.cutIdPrefix}:merged:${view.name}:${++this.cutCounter}`;
+      const adapterCutId = `${this.#_cPfx}:merged:${view.name}:${++this.#_cCnt}`;
       delegate = new MountRuntime<RowType>(
         this,
         view,
@@ -3765,7 +3797,7 @@ class ClientRuntime implements IvmClient {
           release: () => {},
         },
       );
-      this.mergedAdapters.add(delegate);
+      this.#_mA.add(delegate);
     }
 
     const rowListeners = new Set<(deltas: readonly Delta<RowType, unknown>[]) => void>();
@@ -3777,18 +3809,12 @@ class ClientRuntime implements IvmClient {
 
     let unbindFns: Array<() => void> = [];
     const unbindDelegate = () => {
-      for (const fn of unbindFns.splice(0)) {
-        try {
-          fn();
-        } catch {
-          /* ignore */
-        }
-      }
+      for (const fn of unbindFns.splice(0)) tryCall(fn);
     };
     const bindDelegate = (rt: MountRuntime<RowType>) => {
       unbindDelegate();
       const fwd = <T>(src: { subscribe(fn: (v: T) => void): () => void }, dst: Set<(v: T) => void>) =>
-        unbindFns.push(src.subscribe((v) => { if (!released && rt === delegate) for (const l of [...dst]) l(v); }));
+        unbindFns.push(src.subscribe((v) => { if (!released && rt === delegate) notifySet(dst, v); }));
       fwd(rt.rows, rowListeners);
       fwd(rt.one, oneListeners);
       fwd(rt.count, countListeners);
@@ -3799,56 +3825,42 @@ class ClientRuntime implements IvmClient {
     bindDelegate(delegate);
 
     const switchDelegate = (nextRuntime: MountRuntime<RowType>) => {
-      const prevRuntime = delegate;
-      const prevEntries = new Map<string, Entry<RowType, unknown>>();
-      for (const [k, e] of prevRuntime.rows.entries()) prevEntries.set(k, e);
-      const prevOne = prevRuntime.one();
-      const prevCount = prevRuntime.count();
-      const prevLoading = prevRuntime.loading();
-      const prevHasMore = prevRuntime.hasMore();
-      const prevExpanding = prevRuntime.expanding();
-      const prevOrderVer = (prevRuntime.rows as { orderVersion?: () => number }).orderVersion?.() ?? 0;
-
+      const prev = delegate;
+      const prevEntries = new Map(prev.rows.entries());
+      const prevSnap = [prev.one(), prev.count(), prev.loading(), prev.hasMore(), prev.expanding()] as const;
+      orderVerOffset += ((prev.rows as { orderVersion?: () => number }).orderVersion?.() ?? 0) + 1;
       unbindDelegate();
-      orderVerOffset += prevOrderVer + 1;
       delegate = nextRuntime;
       bindDelegate(nextRuntime);
 
       if (rowListeners.size > 0) {
         const nextEntries = nextRuntime.rows.entries();
-        const transitionDeltas: Delta<RowType, unknown>[] = [];
+        const deltas: Delta<RowType, unknown>[] = [];
         const clk = clock(nextRuntime.watermark, 0);
         for (const [k, oldEntry] of prevEntries) {
-          if (!nextEntries.has(k)) {
-            transitionDeltas.push({ path: [k], value: oldEntry, weight: -1, clock: clk });
-          }
+          if (!nextEntries.has(k)) deltas.push({ path: [k], value: oldEntry, weight: -1, clock: clk });
         }
         for (const [k, newEntry] of nextEntries) {
           const oldEntry = prevEntries.get(k);
-          if (!oldEntry || !entryEqual(oldEntry, newEntry)) {
-            transitionDeltas.push({ path: [k], value: newEntry, weight: 1, clock: clk });
-          }
+          if (!oldEntry || !entryEqual(oldEntry, newEntry)) deltas.push({ path: [k], value: newEntry, weight: 1, clock: clk });
         }
-        if (transitionDeltas.length > 0) {
-          for (const l of [...rowListeners]) l(transitionDeltas);
-        }
+        if (deltas.length > 0) notifySet(rowListeners, deltas);
       }
-      if (oneListeners.size > 0) {
-        const nextOne = nextRuntime.one();
-        const sameOne =
-          nextOne === prevOne ||
-          (nextOne !== undefined && prevOne !== undefined && entryEqual(nextOne, prevOne));
-        if (!sameOne) {
-          for (const l of [...oneListeners]) l(nextOne);
-        }
+      const nextOne = nextRuntime.one();
+      if (
+        oneListeners.size > 0 &&
+        nextOne !== prevSnap[0] &&
+        !(nextOne !== undefined && prevSnap[0] !== undefined && entryEqual(nextOne, prevSnap[0]))
+      ) {
+        notifySet(oneListeners, nextOne);
       }
-      const emitIfChanged = <T>(dst: Set<(v: T) => void>, prev: T, next: T) => {
-        if (dst.size > 0 && next !== prev) for (const l of [...dst]) l(next);
-      };
-      emitIfChanged(countListeners, prevCount, nextRuntime.count());
-      emitIfChanged(loadingListeners, prevLoading, nextRuntime.loading());
-      emitIfChanged(hasMoreListeners, prevHasMore, nextRuntime.hasMore());
-      emitIfChanged(expandingListeners, prevExpanding, nextRuntime.expanding());
+      const pairs: Array<[Set<any>, unknown, unknown]> = [
+        [countListeners, prevSnap[1], nextRuntime.count()],
+        [loadingListeners, prevSnap[2], nextRuntime.loading()],
+        [hasMoreListeners, prevSnap[3], nextRuntime.hasMore()],
+        [expandingListeners, prevSnap[4], nextRuntime.expanding()],
+      ];
+      for (const [dst, p, n] of pairs) if (dst.size > 0 && n !== p) notifySet(dst, n);
     };
 
     const fallbackToDynamic = () => {
@@ -3859,18 +3871,18 @@ class ClientRuntime implements IvmClient {
       poolEntry.subsumedFallbacks.add(fallbackToDynamic);
     }
 
-    const releasePoolRef = (allowPark: boolean, ttlMs = 0, maxParked = 12) => {
+    const releasePoolRef = (allowPark: boolean, ttlMs = 0, maxParked?: number) => {
       const pool = attachedPool;
       if (!pool) return;
       attachedPool = undefined;
       pool.subsumedFallbacks.delete(fallbackToDynamic);
       pool.refCount -= 1;
       if (pool.refCount <= 0) {
-        if (this.physicalCutPool.get(pool.key) === pool) {
-          this.physicalCutPool.delete(pool.key);
+        if (this.#_pool.get(pool.key) === pool) {
+          this.#_pool.delete(pool.key);
         }
-        if (allowPark && !this.disposed && ttlMs > 0 && this.mounts.has(pool.runtime.cutId)) {
-          this.parkRuntime(pool.runtime, ttlMs, maxParked);
+        if (allowPark && !this.#disposed && ttlMs > 0 && this.mounts.has(pool.runtime.cutId)) {
+          this.#parkRuntime(pool.runtime, ttlMs, maxParked);
         } else {
           pool.runtime.dispose();
         }
@@ -3879,7 +3891,7 @@ class ClientRuntime implements IvmClient {
 
     const detachToDedicated = (nextParams: Params, bypassCompiledPlan: boolean) => {
       const oldAdapter = !isPhysical ? delegate : undefined;
-      const dedicatedCutId = `${this.cutIdPrefix}:${view.name}:${++this.cutCounter}`;
+      const dedicatedCutId = `${this.#_cPfx}:${view.name}:${++this.#_cCnt}`;
       const dedicated = new MountRuntime<RowType>(
         this,
         view,
@@ -3889,38 +3901,34 @@ class ClientRuntime implements IvmClient {
         undefined,
         bypassCompiledPlan,
       );
-      this.mounts.set(dedicatedCutId, dedicated);
-      this.notifyStatus();
-      this.emitMountEvent(dedicated, false);
+      this.#registerRuntime(dedicated, false);
+      this.#emitMountEvent(dedicated, false);
       switchDelegate(dedicated);
       if (oldAdapter) {
-        this.mergedAdapters.delete(oldAdapter);
+        this.#_mA.delete(oldAdapter);
         oldAdapter.dispose();
       }
       releasePoolRef(false);
     };
 
-    const releaseHandle = (ttlMs = 0, maxParked = 12) => {
+    const releaseHandle = (ttlMs = 0, maxParked?: number) => {
       if (released) return;
-      const allowPark = !this.disposed && ttlMs > 0;
+      const allowPark = !this.#disposed && ttlMs > 0;
       released = true;
       stopParamObserver();
-      this.activeManagedControllers.delete(controller);
+      this.#_mC.delete(controller);
       unbindDelegate();
-      rowListeners.clear();
-      oneListeners.clear();
-      countListeners.clear();
-      loadingListeners.clear();
-      hasMoreListeners.clear();
-      expandingListeners.clear();
+      for (const s of [rowListeners, oneListeners, countListeners, loadingListeners, hasMoreListeners, expandingListeners]) {
+        s.clear();
+      }
       if (attachedPool) {
         if (!isPhysical) {
-          this.mergedAdapters.delete(delegate);
+          this.#_mA.delete(delegate);
           delegate.dispose();
         }
         releasePoolRef(allowPark, ttlMs, maxParked);
       } else if (allowPark && this.mounts.has(delegate.cutId)) {
-        this.parkRuntime(delegate, ttlMs, maxParked);
+        this.#parkRuntime(delegate, ttlMs, maxParked);
       } else {
         delegate.dispose();
       }
@@ -3931,46 +3939,17 @@ class ClientRuntime implements IvmClient {
       dispose: disposeHandle,
     };
 
-    const rowsStream: LiveStream<RowType> & {
-      values(): readonly RowType[];
-      value(key: string): RowType | undefined;
-      dispose(): void;
-      orderVersion(): number;
-    } = Object.assign(
-      {
-        keys: () => {
-          trackLiveStream(rowsStream);
-          return released ? [] : delegate.rows.keys();
-        },
-        get: (key: string) => {
-          trackLiveStream(rowsStream);
-          return released ? undefined : delegate.rows.get(key);
-        },
-        entries: () => {
-          trackLiveStream(rowsStream);
-          return released ? new Map<string, Entry<RowType, unknown>>() : delegate.rows.entries();
-        },
-        values: () => {
-          trackLiveStream(rowsStream);
-          return released ? [] : delegate.rows.values();
-        },
-        value: (key: string) => {
-          trackLiveStream(rowsStream);
-          return released ? undefined : delegate.rows.value(key);
-        },
-        subscribe: (listener: (deltas: readonly Delta<RowType, unknown>[]) => void) => {
-          rowListeners.add(listener);
-          return () => rowListeners.delete(listener);
-        },
-        dispose: disposeHandle,
-      },
-      {
-        orderVersion: () =>
-          released
-            ? orderVerOffset
-            : orderVerOffset +
-              ((delegate.rows as { orderVersion?: () => number }).orderVersion?.() ?? 0),
-      },
+    const rowsStream = createExposedStream<RowType>(
+      () => delegate.rows.keys(),
+      (key) => delegate.rows.get(key),
+      () => released,
+      rowListeners,
+      disposeHandle,
+      undefined,
+      () =>
+        released
+          ? orderVerOffset
+          : orderVerOffset + ((delegate.rows as { orderVersion?: () => number }).orderVersion?.() ?? 0),
     );
 
     const lv = <T>(read: () => T, fb: T, set: Set<(v: T) => void>) =>
@@ -4007,23 +3986,23 @@ class ClientRuntime implements IvmClient {
       params: () => delegate.params(),
       updateParams: (rawNextParams: Params) => {
         if (released) return;
-        const nextParams = this.normalizeExplicitParams(view, rawNextParams);
+        const nextParams = this.#normalizeExplicitParams(view, rawNextParams);
         if (!attachedPool) {
           delegate.updateParams(nextParams);
           return;
         }
         if (isPhysical && attachedPool.refCount <= 1) {
           const nextPoolKey = `${physicalView.name}\u0000${canonicalParams(nextParams)}`;
-          const existingAtNext = this.physicalCutPool.get(nextPoolKey);
+          const existingAtNext = this.#_pool.get(nextPoolKey);
           const canUpdateInPlace =
             (!existingAtNext || existingAtNext === attachedPool) &&
             (attachedPool.runtime.hasPrivateParamsMirror ||
               view.plan.params.length === 0 ||
               canonicalParams(nextParams) === canonicalParams(this.computeParamsFor(physicalView)));
           if (canUpdateInPlace) {
-            this.physicalCutPool.delete(attachedPool.key);
+            this.#_pool.delete(attachedPool.key);
             attachedPool.key = nextPoolKey;
-            this.physicalCutPool.set(nextPoolKey, attachedPool);
+            this.#_pool.set(nextPoolKey, attachedPool);
             attachedPool.runtime.updateParams(nextParams);
             return;
           }
@@ -4033,47 +4012,28 @@ class ClientRuntime implements IvmClient {
       loadMore: (delta: number) => {
         if (!released) delegate.loadMore(delta);
       },
-      prefetchMore: (delta: number) => {
-        if (!released) delegate.prefetchMore(delta);
+      prefetchMore: (delta: number, opts?: WindowPrefetchOptions) => {
+        if (!released) delegate.prefetchMore(delta, opts);
       },
+      warmWindow: (opts: WarmWindowOptions) =>
+        released ? this.createCancelledWarmHandle(view, "disposed") : delegate.warmWindow(opts),
       windowLimit: () => delegate.windowLimit(),
-      coverage: () =>
-        released
-          ? {
-              confirmedRows: 0,
-              hasMore: false,
-              complete: false,
-              freshness: "stale",
-              partial: false,
-            }
-          : delegate.coverage(),
+      coverage: () => (released ? STALE_COVERAGE : delegate.coverage()),
       dispose: disposeHandle,
-      stats: () =>
-        released
-          ? {
-              active: false,
-              entries: 0,
-              visible: 0,
-              nestedStreams: 0,
-              nestedEntries: 0,
-              mirrorRows: 0,
-              resultRows: 0,
-              fullScans: 0,
-            }
-          : delegate.stats(),
+      stats: () => (released ? EMPTY_STATS : delegate.stats()),
     };
 
-    if (reactiveParams && Object.values(reactiveParams).some((v) => typeof v === "function")) {
+    if (hasReactiveFn(reactiveParams)) {
       paramObserverStop = watchReactive(
-        () => this.normalizeViewParams(view, reactiveParams),
+        () => this.normalizeViewParams(view, reactiveParams!),
         initialParams,
         () => released,
         (next) => handle.updateParams(next),
       );
     }
 
-    this.managedHandles.set(handle, controller);
-    this.activeManagedControllers.add(controller);
+    this.#_mH.set(handle, controller);
+    this.#_mC.add(controller);
     return handle;
   }
 
@@ -4091,7 +4051,7 @@ class ClientRuntime implements IvmClient {
     viewOrName: ViewDef<any, any> | DerivedViewDef<any, any, any, any> | DerivedValueDef<any, any, any> | string,
     options?: MountViewOptions,
   ): any {
-    if (this.disposed) throw new Error("Client is disposed");
+    if (this.#disposed) throw new Error("Client is disposed");
     if (
       viewOrName &&
       typeof viewOrName === "object" &&
@@ -4109,15 +4069,15 @@ class ClientRuntime implements IvmClient {
         options ? { mountOptions: options } : undefined,
       );
     }
-    const view = this.resolveView(viewOrName);
+    const view = this.#resolveView(viewOrName);
     const initialParams = this.normalizeViewParams(view, options?.params);
     // Transparent merged-cut routing when `compiledPlans` maps logical views onto a shared physical cut
     let bypassCompiledPlan = false;
-    if (this.mergedByLogicalView && !options?.cutId) {
-      const mergedCut = this.mergedByLogicalView.get(view.name);
+    if (this.#_mByV && !options?.cutId) {
+      const mergedCut = this.#_mByV.get(view.name);
       const physicalView = mergedCut ? this.views.get(mergedCut.physicalCutName) : undefined;
       if (mergedCut && physicalView) {
-        const validation = this.validateMergedCutCandidate(view, mergedCut, physicalView);
+        const validation = this.#_valMerged(view, mergedCut, physicalView);
         if (!validation.ok) {
           bypassCompiledPlan = true;
         } else {
@@ -4128,7 +4088,7 @@ class ClientRuntime implements IvmClient {
                 ? this.normalizeViewParams(physicalView, options.params)
                 : this.computeParamsFor(physicalView);
           const poolKey = `${physicalView.name}\u0000${canonicalParams(physInitialParams)}`;
-          let poolEntry = this.physicalCutPool.get(poolKey);
+          let poolEntry = this.#_pool.get(poolKey);
           if (
             poolEntry &&
             (poolEntry.fingerprintRejected ||
@@ -4141,29 +4101,27 @@ class ClientRuntime implements IvmClient {
           } else {
             if (!poolEntry) {
               let physicalRuntime: MountRuntime | undefined;
-              const adopted = this.tryAdoptCompatibleCut(
+              const adopted = this.#_tryAdopt(
                 physicalView,
                 physInitialParams,
                 options?.params,
                 false,
               );
               if (adopted) {
-                this.seedLoadingRuntimeFromSettled(adopted);
+                this.#_seedSettled(adopted);
                 physicalRuntime = adopted;
               }
               if (!physicalRuntime) {
-                const physCutId = `${this.cutIdPrefix}:${physicalView.name}:${++this.cutCounter}`;
-                physicalRuntime = new MountRuntime(
-                  this,
-                  physicalView,
-                  physCutId,
-                  options?.params ? physInitialParams : undefined,
-                  Boolean(options?.params),
+                const physCutId = `${this.#_cPfx}:${physicalView.name}:${++this.#_cCnt}`;
+                physicalRuntime = this.#registerRuntime(
+                  new MountRuntime(
+                    this,
+                    physicalView,
+                    physCutId,
+                    options?.params ? physInitialParams : undefined,
+                    Boolean(options?.params),
+                  ),
                 );
-                this.foregroundCuts.add(physCutId);
-                this.mounts.set(physCutId, physicalRuntime);
-                this.notifyStatus();
-                this.emitMountEvent(physicalRuntime, false);
               }
               poolEntry = {
                 key: poolKey,
@@ -4173,11 +4131,11 @@ class ClientRuntime implements IvmClient {
                 fingerprintRejected: false,
                 subsumedFallbacks: new Set(),
               };
-              this.physicalCutPool.set(poolKey, poolEntry);
+              this.#_pool.set(poolKey, poolEntry);
             }
 
             poolEntry.refCount += 1;
-            return this.createManagedPoolHandle(
+            return this.#_mkPoolH(
               view,
               physicalView,
               poolEntry,
@@ -4194,13 +4152,13 @@ class ClientRuntime implements IvmClient {
     }
 
     if (!options?.cutId && !bypassCompiledPlan) {
-      const adopted = this.tryAdoptCompatibleCut(view, initialParams, options?.params);
+      const adopted = this.#_tryAdopt(view, initialParams, options?.params);
       if (adopted) {
-        this.seedLoadingRuntimeFromSettled(adopted);
+        this.#_seedSettled(adopted);
         return adopted;
       }
     }
-    const cutId = options?.cutId ?? `${this.cutIdPrefix}:${view.name}:${++this.cutCounter}`;
+    const cutId = options?.cutId ?? `${this.#_cPfx}:${view.name}:${++this.#_cCnt}`;
     const runtime = new MountRuntime(
       this,
       view,
@@ -4213,20 +4171,20 @@ class ClientRuntime implements IvmClient {
     // If an identical settled live cut is already mounted on this client (e.g., during an atomic
     // `routerOutlet` surface swap where incoming `B` stages before outgoing `A` unmounts), seed
     // `runtime`'s mirrors synchronously so `B` starts immediately populated with 0 blank frames!
-    if (!bypassCompiledPlan) {
-      this.seedLoadingRuntimeFromSettled(runtime);
-    }
-    this.foregroundCuts.add(cutId);
-    if (options?.params && Object.values(options.params).some((v) => typeof v === "function")) {
-      runtime.attachReactiveParams(options.params);
-    }
-    this.mounts.set(cutId, runtime);
+    if (!bypassCompiledPlan) this.#_seedSettled(runtime);
+    if (hasReactiveFn(options?.params)) runtime.attachReactiveParams(options!.params!);
+    return this.#registerRuntime(runtime);
+  }
+
+  #registerRuntime(runtime: MountRuntime, foreground = true): MountRuntime {
+    if (foreground) this.#_fg.add(runtime.cutId);
+    this.mounts.set(runtime.cutId, runtime);
     this.notifyStatus();
-    this.emitMountEvent(runtime, false);
+    if (foreground) this.#emitMountEvent(runtime, false);
     return runtime;
   }
 
-  private emitMountEvent(runtime: MountRuntime, fromPreload: boolean): void {
+  #emitMountEvent(runtime: MountRuntime, fromPreload: boolean): void {
     this.emitEvent({
       type: "cut:mount",
       cutId: runtime.cutId,
@@ -4237,21 +4195,21 @@ class ClientRuntime implements IvmClient {
     });
   }
 
-  private seedLoadingRuntimeFromSettled(runtime: MountRuntime): void {
+  #_seedSettled(runtime: MountRuntime): void {
     if (!runtime.loading.get()) return;
-    const targetKey = this.preloadKey(runtime.view.name, runtime.params());
+    const targetKey = this.#preloadKey(runtime.view.name, runtime.params());
     const targetLimit = runtime.windowLimit();
     for (const existing of this.mounts.values()) {
       const cov = existing.coverage();
       if (
         existing !== runtime &&
-        !this.isUnadoptedPreload(existing) &&
+        !this.#_isPre(existing) &&
         existing.view.name === runtime.view.name &&
         !existing.loading.get() &&
         cov.complete &&
         !cov.partial &&
         existing.windowLimit() === targetLimit &&
-        this.preloadKey(existing.view.name, existing.params()) === targetKey
+        this.#preloadKey(existing.view.name, existing.params()) === targetKey
       ) {
         const snap = existing.snapshotConfirmedTables();
         if (targetLimit !== undefined && existing.confirmedRowCount() > targetLimit) {
@@ -4272,7 +4230,7 @@ class ClientRuntime implements IvmClient {
     }
   }
 
-  private tryAdoptCompatibleCut(
+  #_tryAdopt(
     view: ViewDef<any, any>,
     normalizedParams: Params,
     rawParamInput?: ReactiveParamInput,
@@ -4283,22 +4241,30 @@ class ClientRuntime implements IvmClient {
     const declaredLimit = view.plan.server.limit?.count;
     const adopt = (
       runtime: MountRuntime,
-      meta: { readonly confirmedLimit?: number; readonly requestedLimit?: number; readonly exhausted?: boolean },
+      meta: {
+        readonly confirmedLimit?: number;
+        readonly requestedLimit?: number;
+        readonly exhausted?: boolean;
+        readonly hadInFlightBackgroundWindow?: boolean;
+      },
     ): MountRuntime => {
-      this.foregroundCuts.add(runtime.cutId);
-      runtime.promoteToForeground({
-        ...(declaredLimit !== undefined ? { declaredLimit } : {}),
-        ...(meta.confirmedLimit !== undefined ? { confirmedLimit: meta.confirmedLimit } : {}),
-        ...(meta.requestedLimit !== undefined ? { requestedLimit: meta.requestedLimit } : {}),
-        exhausted: meta.exhausted,
-        followLocalTables: !rawParamInput,
-        ...(attachReactive && rawParamInput ? { reactiveParams: rawParamInput } : {}),
-      });
-      this.emitMountEvent(runtime, true);
+      this.#_fg.add(runtime.cutId);
+      runtime.promoteToForeground(
+        compactObj({
+          declaredLimit,
+          confirmedLimit: meta.confirmedLimit,
+          requestedLimit: meta.requestedLimit,
+          exhausted: meta.exhausted,
+          hadInFlightBackgroundWindow: meta.hadInFlightBackgroundWindow ? true : undefined,
+          followLocalTables: !rawParamInput,
+          reactiveParams: attachReactive && rawParamInput ? rawParamInput : undefined,
+        }) as any,
+      );
+      this.#emitMountEvent(runtime, true);
       return runtime;
     };
 
-    const schedOutcome = this.scheduler.adoptForMount(view, normalizedParams, {
+    const schedOutcome = this.#scheduler.adoptForMount(view, normalizedParams, {
       requirePrivateParamsMirror,
     });
     if (schedOutcome.kind === "adopted-runtime") {
@@ -4308,8 +4274,8 @@ class ClientRuntime implements IvmClient {
       return undefined;
     }
 
-    const key = this.preloadKey(view.name, normalizedParams);
-    const preloaded = this.preloads.get(key);
+    const key = this.#preloadKey(view.name, normalizedParams);
+    const preloaded = this.#preloads.get(key);
     if (preloaded && !preloaded.adopted) {
       if (requirePrivateParamsMirror && !preloaded.runtime.hasPrivateParamsMirror) {
         return undefined;
@@ -4320,103 +4286,64 @@ class ClientRuntime implements IvmClient {
       }
       clearTimeout(preloaded.timer);
       preloaded.adopted = true;
-      this.preloads.delete(key);
+      this.#preloads.delete(key);
       return adopt(preloaded.runtime, preloaded.runtime.getConfirmedMeta());
     }
 
     return undefined;
   }
 
-  private preloadKey(viewName: string, params: Params): string {
+  #preloadKey(viewName: string, params: Params): string {
     return `${viewName}\u0000${canonicalParams(params)}`;
   }
 
-  private makePreloadTimer(key: string, ttlMs: number): ReturnType<typeof setTimeout> {
-    const timer = setTimeout(() => this.cancelPreload(key), ttlMs);
-    (timer as { unref?: () => void }).unref?.();
-    return timer;
+  #makePreloadTimer(key: string, entry: PreloadEntry, ttlMs: number): ReturnType<typeof setTimeout> {
+    return setTimeoutUnref(() => this.#cancelPreload(key, entry), ttlMs);
   }
 
-  private combinePreloadHandles(handles: readonly PreloadHandle[]): PreloadHandle {
-    const id = `warm:group:${handles.map((h) => h.id).join("+")}`;
+  #_combPre(handles: readonly PreloadHandle[]): PreloadHandle {
+    const precedence: readonly WarmState[] = ["failed", "running", "suspended", "queued"];
     const aggregateStatus = (): WarmStatus => {
-      let loadedRows = 0;
-      let targetRows: number | undefined;
-      let chunks = 0;
-      let bytes = 0;
-      let hasBytes = false;
-      let inFlight = false;
-      let hasMore: boolean | undefined;
-      let state: WarmStatus["state"] = "completed";
-      let reason: WarmStatus["reason"] | undefined;
-      const states = handles.map((h) => h.status.get());
-      for (const s of states) {
+      let loadedRows = 0, targetRows: number | undefined, chunks = 0, bytes: number | undefined, inFlight = false, hasMore: boolean | undefined;
+      let hit: WarmStatus | undefined, best = precedence.length;
+      let promoted = true, cancelled = true;
+      for (const handle of handles) {
+        const s = handle.status.get();
+        const rank = precedence.indexOf(s.state);
+        if (rank >= 0 && rank < best) {
+          best = rank;
+          hit = s;
+        }
+        if (s.state !== "promoted") promoted = false;
+        if (s.state !== "cancelled") cancelled = false;
         loadedRows += s.loadedRows;
         if (s.targetRows !== undefined) targetRows = (targetRows ?? 0) + s.targetRows;
         chunks += s.chunks;
-        if (s.bytes !== undefined) {
-          bytes += s.bytes;
-          hasBytes = true;
-        }
-        if (s.inFlight) inFlight = true;
-        if (s.hasMore) hasMore = true;
-        else if (hasMore === undefined && s.hasMore === false) hasMore = false;
+        if (s.bytes !== undefined) bytes = (bytes ?? 0) + s.bytes;
+        inFlight ||= s.inFlight;
+        if (s.hasMore !== undefined) hasMore ||= s.hasMore;
       }
-      if (states.some((s) => s.state === "failed")) {
-        state = "failed";
-        reason = states.find((s) => s.state === "failed")?.reason;
-      } else if (states.some((s) => s.state === "running")) {
-        state = "running";
-      } else if (states.some((s) => s.state === "suspended")) {
-        state = "suspended";
-        reason = states.find((s) => s.state === "suspended")?.reason;
-      } else if (states.some((s) => s.state === "queued")) {
-        state = "queued";
-      } else if (states.every((s) => s.state === "promoted")) {
-        state = "promoted";
-      } else if (states.every((s) => s.state === "cancelled")) {
-        state = "cancelled";
-      } else {
-        state = "completed";
-      }
-      return {
-        state,
-        ...(reason !== undefined ? { reason } : {}),
-        loadedRows,
-        ...(targetRows !== undefined ? { targetRows } : {}),
-        chunks,
-        ...(hasBytes ? { bytes } : {}),
-        inFlight,
-        ...(hasMore !== undefined ? { hasMore } : {}),
-      };
+      const state = hit?.state ?? (promoted ? "promoted" : cancelled ? "cancelled" : "completed");
+      return compactObj({ state, reason: hit?.reason, loadedRows, targetRows, chunks, bytes, inFlight, hasMore }) as WarmStatus;
     };
-    const status = createLiveValue<WarmStatus>(aggregateStatus, (l) => {
-      const unsubs = handles.map((h) => h.status.subscribe(() => l(aggregateStatus())));
-      return () => {
-        for (const u of unsubs) u();
-      };
-    });
-    const done: Promise<WarmResult> = Promise.all(handles.map((h) => h.done)).then((results) => {
-      const failed = results.find((r) => r.state === "failed");
-      if (failed) return failed;
-      const cancelled = results.find((r) => r.state === "cancelled");
-      if (cancelled) return cancelled;
-      if (results.every((r) => r.state === "promoted")) return { state: "promoted" };
-      const target = results.find((r) => r.state === "completed" && r.reason === "target");
-      return target ?? { state: "completed", reason: "exhausted" };
-    });
-    const cancel = (reason?: string) => {
-      for (const h of handles) h.cancel(reason);
-    };
+    const wait = (): Promise<WarmResult> => Promise.all(handles.map((h) => h.done)).then(
+        (rs) =>
+          rs.find((r) => r.state === "failed") ??
+          rs.find((r) => r.state === "cancelled") ??
+          (rs.every((r) => r.state === "promoted")
+            ? { state: "promoted" as const }
+            : (rs.find((r) => r.state === "completed" && r.reason === "target") ?? { state: "completed" as const, reason: "exhausted" as const })),
+      );
+    const done = warmCompletion(wait);
+    const cancel = (reason?: string) => handles.forEach((h) => h.cancel(reason));
     return Object.assign(() => cancel("manual"), {
-      id,
-      status,
-      pause: () => {
-        for (const h of handles) h.pause();
-      },
-      resume: () => {
-        for (const h of handles) h.resume();
-      },
+      id: `warm:group:${handles.map((h) => h.id).join("+")}`,
+      status: createLiveValue<WarmStatus>(aggregateStatus, (l) => {
+        const unsubs = handles.map((h) => h.status.subscribe(() => l(aggregateStatus())));
+        return () => unsubs.forEach((u) => u());
+      }),
+      pause: () => handles.forEach((h) => h.pause()),
+      resume: () => handles.forEach((h) => h.resume()),
       cancel,
       done,
     });
@@ -4437,7 +4364,7 @@ class ClientRuntime implements IvmClient {
     params?: Params | ReactiveParamInput,
     options?: PreloadOptions,
   ): (() => void) | PreloadHandle {
-    if (this.disposed) throw new Error("Client is disposed");
+    if (this.#disposed) throw new Error("Client is disposed");
 
     // Scheduled priority-aware preload path
     if (isScheduledPreloadOptions(options)) {
@@ -4446,15 +4373,15 @@ class ClientRuntime implements IvmClient {
         const eligible = baseViews.filter((v) => v.plan.placement !== "local" || v.plan.server.joins.length > 0);
         const targets = eligible.length > 0 ? eligible : baseViews;
         const handles = targets.map((base) => {
-          const resolved = this.resolveView(base);
+          const resolved = this.#resolveView(base);
           const effectiveParams = this.normalizeViewParams(resolved, params);
-          return this.scheduler.schedulePreload(resolved, effectiveParams, options);
+          return this.#scheduler.schedulePreload(resolved, effectiveParams, options);
         });
-        return handles.length === 1 ? handles[0]! : this.combinePreloadHandles(handles);
+        return handles.length === 1 ? handles[0]! : this.#_combPre(handles);
       }
-      const view = this.resolveView(viewOrName);
+      const view = this.#resolveView(viewOrName);
       const effectiveParams = this.normalizeViewParams(view, params);
-      return this.scheduler.schedulePreload(view, effectiveParams, options);
+      return this.#scheduler.schedulePreload(view, effectiveParams, options);
     }
 
     // Legacy eager preload path (preserves exact behavior + now uses unified param normalization!)
@@ -4465,17 +4392,17 @@ class ClientRuntime implements IvmClient {
         for (const c of cancels) c();
       };
     }
-    const view = this.resolveView(viewOrName);
+    const view = this.#resolveView(viewOrName);
     const effectiveParams = this.normalizeViewParams(view, params);
-    const key = this.preloadKey(view.name, effectiveParams);
+    const key = this.#preloadKey(view.name, effectiveParams);
     const ttlMs = options?.ttlMs ?? 5_000;
-    const existing = this.preloads.get(key);
+    const existing = this.#preloads.get(key);
     if (existing && !existing.adopted) {
       clearTimeout(existing.timer);
-      existing.timer = this.makePreloadTimer(key, ttlMs);
-      return () => this.cancelPreload(key);
+      existing.timer = this.#makePreloadTimer(key, existing, ttlMs);
+      return () => this.#cancelPreload(key, existing);
     }
-    const cutId = `${this.cutIdPrefix}:preload:${view.name}:${++this.cutCounter}`;
+    const cutId = `${this.#_cPfx}:preload:${view.name}:${++this.#_cCnt}`;
     const runtime = new MountRuntime(
       this,
       view,
@@ -4487,14 +4414,17 @@ class ClientRuntime implements IvmClient {
       { isWarmSpeculative: true },
     );
     this.mounts.set(cutId, runtime);
-    this.preloads.set(key, { runtime, timer: this.makePreloadTimer(key, ttlMs), adopted: false });
-    return () => this.cancelPreload(key);
+    const entry: PreloadEntry = { runtime, timer: undefined as unknown as ReturnType<typeof setTimeout>, adopted: false };
+    entry.timer = this.#makePreloadTimer(key, entry, ttlMs);
+    this.#preloads.set(key, entry);
+    return () => this.#cancelPreload(key, entry);
   }
 
-  private parkRuntime(runtime: MountRuntime, ttlMs: number, maxParked: number): void {
-    this.foregroundCuts.delete(runtime.cutId);
+  #parkRuntime(runtime: MountRuntime, ttlMs: number, maxParked?: number): void {
+    this.#_fg.delete(runtime.cutId);
+    runtime.demoteToParked();
     const meta = runtime.getConfirmedMeta();
-    this.scheduler.parkRuntime(runtime, ttlMs, maxParked, meta);
+    this.#scheduler.parkRuntime(runtime, ttlMs, maxParked, meta);
   }
 
   park(
@@ -4502,122 +4432,122 @@ class ClientRuntime implements IvmClient {
     options?: { readonly ttlMs?: number; readonly maxParked?: number },
   ): void {
     const ttlMs = options?.ttlMs ?? 30_000;
-    const maxParked = Math.max(1, options?.maxParked ?? 12);
-    const managed = this.managedHandles.get(mounted);
+    const maxParked = options?.maxParked !== undefined && Number.isFinite(options.maxParked) ? Math.max(1, Math.floor(options.maxParked)) : undefined;
+    const managed = this.#_mH.get(mounted);
     if (managed) {
       managed.park(ttlMs, maxParked);
       return;
     }
     const runtime = mounted as MountRuntime;
-    if (this.disposed || ttlMs <= 0 || !this.mounts.has(runtime.cutId)) {
+    if (this.#disposed || ttlMs <= 0 || !this.mounts.has(runtime.cutId)) {
       mounted.dispose();
       return;
     }
-    this.parkRuntime(runtime, ttlMs, maxParked);
+    this.#parkRuntime(runtime, ttlMs, maxParked);
   }
 
-  private cancelPreload(key: string): void {
-    const entry = this.preloads.get(key);
-    if (!entry) return;
+  #cancelPreload(key: string, expected?: PreloadEntry): void {
+    const entry = this.#preloads.get(key);
+    if (!entry || (expected && entry !== expected)) return;
     clearTimeout(entry.timer);
-    this.preloads.delete(key);
-    if (!entry.adopted && !this.foregroundCuts.has(entry.runtime.cutId)) {
+    this.#preloads.delete(key);
+    if (!entry.adopted && !this.#_fg.has(entry.runtime.cutId)) {
       entry.runtime.dispose();
     }
   }
 
   unregisterMount(runtime: MountRuntime): void {
-    this.foregroundCuts.delete(runtime.cutId);
-    this.scheduler.unregisterCut(runtime.cutId);
+    this.#_fg.delete(runtime.cutId);
+    this.#scheduler.unregisterCut(runtime.cutId);
     this.mounts.delete(runtime.cutId);
-    for (const [key, entry] of this.preloads) {
+    for (const [key, entry] of this.#preloads) {
       if (entry.runtime === runtime) {
         clearTimeout(entry.timer);
-        this.preloads.delete(key);
+        this.#preloads.delete(key);
       }
     }
     this.notifyStatus();
   }
 
   nativeCollection(name: string): Collection<any, string> | undefined {
-    return this.nativeCollections.get(name);
+    return this.#_nCol.get(name);
   }
 
   // ---- mutations ----------------------------------------------------------
 
-  private makeTx(preferredRuntime?: MountRuntime): ClientTx {
+  #makeTx(preferredRuntime?: MountRuntime): ClientTx {
     return {
-      insert: ((t: any, r: AnyRow) => this.txInsert(t, r, preferredRuntime)) as ClientTx["insert"],
-      update: ((t: any, k: string, fn: (r: AnyRow) => AnyRow) => this.txUpdate(t, k, fn, preferredRuntime)) as ClientTx["update"],
-      patch: ((t: any, k: string, p: Record<string, unknown>) => this.txUpdate(t, k, (r) => ({ ...r, ...p }), preferredRuntime)) as ClientTx["patch"],
-      upsert: ((t: any, r: AnyRow) => this.txUpsert(t, r, preferredRuntime)) as ClientTx["upsert"],
-      delete: ((t: any, k: string) => this.txDelete(t, k, preferredRuntime)) as ClientTx["delete"],
-      batch: (fn) => this.txBatch(fn, preferredRuntime),
+      insert: ((t: any, r: AnyRow) => this.#txInsert(t, r, preferredRuntime)) as ClientTx["insert"],
+      update: ((t: any, k: string, fn: (r: AnyRow) => AnyRow) => this.#txUpdate(t, k, fn, preferredRuntime)) as ClientTx["update"],
+      patch: ((t: any, k: string, p: Record<string, unknown>) => this.#txUpdate(t, k, (r) => ({ ...r, ...p }), preferredRuntime)) as ClientTx["patch"],
+      upsert: ((t: any, r: AnyRow) => this.#txUpsert(t, r, preferredRuntime)) as ClientTx["upsert"],
+      delete: ((t: any, k: string) => this.#txDelete(t, k, preferredRuntime)) as ClientTx["delete"],
+      batch: (fn) => this.#txBatch(fn, preferredRuntime),
     };
   }
 
   txFor(runtime: MountRuntime): ClientTx {
-    return this.makeTx(runtime);
+    return this.#makeTx(runtime);
   }
 
-  private runtimeMirrorFor(runtime: MountRuntime, tableName: string): ManualCollection | undefined {
+  #runtimeMirrorFor(runtime: MountRuntime, tableName: string): ManualCollection | undefined {
     if (!runtime.remote || runtime.plan.serverAggregate) return undefined;
     return runtime.allMirrors().find((m) => m.meta.name === tableName);
   }
 
-  private ensureSubmissionTracker(): SubmissionTracker {
+  #_subTrk(): SubmissionTracker {
     const existing = getClientSubmissionTracker(this);
     if (existing) return existing;
-    if (!this.ownSubmissionTracker) {
-      this.ownSubmissionTracker = createSubmissionTracker(this);
+    if (!this.#_subT) {
+      this.#_subT = createSubmissionTracker(this);
     }
-    return this.ownSubmissionTracker;
+    return this.#_subT;
   }
 
   get pending(): PendingSelectors {
-    return this.ensureSubmissionTracker().pending;
+    return this.#_subTrk().pending;
   }
 
   get submissions(): SubmissionSelectors {
-    return this.ensureSubmissionTracker().submissions;
+    return this.#_subTrk().submissions;
   }
 
-  private findServerTarget(tableName: string, key?: string): {
+  #findServerTarget(tableName: string, key?: string): {
     runtime: MountRuntime;
     manual: ManualCollection;
     meta: TableMeta;
   } | undefined {
     if (key !== undefined) {
       for (const runtime of this.mounts.values()) {
-        if (this.isUnadoptedPreload(runtime)) continue;
-        const manual = this.runtimeMirrorFor(runtime, tableName);
+        if (this.#_isPre(runtime)) continue;
+        const manual = this.#runtimeMirrorFor(runtime, tableName);
         if (manual && manual.collection.has(key)) return { runtime, manual, meta: manual.meta };
       }
       return undefined;
     }
     for (const runtime of this.mounts.values()) {
-      if (this.isUnadoptedPreload(runtime)) continue;
-      const manual = this.runtimeMirrorFor(runtime, tableName);
+      if (this.#_isPre(runtime)) continue;
+      const manual = this.#runtimeMirrorFor(runtime, tableName);
       if (manual) return { runtime, manual, meta: manual.meta };
     }
     return undefined;
   }
 
-  private resolveServerMeta(tableOrName: Table<any, any> | string): TableMeta | undefined {
+  #resolveServerMeta(tableOrName: Table<any, any> | string): TableMeta | undefined {
     const explicit = tableMetaOf(tableOrName);
     if (explicit) return explicit;
-    const target = this.findServerTarget(tableNameOf(tableOrName));
+    const target = this.#findServerTarget(tableNameOf(tableOrName));
     return target?.meta ?? this.tableMetas.get(tableNameOf(tableOrName));
   }
 
-  private isLocalTable(table: Table<any, any> | string): boolean {
+  #isLocalTable(table: Table<any, any> | string): boolean {
     const name = tableNameOf(table);
     const descriptorMeta = tableMetaOf(table);
     if (descriptorMeta) return descriptorMeta.kind === "local";
-    return this.localCollections.has(name) && !this.findServerTarget(name);
+    return this.localCollections.has(name) && !this.#findServerTarget(name);
   }
 
-  private findTargetFor(
+  #findTargetFor(
     table: Table<any, any> | string,
     preferredRuntime?: MountRuntime,
     key?: string,
@@ -4626,15 +4556,15 @@ class ClientRuntime implements IvmClient {
     const descriptorMeta = tableMetaOf(table);
     if (descriptorMeta?.kind === "local") return undefined;
     if (preferredRuntime && this.mounts.has(preferredRuntime.cutId)) {
-      const manual = this.runtimeMirrorFor(preferredRuntime, name);
+      const manual = this.#runtimeMirrorFor(preferredRuntime, name);
       if (manual && (key === undefined || manual.collection.has(key))) {
         return { runtime: preferredRuntime, manual, meta: manual.meta };
       }
     }
-    return this.findServerTarget(name, key);
+    return this.#findServerTarget(name, key);
   }
 
-  private updateCollection(coll: Collection<any, string>, key: string, fn: (row: AnyRow) => AnyRow): TxResult {
+  #updateCollection(coll: Collection<any, string>, key: string, fn: (row: AnyRow) => AnyRow): TxResult {
     return attemptTx(() =>
       coll.update(key, (draft: any) => {
         const prev = clean({ ...draft } as AnyRow);
@@ -4643,24 +4573,24 @@ class ClientRuntime implements IvmClient {
     );
   }
 
-  private localOrNative(table: Table<any, any> | string): Collection<any, string> | undefined {
+  #localOrNative(table: Table<any, any> | string): Collection<any, string> | undefined {
     const name = tableNameOf(table);
-    if (this.isLocalTable(table)) {
+    if (this.#isLocalTable(table)) {
       let local = this.localCollections.get(name);
       if (!local && typeof table !== "string") {
         const meta = getTableMeta(table);
-        if (meta.collection) local = this.registerLocal(meta, [], "ivm:local:dyn");
+        if (meta.collection) local = this.#registerLocal(meta, [], "ivm:local:dyn");
       }
       if (!local) throw new Error(`Unknown local table "${name}"`);
       return local;
     }
-    return this.nativeCollections.get(name);
+    return this.#_nCol.get(name);
   }
 
-  private assertWritableTxTarget(table: unknown): void {
+  #_chkWr(table: unknown): void {
     if (isNativeSource(table)) {
       throw new Error(
-        `Native TanStack DB collections ("${getSourceId(table)}") use their own native write/transaction API (collection.insert/update/delete or createTransaction) and cannot be mutated through client.tx.`,
+        `Native collection "${getSourceId(table)}": use its native write/transaction API.`,
       );
     }
     if (
@@ -4668,35 +4598,35 @@ class ClientRuntime implements IvmClient {
       typeof table === "object" &&
       ("plan" in table || isDerivedView(table) || isDerivedValue(table))
     ) {
-      throw new Error("Views and derived results are read-only and cannot be mutated directly.");
+      throw new Error("Views and derived results are read-only.");
     }
   }
 
-  private txInsert(
+  #txInsert(
     table: Table<any, any> | string,
     row: AnyRow,
     preferredRuntime?: MountRuntime,
   ): TxResult {
-    this.assertWritableTxTarget(table);
+    this.#_chkWr(table);
     const name = tableNameOf(table);
-    const meta = this.resolveServerMeta(table) ?? this.localMetas.get(name);
+    const meta = this.#resolveServerMeta(table) ?? this.localMetas.get(name);
     const cleanValue = clean(prepareInsertRow(meta, row));
-    const direct = this.localOrNative(table);
+    const direct = this.#localOrNative(table);
     if (direct) {
-      const isLocal = this.isLocalTable(table);
+      const isLocal = this.#isLocalTable(table);
       const localMeta = isLocal ? (meta ?? this.localMetas.get(name)) : undefined;
       const key = localMeta ? String(localMeta.getKey(cleanValue)) : String(cleanValue.id ?? "");
       if (isLocal && localMeta) {
-        this.evictLocalMaxRowsBeforeInsert(localMeta, direct, key, cleanValue);
+        this.#_evictMax(localMeta, direct, key, cleanValue);
       }
       const res = attemptTx(() => direct.insert(cleanValue as any));
       if (isLocal && localMeta && direct.has(key)) {
-        this.getLocalOrder(localMeta.name).add(key);
-        this.scheduleLocalTtl(localMeta, key, cleanValue);
+        this.#getLocalOrder(localMeta.name).add(key);
+        this.#scheduleLocalTtl(localMeta, key, cleanValue);
       }
       return res;
     }
-    const target = this.findTargetFor(table, preferredRuntime);
+    const target = this.#findTargetFor(table, preferredRuntime);
     if (target) {
       target.runtime.clearRejection(String(target.meta.getKey(cleanValue)));
       return attemptTx(() => target.manual.collection.insert(cleanValue as any));
@@ -4705,67 +4635,62 @@ class ClientRuntime implements IvmClient {
     return txResultFromPromise(this.sendMutation(undefined, name, { op: "insert", key, row: cleanValue }));
   }
 
-  private txUpdate(
+  #txUpdate(
     table: Table<any, any> | string,
     key: string,
     fn: (row: AnyRow) => AnyRow,
     preferredRuntime?: MountRuntime,
   ): TxResult {
-    this.assertWritableTxTarget(table);
-    const direct = this.localOrNative(table);
+    this.#_chkWr(table);
+    const direct = this.#localOrNative(table);
     if (direct) {
-      const isLocal = this.isLocalTable(table);
+      const isLocal = this.#isLocalTable(table);
       const localMeta = isLocal
         ? (this.localMetas.get(tableNameOf(table)) ?? tableMetaOf(table))
         : undefined;
       let capturedNext: AnyRow | undefined;
-      const res = this.updateCollection(direct, key, (prev) => {
+      const res = this.#updateCollection(direct, key, (prev) => {
         const next = fn(prev) ?? prev;
         capturedNext = clean(next);
         return next;
       });
       if (isLocal && localMeta && capturedNext !== undefined && direct.has(key)) {
-        this.scheduleLocalTtl(localMeta, key, capturedNext);
+        this.#scheduleLocalTtl(localMeta, key, capturedNext);
       }
       return res;
     }
-    const target = this.findTargetFor(table, preferredRuntime, key);
+    const target = this.#findTargetFor(table, preferredRuntime, key);
     if (target) {
       target.runtime.clearRejection(key);
-      return this.updateCollection(target.manual.collection, key, fn);
+      return this.#updateCollection(target.manual.collection, key, fn);
     }
-    const meta = this.resolveServerMeta(table);
-    const prev = (meta ? this.findServerRow(meta, key) : undefined) ?? {};
+    const meta = this.#resolveServerMeta(table);
+    const prev = (meta ? this.#findServerRow(meta, key) : undefined) ?? {};
     const baseVersion = baseVersionOf(meta, prev);
     return txResultFromPromise(
-      this.sendMutation(undefined, tableNameOf(table), {
-        op: "update",
-        key,
-        row: clean(fn(prev)),
-        ...(baseVersion !== undefined ? { baseVersion } : {}),
-      }),
+      this.sendMutation(undefined, tableNameOf(table), compactObj({ op: "update" as const, key, row: clean(fn(prev)), baseVersion }) as any),
     );
   }
 
-  private txUpsert(
+  #txUpsert(
     table: Table<any, any> | string,
     row: AnyRow,
     preferredRuntime?: MountRuntime,
   ): TxResult {
-    this.assertWritableTxTarget(table);
+    this.#_chkWr(table);
     const name = tableNameOf(table);
-    const meta = this.resolveServerMeta(table) ?? this.localMetas.get(name);
+    const meta = this.#resolveServerMeta(table) ?? this.localMetas.get(name);
     const prepared = prepareInsertRow(meta, row);
     const cleaned = clean(prepared);
     const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
     const coll =
-      this.localOrNative(table) ?? this.findTargetFor(table, preferredRuntime, key)?.manual.collection;
+      this.#localOrNative(table) ?? this.#findTargetFor(table, preferredRuntime, key)?.manual.collection;
     return coll?.has(key)
-      ? this.txUpdate(table, key, () => cleaned, preferredRuntime)
-      : this.txInsert(table, prepared, preferredRuntime);
+      ? this.#txUpdate(table, key, () => cleaned, preferredRuntime)
+      : this.#txInsert(table, prepared, preferredRuntime);
   }
 
-  private txBatch(
+  #txBatch(
     fn: (tx: BatchTxBuilder) => void,
     preferredRuntime?: MountRuntime,
   ): TxResult {
@@ -4789,7 +4714,7 @@ class ClientRuntime implements IvmClient {
     if (queued.length === 0) return txResultFromPromise(Promise.resolve());
 
     for (const item of queued) {
-      this.assertWritableTxTarget(item.table);
+      this.#_chkWr(item.table);
     }
 
     const wireOps: BatchMutationOp[] = [];
@@ -4802,32 +4727,55 @@ class ClientRuntime implements IvmClient {
       const stage = stagedServer.get(tableName);
       if (stage?.has(key)) return stage.get(key) ?? undefined;
       const meta = this.tableMetas.get(tableName);
-      return meta ? this.findServerRow(meta, key) : undefined;
+      return meta ? this.#findServerRow(meta, key) : undefined;
     };
     const writeStage = (tableName: string, key: string, row: AnyRow | null) => {
-      let stage = stagedServer.get(tableName);
-      if (!stage) stagedServer.set(tableName, (stage = new Map()));
-      stage.set(key, row);
+      getOr(stagedServer, tableName, () => new Map()).set(key, row);
+    };
+    const pushOp = (
+      op: BatchMutationOp,
+      target: { runtime: MountRuntime; manual: ManualCollection; meta: TableMeta } | undefined,
+      apply: () => TxResult,
+    ) => {
+      wireOps.push(op);
+      if (target) {
+        touchedRuntimes.push({ runtime: target.runtime, key: op.key });
+        optimisticApplies.push(apply);
+      }
     };
 
     for (const item of queued) {
       const name = tableNameOf(item.table);
-      if (this.isLocalTable(item.table) || this.nativeCollections.has(name)) {
+      if (this.#isLocalTable(item.table) || this.#_nCol.has(name)) {
         localOps.push(() =>
           item.kind === "insert"
-            ? this.txInsert(item.table, item.row, preferredRuntime)
+            ? this.#txInsert(item.table, item.row, preferredRuntime)
             : item.kind === "upsert"
-              ? this.txUpsert(item.table, item.row, preferredRuntime)
+              ? this.#txUpsert(item.table, item.row, preferredRuntime)
               : item.kind === "update"
-                ? this.txUpdate(item.table, item.key, item.fn, preferredRuntime)
-                : this.txDelete(item.table, item.key, preferredRuntime),
+                ? this.#txUpdate(item.table, item.key, item.fn, preferredRuntime)
+                : this.#txDelete(item.table, item.key, preferredRuntime),
         );
         continue;
       }
 
       const lookupKey = item.kind === "update" || item.kind === "delete" ? item.key : undefined;
-      const target = this.findTargetFor(item.table, preferredRuntime, lookupKey);
-      const meta = target?.meta ?? this.resolveServerMeta(item.table);
+      const target = this.#findTargetFor(item.table, preferredRuntime, lookupKey);
+      const meta = target?.meta ?? this.#resolveServerMeta(item.table);
+      const emitOp = (
+        op: "insert" | "update" | "delete",
+        key: string,
+        row: AnyRow | undefined,
+        baseVersion: string | number | undefined,
+        apply: () => TxResult,
+      ) => {
+        writeStage(name, key, row ?? null);
+        pushOp(
+          compactObj({ table: name, op, key, row, baseVersion }) as BatchMutationOp,
+          target,
+          apply,
+        );
+      };
 
       if (item.kind === "insert" || item.kind === "upsert") {
         const prepared = prepareInsertRow(meta, item.row);
@@ -4835,52 +4783,23 @@ class ClientRuntime implements IvmClient {
         const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
         const prevRow = readServerRow(name, key);
         const isUpdate = item.kind === "upsert" && prevRow !== undefined;
-        const baseVersion = isUpdate ? baseVersionOf(meta, prevRow) : undefined;
-        writeStage(name, key, cleaned);
-        wireOps.push({
-          table: name,
-          op: isUpdate ? "update" : "insert",
+        emitOp(
+          isUpdate ? "update" : "insert",
           key,
-          row: cleaned,
-          ...(baseVersion !== undefined ? { baseVersion } : {}),
-        });
-        if (target) {
-          touchedRuntimes.push({ runtime: target.runtime, key });
-          optimisticApplies.push(() =>
-            isUpdate
-              ? this.txUpdate(item.table, key, () => cleaned, target.runtime)
-              : this.txInsert(item.table, prepared, target.runtime),
-          );
-        }
+          cleaned,
+          isUpdate ? baseVersionOf(meta, prevRow) : undefined,
+          () => (isUpdate ? this.#txUpdate(item.table, key, () => cleaned, target!.runtime) : this.#txInsert(item.table, prepared, target!.runtime)),
+        );
       } else if (item.kind === "update") {
         const prevRow = readServerRow(name, item.key) ?? {};
-        const baseVersion = baseVersionOf(meta, prevRow);
         const next = clean(item.fn(prevRow));
-        writeStage(name, item.key, next);
-        wireOps.push({
-          table: name,
-          op: "update",
-          key: item.key,
-          row: next,
-          ...(baseVersion !== undefined ? { baseVersion } : {}),
-        });
-        if (target) {
-          touchedRuntimes.push({ runtime: target.runtime, key: item.key });
-          optimisticApplies.push(() => this.txUpdate(item.table, item.key, () => next, target.runtime));
-        }
+        emitOp("update", item.key, next, baseVersionOf(meta, prevRow), () =>
+          this.#txUpdate(item.table, item.key, () => next, target!.runtime),
+        );
       } else {
-        const baseVersion = baseVersionOf(meta, readServerRow(name, item.key));
-        writeStage(name, item.key, null);
-        wireOps.push({
-          table: name,
-          op: "delete",
-          key: item.key,
-          ...(baseVersion !== undefined ? { baseVersion } : {}),
-        });
-        if (target) {
-          touchedRuntimes.push({ runtime: target.runtime, key: item.key });
-          optimisticApplies.push(() => this.txDelete(item.table, item.key, target.runtime));
-        }
+        emitOp("delete", item.key, undefined, baseVersionOf(meta, readServerRow(name, item.key)), () =>
+          this.#txDelete(item.table, item.key, target!.runtime),
+        );
       }
     }
 
@@ -4889,52 +4808,27 @@ class ClientRuntime implements IvmClient {
       return txResultFromPromise(Promise.all(localResults.map((r) => r.settled)));
     }
 
-    const clientSeq = ++this.clientSeq;
-    const epoch = this.sessionEpoch;
-    const batchPromise = new Promise<unknown>((resolve, reject) => {
-      this.pendingAcks.set(clientSeq, {
-        resolve,
-        reject,
-        onReject: (cause) => {
-          for (const { runtime, key } of touchedRuntimes) runtime.markRejected(key, cause);
-        },
-        onSuccess: () => {
-          for (const { runtime, key } of touchedRuntimes) runtime.clearRejection(key);
-        },
-        table: "@batch",
-        key: wireOps.map((o) => `${o.table}:${o.key}`).join(","),
-        op: "batch",
-        epoch,
-      });
-      this.notifyStatus();
-      this.emitEvent({
-        type: "mutation:send",
-        clientSeq,
-        table: "@batch",
-        op: "update",
-        key: wireOps.map((o) => `${o.table}:${o.key}`).join(","),
-      });
-      if (this.transportOnline) {
-        this.activeMutationHolds.set(
-          clientSeq,
-          this.scheduler.acquireHold("mutation", "critical", false),
-        );
-      }
-      try {
-        this.transport.send({
-          type: "mutateBatch",
-          clientSeq,
-          clientId: this.clientInstanceId,
-          ops: wireOps,
+    const clientSeq = ++this.#_cSeq;
+    const batchKey = wireOps.map((o) => `${o.table}:${o.key}`).join(",");
+    const batchPromise = this.#dispatchTracked(
+      false,
+      clientSeq,
+      (resolve, reject) => {
+        this.#_pAck.set(clientSeq, {
+          resolve,
+          reject,
+          onReject: (cause) => touchedRuntimes.forEach(({ runtime, key }) => runtime.markRejected(key, cause)),
+          onSuccess: () => touchedRuntimes.forEach(({ runtime, key }) => runtime.clearRejection(key)),
+          table: "@batch",
+          key: batchKey,
+          op: "batch",
+          epoch: this.#_sEp,
+          createdAt: Date.now(),
         });
-      } catch (error) {
-        this.activeMutationHolds.get(clientSeq)?.();
-        this.activeMutationHolds.delete(clientSeq);
-        this.pendingAcks.delete(clientSeq);
-        this.notifyStatus();
-        reject(error);
-      }
-    });
+        this.emitEvent({ type: "mutation:send", clientSeq, table: "@batch", op: "update", key: batchKey });
+      },
+      { type: "mutateBatch", clientSeq, clientId: this.#_cid, ops: wireOps },
+    );
     batchPromise.catch(() => {});
 
     const mirrorResults: TxResult[] = [];
@@ -4958,47 +4852,71 @@ class ClientRuntime implements IvmClient {
     );
   }
 
-  private txDelete(
+  #txDelete(
     table: Table<any, any> | string,
     key: string,
     preferredRuntime?: MountRuntime,
   ): TxResult {
-    this.assertWritableTxTarget(table);
-    const direct = this.localOrNative(table);
+    this.#_chkWr(table);
+    const direct = this.#localOrNative(table);
     if (direct) {
-      if (this.isLocalTable(table)) {
+      if (this.#isLocalTable(table)) {
         const name = tableNameOf(table);
-        this.localInsertionOrder.get(name)?.delete(key);
-        this.cancelLocalTimer(name, key);
+        this.#_lOrd.get(name)?.delete(key);
+        this.#cancelLocalTimer(name, key);
       }
       return attemptTx(() => direct.delete(key));
     }
-    const target = this.findTargetFor(table, preferredRuntime, key);
+    const target = this.#findTargetFor(table, preferredRuntime, key);
     if (target) {
       target.runtime.clearRejection(key);
       return attemptTx(() => target.manual.collection.delete(key));
     }
-    const meta = this.resolveServerMeta(table);
-    const baseVersion = baseVersionOf(meta, meta ? this.findServerRow(meta, key) : undefined);
+    const meta = this.#resolveServerMeta(table);
+    const baseVersion = baseVersionOf(meta, meta ? this.#findServerRow(meta, key) : undefined);
     return txResultFromPromise(
-      this.sendMutation(undefined, tableNameOf(table), {
-        op: "delete",
-        key,
-        ...(baseVersion !== undefined ? { baseVersion } : {}),
-      }),
+      this.sendMutation(undefined, tableNameOf(table), compactObj({ op: "delete" as const, key, baseVersion }) as any),
     );
   }
 
-  private findServerRow(meta: TableMeta, key: string): AnyRow | undefined {
+  #findServerRow(meta: TableMeta, key: string): AnyRow | undefined {
     for (const runtime of this.mounts.values()) {
-      if (this.isUnadoptedPreload(runtime)) continue;
-      const row = this.runtimeMirrorFor(runtime, meta.name)?.collection.get(key);
+      if (this.#_isPre(runtime)) continue;
+      const row = this.#runtimeMirrorFor(runtime, meta.name)?.collection.get(key);
       if (row) return clean(row as AnyRow);
     }
     return undefined;
   }
 
   // ---- wire ---------------------------------------------------------------
+
+  #dispatchTracked<T>(
+    isAction: boolean,
+    clientSeq: number,
+    register: (resolve: (v: T) => void, reject: (e: unknown) => void) => void,
+    wireMsg: any,
+    onSendError?: () => void,
+  ): Promise<T> {
+    const holds = isAction ? this.#_aHld : this.#_mHld;
+    const map = isAction ? this.#_pAct : this.#_pAck;
+    return new Promise<T>((resolve, reject) => {
+      register(resolve, reject);
+      this.notifyStatus();
+      if (this.#_tOn) {
+        holds.set(clientSeq, this.#scheduler.acquireHold("mutation", "critical", false));
+      }
+      try {
+        this.transport.send(wireMsg);
+      } catch (error) {
+        onSendError?.();
+        holds.get(clientSeq)?.();
+        holds.delete(clientSeq);
+        map.delete(clientSeq);
+        this.notifyStatus();
+        reject(error);
+      }
+    });
+  }
 
   sendMutation(
     runtime: MountRuntime | undefined,
@@ -5011,343 +4929,247 @@ class ClientRuntime implements IvmClient {
     },
   ): Promise<unknown> {
     const table = typeof meta === "string" ? meta : meta.name;
-    const clientSeq = ++this.clientSeq;
+    const clientSeq = ++this.#_cSeq;
     const chainKey = `${table}:${message.key}`;
     let wireBaseVersion = message.baseVersion;
     let wireBaseClientSeq: number | undefined;
-    const prevChain = this.pendingVersionChain.get(chainKey);
+    const prevChain = this.#_vCh.get(chainKey);
     if (message.op !== "insert" && wireBaseVersion !== undefined) {
       if (prevChain) {
         wireBaseVersion = prevChain.expectedVersion;
         wireBaseClientSeq = prevChain.lastClientSeq;
       }
       if (message.op === "update" && typeof wireBaseVersion === "number") {
-        this.pendingVersionChain.set(chainKey, {
+        this.#_vCh.set(chainKey, {
           expectedVersion: wireBaseVersion + 1,
           lastClientSeq: clientSeq,
         });
       } else if (message.op === "delete") {
-        this.pendingVersionChain.delete(chainKey);
+        this.#_vCh.delete(chainKey);
       }
     }
     const releaseChain = () => {
-      if (this.pendingVersionChain.get(chainKey)?.lastClientSeq === clientSeq) {
-        this.pendingVersionChain.delete(chainKey);
+      if (this.#_vCh.get(chainKey)?.lastClientSeq === clientSeq) {
+        this.#_vCh.delete(chainKey);
       }
     };
-    const epoch = this.sessionEpoch;
-    return new Promise((resolve, reject) => {
-      this.pendingAcks.set(clientSeq, {
-        resolve: (val) => {
-          releaseChain();
-          resolve(val);
-        },
-        reject: (err) => {
-          releaseChain();
-          reject(err);
-        },
-        ...(runtime
-          ? {
-              onReject: (cause) => runtime.markRejected(message.key, cause),
-              onSuccess: () => runtime.clearRejection(message.key),
-            }
-          : {}),
-        table,
-        key: message.key,
-        op: message.op,
-        epoch,
-      });
-      this.notifyStatus();
-      this.emitEvent({
-        type: "mutation:send",
-        clientSeq,
-        table,
-        op: message.op,
-        key: message.key,
-      });
-      if (this.transportOnline) {
-        this.activeMutationHolds.set(
-          clientSeq,
-          this.scheduler.acquireHold("mutation", "critical", false),
-        );
-      }
-      try {
-        this.transport.send({
-          type: "mutate",
-          clientSeq,
-          clientId: this.clientInstanceId,
+    return this.#dispatchTracked(
+      false,
+      clientSeq,
+      (resolve, reject) => {
+        this.#_pAck.set(clientSeq, {
+          resolve: (val) => {
+            releaseChain();
+            resolve(val);
+          },
+          reject: (err) => {
+            releaseChain();
+            reject(err);
+          },
+          ...(runtime
+            ? {
+                onReject: (cause) => runtime.markRejected(message.key, cause),
+                onSuccess: () => runtime.clearRejection(message.key),
+              }
+            : {}),
           table,
-          op: message.op,
           key: message.key,
-          ...(message.row !== undefined ? { row: message.row } : {}),
-          ...(wireBaseVersion !== undefined ? { baseVersion: wireBaseVersion } : {}),
-          ...(wireBaseClientSeq !== undefined ? { baseClientSeq: wireBaseClientSeq } : {}),
+          op: message.op,
+          epoch: this.#_sEp,
+          createdAt: Date.now(),
         });
-      } catch (error) {
-        releaseChain();
-        this.activeMutationHolds.get(clientSeq)?.();
-        this.activeMutationHolds.delete(clientSeq);
-        this.pendingAcks.delete(clientSeq);
-        this.notifyStatus();
-        reject(error);
-      }
-    });
+        this.emitEvent({ type: "mutation:send", clientSeq, table, op: message.op, key: message.key });
+      },
+      compactObj({
+        type: "mutate",
+        clientSeq,
+        clientId: this.#_cid,
+        table,
+        op: message.op,
+        key: message.key,
+        row: message.row,
+        baseVersion: wireBaseVersion,
+        baseClientSeq: wireBaseClientSeq,
+      }),
+      releaseChain,
+    );
   }
 
   action<Input, Output>(
     actionDef: ActionDef<Input, Output>,
     input: Input,
   ): ActionResult<Output> {
-    if (this.disposed) {
-      const rejected = Promise.reject(new Error("Client is disposed"));
-      rejected.catch(() => {});
-      return {
-        settled: rejected,
-        then: (f, r) => rejected.then(f, r),
-        catch: (r) => rejected.catch(r),
-      };
-    }
-    const clientSeq = ++this.clientSeq;
-    const epoch = this.sessionEpoch;
-    const settled = new Promise<Output>((resolve, reject) => {
-      // Register BEFORE transport.send so synchronous offline rejections resolve cleanly.
-      this.pendingActions.set(clientSeq, {
-        action: actionDef.name,
-        epoch,
-        resolve,
-        reject,
-      });
-      this.notifyStatus();
-      this.emitEvent({
-        type: "action:send",
+    if (this.#disposed) return actionResultOf(Promise.reject(new Error("Client is disposed")));
+    const clientSeq = ++this.#_cSeq;
+    return actionResultOf(
+      this.#dispatchTracked<Output>(
+        true,
         clientSeq,
-        action: actionDef.name,
-      });
-      if (this.transportOnline) {
-        this.activeActionHolds.set(
-          clientSeq,
-          this.scheduler.acquireHold("mutation", "critical", false),
-        );
-      }
-      try {
-        this.transport.send({
+        (resolve, reject) => {
+          this.#_pAct.set(clientSeq, {
+            action: actionDef.name,
+            epoch: this.#_sEp,
+            createdAt: Date.now(),
+            resolve,
+            reject,
+          });
+          this.emitEvent({ type: "action:send", clientSeq, action: actionDef.name });
+        },
+        compactObj({
           type: "action",
           clientSeq,
-          clientId: this.clientInstanceId,
+          clientId: this.#_cid,
           action: actionDef.name,
           input,
-          ...(actionDef.idempotent ? { idempotent: true } : {}),
-        });
-      } catch (error) {
-        this.activeActionHolds.get(clientSeq)?.();
-        this.activeActionHolds.delete(clientSeq);
-        this.pendingActions.delete(clientSeq);
-        this.notifyStatus();
-        reject(error);
-      }
-    });
-    settled.catch(() => {});
-    return {
-      settled,
-      then: (onfulfilled, onrejected) => settled.then(onfulfilled, onrejected),
-      catch: (onrejected) => settled.catch(onrejected),
-    };
+          idempotent: actionDef.idempotent ? true : undefined,
+        }),
+      ),
+    );
   }
 
   resetSession(options: ResetSessionOptions = {}): void {
-    if (this.disposed) return;
+    if (this.#disposed) return;
     // Invalidate session generation & cancel all scheduled jobs/timers/permits FIRST!
-    this.sessionEpoch += 1;
-    this.scheduler.resetSession("session-reset");
-    this.releaseAllPendingNetworkHolds();
+    this.#_sEp += 1;
+    this.#scheduler.resetSession("session-reset");
+    this.#_relNetH();
     // Reject late callbacks from prior account / session before rebinding
-    for (const [seq, pending] of [...this.pendingAcks]) {
-      this.pendingAcks.delete(seq);
-      pending.reject(new Error("Session reset before mutation settled"));
-    }
-    for (const [seq, pending] of [...this.pendingActions]) {
-      this.pendingActions.delete(seq);
-      pending.reject(new Error("Session reset before action settled"));
-    }
-    // 1. Evict ALL parked BFCache / preloaded cuts immediately (zero cross-user leakage!)
-    for (const key of [...this.preloads.keys()]) {
-      this.cancelPreload(key);
-    }
-    // 2. Clear hydration cache
-    this.hydratedTables.clear();
-    this.hydratedWatermark = 0n;
-    this.pendingVersionChain.clear();
-    this.rejectedCompiledViews.clear();
-
-    // 3. Optionally wipe local tables and/or re-prefix persisted local storage
-    const keepNames = new Set<string>();
-    if (options.clearLocal && typeof options.clearLocal === "object") {
-      for (const tbl of options.clearLocal.keep ?? []) {
-        keepNames.add(tableNameOf(tbl));
+    const rejectAll = (map: Map<number, { reject(err: unknown): void }>, label: string) => {
+      for (const [seq, p] of [...map]) {
+        map.delete(seq);
+        p.reject(new Error(`Session reset before ${label} settled`));
       }
-    }
+    };
+    rejectAll(this.#_pAck, "mutation");
+    rejectAll(this.#_pAct, "action");
+    (this.transport as { resetSession?: () => void }).resetSession?.();
+    for (const key of [...this.#preloads.keys()]) this.#cancelPreload(key);
+    this.#_hyd.clear();
+    this.#_hydK.clear();
+    this.#_hydWm = 0n;
+    this.#_wm = 0n;
+    this.#_vCh.clear();
+    this.#_rejV.clear();
+
+    const keepNames = new Set<string>(
+      options.clearLocal && typeof options.clearLocal === "object"
+        ? (options.clearLocal.keep ?? []).map(tableNameOf)
+        : [],
+    );
+    const isPreserved = (name: string) =>
+      keepNames.has(name) ||
+      (this.localMetas.get(name) as { persistScope?: string } | undefined)?.persistScope === "device";
     if (options.clearLocal) {
       for (const [name, coll] of this.localCollections) {
+        if (isPreserved(name) || this.#_extL.has(name)) continue;
         const meta = this.localMetas.get(name);
-        if (
-          keepNames.has(name) ||
-          this.externalLocalNames.has(name) ||
-          (meta as { persistScope?: string } | undefined)?.persistScope === "device"
-        ) {
-          continue;
-        }
-        this.clearLocalTimers(name);
-        this.localInsertionOrder.get(name)?.clear();
+        this.#clearLocalTimers(name);
+        this.#_lOrd.get(name)?.clear();
         for (const row of [...(coll.toArray as AnyRow[])]) {
-          try {
-            const k = meta ? String(meta.getKey(row)) : String(row.id ?? "");
-            coll.delete(k);
-          } catch {
-            /* ignore */
-          }
+          tryCall(() => coll.delete(meta ? String(meta.getKey(row)) : String(row.id ?? "")));
         }
-        const singletonInfo = this.localSingletonInitials.get(name);
-        if (singletonInfo) {
-          try {
-            coll.insert({
-              ...singletonInfo.initial,
-              [singletonInfo.keyColumn]: singletonInfo.key,
-            } as any);
-          } catch {
-            /* ignore */
-          }
-        }
+        const s = this.#_sInit.get(name);
+        if (s) tryCall(() => coll.insert({ ...s.initial, [s.keyColumn]: s.key } as any));
       }
-      // Clear persisted storage AFTER resetting local collections so subscribeChanges
-      // doesn't re-write default/empty rows back into the old storage key!
-      for (const [name, handle] of this.persistenceHandles) {
-        const meta = this.localMetas.get(name);
-        if (keepNames.has(name) || (meta as { persistScope?: string } | undefined)?.persistScope === "device") continue;
-        handle.clear();
+      for (const [name, handle] of this.#_pers) {
+        if (!isPreserved(name)) handle.clear();
       }
     }
     if (options.storagePrefix !== undefined) {
-      for (const [name, handle] of this.persistenceHandles) {
+      for (const [name, handle] of this.#_pers) {
         if (!keepNames.has(name)) handle.setPrefix(options.storagePrefix);
       }
     }
 
-    // 4. Clear server mirror caches & resubscribe all active cuts under the new session
     for (const runtime of [...this.mounts.values()]) {
-      if (!this.isUnadoptedPreload(runtime)) runtime.resetForSession();
+      if (!this.#_isPre(runtime)) runtime.resetForSession();
     }
-
-    // 5. Trigger transport reconnect if supported (e.g. SSE with updated auth cookie/header)
-    const reconnect = (this.transport as { reconnect?: () => void }).reconnect;
-    if (typeof reconnect === "function") {
-      try {
-        reconnect();
-      } catch {
-        /* ignore */
-      }
-    }
+    tryCall((this.transport as { reconnect?: () => void }).reconnect);
 
     this.notifyStatus();
     this.emitEvent({ type: "session:reset" });
   }
 
-  private sendPresence(room: string, op: "join" | "update" | "leave", data?: AnyRow): void {
-    sendSafe(this.transport, {
-      type: "presence",
-      room,
-      peerId: this.clientInstanceId,
-      op,
-      ...(data ? { data } : {}),
-    });
+  #sendPresence(room: string, op: "join" | "update" | "leave", data?: AnyRow): void {
+    sendSafe(this.transport, compactObj({ type: "presence", room, peerId: this.#_cid, op, data }));
+  }
+
+  #notifyPresence(state: {
+    readonly peers: Map<string, Record<string, unknown>>;
+    readonly listeners: Set<(peers: ReadonlyMap<string, Record<string, unknown>>) => void>;
+  }): void {
+    notifySet(state.listeners, new Map(state.peers));
   }
 
   presence<TData extends Record<string, unknown> = Record<string, unknown>>(
     room: string,
     initialData: TData = {} as TData,
   ): PresenceRoomHandle<TData> {
-    let state = this.presenceRooms.get(room);
+    let state = this.#_pres.get(room);
     if (!state) {
       state = { peers: new Map(), listeners: new Set(), ownData: { ...initialData }, joined: false };
-      this.presenceRooms.set(room, state);
+      this.#_pres.set(room, state);
     } else {
       state.ownData = { ...state.ownData, ...initialData };
     }
-    const peerId = this.clientInstanceId;
+    const peerId = this.#_cid;
     state.peers.set(peerId, { ...state.ownData });
     if (!state.joined) {
       state.joined = true;
-      this.sendPresence(room, "join", { ...state.ownData });
+      this.#sendPresence(room, "join", { ...state.ownData });
     }
     const subscribePeers = (listener: (peers: ReadonlyMap<string, Readonly<TData>>) => void) => {
       state!.listeners.add(listener as any);
       return () => state!.listeners.delete(listener as any);
     };
     const readPeers = () => new Map(state!.peers) as ReadonlyMap<string, Readonly<TData>>;
-    const peersLive = createLiveValue<ReadonlyMap<string, Readonly<TData>>>(
-      readPeers,
-      subscribePeers,
-    );
-    const countLive = createLiveValue<number>(
-      () => state!.peers.size,
-      (l) => subscribePeers((m) => l(m.size)),
-    );
+    const peersLive = createLiveValue<ReadonlyMap<string, Readonly<TData>>>(readPeers, subscribePeers);
+    const countLive = createLiveValue<number>(() => state!.peers.size, (l) => subscribePeers((m) => l(m.size)));
     return {
       room,
       peerId,
       peers: peersLive,
       count: countLive,
       list: () => [...peersLive().values()],
-      others: () => {
-        const out: Readonly<TData>[] = [];
-        for (const [id, data] of peersLive()) {
-          if (id !== peerId) out.push(data);
-        }
-        return out;
-      },
+      others: () => [...peersLive()].filter(([id]) => id !== peerId).map(([, d]) => d),
       set: (partial) => {
-        if (this.disposed) return;
+        if (this.#disposed) return;
         state!.ownData = { ...state!.ownData, ...partial };
         state!.peers.set(peerId, { ...state!.ownData });
-        this.sendPresence(room, "update", { ...state!.ownData });
-        const snap = new Map(state!.peers);
-        for (const l of [...state!.listeners]) l(snap);
+        this.#sendPresence(room, "update", { ...state!.ownData });
+        this.#notifyPresence(state!);
       },
       subscribe: subscribePeers,
       leave: () => {
         if (!state!.joined) return;
         state!.joined = false;
         state!.peers.delete(peerId);
-        this.sendPresence(room, "leave");
-        const snap = new Map(state!.peers);
-        for (const l of [...state!.listeners]) l(snap);
-        if (state!.listeners.size === 0) this.presenceRooms.delete(room);
+        this.#sendPresence(room, "leave");
+        this.#notifyPresence(state!);
+        if (state!.listeners.size === 0) this.#_pres.delete(room);
       },
     };
   }
 
-  private handlePresenceFrame(room: string, frame: DeltaFrame): void {
-    const state = this.presenceRooms.get(room);
+  #handlePresenceFrame(room: string, frame: DeltaFrame): void {
+    const state = this.#_pres.get(room);
     if (!state) return;
     for (const delta of frame.deltas) {
       const peerId = delta.path[0];
       if (!peerId) continue;
-      if (delta.weight === -1) {
-        state.peers.delete(peerId);
-      } else if (AsyncResult.isSuccess(delta.value)) {
-        state.peers.set(peerId, clean((delta.value.value ?? {}) as AnyRow));
-      }
+      if (delta.weight === -1) state.peers.delete(peerId);
+      else if (AsyncResult.isSuccess(delta.value)) state.peers.set(peerId, clean((delta.value.value ?? {}) as AnyRow));
     }
-    const snap = new Map(state.peers);
-    for (const l of [...state.listeners]) l(snap);
+    this.#notifyPresence(state);
   }
 
-  private handlePlanFallbackFrame(frame: DeltaFrame): void {
+  #_onPlanFb(frame: DeltaFrame): void {
     for (const delta of frame.deltas) {
       const cutId = delta.path[0];
       const viewName = delta.path[1];
-      if (viewName) this.rejectedCompiledViews.add(viewName);
+      if (viewName) this.#_rejV.add(viewName);
       if (cutId) {
-        for (const poolEntry of [...this.physicalCutPool.values()]) {
+        for (const poolEntry of [...this.#_pool.values()]) {
           if (poolEntry.runtime.cutId === cutId) {
             poolEntry.fingerprintRejected = true;
             for (const fallback of [...poolEntry.subsumedFallbacks]) {
@@ -5359,120 +5181,134 @@ class ClientRuntime implements IvmClient {
     }
   }
 
-  private onServerMessage(message: ServerMessage): void {
-    if (this.disposed) return;
-    if (!message || (message as any).type !== "frame") return;
-    const frame = message.frame;
-    if (frame.capabilities !== undefined) {
-      this.scheduler.recordServerCapabilities(frame.capabilities);
-    }
-    if (frame.cutId === "@ack") {
-      this.handleAck(frame);
+  #onServerMessage(message: ServerMessage): void {
+    if (this.#disposed || !message) return;
+    const msgType = (message as any).type;
+    if (msgType === "mutationAck" || msgType === "actionAck") {
+      const m = message as any;
+      if ((m.clientId !== undefined && m.clientId !== this.#_cid) || typeof m.clientSeq !== "number") return;
+      const isAction = msgType === "actionAck";
+      const wm = typeof m.watermark === "bigint" ? m.watermark : m.watermark !== undefined ? BigInt(m.watermark) : this.#_wm;
+      if (isAction) this.noteWatermark(wm);
+      this.#settlePending(isAction, m.clientSeq, wm, m.ok !== false, m.value, m.error);
       return;
     }
-    if (frame.cutId === "@action") {
-      this.handleActionFrame(frame);
+    if (msgType !== "frame") return;
+    const frame = message.frame;
+    if (frame.capabilities !== undefined) {
+      this.#scheduler.recordServerCapabilities(frame.capabilities);
+    }
+    if (frame.cutId === "@ack" || frame.cutId === "@action") {
+      this.#handleFrameAck(frame, frame.cutId === "@action");
       return;
     }
     if (frame.cutId === "@planFallback") {
-      this.handlePlanFallbackFrame(frame);
+      this.#_onPlanFb(frame);
+      return;
+    }
+    if (frame.cutId === "@controlError" || frame.cutId === "@control") {
+      if (frame.clientId !== undefined && frame.clientId !== this.#_cid) return;
+      for (const delta of frame.deltas) {
+        const targetCutId = delta.path[0];
+        if (!targetCutId) continue;
+        const msg = AsyncResult.isFailure(delta.value)
+          ? String(causeError(delta.value.cause as Cause.Cause<unknown>))
+          : "Control request failed";
+        if (!this.mounts.get(targetCutId)?.onControlError(delta.path[1], delta.path[2], delta.path[3])) continue;
+        this.#scheduler.onControlError(targetCutId, msg);
+      }
       return;
     }
     if (frame.cutId === "@resync") {
-      this.scheduler.resetSession("resync");
-      for (const key of [...this.preloads.keys()]) {
-        this.cancelPreload(key);
+      this.#scheduler.resetSession("resync");
+      for (const key of [...this.#preloads.keys()]) {
+        this.#cancelPreload(key);
       }
       for (const runtime of [...this.mounts.values()]) {
-        if (!this.isUnadoptedPreload(runtime)) runtime.resubscribe();
+        if (!this.#_isPre(runtime)) runtime.resubscribe();
       }
       return;
     }
     if (frame.cutId.startsWith("@presence:")) {
-      this.handlePresenceFrame(frame.cutId.slice("@presence:".length), frame);
+      this.#handlePresenceFrame(frame.cutId.slice("@presence:".length), frame);
       return;
     }
     const runtime = this.mounts.get(frame.cutId);
     if (!runtime) return;
     runtime.handleFrame(frame);
-    this.scheduler.onFrameApplied(frame.cutId, frame);
+    this.#scheduler.onFrameApplied(frame.cutId, frame);
   }
 
-  private ackMeta(delta: Delta<any, any>): { ok: boolean; conflict?: true; errorTag?: string } {
+  #ackMeta(delta: Delta<any, any>): { ok: boolean; conflict?: true; errorTag?: string } {
     const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
     if (ok || !AsyncResult.isFailure(delta.value)) return { ok };
     const err = causeError(delta.value.cause as Cause.Cause<unknown>);
-    return {
+    return compactObj({
       ok,
-      ...(isIvmConflictError(err) ? { conflict: true as const } : {}),
-      ...(err && typeof err === "object" && "_tag" in err ? { errorTag: String((err as { _tag?: unknown })._tag) } : {}),
-    };
+      conflict: isIvmConflictError(err) ? (true as const) : undefined,
+      errorTag: err && typeof err === "object" && "_tag" in err ? String((err as { _tag?: unknown })._tag) : undefined,
+    }) as { ok: boolean; conflict?: true; errorTag?: string };
   }
 
-  private handleAck(frame: DeltaFrame): void {
-    if (frame.clientId !== undefined && frame.clientId !== this.clientInstanceId) return;
-    for (const delta of frame.deltas) {
-      const seq = delta.ackClientSeq;
-      if (seq === undefined) continue;
-      this.activeMutationHolds.get(seq)?.();
-      this.activeMutationHolds.delete(seq);
-      const pending = this.pendingAcks.get(seq);
-      if (!pending) continue;
-      this.pendingAcks.delete(seq);
-      if (pending.epoch !== this.sessionEpoch) continue;
+  #settlePending(
+    isAction: boolean,
+    seq: number,
+    watermark: bigint,
+    ok: boolean,
+    val: unknown,
+    causeOrErr: unknown,
+    extraMeta?: { readonly conflict?: true; readonly errorTag?: string },
+  ): void {
+    const holds = isAction ? this.#_aHld : this.#_mHld;
+    holds.get(seq)?.();
+    holds.delete(seq);
+    const isCause = Cause.isCause(causeOrErr);
+    const err = isCause
+      ? causeError(causeOrErr as Cause.Cause<unknown>)
+      : causeOrErr instanceof Error
+        ? causeOrErr
+        : new Error(String(causeOrErr ?? (isAction ? "Action rejected" : "Mutation rejected")));
+    if (isAction) {
+      const p = this.#_pAct.get(seq);
+      if (!p) return;
+      this.#_pAct.delete(seq);
+      if (p.epoch !== this.#_sEp) return;
       this.notifyStatus();
-      const meta = this.ackMeta(delta);
-      this.emitEvent({
-        type: "mutation:ack",
-        clientSeq: seq,
-        table: pending.table,
-        op: pending.op,
-        key: pending.key,
-        watermark: frame.watermark,
-        ...meta,
-      });
-      if (meta.ok) {
-        const val = (delta.value as AsyncResult.Success<unknown, unknown>).value;
-        pending.onSuccess?.(val);
-        pending.resolve(val);
-      } else if (AsyncResult.isFailure(delta.value)) {
-        const cause = delta.value.cause as Cause.Cause<unknown>;
-        pending.onReject?.(cause);
-        pending.reject(causeError(cause));
-      } else {
-        pending.resolve(undefined);
-      }
+      this.emitEvent({ type: "action:ack", clientSeq: seq, action: p.action, watermark, ok, ...extraMeta });
+      ok ? p.resolve(val) : p.reject(err);
+      return;
+    }
+    const p = this.#_pAck.get(seq);
+    if (!p) return;
+    this.#_pAck.delete(seq);
+    if (p.epoch !== this.#_sEp) return;
+    this.notifyStatus();
+    this.emitEvent({ type: "mutation:ack", clientSeq: seq, table: p.table, op: p.op, key: p.key, watermark, ok, ...extraMeta });
+    if (ok) {
+      p.onSuccess?.(val);
+      p.resolve(val);
+    } else {
+      p.onReject?.(isCause ? (causeOrErr as Cause.Cause<unknown>) : Cause.fail(err));
+      p.reject(err);
     }
   }
 
-  private handleActionFrame(frame: DeltaFrame): void {
-    if (frame.clientId !== undefined && frame.clientId !== this.clientInstanceId) return;
-    this.noteWatermark(frame.watermark);
+  #handleFrameAck(frame: DeltaFrame, isAction: boolean): void {
+    if (frame.clientId !== undefined && frame.clientId !== this.#_cid) return;
+    if (isAction) this.noteWatermark(frame.watermark);
     for (const delta of frame.deltas) {
       const seq = delta.ackClientSeq;
       if (seq === undefined) continue;
-      this.activeActionHolds.get(seq)?.();
-      this.activeActionHolds.delete(seq);
-      const pending = this.pendingActions.get(seq);
-      if (!pending) continue;
-      this.pendingActions.delete(seq);
-      if (pending.epoch !== this.sessionEpoch) continue;
-      this.notifyStatus();
-      const meta = this.ackMeta(delta);
-      this.emitEvent({
-        type: "action:ack",
-        clientSeq: seq,
-        action: pending.action,
-        watermark: frame.watermark,
-        ...meta,
-      });
-      if (meta.ok) {
-        pending.resolve((delta.value as AsyncResult.Success<unknown, unknown>).value);
-      } else if (AsyncResult.isFailure(delta.value)) {
-        pending.reject(causeError(delta.value.cause as Cause.Cause<unknown>));
-      } else {
-        pending.resolve(undefined);
-      }
+      const meta = this.#ackMeta(delta);
+      const val = meta.ok ? (delta.value as AsyncResult.Success<unknown, unknown>).value : undefined;
+      const err = meta.ok
+        ? undefined
+        : AsyncResult.isFailure(delta.value)
+          ? isAction
+            ? causeError(delta.value.cause as Cause.Cause<unknown>)
+            : delta.value.cause
+          : undefined;
+      this.#settlePending(isAction, seq, frame.watermark, meta.ok, val, err, meta);
     }
   }
 
@@ -5481,62 +5317,47 @@ class ClientRuntime implements IvmClient {
   }
 
   pendingMutations(): number {
-    return this.pendingAcks.size + this.pendingActions.size;
+    return this.#_pAck.size + this.#_pAct.size;
+  }
+
+  peekParkedRow(cutId: string, key: string): unknown {
+    if (!this.#scheduler.isParkedCut(cutId)) return undefined;
+    return this.mounts.get(cutId)?.value(key);
   }
 
   inspect(): ClientInspectSnapshot {
     const localTables: Record<string, number> = {};
-    const localTableDetails: Array<{
-      readonly name: string;
-      readonly sourceId: string;
-      readonly ownership: SourceOwnership;
-      readonly readiness: string;
-      readonly execution: "client";
-      readonly rows: number;
-      readonly persist: boolean | string;
-      readonly broadcast: boolean;
-      readonly singleton: boolean;
-      readonly sampleRows?: ReadonlyArray<unknown>;
-    }> = [];
+    const localTableDetails: ClientInspectSnapshot["localTableDetails"][number][] = [];
     for (const [name, c] of this.localCollections) {
       const rows = (c as any).size ?? c.toArray.length;
       localTables[name] = rows;
       const meta = this.localMetas.get(name);
       const isSingleton = Boolean(meta?.singleton);
-      const ownership = this.sourceOwnership.get(name) ?? (this.externalLocalNames.has(name) ? "borrowed" : "owned");
-      const readiness = String((c as { status?: string }).status ?? "ready");
       localTableDetails.push({
         name,
         sourceId: (c as { id?: string }).id || name,
-        ownership,
-        readiness,
+        ownership: this.#_own.get(name) ?? (this.#_extL.has(name) ? "borrowed" : "owned"),
+        readiness: String((c as { status?: string }).status ?? "ready"),
         execution: "client",
         rows,
         persist: meta?.persist ?? false,
         broadcast: Boolean(meta?.broadcast),
         singleton: isSingleton,
         get sampleRows() {
-          const allRows = c.toArray as AnyRow[];
-          return allRows.slice(0, 25).map((r) => {
-            const cleaned = cleanRow(r);
-            if (isSingleton && cleaned && typeof cleaned === "object" && (cleaned as any).id === "singleton") {
-              const { id: _ignored, ...rest } = cleaned as Record<string, unknown>;
+          return (c.toArray as AnyRow[]).slice(0, 25).map((r) => {
+            const cl = cleanRow(r);
+            if (isSingleton && cl && typeof cl === "object" && (cl as any).id === "singleton") {
+              const { id: _, ...rest } = cl as Record<string, unknown>;
               return rest;
             }
-            return cleaned;
+            return cl;
           });
         },
       });
     }
     return {
       lastWatermark: this.lastWatermark,
-      status: {
-        online: this.transportOnline,
-        queuedMutations: this.transportQueued,
-        pendingMutations: this.pendingAcks.size,
-        activeCuts: this.mounts.size,
-        watermark: this.lastWatermark,
-      },
+      status: this.#currentStatus(),
       activeCuts: [...this.mounts.values()].map((r) => ({
         cutId: r.cutId,
         view: r.view.name,
@@ -5544,93 +5365,93 @@ class ClientRuntime implements IvmClient {
         watermark: r.watermark,
         plan: r.plan,
         stats: r.stats(),
+        ...r.inspectMeta(),
+        role: this.#_fg.has(r.cutId) ? "foreground" : this.#scheduler.isParkedCut(r.cutId) ? "parked" : "preload",
         get sampleRows() {
           return r.sampleRows(25);
         },
       })),
       derivedViews: getClientDerivedSnapshots(this),
-      pendingMutations: [...this.pendingAcks.entries()].map(([clientSeq, p]) => ({
-        clientSeq,
-        table: p.table,
-        op: p.op,
-        key: p.key,
-      })),
+      pendingMutations: [
+        ...this.#mapWith(this.#_pAck, (clientSeq, p) => ({ clientSeq, kind: "mutation" as const, table: p.table, op: p.op, key: p.key, createdAt: p.createdAt })),
+        ...this.#mapWith(this.#_pAct, (clientSeq, a) => ({ clientSeq, kind: "action" as const, table: "@action", op: "action", key: a.action, createdAt: a.createdAt })),
+      ].sort((a, b) => a.clientSeq - b.clientSeq),
       localTables,
       localTableDetails,
-      preloadCount: this.preloads.size + this.scheduler.parkedCount,
-      scheduler: this.scheduler.inspect(),
+      preloadCount: this.#preloads.size + this.#scheduler.parkedCount,
+      scheduler: this.#scheduler.inspect(),
     };
   }
 
-  private startCleanupOnce(): Promise<void> {
-    if (!this.cleanupPromise) {
-      this.cleanupPromise = this.ownsDbClient
+  #startCleanupOnce(): Promise<void> {
+    if (!this.#_clPr) {
+      this.#_clPr = this.#_oDb
         ? Promise.resolve().then(() => this.dbClient.cleanup())
         : Promise.resolve();
     }
-    return this.cleanupPromise;
+    return this.#_clPr;
   }
 
-  private tearDownSync(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.scheduler.dispose();
-    this.releaseAllPendingNetworkHolds();
-    this.foregroundCuts.clear();
-    this.clearLocalTimers();
-    this.localInsertionOrder.clear();
-    for (const key of [...this.preloads.keys()]) this.cancelPreload(key);
-    for (const ctrl of [...this.activeManagedControllers]) ctrl.dispose();
-    this.activeManagedControllers.clear();
-    for (const adapter of [...this.mergedAdapters]) adapter.dispose();
-    this.mergedAdapters.clear();
-    this.physicalCutPool.clear();
-    this.rejectedCompiledViews.clear();
+  #mapWith<T>(map: Map<number, any>, fn: (seq: number, entry: any) => T): T[] {
+    return [...map.entries()].map(([seq, entry]) => fn(seq, entry));
+  }
+
+  #tearDownSync(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#scheduler.dispose();
+    this.#_relNetH();
+    this.#clearLocalTimers();
+    for (const key of [...this.#preloads.keys()]) this.#cancelPreload(key);
+    for (const ctrl of [...this.#_mC]) ctrl.dispose();
+    for (const adapter of [...this.#_mA]) adapter.dispose();
     for (const runtime of [...this.mounts.values()]) runtime.dispose();
-    for (const [room, state] of [...this.presenceRooms]) {
-      if (state.joined) this.sendPresence(room, "leave");
+    for (const [room, state] of [...this.#_pres]) {
+      if (state.joined) this.#sendPresence(room, "leave");
       state.listeners.clear();
     }
-    this.presenceRooms.clear();
-    this.mounts.clear();
-    unsubscribeOf(this.transportUnsub);
-    for (const unsub of this.localUnsubs.splice(0)) unsub();
-    for (const hook of this.disposeHooks.splice(0)) {
-      try {
-        hook();
-      } catch {
-        /* ignore */
-      }
-    }
-    for (const stream of this.localStreams.values()) stream.dispose();
-    if (this.ownSubmissionTracker) {
-      this.ownSubmissionTracker.dispose();
-      this.ownSubmissionTracker = undefined;
-    }
-    this.localStreams.clear();
-    this.statusListeners.clear();
-    this.pendingAcks.clear();
-    this.pendingVersionChain.clear();
-    this.pendingActions.clear();
-    this.persistenceHandles.clear();
-    this.eventListeners.clear();
+    unsubscribeOf(this.#_tUns);
+    for (const unsub of this.#_lUns.splice(0)) unsub();
+    for (const hook of this.#_dHks.splice(0)) tryCall(hook);
+    for (const stream of this.#_lStr.values()) stream.dispose();
+    this.#_subT?.dispose();
+    this.#_subT = undefined;
     for (const [name, c] of this.localCollections) {
-      if (!this.externalLocalNames.has(name)) safeCleanupCollection(c as any);
+      if (!this.#_extL.has(name)) safeCleanupCollection(c as any);
     }
-    this.localCollections.clear();
-    this.externalLocalNames.clear();
-    this.sourceOwnership.clear();
-    this.sourceObjects.clear();
+    for (const m of [
+      this.#_fg,
+      this.#_lOrd,
+      this.#_mC,
+      this.#_mA,
+      this.#_pool,
+      this.#_rejV,
+      this.#_pres,
+      this.mounts,
+      this.#_lStr,
+      this.#_stLs,
+      this.#_pAck,
+      this.#_vCh,
+      this.#_pAct,
+      this.#_pers,
+      this.#_evLs,
+      this.localCollections,
+      this.#_extL,
+      this.#_own,
+      this.#_srcs,
+    ]) {
+      m.clear();
+    }
   }
 
   dispose(): void {
-    this.tearDownSync();
-    this.startCleanupOnce().catch(() => {});
+    this.#tearDownSync();
+    this.#startCleanupOnce().catch(() => {});
   }
 
   disposeAsync(): Promise<void> {
     this.dispose();
-    return this.startCleanupOnce();
+    return this.#startCleanupOnce();
   }
 }
 

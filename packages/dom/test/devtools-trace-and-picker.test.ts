@@ -352,6 +352,17 @@ describe("TraceEvent v1 protocol, ring buffer, redaction, and session reset (§7
     recorder.dispose();
   });
 
+  it("records cut identity without copying the query plan into history", () => {
+    const client = createMockClient();
+    const recorder = createTraceRecorder(client);
+    const mount = { type: "cut:mount", cutId: "c1", view: "issues", fromPreload: false, plan: { root: "issues" } };
+    client.emit(mount);
+    const event = recorder.exportRedactedTrace().events[0]!;
+    expect(event.meta).toMatchObject({ view: "issues", fromPreload: false });
+    expect(event.meta).not.toHaveProperty("plan");
+    recorder.dispose();
+  });
+
   it("automatically clears trace history and increments generation on session:reset", () => {
     const client = createMockClient();
     const recorder = createTraceRecorder(client);
@@ -936,8 +947,8 @@ describe("Passive observation invariant & Vite DevTools Kit read-only adapter (�
     const dt = mountDevtools(clientWithStatus, { target: root, initiallyOpen: false });
     const pill = root.querySelector("[data-uivm-devtools-toggle]") as HTMLButtonElement;
     expect(base.getInspectCount()).toBe(0);
-    expect(pill.textContent).toContain("1 cuts");
-    expect(pill.textContent).toContain("wm:2");
+    expect(pill.textContent).toContain("UIVM");
+    expect(pill.textContent).toContain("1 query");
 
     // Emit client events & status updates while closed -> 0 client.inspect() calls!
     status = { online: false, queuedMutations: 2, pendingMutations: 1, activeCuts: 3, watermark: 9n };
@@ -946,14 +957,306 @@ describe("Passive observation invariant & Vite DevTools Kit read-only adapter (�
     await Promise.resolve();
 
     expect(base.getInspectCount()).toBe(0);
-    expect(pill.textContent).toContain("Offline (2q)");
-    expect(pill.textContent).toContain("3 cuts");
-    expect(pill.textContent).toContain("wm:9");
-    expect(pill.textContent).toContain("1 pending");
+    expect(pill.textContent).toContain("Offline · 2 queued");
+
+    // Online with pending writes shows pending count with 0 inspect() calls
+    status = { online: true, queuedMutations: 0, pendingMutations: 2, activeCuts: 3, watermark: 9n };
+    for (const s of [...statusSubs]) s(status);
+    await Promise.resolve();
+    expect(base.getInspectCount()).toBe(0);
+    expect(pill.textContent).toContain("2 writes pending");
 
     // Opening drawer triggers client.inspect()
     dt.setOpen(true);
     expect(base.getInspectCount()).toBe(1);
+
+    dt.unmount();
+  });
+
+  it("redacts secrets in collapsed previews (singleton local tables, query params, derived values)", () => {
+    const client = createMockClient({
+      lastWatermark: 4n,
+      activeCuts: [
+        {
+          cutId: "cut-auth",
+          view: "userProfile",
+          params: {
+            "users.id": ["u-1"],
+            "users.token": ["test-secret"],
+            "users.note": ["Bearer inline-secret-xyz"],
+          },
+          watermark: 4n,
+          plan: {
+            root: "users",
+            placement: "server",
+            params: [],
+            server: { joins: [], includes: [] },
+            client: { joins: [], includes: [] },
+          },
+          stats: { active: true, visible: 1, nestedStreams: 0, nestedEntries: 0, mirrorRows: 1 },
+          sampleRows: [{ id: "u-1", token: "test-secret" }],
+        },
+      ],
+      derivedViews: [
+        {
+          id: "dv-secret",
+          name: "authSummary",
+          kind: "value",
+          sources: ["userProfile"],
+          sample: { ok: "yes", token: "test-secret", header: "Bearer derived-secret" },
+        },
+      ],
+      localTableDetails: [
+        {
+          name: "authSession",
+          rows: 1,
+          persist: false,
+          broadcast: false,
+          singleton: true,
+          sampleRows: [{ user: "alice", token: "test-secret", password: "pw-secret", header: "Bearer local-secret" }],
+        },
+      ],
+    });
+
+    const dt = mountDevtools(client, { target: root, initiallyOpen: true });
+    const panel = root.querySelector("[data-uivm-devtools-panel]") as HTMLElement;
+
+    // Queries tab collapsed previews must NEVER leak secrets
+    expect(panel.textContent).toContain("u-1");
+    expect(panel.textContent).not.toContain("test-secret");
+    expect(panel.textContent).not.toContain("inline-secret-xyz");
+    expect(panel.textContent).not.toContain("derived-secret");
+
+    // State tab collapsed singleton preview must NEVER leak secrets
+    (panel.querySelector('[data-uivm-devtools-tab="state"]') as HTMLButtonElement).click();
+    expect(panel.textContent).toContain('"alice"');
+    expect(panel.textContent).not.toContain("test-secret");
+    expect(panel.textContent).not.toContain("pw-secret");
+    expect(panel.textContent).not.toContain("local-secret");
+
+    dt.unmount();
+  });
+
+  it("purges retained Activity events, pre-reset batch, inspector selection, and expansion keys on session:reset, and excludes session:reset from Errors filter", async () => {
+    const client = createMockClient({
+      lastWatermark: 1n,
+      activeCuts: [
+        {
+          cutId: "cut-1",
+          view: "issues",
+          params: {},
+          watermark: 1n,
+          plan: { root: "issues", placement: "server", params: [], server: { joins: [], includes: [] }, client: { joins: [], includes: [] } },
+          stats: { active: true, visible: 1, nestedStreams: 0, nestedEntries: 0, mirrorRows: 1 },
+          sampleRows: [{ id: "i1", title: "Old session row" }],
+        },
+      ],
+    });
+    const dt = mountDevtools(client, { target: root, initiallyOpen: true });
+    const panel = root.querySelector("[data-uivm-devtools-panel]") as HTMLElement;
+
+    // Expand card + pick DOM node + record pre-reset events
+    (panel.querySelector('[data-uivm-cut="cut-1"] .uvdt-ch') as HTMLElement).click();
+    expect(panel.querySelector('[data-uivm-cut="cut-1"] .uvdt-ch')?.getAttribute("aria-expanded")).toBe("true");
+
+    const badge = document.createElement("div");
+    document.body.appendChild(badge);
+    registerDomAttribution(badge, { view: "issues", binding: "oldSession.secret" });
+    (panel.querySelector("[data-uivm-dt-picker]") as HTMLButtonElement).click();
+    badge.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(panel.querySelector('[data-uivm-dt-inspector="true"]')).not.toBeNull();
+
+    client.emit({ type: "cut:mount", cutId: "cut-1", view: "oldSecretView" });
+    await Promise.resolve();
+
+    (panel.querySelector('[data-uivm-devtools-tab="events"]') as HTMLButtonElement).click();
+    expect(panel.textContent).toContain("oldSecretView");
+
+    // Emit pre-reset event + session:reset in the SAME microtask turn
+    client.emit({ type: "mutation:send", clientSeq: 99, table: "oldPrivateTable", op: "update", key: "k1" });
+    client.emit({ type: "session:reset" });
+    await Promise.resolve();
+
+    // Retained & pre-reset events are purged; only neutral session:reset marker remains
+    expect(panel.querySelectorAll("[data-uivm-event]").length).toBe(1);
+    expect(panel.querySelector('[data-uivm-event="session:reset"]')).not.toBeNull();
+    expect(panel.textContent).not.toContain("oldSecretView");
+    expect(panel.textContent).not.toContain("oldPrivateTable");
+    expect(panel.textContent).toContain("Session changed");
+
+    // Stale inspector card is cleared
+    expect(panel.querySelector('[data-uivm-dt-inspector]')).toBeNull();
+
+    // session:reset is excluded from Errors filter
+    (panel.querySelector('[data-uivm-devtools-filter="errors"]') as HTMLButtonElement).click();
+    expect(panel.querySelectorAll("[data-uivm-event]").length).toBe(0);
+
+    // Expansion state was cleared on session:reset
+    (panel.querySelector('[data-uivm-devtools-tab="cuts"]') as HTMLButtonElement).click();
+    expect(panel.querySelector('[data-uivm-cut="cut-1"] .uvdt-ch')?.getAttribute("aria-expanded")).toBe("false");
+
+    dt.unmount();
+  });
+
+  it("exports >64-event traces without truncation and reports async clipboard success vs Copy failed", async () => {
+    const client = createMockClient();
+    const dt = mountDevtools(client, { target: root, initiallyOpen: true, maxEvents: 100 });
+    const panel = root.querySelector("[data-uivm-devtools-panel]") as HTMLElement;
+
+    for (let i = 1; i <= 80; i++) {
+      client.emit({ type: "cut:frame", cutId: "c1", view: "issues", watermark: BigInt(i), deltaCount: 1 });
+    }
+    await Promise.resolve();
+
+    let copied = "";
+    const writeText = vi.fn(async (text: string) => {
+      copied = text;
+    });
+    const origClip = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+    try {
+      const exportBtn = panel.querySelector("[data-uivm-dt-export]") as HTMLButtonElement;
+      expect(exportBtn.textContent).toBe("Copy trace");
+      exportBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(exportBtn.textContent).toBe("Copied");
+      const parsed = JSON.parse(copied) as { events: unknown[] };
+      expect(parsed.events.length).toBe(80);
+      expect(copied).not.toContain("[+16 more]");
+
+      // Now simulate async clipboard rejection -> must report "Copy failed"
+      writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+      exportBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(exportBtn.textContent).toBe("Copy failed");
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { value: origClip, configurable: true });
+      dt.unmount();
+    }
+  });
+
+  it("renders pagination coverage, avoids (+undefined)/direct scan/contradictory empty rows, unifies pending actions, and preserves keyboard focus across refresh", async () => {
+    const client = createMockClient({
+      lastWatermark: 7n,
+      status: { online: true, queuedMutations: 0, pendingMutations: 1, activeCuts: 4, watermark: 7n },
+      pendingMutations: [],
+      pendingActions: [{ clientSeq: 12, kind: "action", action: "issues.archive" }],
+      activeCuts: [
+        {
+          cutId: "cut-page",
+          view: "paginatedIssues",
+          params: {},
+          watermark: 7n,
+          confirmedRows: 20,
+          targetRows: 40,
+          expanding: true,
+          hasMore: true,
+          freshness: "live",
+          plan: {
+            root: "issues",
+            placement: "split",
+            serverAggregate: true,
+            params: [],
+            server: { where: [{ col: "status" }], orderBy: [{ col: "id" }], joins: [], includes: [], limit: { count: 20, overscan: 5 } },
+            client: { joins: [], includes: [], limit: { count: 20 } },
+          },
+          stats: { active: true, visible: 120, nestedStreams: 0, nestedEntries: 0, mirrorRows: 25 },
+          sampleRows: Array.from({ length: 25 }, (_, i) => ({ id: `i-${i}` })),
+        },
+        {
+          cutId: "cut-no-preview",
+          view: "unpreviewedIssues",
+          params: {},
+          watermark: 7n,
+          plan: { root: "issues", placement: "server", params: [], server: { joins: [], includes: [] }, client: { joins: [], includes: [] } },
+          stats: { active: true, visible: 1, nestedStreams: 0, nestedEntries: 0, mirrorRows: 1 },
+          sampleRows: [],
+        },
+        {
+          cutId: "cut-waiting",
+          view: "loadingIssues",
+          params: {},
+          watermark: 7n,
+          freshness: "warming",
+          plan: { root: "issues", placement: "server", params: [], server: { joins: [], includes: [] }, client: { joins: [], includes: [] } },
+          stats: { active: true, visible: 0, nestedStreams: 0, nestedEntries: 0, mirrorRows: 0 },
+        },
+        {
+          cutId: "cut-error",
+          view: "failedIssues",
+          params: {},
+          watermark: 7n,
+          error: "Permission denied",
+          plan: { root: "issues", placement: "server", params: [], server: { joins: [], includes: [] }, client: { joins: [], includes: [] } },
+          stats: { active: true, visible: 0, nestedStreams: 0, nestedEntries: 0, mirrorRows: 0 },
+        },
+      ],
+    });
+
+    const dt = mountDevtools(client, { target: root, initiallyOpen: true });
+    const panel = root.querySelector("[data-uivm-devtools-panel]") as HTMLElement;
+
+    // Pagination progress on Query card
+    const pageCard = panel.querySelector('[data-uivm-cut="cut-page"]') as HTMLElement;
+    expect(pageCard.textContent).toContain("20 of 40 requested · Loading more…");
+
+    // Focus card header, expand via Enter, refresh snapshot -> keyboard focus is preserved!
+    const pageBtn = pageCard.querySelector(".uvdt-ch") as HTMLElement;
+    pageBtn.focus();
+    expect(document.activeElement).toBe(pageBtn);
+    pageBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    const expandedBtn = panel.querySelector('[data-uivm-cut="cut-page"] .uvdt-ch') as HTMLElement;
+    expect(expandedBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(expandedBtn);
+
+    dt.refresh();
+    const refreshedBtn = panel.querySelector('[data-uivm-cut="cut-page"] .uvdt-ch') as HTMLElement;
+    expect(document.activeElement).toBe(refreshedBtn);
+
+    // No (+undefined), no misleading direct scan, accurate sample cap label
+    const expandedText = panel.querySelector('[data-uivm-cut="cut-page"]')?.textContent ?? "";
+    expect(expandedText).not.toContain("(+undefined)");
+    expect(expandedText).not.toContain("direct scan");
+    expect(expandedText).toContain("20 rows · 5 buffered");
+    expect(expandedText).toContain("1 filter");
+    expect(expandedText).toContain("sorted");
+    expect(expandedText).toContain("grouped");
+    expect(expandedText).toContain("Sample rows · 25 of 120");
+
+    // Distinguish visible>0 with empty sample vs waiting vs failed
+    (panel.querySelector('[data-uivm-cut="cut-no-preview"] .uvdt-ch') as HTMLElement).click();
+    expect(panel.querySelector('[data-uivm-cut="cut-no-preview"]')?.textContent).toContain("Row preview unavailable.");
+    expect(panel.querySelector('[data-uivm-cut="cut-no-preview"]')?.textContent).not.toContain("No matching rows.");
+
+    (panel.querySelector('[data-uivm-cut="cut-waiting"] .uvdt-ch') as HTMLElement).click();
+    expect(panel.querySelector('[data-uivm-cut="cut-waiting"]')?.textContent).toContain("Loading…");
+    expect(panel.querySelector('[data-uivm-cut="cut-waiting"]')?.textContent).toContain("Waiting for data…");
+
+    (panel.querySelector('[data-uivm-cut="cut-error"] .uvdt-ch') as HTMLElement).click();
+    expect(panel.querySelector('[data-uivm-cut="cut-error"]')?.textContent).toContain("Failed");
+    expect(panel.querySelector('[data-uivm-cut="cut-error"]')?.textContent).toContain("Query failed: Permission denied");
+
+    // Unified pending actions appear in State tab and badge
+    expect(panel.querySelector('[data-uivm-devtools-tab="state"]')?.textContent).toContain("1");
+    (panel.querySelector('[data-uivm-devtools-tab="state"]') as HTMLButtonElement).click();
+    expect(panel.textContent).toContain("Action");
+    expect(panel.textContent).toContain("issues.archive");
+    expect(panel.textContent).not.toContain("No outstanding writes.");
+
+    // Already-handled Escape does not close drawer; unhandled Escape closes and returns focus to launcher
+    const handledEsc = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    handledEsc.preventDefault();
+    window.dispatchEvent(handledEsc);
+    expect(dt.isOpen()).toBe(true);
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    expect(dt.isOpen()).toBe(false);
+    expect(document.activeElement).toBe(root.querySelector("[data-uivm-devtools-toggle]"));
 
     dt.unmount();
   });

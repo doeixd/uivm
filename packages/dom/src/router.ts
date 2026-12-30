@@ -1085,6 +1085,18 @@ export function mountRouterOutlet(
     }
   };
 
+  const pendingDepNames = (map: ReadonlyMap<string, PendingDepWatcher>): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const w of map.values()) {
+      if (!seen.has(w.key)) {
+        seen.add(w.key);
+        out.push(w.key);
+      }
+    }
+    return out;
+  };
+
   const recordHistory = (attempt: ActiveTransitionAttempt) => {
     if (maxHistory <= 0) return;
     const entry: TransitionHistoryEntry = {
@@ -1120,8 +1132,8 @@ export function mountRouterOutlet(
         : {}),
       requiredKeys: [...attempt.requiredKeys],
       deferredKeys: [...attempt.deferredKeys],
-      pendingRequired: [...attempt.pendingRequired.keys()],
-      pendingDeferred: [...attempt.pendingDeferred.keys()],
+      pendingRequired: pendingDepNames(attempt.pendingRequired),
+      pendingDeferred: pendingDepNames(attempt.pendingDeferred),
       indicatorShown: attempt.indicatorShownEver,
       fallbackRevealed: attempt.fallbackRevealed,
       warmHit: attempt.warmHit,
@@ -1149,8 +1161,8 @@ export function mountRouterOutlet(
       to: attempt.to,
       phase: attempt.phase,
       indicatorVisible: attempt.indicatorVisible,
-      pendingRequired: [...attempt.pendingRequired.keys()],
-      pendingDeferred: [...attempt.pendingDeferred.keys()],
+      pendingRequired: pendingDepNames(attempt.pendingRequired),
+      pendingDeferred: pendingDepNames(attempt.pendingDeferred),
       holdRemainingMs,
       startedAt: attempt.startedAt,
       ...(attempt.shellRevealedAt !== undefined ? { shellRevealedAt: attempt.shellRevealedAt } : {}),
@@ -1402,7 +1414,7 @@ export function mountRouterOutlet(
     ({ current }) => {
       if (disposed) return;
 
-      const prevAttempt = activeAttempt;
+      let prevAttempt = activeAttempt;
       let carryIndicatorVisible = false;
       let carryIndicatorShownAt: number | undefined;
       let carryFocusRestore = pendingFocusRestore;
@@ -1434,7 +1446,9 @@ export function mountRouterOutlet(
 
       if (keepCount === mountedLayers.length && keepCount === desired.length) {
         // Navigating back to the already-displayed screen while a previous attempt was holding
-        if (prevAttempt && !prevAttempt.stale && !prevAttempt.settled) {
+        // (never cancel an already-swapped fallback destination on query/filter changes!)
+        if (prevAttempt && !prevAttempt.stale && !prevAttempt.settled && !prevAttempt.swappedIntoDom) {
+          const { navigationId, policy } = prevAttempt;
           prevAttempt.cancel();
           activeAttempt = undefined;
           setAriaBusy(undefined, false);
@@ -1442,7 +1456,7 @@ export function mountRouterOutlet(
           displayBridge.setDisplayState(current, current, false);
           runWithOwner(null, () =>
             setRawTransition({
-              navigationId: prevAttempt.navigationId,
+              navigationId,
               from: current.id,
               to: current.id,
               phase: "idle",
@@ -1450,7 +1464,7 @@ export function mountRouterOutlet(
               pendingRequired: [],
               pendingDeferred: [],
               holdRemainingMs: 0,
-              policySource: prevAttempt.policy.source,
+              policySource: policy.source,
             }),
           );
           unmountIndicator();
@@ -1481,6 +1495,10 @@ export function mountRouterOutlet(
           clearAttemptUnsubs(prevAttempt.deferredUnsubs);
         }
       }
+
+      // Live layer callbacks share this scope. Release the previous attempt so its
+      // cancel callback cannot retain the entire navigation history.
+      prevAttempt = undefined;
 
       const targetParent =
         keepCount > 0 ? mountedLayers[keepCount - 1]!.childOutlet : container;
@@ -2140,16 +2158,17 @@ export function mountRouterOutlet(
                 layerWait.has(alias) ||
                 (viewName !== undefined && layerWait.has(viewName));
 
+              const watcherId = `${layer.instanceKey}\u0000${alias}`;
               const watcher: PendingDepWatcher = {
                 key: depKey,
                 isPending: () => ld.get() === true,
                 subscribe: (cb) => (typeof ld.subscribe === "function" ? ld.subscribe(cb) : () => {}),
               };
               if (isRequired) {
-                attempt.pendingRequired.set(depKey, watcher);
+                attempt.pendingRequired.set(watcherId, watcher);
                 if (!attempt.requiredKeys.includes(depKey)) attempt.requiredKeys.push(depKey);
               } else {
-                attempt.pendingDeferred.set(depKey, watcher);
+                attempt.pendingDeferred.set(watcherId, watcher);
                 if (!attempt.deferredKeys.includes(depKey)) attempt.deferredKeys.push(depKey);
               }
             }
@@ -2158,6 +2177,7 @@ export function mountRouterOutlet(
           if (layer.loaderKey && router.getLoaderState?.(layer.loaderKey)?.waiting === true) {
             const lk = layer.loaderKey;
             const depKey = `loader:${layer.routeId}`;
+            const watcherId = `${layer.instanceKey}\u0000loader:${lk}`;
             const isRequired =
               layerWait === undefined ||
               layerWait.has(layer.routeId) ||
@@ -2170,10 +2190,10 @@ export function mountRouterOutlet(
               subscribe: (cb) => (router.subscribeLoader ? router.subscribeLoader(lk, cb) : () => {}),
             };
             if (isRequired) {
-              attempt.pendingRequired.set(depKey, watcher);
+              attempt.pendingRequired.set(watcherId, watcher);
               if (!attempt.requiredKeys.includes(depKey)) attempt.requiredKeys.push(depKey);
             } else {
-              attempt.pendingDeferred.set(depKey, watcher);
+              attempt.pendingDeferred.set(watcherId, watcher);
               if (!attempt.deferredKeys.includes(depKey)) attempt.deferredKeys.push(depKey);
             }
           }

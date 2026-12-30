@@ -218,9 +218,13 @@ export function decodeContractQuery(
   const out: Record<string, unknown> = {};
   if (!queryCodecs) return out;
   let search = searchOrUrl ?? "";
+  const hashIdx = search.indexOf("#");
+  if (hashIdx >= 0) search = search.slice(0, hashIdx);
   if (search && !search.startsWith("?")) {
     const qIdx = search.indexOf("?");
-    search = qIdx >= 0 ? search.slice(qIdx) : `?${search}`;
+    if (qIdx >= 0) search = search.slice(qIdx);
+    else if (search.startsWith("/") || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(search)) search = "";
+    else search = `?${search}`;
   }
   const sp = new URLSearchParams(search);
   for (const [field, codec] of Object.entries(queryCodecs)) {
@@ -398,16 +402,56 @@ export function syncSolidRouterState<RouteTableState extends object = any>(
     return { location: { pathname, search, hash }, params, matches };
   };
 
+  const managedParamKeys = new Set<string>();
+
+  const serializeMatches = (matches: readonly any[] | undefined): { readonly sig: string; readonly exact: boolean } => {
+    if (!matches) return { sig: "", exact: true };
+    try {
+      return { sig: JSON.stringify(matches), exact: true };
+    } catch {
+      return {
+        sig: matches.map((m) => `${String(m?.id ?? m?.path ?? m?.pattern ?? "")}:${JSON.stringify(m?.params ?? null)}`).join(","),
+        exact: false,
+      };
+    }
+  };
+
+  const serializeParamsSig = (params: Readonly<Record<string, string | undefined>>): string => {
+    const keys = Object.keys(params).sort();
+    return keys.map((k) => `${JSON.stringify(k)}:${params[k] === undefined ? "u" : JSON.stringify(params[k])}`).join(",");
+  };
+
   let lastSignature = "";
+  let lastMatchesRef: readonly any[] | undefined;
+  let lastMatchesExact = true;
+
   const applySnapshot = (snap: ReturnType<typeof readSource>) => {
-    const sig = `${snap.location.pathname}|${snap.location.search}|${snap.location.hash}|${JSON.stringify(snap.params)}`;
-    if (sig === lastSignature) return;
+    const mInfo = serializeMatches(snap.matches);
+    const sig = `${snap.location.pathname}|${snap.location.search}|${snap.location.hash}|${serializeParamsSig(snap.params)}|${mInfo.sig}`;
+    const matchesRefChanged = (!mInfo.exact || !lastMatchesExact) && snap.matches !== lastMatchesRef;
+    if (sig === lastSignature && !matchesRefChanged) return;
     lastSignature = sig;
+    lastMatchesRef = snap.matches;
+    lastMatchesExact = mInfo.exact;
 
     if (routeSingleton) {
-      const nextState = options.toRouteState
-        ? options.toRouteState(snap)
-        : ({ ...routeSingleton.get(), ...snap.params } as RouteTableState);
+      let nextState: RouteTableState;
+      if (options.toRouteState) {
+        nextState = options.toRouteState(snap);
+      } else {
+        const merged: Record<string, unknown> = { ...routeSingleton.get() };
+        for (const k of managedParamKeys) {
+          if (!(k in snap.params) || snap.params[k] === undefined) {
+            delete merged[k];
+          }
+        }
+        for (const [k, v] of Object.entries(snap.params)) {
+          managedParamKeys.add(k);
+          if (v !== undefined) merged[k] = v;
+          else delete merged[k];
+        }
+        nextState = merged as RouteTableState;
+      }
       routeSingleton.replace(nextState);
     }
 

@@ -4,10 +4,7 @@
  */
 import { deepEquals } from "@tanstack/db";
 import {
-  AsyncResult,
   IvmOfflineError,
-  Option,
-  clock,
   decodeDeltaFrame,
   parseDeltaFrame,
   stringifyDeltaFrame,
@@ -16,7 +13,9 @@ import {
 import { cleanRow } from "./collections.js";
 import type { IvmClient } from "./client.js";
 import { getTableMeta, type Table } from "./query.js";
+import { compactObj } from "./scheduler.js";
 import type { ClientMessage, ServerMessage, Transport, TransportStatus } from "./transport.js";
+import { createPostFailureFrame } from "./transport-internal.js";
 
 // ---------------------------------------------------------------------------
 // #6: Offline mutation queue + automatic reconnect replay
@@ -76,12 +75,24 @@ export interface OfflineTransport extends Transport {
   onStatusChange(listener: (status: TransportStatus) => void): () => void;
   /** Explicitly toggle online/offline state (useful for navigator.onLine hooks or tests). */
   setOnline(online: boolean): void;
+  /** Clear session-scoped queued mutations/cuts and forward to wrapped base transport if present. */
+  resetSession?(): void;
   /** Detach listeners from the underlying transport. */
   close(): void;
 }
 
 type StatusObservableTransport = Transport & {
+  setOfflineReplay?: (enabled: boolean) => void;
   onStatusChange?: (listener: (status: TransportStatus) => void) => () => void;
+};
+
+const notifyAll = <T>(set: Set<(value: T) => void>, value: T): void => {
+  for (const listener of [...set]) listener(value);
+};
+
+const addSub = <T>(set: Set<T>, listener: T): (() => void) => {
+  set.add(listener);
+  return () => set.delete(listener);
 };
 
 const unsubSafe = (sub: any): void => {
@@ -133,6 +144,7 @@ export function createOfflineTransport(
   const storageKey = options.storageKey ?? "uivm:offline-queue";
   const resubscribe = options.resubscribeOnReconnect ?? true;
   const retryUnacked = options.retryUnackedOnDrop ?? true;
+  if (retryUnacked) base.setOfflineReplay?.(true);
   const maxQueueSize = Math.max(1, options.maxQueueSize ?? 500);
 
   const listeners = new Set<(message: ServerMessage) => void>();
@@ -140,16 +152,26 @@ export function createOfflineTransport(
   const statusListeners = new Set<(status: TransportStatus) => void>();
   const currentStatus = (): TransportStatus =>
     closed ? "closed" : online ? (base.status ?? "open") : "reconnecting";
-  const notifyStatus = () => {
-    const s = currentStatus();
-    for (const l of [...statusListeners]) l(s);
-  };
+  const notifyStatus = () => notifyAll(statusListeners, currentStatus());
   const activeCuts = new Map<
     string,
-    { readonly view: string; params: Record<string, readonly unknown[]>; paramEpoch?: number; limit?: number }
+    {
+      sent: boolean;
+      readonly view: string;
+      params: Record<string, readonly unknown[]>;
+      paramEpoch?: number;
+      limit?: number;
+      windowRequestId?: number;
+      clientId?: string;
+      priority?: string;
+      planFingerprint?: string;
+    }
   >();
+  // A transport that resumes cuts itself still needs controls issued while offline.
+  const pendingControls = new Map<string, Map<string, ClientMessage>>();
   const inFlight = new Map<string, QueuedMutationMessage>();
   const mutationKey = (clientSeq: number, clientId?: string) => `${clientId ?? ""}:${clientSeq}`;
+  let replaying = false;
 
   let queue: QueuedMutationMessage[] = [];
   if (storage) {
@@ -192,8 +214,7 @@ export function createOfflineTransport(
 
   const notifyQueue = () => {
     persistQueue();
-    const count = queue.length;
-    for (const listener of [...queueListeners]) listener(count);
+    notifyAll(queueListeners, queue.length);
   };
 
   const enqueue = (msg: QueuedMutationMessage, front = false) => {
@@ -212,46 +233,27 @@ export function createOfflineTransport(
       base.send(msg as unknown as ClientMessage);
     } catch {
       inFlight.delete(key);
+      replaying = false;
       enqueue(msg, true);
     }
   };
 
   const synthesizeOfflineActionError = (msg: ActionClientMessageLike) => {
-    const wm = base.lastWatermark ?? 0n;
-    const frame: DeltaFrame = {
-      cutId: "@action",
-      watermark: wm,
-      ...(msg.clientId !== undefined ? { clientId: msg.clientId } : {}),
-      deltas: [
-        {
-          path: [msg.action || "@action"],
-          value: AsyncResult.fail(
-            new IvmOfflineError({
-              message: "Action requires an active network connection",
-            }),
-            { waiting: false, previousSuccess: Option.none() },
-          ),
-          weight: -1,
-          clock: clock(wm, msg.clientSeq),
-          ackClientSeq: msg.clientSeq,
-        },
-      ],
-    };
-    const serverMsg: ServerMessage = { type: "frame", frame };
-    for (const listener of [...listeners]) listener(serverMsg);
+    const serverMsg = createPostFailureFrame(
+      msg,
+      new IvmOfflineError({ message: "Action requires network" }),
+      base.lastWatermark ?? 0n,
+    );
+    if (!serverMsg) return;
+    notifyAll(listeners, serverMsg);
   };
 
   const flushQueue = () => {
-    if (closed || !online || queue.length === 0) return;
-    const pending = queue.splice(0);
+    if (closed || !online || queue.length === 0 || inFlight.size > 0) return;
+    const next = queue.shift()!;
+    replaying = true;
     notifyQueue();
-    for (const msg of pending) {
-      if (!online || closed) {
-        enqueue(msg);
-        continue;
-      }
-      sendLiveMutation(msg);
-    }
+    sendLiveMutation(next);
   };
 
   const handleOnlineTransition = (nextOnline: boolean) => {
@@ -259,7 +261,9 @@ export function createOfflineTransport(
     online = nextOnline;
     notifyStatus();
     if (!online) {
-      if (retryUnacked && inFlight.size > 0) {
+      replaying = false;
+      if (!retryUnacked) inFlight.clear();
+      else if (inFlight.size > 0) {
         // Move unacked in-flight mutations back to the front of the queue in clientSeq order
         const unacked = [...inFlight.values()].sort((a, b) => a.clientSeq - b.clientSeq);
         inFlight.clear();
@@ -269,28 +273,46 @@ export function createOfflineTransport(
       }
       return;
     }
-    if (resubscribe) {
-      for (const [cutId, info] of activeCuts) {
+    for (const [cutId, info] of activeCuts) {
+      if (resubscribe || !info.sent) {
+        const meta = compactObj({ paramEpoch: info.paramEpoch, clientId: info.clientId, priority: info.priority });
+        const replayWindow =
+          info.limit !== undefined && info.limit > 0 && info.windowRequestId !== undefined
+            ? { requestId: info.windowRequestId, limit: info.limit }
+            : undefined;
         try {
-          base.send({
-            type: "subscribe",
-            cutId,
-            view: info.view,
-            params: info.params,
-            ...(info.paramEpoch !== undefined ? { paramEpoch: info.paramEpoch } : {}),
-          });
-          if (info.limit !== undefined) {
-            base.send({
-              type: "setLimit",
+          base.send(
+            compactObj({
+              type: "subscribe",
               cutId,
-              limit: info.limit,
-              ...(info.paramEpoch !== undefined ? { paramEpoch: info.paramEpoch } : {}),
-            });
+              view: info.view,
+              params: info.params,
+              planFingerprint: info.planFingerprint,
+              window: replayWindow,
+              ...meta,
+            }) as unknown as ClientMessage,
+          );
+          info.sent = true;
+          if (info.limit !== undefined && !replayWindow) {
+            base.send(
+              compactObj({ type: "setLimit", cutId, limit: info.limit, requestId: info.windowRequestId, ...meta }) as unknown as ClientMessage,
+            );
           }
         } catch {
-          /* ignore */
+          info.sent = false;
         }
       }
+    }
+    for (const [cutId, controls] of pendingControls) {
+      for (const [type, control] of controls) {
+        try {
+          base.send(control);
+          controls.delete(type);
+        } catch {
+          break;
+        }
+      }
+      if (!controls.size) pendingControls.delete(cutId);
     }
     flushQueue();
   };
@@ -304,6 +326,7 @@ export function createOfflineTransport(
 
   const unsubBase = base.onMessage((message: ServerMessage) => {
     if (closed) return;
+    let acked = false;
     if (
       message &&
       message.type === "frame" &&
@@ -312,6 +335,7 @@ export function createOfflineTransport(
       const ackClientId = message.frame.clientId;
       for (const delta of message.frame.deltas) {
         if (delta.ackClientSeq === undefined) continue;
+        acked = true;
         if (ackClientId !== undefined) {
           inFlight.delete(mutationKey(delta.ackClientSeq, ackClientId));
         } else {
@@ -322,7 +346,11 @@ export function createOfflineTransport(
         }
       }
     }
-    for (const listener of [...listeners]) listener(message);
+    notifyAll(listeners, message);
+    if (acked && !closed && online && inFlight.size === 0) {
+      if (queue.length > 0) flushQueue();
+      else replaying = false;
+    }
   });
 
   const unsubStatus = base.onStatusChange?.((status) => {
@@ -345,25 +373,23 @@ export function createOfflineTransport(
     };
   }
 
+  const dispatchQueued = (msg: QueuedMutationMessage) => {
+    if (online && queue.length === 0 && !replaying) {
+      sendLiveMutation(msg);
+    } else {
+      enqueue(msg);
+      if (online) flushQueue();
+    }
+  };
+
   return {
     send(message) {
       if (closed) return;
       if (isActionMessage(message)) {
-        if (!online) {
-          if (message.idempotent === true) {
-            enqueue(message);
-          } else {
-            synthesizeOfflineActionError(message);
-          }
-          return;
-        }
         if (message.idempotent === true) {
-          if (queue.length === 0) {
-            sendLiveMutation(message);
-          } else {
-            enqueue(message);
-            flushQueue();
-          }
+          dispatchQueued(message);
+        } else if (!online) {
+          synthesizeOfflineActionError(message);
         } else {
           // Non-idempotent actions are never placed in `inFlight` or queued on drop
           // to prevent double-executing side effects after reconnect.
@@ -375,55 +401,73 @@ export function createOfflineTransport(
         }
         return;
       }
-      const msg = message as ClientMessage;
+      const msg = message as ClientMessage & { readonly clientId?: string };
       if (msg.type === "subscribe") {
-        activeCuts.set(msg.cutId, {
-          view: msg.view,
-          params: msg.params,
-          ...(msg.paramEpoch !== undefined ? { paramEpoch: msg.paramEpoch } : {}),
-          ...(msg.window?.limit !== undefined ? { limit: msg.window.limit } : {}),
-        });
-        if (online) base.send(msg);
-        return;
-      }
-      if (msg.type === "updateParams") {
+        pendingControls.delete(msg.cutId);
+        activeCuts.set(
+          msg.cutId,
+          compactObj({
+            sent: false,
+            view: msg.view,
+            params: msg.params,
+            paramEpoch: msg.paramEpoch,
+            limit: msg.window?.limit,
+            windowRequestId: msg.window?.requestId,
+            clientId: msg.clientId,
+            priority: msg.priority,
+            planFingerprint: msg.planFingerprint,
+          }) as typeof activeCuts extends Map<string, infer V> ? V : never,
+        );
+      } else if (msg.type === "updateParams" || msg.type === "setLimit" || msg.type === "setPriority") {
         const existing = activeCuts.get(msg.cutId);
         if (existing) {
-          existing.params = msg.params;
-          if (msg.paramEpoch !== undefined) existing.paramEpoch = msg.paramEpoch;
-          const lim = (msg as { limit?: number }).limit;
-          if (lim !== undefined) existing.limit = lim;
+          const prevEpoch = existing.paramEpoch;
+          if (msg.paramEpoch !== undefined) {
+            existing.paramEpoch = msg.paramEpoch;
+            if (prevEpoch !== undefined && msg.paramEpoch !== prevEpoch) {
+              existing.windowRequestId = undefined;
+            }
+          }
+          if (msg.clientId !== undefined) existing.clientId = msg.clientId;
+          if (msg.type === "updateParams") {
+            existing.params = msg.params;
+            existing.windowRequestId = undefined;
+            const lim = (msg as { limit?: number }).limit;
+            if (lim !== undefined) existing.limit = lim;
+          } else if (msg.type === "setLimit") {
+            existing.limit = msg.limit;
+            existing.windowRequestId = msg.requestId;
+            // Window priority applies only to this response. Keep resident priority for replay.
+          } else {
+            existing.priority = msg.priority;
+          }
         }
-        if (online) base.send(msg);
-        return;
-      }
-      if (msg.type === "setLimit") {
-        const existing = activeCuts.get(msg.cutId);
-        if (existing) existing.limit = msg.limit;
-        if (online) base.send(msg);
-        return;
-      }
-      if (msg.type === "unsubscribe") {
+      } else if (msg.type === "unsubscribe") {
+        if (!online && !resubscribe && activeCuts.get(msg.cutId)?.sent) {
+          pendingControls.set(msg.cutId, new Map([[msg.type, msg]]));
+        }
         activeCuts.delete(msg.cutId);
-        if (online) base.send(msg);
-        return;
-      }
-      if (isMutationMessage(msg)) {
+      } else if (isMutationMessage(msg)) {
         // Never bypass a non-empty queue (proven via OfflineQueueFixed.tla): preserves strict FIFO order.
-        if (online && queue.length === 0) {
-          sendLiveMutation(msg);
-        } else {
-          enqueue(msg);
-          if (online) flushQueue();
-        }
+        dispatchQueued(msg);
         return;
       }
-      if (online) base.send(message);
+      if (online) {
+        base.send(message);
+        if (msg.type === "subscribe") {
+          const info = activeCuts.get(msg.cutId);
+          if (info) info.sent = true;
+        }
+      } else if (!resubscribe && (msg.type === "updateParams" || msg.type === "setLimit" || msg.type === "setPriority")
+        && activeCuts.get(msg.cutId)?.sent) {
+        let pending = pendingControls.get(msg.cutId);
+        if (!pending) pendingControls.set(msg.cutId, pending = new Map());
+        if (msg.type === "updateParams") pending.delete("setLimit");
+        pending.delete(msg.type);
+        pending.set(msg.type, msg);
+      }
     },
-    onMessage(listener) {
-      listeners.add(listener as (message: ServerMessage) => void);
-      return () => listeners.delete(listener as (message: ServerMessage) => void);
-    },
+    onMessage: (listener) => addSub(listeners, listener as (message: ServerMessage) => void),
     get status(): TransportStatus {
       return currentStatus();
     },
@@ -433,21 +477,27 @@ export function createOfflineTransport(
     queuedCount: () => queue.length,
     queuedMutations: () => [...queue],
     flushQueue,
-    onQueueChange(listener) {
-      queueListeners.add(listener);
-      return () => queueListeners.delete(listener);
-    },
-    onStatusChange(listener) {
-      statusListeners.add(listener);
-      return () => statusListeners.delete(listener);
-    },
+    onQueueChange: (listener) => addSub(queueListeners, listener),
+    onStatusChange: (listener) => addSub(statusListeners, listener),
     setOnline(nextOnline: boolean) {
       handleOnlineTransition(nextOnline);
+    },
+    resetSession() {
+      activeCuts.clear();
+      pendingControls.clear();
+      inFlight.clear();
+      replaying = false;
+      if (queue.length > 0) {
+        queue = [];
+        notifyQueue();
+      }
+      (base as { resetSession?: () => void }).resetSession?.();
     },
     close() {
       if (closed) return;
       closed = true;
       notifyStatus();
+      if (retryUnacked) base.setOfflineReplay?.(false);
       unsubBase();
       unsubStatus?.();
       unsubWindow?.();
@@ -455,6 +505,7 @@ export function createOfflineTransport(
       queueListeners.clear();
       statusListeners.clear();
       activeCuts.clear();
+      pendingControls.clear();
       inFlight.clear();
     },
   };
@@ -501,13 +552,28 @@ interface LocalSyncPacket {
  * Mirrors local TanStack DB tables (`localTable` / `localSingleton`) across
  * browser tabs using `BroadcastChannel`, with automatic loop prevention.
  */
+const resolveBroadcastCtor = (
+  ctor?: BroadcastChannelCtorLike,
+): BroadcastChannelCtorLike | undefined =>
+  ctor ?? (globalThis.BroadcastChannel as unknown as BroadcastChannelCtorLike | undefined);
+
+const closeChannelSafe = (
+  channel: BroadcastChannelLike,
+  onMessage: (event: { data: unknown }) => void,
+): void => {
+  try {
+    channel.removeEventListener("message", onMessage);
+    channel.close();
+  } catch {
+    /* ignore */
+  }
+};
+
 export function attachBroadcastSync(
   client: IvmClient,
   options: BroadcastLocalSyncOptions = {},
 ): { readonly tabId: string; close(): void } {
-  const Ctor =
-    options.channelCtor ??
-    (globalThis.BroadcastChannel as unknown as BroadcastChannelCtorLike | undefined);
+  const Ctor = resolveBroadcastCtor(options.channelCtor);
   const tabId = options.tabId ?? randomTabId();
   if (!Ctor) {
     return { tabId, close() {} };
@@ -583,12 +649,7 @@ export function attachBroadcastSync(
       if (closed) return;
       closed = true;
       for (const unsub of unsubs.splice(0)) unsub();
-      try {
-        channel.removeEventListener("message", onMessage);
-        channel.close();
-      } catch {
-        /* ignore */
-      }
+      closeChannelSafe(channel, onMessage);
     },
   };
 }
@@ -629,12 +690,10 @@ export interface BroadcastTabTransport extends Transport {
 export function createBroadcastTabTransport(
   options: BroadcastLeaderOptions | BroadcastFollowerOptions,
 ): BroadcastTabTransport {
-  const Ctor =
-    options.channelCtor ??
-    (globalThis.BroadcastChannel as unknown as BroadcastChannelCtorLike | undefined);
+  const Ctor = resolveBroadcastCtor(options.channelCtor);
   const tabId = options.tabId ?? randomTabId();
   if (!Ctor) {
-    throw new Error("BroadcastChannel is not available in this environment");
+    throw new Error("BroadcastChannel unavailable");
   }
 
   const channel = new Ctor(options.channelName ?? "uivm:transport");
@@ -652,10 +711,7 @@ export function createBroadcastTabTransport(
     role,
     tabId,
     send,
-    onMessage(listener) {
-      listeners.add(listener as (message: ServerMessage) => void);
-      return () => listeners.delete(listener as (message: ServerMessage) => void);
-    },
+    onMessage: (listener) => addSub(listeners, listener as (message: ServerMessage) => void),
     get status() {
       return closed ? "closed" : getStatus();
     },
@@ -677,8 +733,7 @@ export function createBroadcastTabTransport(
       if (!packet || packet.__uivmRelay !== true || packet.kind !== "frame" || packet.targetTabId !== tabId) return;
       const frame = parseDeltaFrame(packet.frameJson);
       if (lastWatermark === undefined || frame.watermark > lastWatermark) lastWatermark = frame.watermark;
-      const msg: ServerMessage = { type: "frame", frame };
-      for (const listener of [...listeners]) listener(msg);
+      notifyAll(listeners, { type: "frame", frame });
     };
     channel.addEventListener("message", onChannel);
 
@@ -692,11 +747,10 @@ export function createBroadcastTabTransport(
       () => {
         try {
           channel.postMessage({ __uivmRelay: true, kind: "bye", tabId });
-          channel.removeEventListener("message", onChannel);
-          channel.close();
         } catch {
           /* ignore */
         }
+        closeChannelSafe(channel, onChannel);
       },
     );
   }
@@ -738,9 +792,21 @@ export function createBroadcastTabTransport(
       }
       for (const [targetTabId, deltas] of followerBuckets) forwardFollowerFrame(targetTabId, { ...frame, deltas });
       if (leaderDeltas.length > 0) {
-        const msg: ServerMessage = { type: "frame", frame: { ...frame, deltas: leaderDeltas } };
-        for (const listener of [...listeners]) listener(msg);
+        notifyAll(listeners, { type: "frame", frame: { ...frame, deltas: leaderDeltas } });
       }
+      return;
+    }
+
+    if (frame.cutId === "@controlError" || frame.cutId === "@control") {
+      const local = [];
+      for (const delta of frame.deltas) {
+        const target = parsePrefixedCut(delta.path[0] ?? "");
+        if (!target) local.push(delta);
+        else forwardFollowerFrame(target.tabId, {
+          ...frame, deltas: [{ ...delta, path: [target.localCutId, ...delta.path.slice(1)] }],
+        });
+      }
+      if (local.length) notifyAll(listeners, { type: "frame", frame: { ...frame, deltas: local } });
       return;
     }
 
@@ -749,7 +815,7 @@ export function createBroadcastTabTransport(
       forwardFollowerFrame(parsed.tabId, { ...frame, cutId: parsed.localCutId });
       return;
     }
-    for (const listener of [...listeners]) listener(message);
+    notifyAll(listeners, message);
   });
 
   const onChannel = (event: { data: unknown }) => {
@@ -775,7 +841,7 @@ export function createBroadcastTabTransport(
       if (!cuts) followerCuts.set(packet.tabId, (cuts = new Set()));
       cuts.add(upstreamCutId);
       upstream.send({ ...msg, cutId: upstreamCutId });
-    } else if (msg.type === "updateParams") {
+    } else if (msg.type === "updateParams" || msg.type === "setLimit" || msg.type === "setPriority") {
       upstream.send({ ...msg, cutId: prefixCut(packet.tabId, msg.cutId) });
     } else if (msg.type === "unsubscribe") {
       const upstreamCutId = prefixCut(packet.tabId, msg.cutId);
@@ -800,12 +866,7 @@ export function createBroadcastTabTransport(
       unsubUpstream();
       followerSeqMap.clear();
       followerCuts.clear();
-      try {
-        channel.removeEventListener("message", onChannel);
-        channel.close();
-      } catch {
-        /* ignore */
-      }
+      closeChannelSafe(channel, onChannel);
     },
   );
 }

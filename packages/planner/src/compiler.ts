@@ -163,8 +163,18 @@ export interface IncludeMetadata {
   readonly on?: string;
   readonly orderBy?: string;
   readonly limit?: number;
+  readonly limitKind?: "none" | "static" | "dynamic";
+  readonly hasDynamicLimit?: boolean;
+  readonly dynamicLimitExpr?: string;
   readonly projectedFields?: readonly string[];
   readonly sourceSpan?: SourceSpan;
+}
+
+export interface JoinMetadata {
+  readonly kind: "innerJoin" | "leftJoin";
+  readonly table: string;
+  readonly alias: string;
+  readonly on?: string;
 }
 
 export interface FieldMetadata {
@@ -192,6 +202,10 @@ export interface PublishMetadata {
 
 export interface NodeMetadata {
   readonly limit?: number;
+  readonly limitKind?: "none" | "static" | "dynamic";
+  readonly hasDynamicLimit?: boolean;
+  readonly dynamicLimitExpr?: string;
+  readonly rootTable?: string;
   readonly orderBy?: readonly string[];
   readonly groupBy?: readonly string[];
   readonly aggregates?: readonly string[];
@@ -218,6 +232,7 @@ export interface NodeMetadata {
   readonly publish?: PublishMetadata;
   readonly fields?: readonly FieldMetadata[];
   readonly selectedFields?: readonly string[];
+  readonly selectExpressions?: Readonly<Record<string, string>>;
   readonly requiredContext?: readonly string[];
   readonly providedContext?: readonly string[];
   readonly enumOptions?: Readonly<Record<string, readonly string[]>>;
@@ -227,6 +242,7 @@ export interface NodeMetadata {
   readonly map?: boolean;
   readonly hasJoins?: boolean;
   readonly joins?: readonly string[];
+  readonly joinDescriptors?: readonly JoinMetadata[];
   readonly extends?: string;
   readonly tableRef?: string;
   readonly sourceTable?: string;
@@ -2230,14 +2246,20 @@ function addEdge(
 
 interface ExtractedQueryInfo {
   readonly tables: string[];
+  readonly rootTable?: string;
+  readonly fromTablesInOrder: string[];
   readonly where: string[];
   readonly orderBy: string[];
   readonly groupBy: string[];
   readonly aggregates: string[];
   readonly limit?: number;
+  readonly limitKind: "none" | "static" | "dynamic";
+  readonly dynamicLimitExpr?: string;
   readonly selectedFields: string[];
+  readonly selectExpressions: Record<string, string>;
   readonly fragmentRef?: string;
   readonly joins: string[];
+  readonly joinDescriptors: JoinMetadata[];
   readonly includes: IncludeMetadata[];
   readonly aliasToTable: Map<string, string>;
   readonly fieldRefs: Array<{
@@ -2248,6 +2270,114 @@ interface ExtractedQueryInfo {
   }>;
 }
 
+function isWordLikeEdgeChar(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 95 ||
+    c === 36
+  );
+}
+
+function normalizeTokensWithAliases(
+  tokens: readonly Token[],
+  start: number,
+  end: number,
+  aliasMap?: ReadonlyMap<string, string>,
+): string {
+  const parts: string[] = [];
+  for (let k = start; k < end; k++) {
+    const tok = tokens[k]!;
+    let text: string;
+    if (tok.kind === "string") {
+      // Preserve exact string literal value verbatim (including internal spaces/escapes)
+      text = JSON.stringify(tok.value);
+    } else if (tok.kind === "template" || tok.kind === "regex") {
+      // Preserve template/regex literal raw text verbatim
+      text = tok.raw;
+    } else if (tok.kind === "ident" && aliasMap?.has(tok.value)) {
+      const prev = k > start ? tokens[k - 1] : undefined;
+      const next = k + 1 < end ? tokens[k + 1] : undefined;
+      const isMemberProp = prev?.value === "." || prev?.value === "?.";
+      const isObjKey =
+        next?.value === ":" &&
+        (prev?.value === "{" || prev?.value === ",");
+      text = !isMemberProp && !isObjKey ? aliasMap.get(tok.value)! : tok.value;
+    } else {
+      text = tok.value;
+    }
+    if (parts.length > 0 && text.length > 0) {
+      const prevText = parts[parts.length - 1]!;
+      const lastChar = prevText[prevText.length - 1]!;
+      const firstChar = text[0]!;
+      if (
+        (isWordLikeEdgeChar(lastChar) && isWordLikeEdgeChar(firstChar)) ||
+        (lastChar === "+" && firstChar === "+") ||
+        (lastChar === "-" && firstChar === "-")
+      ) {
+        parts.push(" ");
+      }
+    }
+    parts.push(text);
+  }
+  return parts.join("");
+}
+
+function normalizeJoinOnCallback(
+  tokens: readonly Token[],
+  cbStart: number,
+  cbEnd: number,
+): string {
+  let arrowIdx = -1;
+  let depth = 0;
+  for (let k = cbStart; k < cbEnd; k++) {
+    const v = tokens[k]!.value;
+    if (v === "(" || v === "[" || v === "{") depth++;
+    else if (v === ")" || v === "]" || v === "}") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && v === "=>") {
+      arrowIdx = k;
+      break;
+    }
+  }
+  if (arrowIdx === -1) {
+    return normalizeTokensWithAliases(tokens, cbStart, cbEnd);
+  }
+
+  // Extract parameter bindings: destructured `{ alias: local }` -> `local => alias`,
+  // or positional `(a, b)` -> `a => "$0", b => "$1"`.
+  const aliasMap = new Map<string, string>();
+  let pStart = cbStart;
+  let pEnd = arrowIdx;
+  if (tokens[pStart]?.value === "(" && findMatchingClose(tokens, pStart) === pEnd - 1) {
+    pStart++;
+    pEnd--;
+  }
+  const paramSlices = splitTopLevelCommas(tokens, pStart, pEnd);
+  if (paramSlices.length === 1 && tokens[paramSlices[0]!.start]?.value === "{") {
+    const close = findMatchingClose(tokens, paramSlices[0]!.start);
+    if (close !== -1 && close < paramSlices[0]!.end) {
+      const props = parseObjectLiteral(tokens, paramSlices[0]!.start, close);
+      for (const prop of props) {
+        const localIdent = prop.shorthand
+          ? prop.key
+          : readIdent(tokens, prop.valueStart, prop.valueEnd) ?? prop.key;
+        aliasMap.set(localIdent, prop.key);
+      }
+    }
+  } else {
+    paramSlices.forEach((ps, idx) => {
+      const localIdent = readIdent(tokens, ps.start, ps.end);
+      if (localIdent && localIdent !== "params" && localIdent !== "$params") {
+        aliasMap.set(localIdent, `$${idx}`);
+      }
+    });
+  }
+
+  return normalizeTokensWithAliases(tokens, arrowIdx + 1, cbEnd, aliasMap);
+}
+
 function extractQueryMetadata(
   mod: ParsedModuleInfo,
   start: number,
@@ -2255,16 +2385,22 @@ function extractQueryMetadata(
 ): ExtractedQueryInfo {
   const tokens = mod.tokens;
   const tables = new Set<string>();
+  const fromTablesInOrder: string[] = [];
+  let rootTable: string | undefined;
   const where: string[] = [];
   const orderBy: string[] = [];
   const groupBy: string[] = [];
   const aggregates = new Set<string>();
   const selectedFields = new Set<string>();
-  const joins = new Set<string>();
+  const selectExpressions: Record<string, string> = {};
+  const joins: string[] = [];
+  const joinDescriptors: JoinMetadata[] = [];
   const includes: IncludeMetadata[] = [];
   const aliasToTable = new Map<string, string>();
   const fieldRefs: ExtractedQueryInfo["fieldRefs"] = [];
   let limit: number | undefined;
+  let limitKind: "none" | "static" | "dynamic" = "none";
+  let dynamicLimitExpr: string | undefined;
   let fragmentRef: string | undefined;
 
   const AGG_FNS = new Set(["count", "sum", "avg", "min", "max"]);
@@ -2359,6 +2495,8 @@ function extractQueryMetadata(
             : "included";
         let incFrag: string | undefined;
         let incLimit: number | undefined;
+        let incLimitKind: "none" | "static" | "dynamic" = "none";
+        let incDynamicLimitExpr: string | undefined;
         let incOrderBy: string | undefined;
         let incOn: string | undefined;
 
@@ -2371,7 +2509,18 @@ function extractQueryMetadata(
           if (optClose !== -1) {
             const props = parseObjectLiteral(tokens, optArg.start, optClose);
             for (const p of props) {
-              if (p.key === "limit") incLimit = readNumberLiteral(tokens, p.valueStart, p.valueEnd);
+              if (p.key === "limit") {
+                const n = readNumberLiteral(tokens, p.valueStart, p.valueEnd);
+                if (n !== undefined) {
+                  incLimit = n;
+                  incLimitKind = "static";
+                  incDynamicLimitExpr = undefined;
+                } else {
+                  incLimit = undefined;
+                  incLimitKind = "dynamic";
+                  incDynamicLimitExpr = normalizeTokensWithAliases(tokens, p.valueStart, p.valueEnd);
+                }
+              }
               else if (p.key === "orderBy") incOrderBy = sliceRaw(mod.source, tokens, p.valueStart, p.valueEnd);
               else if (p.key === "on") incOn = sliceRaw(mod.source, tokens, p.valueStart, p.valueEnd);
             }
@@ -2381,7 +2530,18 @@ function extractQueryMetadata(
         for (let m = i + 2; m < close; m++) {
           if (tokens[m]?.value === "." && tokens[m + 1]?.value === "limit" && tokens[m + 2]?.value === "(") {
             const lc = findMatchingClose(tokens, m + 2);
-            if (lc !== -1) incLimit = readNumberLiteral(tokens, m + 3, lc);
+            if (lc !== -1) {
+              const n = readNumberLiteral(tokens, m + 3, lc);
+              if (n !== undefined) {
+                incLimit = n;
+                incLimitKind = "static";
+                incDynamicLimitExpr = undefined;
+              } else if (lc > m + 3) {
+                incLimit = undefined;
+                incLimitKind = "dynamic";
+                incDynamicLimitExpr = normalizeTokensWithAliases(tokens, m + 3, lc);
+              }
+            }
           }
         }
         includes.push({
@@ -2390,6 +2550,13 @@ function extractQueryMetadata(
           on: incOn,
           orderBy: incOrderBy,
           limit: incLimit,
+          ...(incLimitKind === "dynamic"
+            ? {
+                limitKind: "dynamic" as const,
+                hasDynamicLimit: true,
+                dynamicLimitExpr: incDynamicLimitExpr,
+              }
+            : {}),
           sourceSpan: { file: mod.id, line: tok.line, column: tok.column },
         });
       }
@@ -2412,11 +2579,14 @@ function extractQueryMetadata(
             const tableName = raw.includes(".") ? raw.split(".").pop()!.trim() : raw;
             if (tableName) {
               tables.add(tableName);
+              if (!rootTable) rootTable = tableName;
+              if (!fromTablesInOrder.includes(tableName)) fromTablesInOrder.push(tableName);
               aliasToTable.set(prop.key, tableName);
             }
           }
         }
       } else if ((method === "innerJoin" || method === "leftJoin") && args[0]) {
+        const joinedEntries: Array<{ readonly alias: string; readonly table: string }> = [];
         if (tokens[args[0].start]?.value === "{") {
           const objClose = findMatchingClose(tokens, args[0].start);
           if (objClose !== -1) {
@@ -2426,16 +2596,28 @@ function extractQueryMetadata(
               const tableName = raw.includes(".") ? raw.split(".").pop()!.trim() : raw;
               if (tableName) {
                 tables.add(tableName);
-                joins.add(`${method}:${tableName}`);
                 aliasToTable.set(prop.key, tableName);
+                joinedEntries.push({ alias: prop.key, table: tableName });
               }
             }
           }
         }
+        let canonicalOn: string | undefined;
         if (args[1]) {
+          canonicalOn = normalizeJoinOnCallback(tokens, args[1].start, args[1].end);
           const localAliases = new Map<string, string>();
           collectAliasesFromCallback(args[1].start, args[1].end, localAliases);
           scanFieldAccesses(args[1].start, args[1].end, "relation", localAliases);
+        }
+        for (const je of joinedEntries) {
+          joinDescriptors.push({
+            kind: method,
+            table: je.table,
+            alias: je.alias,
+            ...(canonicalOn ? { on: canonicalOn } : {}),
+          });
+          const joinSig = `${method}:${je.table}:${je.alias}${canonicalOn ? `:${canonicalOn}` : ""}`;
+          joins.push(joinSig);
         }
       } else if (method === "where" && args[0]) {
         where.push(sliceRaw(mod.source, tokens, args[0].start, args[0].end));
@@ -2443,7 +2625,8 @@ function extractQueryMetadata(
         collectAliasesFromCallback(args[0].start, args[0].end, localAliases);
         scanFieldAccesses(args[0].start, args[0].end, "where", localAliases);
       } else if (method === "orderBy" && args[0]) {
-        orderBy.push(sliceRaw(mod.source, tokens, args[0].start, args[0].end));
+        const orderEnd = args.length > 1 ? call.closeParen : args[0].end;
+        orderBy.push(sliceRaw(mod.source, tokens, args[0].start, orderEnd));
         const localAliases = new Map<string, string>();
         collectAliasesFromCallback(args[0].start, args[0].end, localAliases);
         scanFieldAccesses(args[0].start, args[0].end, "orderBy", localAliases);
@@ -2451,7 +2634,15 @@ function extractQueryMetadata(
         groupBy.push(sliceRaw(mod.source, tokens, args[0].start, args[0].end));
       } else if (method === "limit" && args[0]) {
         const n = readNumberLiteral(tokens, args[0].start, args[0].end);
-        if (n !== undefined) limit = n;
+        if (n !== undefined) {
+          limit = n;
+          limitKind = "static";
+          dynamicLimitExpr = undefined;
+        } else {
+          limit = undefined;
+          limitKind = "dynamic";
+          dynamicLimitExpr = normalizeTokensWithAliases(tokens, args[0].start, args[0].end);
+        }
       } else if (method === "select" && args[0]) {
         const localAliases = new Map<string, string>();
         collectAliasesFromCallback(args[0].start, args[0].end, localAliases);
@@ -2474,10 +2665,22 @@ function extractQueryMetadata(
               const props = parseObjectLiteral(tokens, bodyStart, objClose);
               for (const prop of props) {
                 selectedFields.add(prop.key);
+                selectExpressions[prop.key] = normalizeTokensWithAliases(
+                  tokens,
+                  prop.valueStart,
+                  prop.valueEnd,
+                  localAliases,
+                );
                 scanFieldAccesses(prop.valueStart, prop.valueEnd, "select", localAliases);
               }
             }
           } else {
+            selectExpressions["*"] = normalizeTokensWithAliases(
+              tokens,
+              arrowIdx + 1,
+              args[0].end,
+              localAliases,
+            );
             scanFieldAccesses(arrowIdx + 1, args[0].end, "select", localAliases);
           }
         }
@@ -2487,14 +2690,20 @@ function extractQueryMetadata(
 
   return {
     tables: uniqueSorted(tables),
+    rootTable,
+    fromTablesInOrder,
     where,
     orderBy,
     groupBy,
     aggregates: uniqueSorted(aggregates),
     limit,
+    limitKind,
+    dynamicLimitExpr,
     selectedFields: uniqueSorted(selectedFields),
+    selectExpressions,
     fragmentRef,
-    joins: uniqueSorted(joins),
+    joins,
+    joinDescriptors,
     includes,
     aliasToTable,
     fieldRefs,
@@ -3338,7 +3547,7 @@ function extractModuleDeclarations(
       let fromIsSingleView = false;
       let fromSingleIdent: string | undefined;
       const fromTables: string[] = [];
-      const fromTableRefs: Array<{ local: string; moduleId: string }> = [];
+      const fromTableRefs: Array<{ alias: string; local: string; moduleId: string }> = [];
       const withViews: string[] = [];
       const stateRefs: string[] = [];
       const params: Record<string, string> = {};
@@ -3365,7 +3574,7 @@ function extractModuleDeclarations(
               for (const fp of parseObjectLiteral(tokens, p.valueStart, fc)) {
                 const ident = fp.shorthand ? fp.key : readIdent(tokens, fp.valueStart, fp.valueEnd) ?? fp.key;
                 fromTables.push(fp.key);
-                fromTableRefs.push({ local: ident, moduleId: mod.id });
+                fromTableRefs.push({ alias: fp.key, local: ident, moduleId: mod.id });
               }
             }
           } else {
@@ -3442,6 +3651,20 @@ function extractModuleDeclarations(
       const viewName = explicitName ?? localName;
       const kind: ApplicationNodeKind = isDerived ? "derivedView" : "view";
       const allTables = uniqueSorted([...fromTables, ...(queryInfo?.tables ?? [])]);
+      const explicitRootTable = !isDerived ? (queryInfo?.rootTable ?? fromTables[0]) : undefined;
+      const orderedFromTables: string[] = [];
+      for (const tName of [
+        ...(explicitRootTable ? [explicitRootTable] : []),
+        ...(queryInfo?.fromTablesInOrder ?? []),
+        ...fromTables,
+        ...(queryInfo?.tables ?? []),
+      ]) {
+        if (tName && !orderedFromTables.includes(tName)) orderedFromTables.push(tName);
+      }
+      const selectExprEntries = queryInfo?.selectExpressions
+        ? Object.keys(queryInfo.selectExpressions)
+        : [];
+      const limitKind = !isDerived ? (queryInfo?.limitKind ?? "none") : undefined;
 
       const node = registerNode(
         state,
@@ -3454,7 +3677,8 @@ function extractModuleDeclarations(
           sourceSpan: span,
           placement: isDerived ? "client" : "server",
           metadata: {
-            from: isDerived ? fromSingleIdent : allTables,
+            from: isDerived ? fromSingleIdent : orderedFromTables,
+            rootTable: explicitRootTable,
             tables: allTables.length > 0 ? allTables : undefined,
             with: withViews.length > 0 ? withViews : undefined,
             state: stateRefs.length > 0 ? stateRefs : undefined,
@@ -3464,11 +3688,18 @@ function extractModuleDeclarations(
             groupBy: queryInfo && queryInfo.groupBy.length > 0 ? queryInfo.groupBy : undefined,
             aggregates: queryInfo && queryInfo.aggregates.length > 0 ? queryInfo.aggregates : undefined,
             limit: queryInfo?.limit,
+            limitKind,
+            hasDynamicLimit: limitKind === "dynamic" ? true : undefined,
+            dynamicLimitExpr: limitKind === "dynamic" ? queryInfo?.dynamicLimitExpr : undefined,
             selectedFields:
               queryInfo && queryInfo.selectedFields.length > 0 ? queryInfo.selectedFields : undefined,
+            selectExpressions:
+              queryInfo && selectExprEntries.length > 0 ? queryInfo.selectExpressions : undefined,
             includes: queryInfo && queryInfo.includes.length > 0 ? queryInfo.includes : undefined,
             hasJoins: queryInfo ? queryInfo.joins.length > 0 : undefined,
             joins: queryInfo && queryInfo.joins.length > 0 ? queryInfo.joins : undefined,
+            joinDescriptors:
+              queryInfo && queryInfo.joinDescriptors.length > 0 ? queryInfo.joinDescriptors : undefined,
             filter: hasFilter || undefined,
             map: hasMap || undefined,
             filterSource: isDerived ? filterSource : undefined,
@@ -4678,11 +4909,13 @@ function linkGraphAndComputeMetadata(state: InternalAnalysisState): void {
   for (const node of state.nodes) {
     if (node.kind === "view") {
       const fromTableRefs =
-        (node.metadata._fromTableRefs as Array<{ local: string; moduleId: string }> | undefined) ?? [];
+        (node.metadata._fromTableRefs as Array<{ alias?: string; local: string; moduleId: string }> | undefined) ?? [];
       let hasServerTable = false;
       let hasClientTable = false;
       const resolvedTables: string[] = [];
+      const resolvedServerTables: string[] = [];
       const tableNodeByName = new Map<string, MutableNode>();
+      const aliasToResolvedTable = new Map<string, string>();
 
       for (const ref of fromTableRefs) {
         const target = findNodeByLocalRef(state, ref.moduleId, ref.local);
@@ -4690,8 +4923,17 @@ function linkGraphAndComputeMetadata(state: InternalAnalysisState): void {
           resolvedTables.push(target.name);
           tableNodeByName.set(ref.local, target);
           tableNodeByName.set(target.name, target);
+          aliasToResolvedTable.set(ref.local, target.name);
+          aliasToResolvedTable.set(target.name, target.name);
+          if (ref.alias) {
+            tableNodeByName.set(ref.alias, target);
+            aliasToResolvedTable.set(ref.alias, target.name);
+          }
           addEdge(state, "reads", node.id, target.id, "declared", undefined, node.sourceSpan);
-          if (target.kind === "table") hasServerTable = true;
+          if (target.kind === "table") {
+            hasServerTable = true;
+            resolvedServerTables.push(target.name);
+          }
           else if (
             target.kind === "localTable" ||
             target.kind === "localSingleton" ||
@@ -4712,6 +4954,28 @@ function linkGraphAndComputeMetadata(state: InternalAnalysisState): void {
 
       if (resolvedTables.length > 0) {
         node.metadata.tables = uniqueSorted(resolvedTables);
+      }
+      if (typeof node.metadata.rootTable === "string") {
+        node.metadata.rootTable =
+          aliasToResolvedTable.get(node.metadata.rootTable) ??
+          tableNodeByName.get(node.metadata.rootTable)?.name ??
+          node.metadata.rootTable;
+      } else if (resolvedServerTables.length > 0) {
+        node.metadata.rootTable = resolvedServerTables[0];
+      } else if (resolvedTables.length > 0) {
+        node.metadata.rootTable = resolvedTables[0];
+      }
+      if (Array.isArray(node.metadata.from)) {
+        const orderedFrom: string[] = [];
+        const rawFrom = [
+          ...(typeof node.metadata.rootTable === "string" ? [node.metadata.rootTable] : []),
+          ...(node.metadata.from as string[]),
+        ];
+        for (const f of rawFrom) {
+          const resolved = aliasToResolvedTable.get(f) ?? tableNodeByName.get(f)?.name ?? f;
+          if (resolved && !orderedFrom.includes(resolved)) orderedFrom.push(resolved);
+        }
+        node.metadata.from = orderedFrom;
       }
       if (hasServerTable && hasClientTable) node.placement = "hybrid";
       else if (hasClientTable && !hasServerTable) node.placement = "client";
@@ -4737,8 +5001,28 @@ function linkGraphAndComputeMetadata(state: InternalAnalysisState): void {
         }
       }
 
-      // Join edges
-      if (node.metadata.joins) {
+      // Resolve joinDescriptors table names and emit join edges
+      if (node.metadata.joinDescriptors && Array.isArray(node.metadata.joinDescriptors)) {
+        const resolvedJoinDescs: JoinMetadata[] = [];
+        const resolvedJoinStrings: string[] = [];
+        for (const jd of node.metadata.joinDescriptors as JoinMetadata[]) {
+          const resolvedTbl = aliasToResolvedTable.get(jd.table) ?? tableNodeByName.get(jd.table)?.name ?? jd.table;
+          const nextJd: JoinMetadata = {
+            kind: jd.kind,
+            table: resolvedTbl,
+            alias: jd.alias,
+            ...(jd.on ? { on: jd.on } : {}),
+          };
+          resolvedJoinDescs.push(nextJd);
+          resolvedJoinStrings.push(`${nextJd.kind}:${nextJd.table}:${nextJd.alias}${nextJd.on ? `:${nextJd.on}` : ""}`);
+          const target = tableNodeByName.get(resolvedTbl) ?? state.nodesByName.get(resolvedTbl)?.[0];
+          if (target) {
+            addEdge(state, "joins", node.id, target.id, "declared", nextJd.kind, node.sourceSpan);
+          }
+        }
+        node.metadata.joinDescriptors = resolvedJoinDescs;
+        node.metadata.joins = resolvedJoinStrings;
+      } else if (node.metadata.joins) {
         for (const j of node.metadata.joins as string[]) {
           const tableName = j.split(":")[1];
           if (tableName) {
@@ -4750,10 +5034,21 @@ function linkGraphAndComputeMetadata(state: InternalAnalysisState): void {
         }
       }
 
-      // Validate query field references against known table schemas (UIVM101)
+      // Validate query field references against known table schemas (UIVM101) & resolve canonical table names
       const qRefs = (node.metadata._queryFieldRefs as ExtractedQueryInfo["fieldRefs"] | undefined) ?? [];
+      const resolvedFieldRefs: Array<{
+        readonly alias: string;
+        readonly table: string;
+        readonly field: string;
+        readonly context: "select" | "where" | "orderBy" | "relation";
+        readonly sourceSpan: SourceSpan;
+      }> = [];
       for (const qr of qRefs) {
         const tbl = tableNodeByName.get(qr.alias);
+        resolvedFieldRefs.push({
+          ...qr,
+          table: tbl?.name ?? aliasToResolvedTable.get(qr.alias) ?? qr.alias,
+        });
         if (!tbl) continue;
         const knownFields = new Set<string>(
           ((tbl.metadata.fields as FieldMetadata[] | undefined) ?? []).map((f) => f.name),
@@ -4769,6 +5064,28 @@ function linkGraphAndComputeMetadata(state: InternalAnalysisState): void {
             relatedSpan: tbl.sourceSpan,
           });
         }
+      }
+      if (resolvedFieldRefs.length > 0) {
+        node.metadata._queryFieldRefs = resolvedFieldRefs;
+      }
+      if (node.metadata.selectExpressions && aliasToResolvedTable.size > 0) {
+        const resolvedSelectExprs: Record<string, string> = {};
+        for (const [key, expr] of Object.entries(
+          node.metadata.selectExpressions as Record<string, string>,
+        )) {
+          const dotIdx = expr.indexOf(".");
+          if (dotIdx > 0) {
+            const prefix = expr.slice(0, dotIdx);
+            const rest = expr.slice(dotIdx);
+            const resolvedPrefix = aliasToResolvedTable.get(prefix);
+            if (resolvedPrefix && /^[A-Za-z_$][\w$]*$/.test(prefix)) {
+              resolvedSelectExprs[key] = `${resolvedPrefix}${rest}`;
+              continue;
+            }
+          }
+          resolvedSelectExprs[key] = expr;
+        }
+        node.metadata.selectExpressions = resolvedSelectExprs;
       }
     } else if (node.kind === "derivedView" || node.kind === "derivedValue") {
       const fromRef = node.metadata._fromViewRef as { local: string; moduleId: string } | undefined;
@@ -5002,10 +5319,23 @@ function computeNodeFingerprint(node: MutableNode): string {
           const { sourceSpan: _ignored, ...rest } = d;
           return rest;
         });
+      } else if (k === "includes" && Array.isArray(v)) {
+        cleanMeta[k] = v.map((inc: Record<string, unknown>) => {
+          const { sourceSpan: _ignored, ...rest } = inc;
+          return rest;
+        });
       } else {
         cleanMeta[k] = v;
       }
     }
+  }
+  const rawQueryFieldRefs = node.metadata._queryFieldRefs as
+    | ReadonlyArray<{ readonly alias: string; readonly table?: string; readonly field: string; readonly context: string }>
+    | undefined;
+  if (rawQueryFieldRefs && rawQueryFieldRefs.length > 0) {
+    cleanMeta.queryFieldRefs = uniqueSorted(
+      rawQueryFieldRefs.map((r) => `${r.context}:${r.table ?? r.alias}.${r.field}`),
+    );
   }
   return shortHash({
     kind: node.kind,
@@ -5304,25 +5634,32 @@ function runDiagnostics(
     const parentName = typeof node.metadata.from === "string" ? node.metadata.from : undefined;
     if (!parentName) continue;
     const parentView = finalNodes.find((n) => n.kind === "view" && n.name === parentName);
-    if (!parentView || parentView.metadata.limit === undefined) continue;
+    const hasDynamicLimit =
+      parentView?.metadata.limitKind === "dynamic" || parentView?.metadata.hasDynamicLimit === true;
+    if (!parentView || (parentView.metadata.limit === undefined && !hasDynamicLimit)) continue;
 
     const limit = parentView.metadata.limit;
+    const limitLabel = limit !== undefined ? String(limit) : (parentView.metadata.dynamicLimitExpr ?? "dynamic");
     raw.push({
       code: "UIVM201",
       severity: "warn",
       confidence: "proven",
-      message: `Derived view "${node.name}" applies a client-side local filter after server view "${parentView.name}" caps results with .limit(${limit}). Matching rows beyond position ${limit} (e.g. row ${limit + 1}) will not appear in client results.`,
+      message:
+        limit !== undefined
+          ? `Derived view "${node.name}" applies a client-side local filter after server view "${parentView.name}" caps results with .limit(${limit}). Matching rows beyond position ${limit} (e.g. row ${limit + 1}) will not appear in client results.`
+          : `Derived view "${node.name}" applies a client-side local filter after server view "${parentView.name}" caps results with dynamic .limit(${limitLabel}). Matching rows beyond the dynamic limit will not appear in client results.`,
       evidence: {
         derivedView: node.name,
         parentView: parentView.name,
-        limit,
+        limit: limit ?? "dynamic",
+        ...(hasDynamicLimit ? { limitKind: "dynamic", dynamicLimitExpr: parentView.metadata.dynamicLimitExpr } : {}),
         orderBy: parentView.metadata.orderBy ?? [],
         localState: node.metadata.state ?? [],
         windowSemantics: true,
       },
       sourceSpan: node.sourceSpan,
       relatedSites: [parentView.sourceSpan],
-      suggestedAction: `Either label the UI control "Filter loaded items" to clarify window semantics, or push supported predicates into "${parentView.name}" before .limit(${limit}).`,
+      suggestedAction: `Either label the UI control "Filter loaded items" to clarify window semantics, or push supported predicates into "${parentView.name}" before .limit(${limitLabel}).`,
     });
   }
 
@@ -5447,14 +5784,20 @@ function runDiagnostics(
   for (const node of finalNodes) {
     if (node.kind !== "view") continue;
     const sig = canonicalJson({
+      rootTable: node.metadata.rootTable ?? null,
       tables: node.metadata.tables ?? [],
       where: node.metadata.where ?? [],
       orderBy: node.metadata.orderBy ?? [],
       groupBy: node.metadata.groupBy ?? [],
       aggregates: node.metadata.aggregates ?? [],
       limit: node.metadata.limit ?? null,
+      limitKind: node.metadata.limitKind ?? "none",
+      dynamicLimitExpr: node.metadata.dynamicLimitExpr ?? null,
       params: node.metadata.params ?? {},
       selectedFields: node.metadata.selectedFields ?? [],
+      selectExpressions: node.metadata.selectExpressions ?? {},
+      joins: node.metadata.joinDescriptors ?? node.metadata.joins ?? [],
+      includes: (node.metadata.includes ?? []).map(({ sourceSpan: _ignored, ...rest }) => rest),
     });
     const list = viewSigMap.get(sig) ?? [];
     list.push(node);
@@ -5982,13 +6325,22 @@ export function explainView(graph: ApplicationGraph, viewName: string): ViewExpl
       }
       if (
         (step.metadata.orderBy && step.metadata.orderBy.length > 0) ||
-        step.metadata.limit !== undefined
+        step.metadata.limit !== undefined ||
+        step.metadata.limitKind === "dynamic" ||
+        step.metadata.hasDynamicLimit === true
       ) {
+        const dynLim = step.metadata.limitKind === "dynamic" || step.metadata.hasDynamicLimit === true;
         stages.push({
           order: orderIdx++,
           stage: "server-order-limit",
           placement: isClientOnly ? "client" : "server",
-          detail: `${step.metadata.orderBy?.length ? `Order by ${step.metadata.orderBy.join(", ")}` : "Ordered"}${step.metadata.limit !== undefined ? ` with limit(${step.metadata.limit})` : ""}`,
+          detail: `${step.metadata.orderBy?.length ? `Order by ${step.metadata.orderBy.join(", ")}` : "Ordered"}${
+            step.metadata.limit !== undefined
+              ? ` with limit(${step.metadata.limit})`
+              : dynLim
+                ? ` with dynamic limit(${step.metadata.dynamicLimitExpr ?? "dynamic"})`
+                : ""
+          }`,
           orderBy: step.metadata.orderBy,
           limit: step.metadata.limit,
           sourceView: step.name,
@@ -6250,8 +6602,24 @@ export function diffGraphs(before: ApplicationGraph, after: ApplicationGraph): G
       changes.push(`placement: ${beforePlace} -> ${afterPlace}`);
     }
 
-    if (beforeV.metadata.limit !== afterV.metadata.limit) {
-      changes.push(`limit: ${beforeV.metadata.limit ?? "none"} -> ${afterV.metadata.limit ?? "none"}`);
+    if (
+      beforeV.metadata.limit !== afterV.metadata.limit ||
+      beforeV.metadata.limitKind !== afterV.metadata.limitKind ||
+      beforeV.metadata.dynamicLimitExpr !== afterV.metadata.dynamicLimitExpr
+    ) {
+      const beforeLim =
+        beforeV.metadata.limit !== undefined
+          ? String(beforeV.metadata.limit)
+          : beforeV.metadata.limitKind === "dynamic"
+            ? `dynamic(${beforeV.metadata.dynamicLimitExpr ?? "?"})`
+            : "none";
+      const afterLim =
+        afterV.metadata.limit !== undefined
+          ? String(afterV.metadata.limit)
+          : afterV.metadata.limitKind === "dynamic"
+            ? `dynamic(${afterV.metadata.dynamicLimitExpr ?? "?"})`
+            : "none";
+      changes.push(`limit: ${beforeLim} -> ${afterLim}`);
     }
     if (canonicalJson(beforeV.metadata.where ?? []) !== canonicalJson(afterV.metadata.where ?? [])) {
       changes.push("where changed");
@@ -6261,6 +6629,18 @@ export function diffGraphs(before: ApplicationGraph, after: ApplicationGraph): G
     }
     if (canonicalJson(beforeV.metadata.params ?? {}) !== canonicalJson(afterV.metadata.params ?? {})) {
       changes.push("params changed");
+    }
+    if (
+      canonicalJson(beforeV.metadata.selectExpressions ?? {}) !==
+      canonicalJson(afterV.metadata.selectExpressions ?? {})
+    ) {
+      changes.push("projection expressions changed");
+    }
+    if (
+      canonicalJson(beforeV.metadata.joinDescriptors ?? beforeV.metadata.joins ?? []) !==
+      canonicalJson(afterV.metadata.joinDescriptors ?? afterV.metadata.joins ?? [])
+    ) {
+      changes.push("joins changed");
     }
 
     const beforeFields = new Set(beforeV.metadata.selectedFields ?? []);
@@ -6312,7 +6692,9 @@ export function diffGraphs(before: ApplicationGraph, after: ApplicationGraph): G
         beforePlace !== afterPlace ||
         removedFields.length > 0 ||
         canonicalJson(beforeV.metadata.params ?? {}) !== canonicalJson(afterV.metadata.params ?? {}) ||
-        beforeV.metadata.limit !== afterV.metadata.limit
+        beforeV.metadata.limit !== afterV.metadata.limit ||
+        beforeV.metadata.limitKind !== afterV.metadata.limitKind ||
+        beforeV.metadata.dynamicLimitExpr !== afterV.metadata.dynamicLimitExpr
       ) {
         breakingChanges.push({
           nodeId: afterV.id,

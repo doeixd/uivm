@@ -1,9 +1,9 @@
-import { createEffect, createMemo } from "solid-js";
+import { createEffect, createMemo, createSignal } from "solid-js";
 import { defineSurface } from "@doeixd/uivm/client";
 import { bindHotkeys, createDraft, createTxState, effect, h, onCleanup, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { commentDraft, comments, issues, pins, ui } from "../../shared/tables.js";
-import { filteredIssuesView, issueDetailView } from "../../shared/views.js";
+import { commentDraft, comments, filters, issues, pins, ui } from "../../shared/tables.js";
+import { filteredIssueIndexView, issueDetailView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
   ChevronLeftIcon,
@@ -14,7 +14,7 @@ import {
   TrashIcon,
 } from "../icons.js";
 import { EmptyState } from "../EmptyState.js";
-import { FeedbackService, RouterService } from "../services.js";
+import { FeedbackService, RouterService, WarmingService } from "../services.js";
 
 const NEXT_STATUS = {
   backlog: "in_progress",
@@ -40,6 +40,8 @@ function syncTitleHeight(el: HTMLTextAreaElement): void {
 }
 
 function attachTitleAutoSize(el: HTMLTextAreaElement, getTitle: () => string): () => void {
+  // Native field sizing avoids forced layout on every detail mount and edit.
+  if (typeof CSS !== "undefined" && CSS.supports?.("field-sizing", "content")) return () => {};
   let disposed = false;
   let rafId: number | undefined;
 
@@ -143,13 +145,14 @@ export const IssueDetailPage = defineSurface(
   {
     views: {
       detail: issueDetailView,
-      siblings: filteredIssuesView,
+      siblings: filteredIssueIndexView,
     },
     writes: { issues, comments },
-    state: { ui, commentDraft, pins },
+    state: { ui, commentDraft, pins, filters },
     services: {
       router: RouterService,
       feedback: FeedbackService,
+      warming: WarmingService,
     },
   },
   (req, props?: { readonly params?: Readonly<Record<string, string>> }) => {
@@ -157,13 +160,24 @@ export const IssueDetailPage = defineSurface(
     const pinnedProjectId = () =>
       props?.params?.projectId || req.services.router.params().projectId || "p-core";
 
+    const warmedDetail = createMemo(() => {
+      if (!req.views.detail.loading()) return undefined;
+      return req.services.warming.getWarmedDetail(pinnedProjectId(), pinnedIssueId());
+    });
+
     const cachedSummary = () => {
       const id = pinnedIssueId();
+      const pid = pinnedProjectId();
       if (!id) return undefined;
       const fromSiblings = req.views.siblings.parent.value(id);
-      if (fromSiblings) return fromSiblings;
-      const preview = req.state.ui().previewIssue;
-      if (preview && preview.id === id) return preview;
+      if (fromSiblings && fromSiblings.projectId === pid) return fromSiblings;
+      const uiState = req.state.ui();
+      const preview = uiState.previewIssue;
+      if (preview && preview.id === id && preview.projectId === pid) return preview;
+      const fromList = uiState.siblingList?.projectId === pid ? uiState.siblingList.previews[id] : undefined;
+      if (fromList && fromList.projectId === pid) return fromList;
+      const warmed = warmedDetail();
+      if (warmed && warmed.projectId === pid) return warmed;
       return undefined;
     };
 
@@ -236,10 +250,9 @@ export const IssueDetailPage = defineSurface(
 
     const getPositionFor = (issueId: string, projectId: string) => {
       const filteredIds = req.views.siblings.rows.keys();
-      const ids =
-        issueId && filteredIds.includes(issueId)
-          ? filteredIds
-          : req.views.siblings.parent.rows.keys();
+      const saved = req.views.siblings.loading() ? req.state.ui().siblingList : null;
+      const ids = saved?.projectId === projectId && saved.ids.includes(issueId)
+        ? saved.ids : filteredIds;
       const index = ids.indexOf(issueId);
       return {
         ids,
@@ -251,45 +264,39 @@ export const IssueDetailPage = defineSurface(
       };
     };
 
-    const getSiblingPosition = createMemo(() => getPositionFor(pinnedIssueId(), pinnedProjectId()));
+    const [revision, setRevision] = createSignal(0);
+    const invalidate = () => setRevision(n => n + 1);
+    onCleanup(req.views.siblings.rows.subscribe(invalidate));
+    const getSiblingPosition = createMemo(() => {
+      revision();
+      return getPositionFor(pinnedIssueId(), pinnedProjectId());
+    });
 
-    // Eagerly prefetch immediate neighbors ([-3..+5]) AND cooperatively background-warm
-    // the rest of the project's issues so holding j/k across 16+ issues stays 100% warm!
+    // Persistent sliding detail window owned by the app-level warming coordinator:
+    // acquires overlapping leases BEFORE releasing out-of-window leases and survives
+    // Issue A -> Issue B unmount -> mount handoffs without cancelling in-flight cuts!
     effect(() => {
       const { ids, index, projectId } = getSiblingPosition();
       if (!projectId || index < 0) return;
-      const immediateOffsets = [-1, 1, 2, -2, 3, -3, 4, 5];
-      const eagerTargets: string[] = [];
-      const seen = new Set<string>([ids[index]!]);
-      for (const offset of immediateOffsets) {
-        const id = ids[index + offset];
-        if (id && !seen.has(id)) {
-          seen.add(id);
-          eagerTargets.push(req.services.router.href("issueDetail", { projectId, issueId: id }));
-        }
-      }
-      if (eagerTargets.length > 0) {
-        req.services.router.prefetchAll(eagerTargets);
-      }
-
-      // Background-warm remaining issues in this project at low priority (cooperatively yields to foreground work!)
-      const bgIds: string[] = [];
-      for (let dist = 1; dist < ids.length && bgIds.length < 24; dist++) {
-        for (const candidate of [ids[index + dist], ids[index - dist]]) {
-          if (candidate && !seen.has(candidate)) {
-            seen.add(candidate);
-            bgIds.push(candidate);
-          }
-        }
-      }
-      for (const id of bgIds) {
-        req.services.router.client.preload(
-          issueDetailView,
-          { issueId: [id] },
-          { priority: "background", ttlMs: 60_000 },
-        );
-      }
+      req.services.warming.reconcileDetailWindow(projectId, ids, index);
     });
+
+    const promoteStepperNeighbor = (direction: -1 | 1, immediate: boolean) => {
+      const pos = getSiblingPosition();
+      const targetId = direction === -1 ? pos.prevId : pos.nextId;
+      if (!targetId || !pos.projectId) return;
+      req.services.warming.scheduleIssueHover(pos.projectId, targetId, {
+        immediate,
+        dwellMs: 50,
+      });
+    };
+
+    const cancelStepperNeighbor = (direction: -1 | 1) => {
+      const pos = getSiblingPosition();
+      const targetId = direction === -1 ? pos.prevId : pos.nextId;
+      if (!targetId || !pos.projectId) return;
+      req.services.warming.cancelIssueHover(pos.projectId, targetId);
+    };
 
     const stepSibling = (delta: -1 | 1) => {
       const r = req.services.router.params();
@@ -299,10 +306,22 @@ export const IssueDetailPage = defineSurface(
       if (index < 0) return;
       const targetId = ids[index + delta];
       if (!targetId) return;
-      const targetSummary = req.views.siblings.parent.value(targetId);
+
+      // Acquire persistent user-visible destination lease BEFORE navigating so exiting
+      // Issue A NEVER cancels in-flight Issue B before Issue B mounts!
+      req.services.warming.prepareDetailNavigation(projectId, targetId, delta);
+
+      const uiState = req.state.ui.get();
+      const warmedTarget = req.services.warming.getWarmedDetail(projectId, targetId);
+      const targetSummary =
+        req.views.siblings.parent.value(targetId) ??
+        (uiState.siblingList?.projectId === projectId
+          ? uiState.siblingList.previews[targetId]
+          : undefined) ??
+        warmedTarget;
       req.state.ui.set({
         focusedIssueId: targetId,
-        ...(targetSummary
+        ...(targetSummary && targetSummary.projectId === projectId
           ? {
               previewIssue: {
                 id: targetSummary.id,
@@ -316,16 +335,51 @@ export const IssueDetailPage = defineSurface(
             }
           : {}),
       });
-      const hasCachedSummary = Boolean(targetSummary);
+      const hasCachedSummary = Boolean(targetSummary && targetSummary.projectId === projectId);
       req.services.router.navigate(
         "issueDetail",
         { projectId, issueId: targetId },
-        undefined,
+        req.state.filters.get(),
         hasCachedSummary ? { transition: { holdMs: 0, waitFor: [] } } : undefined,
       );
     };
 
-    const commentForm = createDraft(req.state.commentDraft, {
+    const scopedCommentDraft = Object.assign(
+      () => {
+        const state = req.state.commentDraft();
+        return {
+          author: state.author,
+          body: state.byIssue[pinnedIssueId()] ?? "",
+        };
+      },
+      {
+        get: () => {
+          const state = req.state.commentDraft.get();
+          return {
+            author: state.author,
+            body: state.byIssue[pinnedIssueId()] ?? "",
+          };
+        },
+        set: (partial: Partial<{ body: string; author: string }>) => {
+          const cur = req.state.commentDraft.get();
+          const id = pinnedIssueId();
+          const nextAuthor = partial.author !== undefined ? partial.author : cur.author;
+          let nextByIssue = cur.byIssue;
+          if (partial.body !== undefined && id) {
+            const copy = { ...cur.byIssue };
+            if (partial.body === "") {
+              delete copy[id];
+            } else {
+              copy[id] = partial.body;
+            }
+            nextByIssue = copy;
+          }
+          req.state.commentDraft.set({ author: nextAuthor, byIssue: nextByIssue });
+        },
+      },
+    );
+
+    const commentForm = createDraft(scopedCommentDraft, {
       onError: (_err, message) => req.services.feedback.notify("error", message),
     });
 
@@ -333,19 +387,47 @@ export const IssueDetailPage = defineSurface(
       onError: (_err, message) => req.services.feedback.notify("error", message),
     });
 
+    const savedBackQuery = () => req.state.filters();
+
     const goBack = () =>
-      req.services.router.navigate("issues", {
-        projectId: pinnedProjectId(),
-      });
+      req.services.router.navigate(
+        "issues",
+        { projectId: pinnedProjectId() },
+        savedBackQuery(),
+      );
 
     const activeIssue = () => req.views.detail.first();
 
     bindHotkeys(
       {
-        j: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
-        ArrowDown: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
-        k: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(-1) },
-        ArrowUp: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(-1) },
+        j: {
+          allowRepeat: true,
+          handler: (e) => {
+            if (!req.services.warming.shouldAllowStepRepeat(e.repeat, 85)) return;
+            stepSibling(1);
+          },
+        },
+        ArrowDown: {
+          allowRepeat: true,
+          handler: (e) => {
+            if (!req.services.warming.shouldAllowStepRepeat(e.repeat, 85)) return;
+            stepSibling(1);
+          },
+        },
+        k: {
+          allowRepeat: true,
+          handler: (e) => {
+            if (!req.services.warming.shouldAllowStepRepeat(e.repeat, 85)) return;
+            stepSibling(-1);
+          },
+        },
+        ArrowUp: {
+          allowRepeat: true,
+          handler: (e) => {
+            if (!req.services.warming.shouldAllowStepRepeat(e.repeat, 85)) return;
+            stepSibling(-1);
+          },
+        },
         u: () => goBack(),
         h: () => goBack(),
         c: () => commentInputEl?.focus(),
@@ -378,9 +460,12 @@ export const IssueDetailPage = defineSurface(
         h.a(
           {
             class: "link-btn",
-            attrs: routerLink(req.services.router, "issues", () => ({
-              projectId: pinnedProjectId(),
-            })),
+            attrs: routerLink(
+              req.services.router,
+              "issues",
+              () => ({ projectId: pinnedProjectId() }),
+              savedBackQuery,
+            ),
           },
           ChevronLeftIcon(14),
           h.span("Issues"),
@@ -389,7 +474,10 @@ export const IssueDetailPage = defineSurface(
         h.span({ class: "crumb-sep" }, "/"),
         h.span({ class: "issue-key" }, () => summary().key),
         h.show(
-          () => getSiblingPosition().total > 1,
+          () => {
+            const pos = getSiblingPosition();
+            return pos.total > 1 && pos.index >= 0;
+          },
           () =>
             h.div(
               { class: "detail-stepper", "data-issue-stepper": "true" },
@@ -400,6 +488,14 @@ export const IssueDetailPage = defineSurface(
                   "data-prev-issue": "true",
                   "aria-label": "Previous issue",
                   disabled: () => !getSiblingPosition().prevId,
+                  onPointerEnter: (pe) => {
+                    if (pe.pointerType === "mouse") promoteStepperNeighbor(-1, false);
+                  },
+                  onPointerLeave: (pe) => {
+                    if (pe.pointerType === "mouse") cancelStepperNeighbor(-1);
+                  },
+                  onFocus: () => promoteStepperNeighbor(-1, true),
+                  onBlur: () => cancelStepperNeighbor(-1),
                   onClick: () => stepSibling(-1),
                 },
                 "‹",
@@ -415,6 +511,14 @@ export const IssueDetailPage = defineSurface(
                   "data-next-issue": "true",
                   "aria-label": "Next issue",
                   disabled: () => !getSiblingPosition().nextId,
+                  onPointerEnter: (pe) => {
+                    if (pe.pointerType === "mouse") promoteStepperNeighbor(1, false);
+                  },
+                  onPointerLeave: (pe) => {
+                    if (pe.pointerType === "mouse") cancelStepperNeighbor(1);
+                  },
+                  onFocus: () => promoteStepperNeighbor(1, true),
+                  onBlur: () => cancelStepperNeighbor(1),
                   onClick: () => stepSibling(1),
                 },
                 "›",
@@ -424,7 +528,7 @@ export const IssueDetailPage = defineSurface(
         h.span(
           { class: "sync-tag breadcrumb-sync" },
           h.span({ class: "sync-dot waiting" }),
-          "loading thread…",
+          () => (warmedDetail() ? "syncing…" : "loading thread…"),
         ),
       ),
       h.div(
@@ -439,14 +543,64 @@ export const IssueDetailPage = defineSurface(
             readOnly: true,
             ref: (el) => attachTitleAutoSize(el, () => summary().title),
           }),
-          h.div(
-            {
-              class: "detail-skeleton-main detail-skeleton-delayed",
-              "aria-hidden": "true",
-              "data-issue-comments-loading": "true",
-            },
-            h.span({ class: "skel-box skel-detail-line", style: { width: "86%" } }),
-            h.span({ class: "skel-box skel-detail-line", style: { width: "64%" } }),
+          h.show(
+            warmedDetail,
+            (warmed) =>
+              h.div(
+                { "data-warmed-detail": "true" },
+                h.textarea({
+                  class: "detail-textarea detail-description",
+                  rows: 5,
+                  readOnly: true,
+                  value: () => warmed().description,
+                }),
+                h.div({ class: "detail-divider" }),
+                h.div(
+                  { class: "comments-section" },
+                  h.div(
+                    { class: "section-header" },
+                    h.h2({ class: "section-title" }, "Discussion"),
+                  ),
+                  h.ul(
+                    { class: "comment-list" },
+                    h.for(() => warmed().comments, {
+                      keyed: (c) => c.id,
+                      fallback: () =>
+                        h.li(
+                          EmptyState({
+                            icon: CommentIcon(15),
+                            title: "No discussion yet",
+                            description:
+                              "Leave a note or status update to start the conversation.",
+                            compact: true,
+                            testId: "comments-empty",
+                          }),
+                        ),
+                      render: (c) =>
+                        h.li(
+                          { class: "comment-card", "data-comment-id": () => c().id },
+                          h.div(
+                            { class: "comment-header" },
+                            h.span({ class: "avatar-circle" }, () => initialsOf(c().author)),
+                            h.span({ class: "comment-author" }, () => c().author),
+                            h.span({ class: "comment-time" }, () => c().createdAt.slice(0, 10)),
+                          ),
+                          h.p({ class: "comment-body" }, () => c().body),
+                        ),
+                    }),
+                  ),
+                ),
+              ),
+            () =>
+              h.div(
+                {
+                  class: "detail-skeleton-main detail-skeleton-delayed",
+                  "aria-hidden": "true",
+                  "data-issue-comments-loading": "true",
+                },
+                h.span({ class: "skel-box skel-detail-line", style: { width: "86%" } }),
+                h.span({ class: "skel-box skel-detail-line", style: { width: "64%" } }),
+              ),
           ),
         ),
         h.aside(
@@ -490,9 +644,12 @@ export const IssueDetailPage = defineSurface(
             h.a(
               {
                 class: "link-btn",
-                attrs: routerLink(req.services.router, "issues", () => ({
-                  projectId: req.services.router.params().projectId || "p-core",
-                })),
+                attrs: routerLink(
+                  req.services.router,
+                  "issues",
+                  () => ({ projectId: pinnedProjectId() }),
+                  savedBackQuery,
+                ),
               },
               ChevronLeftIcon(14),
               h.span("Issues"),
@@ -501,7 +658,10 @@ export const IssueDetailPage = defineSurface(
             h.span({ class: "crumb-sep" }, "/"),
             h.span({ class: "issue-key" }, () => issue().key),
             h.show(
-              () => getSiblingPosition().total > 1,
+              () => {
+                const pos = getSiblingPosition();
+                return pos.total > 1 && pos.index >= 0;
+              },
               () =>
                 h.div(
                   { class: "detail-stepper", "data-issue-stepper": "true" },
@@ -513,6 +673,14 @@ export const IssueDetailPage = defineSurface(
                       "aria-label": "Previous issue",
                       title: "Previous issue (k — hold to scan)",
                       disabled: () => !getSiblingPosition().prevId,
+                      onPointerEnter: (pe) => {
+                        if (pe.pointerType === "mouse") promoteStepperNeighbor(-1, false);
+                      },
+                      onPointerLeave: (pe) => {
+                        if (pe.pointerType === "mouse") cancelStepperNeighbor(-1);
+                      },
+                      onFocus: () => promoteStepperNeighbor(-1, true),
+                      onBlur: () => cancelStepperNeighbor(-1),
                       onClick: () => stepSibling(-1),
                     },
                     "‹",
@@ -529,6 +697,14 @@ export const IssueDetailPage = defineSurface(
                       "aria-label": "Next issue",
                       title: "Next issue (j — hold to scan)",
                       disabled: () => !getSiblingPosition().nextId,
+                      onPointerEnter: (pe) => {
+                        if (pe.pointerType === "mouse") promoteStepperNeighbor(1, false);
+                      },
+                      onPointerLeave: (pe) => {
+                        if (pe.pointerType === "mouse") cancelStepperNeighbor(1);
+                      },
+                      onFocus: () => promoteStepperNeighbor(1, true),
+                      onBlur: () => cancelStepperNeighbor(1),
                       onClick: () => stepSibling(1),
                     },
                     "›",
@@ -564,7 +740,7 @@ export const IssueDetailPage = defineSurface(
                 },
                 onInput: (_val, ev) => {
                   const el = ev.currentTarget as HTMLTextAreaElement | null;
-                  if (el) syncTitleHeight(el);
+                  if (el && !(typeof CSS !== "undefined" && CSS.supports?.("field-sizing", "content"))) syncTitleHeight(el);
                 },
                 ref: (el) => attachTitleAutoSize(el, () => issue().title),
                 attrs: editTx.field(req.writes.issues, issue, "title", { trim: true }),
@@ -643,12 +819,15 @@ export const IssueDetailPage = defineSurface(
                       "has-error": Boolean(commentForm.errorMessage()),
                     }),
                     attrs: commentForm.formAttrs("/api/uivm/form/comment", () => {
+                      const targetIssueId = issue().id;
+                      const submittedAuthor = commentForm().author.trim() || "Ada";
+                      const submittedBody = commentForm().body.trim();
                       const tx = commentForm.insert(
                         req.writes.comments,
                         {
-                          issueId: issue().id,
-                          author: commentForm().author.trim() || "Ada",
-                          body: commentForm().body.trim(),
+                          issueId: targetIssueId,
+                          author: submittedAuthor,
+                          body: submittedBody,
                         },
                         { reset: { body: "" } },
                       );
@@ -657,6 +836,22 @@ export const IssueDetailPage = defineSurface(
                         return;
                       }
                       if (commentInputEl) commentInputEl.value = "";
+                      void tx.settled?.then(undefined, () => {
+                        const cur = req.state.commentDraft.get();
+                        if (!cur.byIssue[targetIssueId]) {
+                          req.state.commentDraft.set({
+                            byIssue: { ...cur.byIssue, [targetIssueId]: submittedBody },
+                          });
+                          if (
+                            !detailSyncDisposed &&
+                            pinnedIssueId() === targetIssueId &&
+                            commentInputEl &&
+                            commentInputEl.value === ""
+                          ) {
+                            commentInputEl.value = submittedBody;
+                          }
+                        }
+                      });
                     }),
                   },
                   h.input({

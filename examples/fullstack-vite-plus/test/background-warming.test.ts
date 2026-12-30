@@ -1,0 +1,607 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createMemoryUrlAdapter,
+  createInMemoryTransport,
+  type ClientMessage,
+  type ServerMessage,
+  type Transport,
+} from "@doeixd/uivm/client";
+import { delayTransport, offline, pipeTransport } from "@doeixd/uivm/pipeline";
+import { createPulseLatency } from "../src/shared/latency.js";
+import { createPulseControlFetch } from "../src/client/control-fetch.js";
+import { orderedControl } from "../src/client/services.js";
+import { flush, mount } from "@doeixd/uivm/dom";
+import { createPulseApp } from "../src/client/App.js";
+import {
+  createIssueWarmingCoordinator,
+  type IssueWarmingCoordinator,
+} from "../src/client/issue-warming.js";
+import { createPulseRouter, pulseClientRouterDef, type AppControls } from "../src/client/router.js";
+import { createPulseRuntime } from "../src/server/runtime.js";
+import { pulseDb } from "../src/shared/tables.js";
+import { projectIssueDetailsView } from "../src/shared/views.js";
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 3_000,
+  stepMs = 20,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    flush();
+    if (predicate()) return;
+    await wait(stepMs);
+  }
+  flush();
+  if (!predicate()) {
+    throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+  }
+}
+
+interface ControlledTransport {
+  readonly client: Transport;
+  readonly server: Transport;
+  readonly sentByClient: ClientMessage[];
+  readonly heldServerFrames: ServerMessage[];
+  holdServerFrames: boolean;
+  holdPredicate?: (msg: ServerMessage) => boolean;
+  flushAll(): void;
+  idle(): Promise<void>;
+}
+
+function createControlledTransport(): ControlledTransport {
+  const clientListeners = new Set<(m: any) => void>();
+  const serverListeners = new Set<(m: any) => void>();
+  const sentByClient: ClientMessage[] = [];
+  const heldServerFrames: ServerMessage[] = [];
+
+  const deliverToClient = (msg: ServerMessage) => {
+    for (const l of [...clientListeners]) l(msg);
+  };
+
+  const ctrl: ControlledTransport = {
+    sentByClient,
+    heldServerFrames,
+    holdServerFrames: false,
+    client: {
+      send(msg: any) {
+        sentByClient.push(msg as ClientMessage);
+        queueMicrotask(() => {
+          for (const l of [...serverListeners]) l(msg);
+        });
+      },
+      onMessage(listener: (msg: any) => void) {
+        clientListeners.add(listener);
+        return () => clientListeners.delete(listener);
+      },
+    },
+    server: {
+      send(msg: any) {
+        const sm = msg as ServerMessage;
+        if (ctrl.holdServerFrames || ctrl.holdPredicate?.(sm)) {
+          heldServerFrames.push(sm);
+          return;
+        }
+        queueMicrotask(() => deliverToClient(sm));
+      },
+      onMessage(listener: (msg: any) => void) {
+        serverListeners.add(listener);
+        return () => serverListeners.delete(listener);
+      },
+    },
+    flushAll() {
+      const batch = heldServerFrames.splice(0, heldServerFrames.length);
+      for (const msg of batch) deliverToClient(msg);
+    },
+    async idle() {
+      for (let i = 0; i < 20; i++) {
+        await Promise.resolve();
+      }
+    },
+  };
+
+  return ctrl;
+}
+
+describe("Pulse generous background warming, priority promotion & warming coordinator", () => {
+  const dirs: string[] = [];
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = "";
+    for (const fn of cleanups.splice(0).reverse()) {
+      try {
+        fn();
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const d of dirs.splice(0)) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  function setup(initialUrl = "/projects/p-core/issues") {
+    const dir = mkdtempSync(join(tmpdir(), "uivm-pulse-warm-"));
+    dirs.push(dir);
+    const runtime = createPulseRuntime({ dbPath: join(dir, "pulse.sqlite") });
+    const transport = createControlledTransport();
+    const unbind = runtime.server.attachTransport(transport.server);
+    const client = pulseDb.createClient({
+      transport: transport.client,
+      views: [...pulseClientRouterDef.views, projectIssueDetailsView],
+      persist: false,
+      scheduler: {
+        cache: { maxViews: 64, maxBytes: 8 * 1024 * 1024, eviction: "lru" },
+        background: {
+          concurrency: 2,
+          chunkSize: 50,
+          resumeDelayMs: 60,
+          maxBytesPerSecond: 512 * 1024,
+          maxBufferedBytes: 12 * 1024 * 1024,
+        },
+        idle: { pauseWhenHidden: true, respectSaveData: true },
+      },
+    });
+    const urlAdapter = createMemoryUrlAdapter(initialUrl);
+    const router = createPulseRouter(client, undefined, urlAdapter);
+    const warming: IssueWarmingCoordinator = createIssueWarmingCoordinator(client, router);
+    const controls: AppControls = {
+      setOnline: () => {},
+      setRole: async () => {},
+    };
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const handle = mount(container, () =>
+      createPulseApp(client, router, controls, { warming }),
+    );
+
+    const dispose = () => {
+      handle.unmount();
+      warming.dispose();
+      router.dispose();
+      client.dispose();
+      unbind();
+      runtime.close();
+    };
+    cleanups.push(dispose);
+
+    return { runtime, transport, client, router, warming, urlAdapter, container, dispose };
+  }
+
+  it("releases old server subscriptions across repeated delayed cache resets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pulse-delay-"));
+    dirs.push(dir);
+    const runtime = createPulseRuntime({ dbPath: join(dir, "pulse.sqlite") });
+    const memory = createInMemoryTransport();
+    const detach = runtime.server.attachTransport(memory.server);
+    const latency = createPulseLatency();
+    const transport = pipeTransport(memory.client, delayTransport(latency), offline({}));
+    const client = pulseDb.createClient({ transport, views: [projectIssueDetailsView], persist: false });
+    try {
+      for (let i = 0; i < 3; i++) {
+        latency.set(0);
+        const job = client.preload(projectIssueDetailsView, { projectId: ["p-core"] }, {
+          priority: "background", strategy: "expand", maxRows: 400, ttlMs: 30000,
+        });
+        await job.done;
+        expect(runtime.server.stats().activeCuts).toBe(1);
+        latency.set(2000);
+        client.resetSession();
+        await waitFor(() => runtime.server.stats().activeCuts === 0, 500);
+      }
+    } finally {
+      client.dispose();
+      transport.close?.();
+      latency.close();
+      detach();
+      runtime.close();
+    }
+  });
+
+  it("serializes control actions and continues after rejection", async () => {
+    const run = orderedControl();
+    const order: number[] = [];
+    const first = run(async () => {
+      await Promise.resolve();
+      order.push(1);
+      throw new Error("failed");
+    });
+    const second = run(async () => order.push(2));
+    await expect(first).rejects.toThrow("failed");
+    await second;
+    expect(order).toEqual([1, 2]);
+  });
+
+  it("combines same-session subscriptions and priority updates but isolates writes and resets", async () => {
+    const sent: unknown[] = [];
+    const post = createPulseControlFetch(async (_url, init) => {
+      if (!init?.signal?.aborted) sent.push(JSON.parse(String(init?.body)));
+      return new Response();
+    });
+    const controller = new AbortController();
+    const send = (type: string, signal?: AbortSignal) =>
+      post("/control", { method: "POST", body: JSON.stringify({ type }), signal });
+    await Promise.all([send("subscribe"), send("setPriority"), send("action")]);
+    expect(sent).toEqual([{ type: "action" }, [{ type: "subscribe" }, { type: "setPriority" }]]);
+    const old = send("subscribe", controller.signal);
+    controller.abort();
+    await Promise.all([old, send("setPriority")]);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toEqual({ type: "setPriority" });
+  });
+
+  it("isolates demo roles and delay lanes by client", async () => {
+    const { runtime } = setup();
+    const request = async (id: string, path: string, body?: object) => {
+      const res = await runtime.handler.handle(new Request("http://localhost/api/pulse/" + path, {
+        headers: { "x-pulse-client-id": id },
+        ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+      }));
+      return res!.json();
+    };
+    await request("A", "role", { role: "member" });
+    await request("A", "delay", { delayMs: 500 });
+    expect(await request("B", "role")).toMatchObject({ role: "admin", apiDelayMs: 0 });
+    expect(await request("A", "role")).toMatchObject({ role: "member", apiDelayMs: 500 });
+  });
+
+  it("1. Background warming expands hidden list buffer behind 25-row cap with zero row shift or spinner, and clicking +25/+100/Load all reveals buffered rows cleanly", async () => {
+    const env = setup("/projects/p-core/issues");
+
+    // Wait for initial 25-row render
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
+
+    // Wait for background `warmWindow` to expand the hidden buffer beyond 25 rows!
+    await waitFor(() =>
+      env.transport.sentByClient.some(
+        (m) => m.type === "setLimit" && m.priority === "background" && m.limit >= 100,
+      ),
+    );
+    await env.transport.idle();
+    await wait(60);
+    flush();
+
+    // Visible row count MUST stay strictly at 25 (zero visible row shift!)
+    expect(env.container.querySelectorAll("[data-issue-row]").length).toBe(25);
+
+    // Zero spinners or busy states on ANY pagination button while background warming runs!
+    const actions = env.container.querySelector(".pagination-actions") as HTMLElement;
+    const load25Btn = env.container.querySelector("[data-load-more]") as HTMLButtonElement;
+    const load100Btn = env.container.querySelector("[data-load-more-100]") as HTMLButtonElement;
+    const loadAllBtn = env.container.querySelector("[data-load-all]") as HTMLButtonElement;
+    expect(actions.getAttribute("aria-busy")).toBe("false");
+    expect(load25Btn.disabled).toBe(false);
+    expect(load25Btn.textContent).toBe("Load 25 more");
+    expect(load25Btn.querySelector("svg")).toBeNull();
+    expect(load100Btn.textContent).toBe("+100");
+    expect(load100Btn.querySelector("svg")).toBeNull();
+    expect(loadAllBtn.textContent).toBe("Load all");
+    expect(loadAllBtn.querySelector("svg")).toBeNull();
+
+    // Wait until full 299-row buffer is confirmed in background
+    await waitFor(() => {
+      const cut = env.client.inspect().activeCuts.find((c) => c.view === "projectIssues");
+      return Boolean(cut && cut.confirmedRows >= 299);
+    });
+    expect(env.container.querySelectorAll("[data-issue-row]").length).toBe(25);
+
+    // Clicking +25 reveals buffered rows synchronously with ZERO extra setLimit wire calls!
+    const setLimitsBeforeClicks = env.transport.sentByClient.filter(
+      (m) => m.type === "setLimit",
+    ).length;
+
+    load25Btn.click();
+    flush();
+    expect(env.container.querySelectorAll("[data-issue-row]").length).toBe(50);
+
+    load100Btn.click();
+    flush();
+    expect(env.container.querySelectorAll("[data-issue-row]").length).toBe(150);
+
+    loadAllBtn.click();
+    flush();
+    await env.transport.idle();
+    flush();
+    expect(env.container.querySelectorAll("[data-issue-row]").length).toBe(299);
+    expect(env.container.querySelector(".pagination-complete")?.textContent).toBe(
+      "All issues loaded",
+    );
+
+    const setLimitsAfterClicks = env.transport.sentByClient.filter(
+      (m) => m.type === "setLimit",
+    ).length;
+    expect(setLimitsAfterClicks).toBe(setLimitsBeforeClicks);
+
+    const subscriptions = () => env.transport.sentByClient.filter(
+      m => m.type === "subscribe" && m.view === "projectIssues",
+    ).length;
+    const before = subscriptions();
+    (env.container.querySelector("[data-issue-row]") as HTMLElement).click();
+    await waitFor(() => !!env.container.querySelector("[data-issue-stepper]"));
+    env.router.back();
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 299);
+    expect(subscriptions()).toBe(before);
+  });
+
+  it("2. Hovering Load all (footer & filtered-empty CTA) prefetches full remaining delta at user-visible, and spinner appears ONLY on explicitly clicked button", async () => {
+    const env = setup("/projects/p-core/issues");
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
+
+    // Wait for projectStats so total 299 is known (before 180ms background warm fires)
+    await waitFor(
+      () => env.container.querySelector("[data-issues-count]")?.textContent === "25 of 299 issues",
+    );
+
+    // Hover footer Load all -> must prefetch full remaining delta (299) at user-visible!
+    const loadAllBtn = env.container.querySelector("[data-load-all]") as HTMLButtonElement;
+    loadAllBtn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    await env.transport.idle();
+    const userVisibleLimits = env.transport.sentByClient
+      .filter(
+        (m): m is Extract<ClientMessage, { type: "setLimit" }> =>
+          m.type === "setLimit" && m.priority === "user-visible",
+      )
+      .map((m) => m.limit);
+    expect(userVisibleLimits).toContain(299);
+
+    // Switch to filtered-empty CTA on a cold project (`p-ssr`) and click "Load all to search":
+    // spinner MUST show ONLY on `data-load-all-to-search`, NOT on footer buttons!
+    await env.router.navigate("issues", { projectId: "p-ssr" });
+    await waitFor(
+      () =>
+        Boolean(env.container.querySelector('[data-project-layout="p-ssr"]')) &&
+        env.container.querySelectorAll("[data-issue-row]").length === 25,
+    );
+
+    env.client.db.filters.set({ search: "zzz-no-match-in-first-25" });
+    flush();
+
+    const searchAllBtn = env.container.querySelector(
+      "[data-load-all-to-search]",
+    ) as HTMLButtonElement;
+    expect(searchAllBtn).toBeTruthy();
+
+    // Hovering "Load all to search" prefetches full remaining delta at user-visible
+    const sentBeforeSearchHover = env.transport.sentByClient.length;
+    env.transport.holdServerFrames = true;
+    searchAllBtn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    await env.transport.idle();
+    const searchHoverLimits = env.transport.sentByClient
+      .slice(sentBeforeSearchHover)
+      .filter(
+        (m): m is Extract<ClientMessage, { type: "setLimit" }> =>
+          m.type === "setLimit" && m.priority === "user-visible",
+      )
+      .map((m) => m.limit);
+    expect(searchHoverLimits.length).toBeGreaterThan(0);
+
+    searchAllBtn.click();
+    flush();
+
+    const load25Btn = env.container.querySelector("[data-load-more]") as HTMLButtonElement;
+    const footerLoadAllBtn = env.container.querySelector("[data-load-all]") as HTMLButtonElement;
+    expect(searchAllBtn.textContent).toContain("Loading…");
+    expect(searchAllBtn.querySelector("svg")).toBeTruthy();
+    expect(load25Btn.textContent).toBe("Load 25 more");
+    expect(load25Btn.querySelector("svg")).toBeNull();
+    expect(footerLoadAllBtn.textContent).toBe("Load all");
+    expect(footerLoadAllBtn.querySelector("svg")).toBeNull();
+
+    env.transport.holdServerFrames = false;
+    env.transport.flushAll();
+    await env.transport.idle();
+    await wait(50);
+    flush();
+  });
+
+  it("3. Bulk projectIssueDetailsView warms the whole project in 1 cut (not 300 cuts) and serves instant warmed body/comments on un-hovered issue open", async () => {
+    const env = setup("/projects/p-core/issues");
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
+
+    // Wait for the single bulk `projectIssueDetails` cut to warm and complete
+    await waitFor(() => env.warming.getWarmedDetail("p-core", "solid-5798") !== undefined, 4_000);
+
+    const bulkSubs = env.transport.sentByClient.filter(
+      (m) => m.type === "subscribe" && m.view === "projectIssueDetails",
+    );
+    const individualDetailSubs = env.transport.sentByClient.filter(
+      (m) => m.type === "subscribe" && m.view === "issueDetail",
+    );
+    expect(bulkSubs.length).toBe(1);
+    expect(individualDetailSubs.length).toBe(0);
+
+    const warmed = env.warming.getWarmedDetail("p-core", "solid-5798");
+    expect(warmed).toBeDefined();
+    expect(warmed!.key).toBe("SOLID-5798");
+    expect(warmed!.comments.length).toBeGreaterThan(0);
+
+    // Hold server frames so live `issueDetailView` stays in `onInitial`, then navigate
+    // directly to un-hovered `solid-5798`: warmed body & comments MUST render immediately!
+    env.transport.holdServerFrames = true;
+    env.container.querySelector<HTMLAnchorElement>('[data-open-issue="solid-5798"]')!.click();
+    await env.transport.idle();
+    flush();
+
+    expect(env.container.querySelector('[data-warmed-detail="true"]')).toBeTruthy();
+    expect(env.container.querySelector('[data-issue-comments-loading="true"]')).toBeNull();
+    expect(env.container.querySelectorAll(".comment-card").length).toBe(warmed!.comments.length);
+
+    env.transport.holdServerFrames = false;
+    env.transport.flushAll();
+    await env.transport.idle();
+  });
+
+  it("enables Next at row 25 as soon as the delayed sibling index arrives", async () => {
+    const env = setup();
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
+    env.transport.holdPredicate = msg => msg.type === "frame" && msg.frame.cutId.includes("projectIssueIndex");
+    (env.container.querySelectorAll("[data-issue-row]")[24] as HTMLElement).click();
+    const next = () => env.container.querySelector<HTMLButtonElement>("[data-next-issue]");
+    await waitFor(() => !!next() && env.transport.heldServerFrames.length > 0);
+    expect(next()!.disabled).toBe(true);
+    env.transport.holdPredicate = undefined;
+    env.transport.flushAll();
+    await waitFor(() => next()?.disabled === false);
+    expect(env.container.querySelector("[data-issue-stepper]")?.textContent).toContain("25 / 299");
+  });
+
+  it("4. j/k step preserves destination preload lease across unmount -> mount (0 duplicate subscribes), enforces persistent 85ms repeat throttle, promotes stepper hover, and preserves filter context", async () => {
+    const env = setup("/projects/p-core/issues");
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
+
+    // Apply a filter on IssuesPage before opening an issue
+    env.client.db.filters.set({ status: "backlog" });
+    flush();
+
+    const firstRow = env.container.querySelector("[data-issue-row]") as HTMLElement;
+    const firstId = firstRow.getAttribute("data-issue-row")!;
+    const nextFilteredId = env.container.querySelectorAll("[data-issue-row]")[1]!.getAttribute("data-issue-row");
+    firstRow.click();
+    await waitFor(() => env.router.current().id === "issueDetail");
+    await env.transport.idle();
+    await wait(50);
+    flush();
+
+    const getDetailSubMessagesFor = (issueId: string) =>
+      env.transport.sentByClient.filter(
+        (m): m is Extract<ClientMessage, { type: "subscribe" }> =>
+          m.type === "subscribe" &&
+          m.view === "issueDetail" &&
+          Object.values(m.params).some((v) => Array.isArray(v) && v.includes(issueId)),
+      );
+
+    // Capture the second issue id from stepper position
+    const nextBtn = env.container.querySelector("[data-next-issue]") as HTMLButtonElement;
+    expect(nextBtn).toBeTruthy();
+
+    // Hover next stepper button -> promotes next issue at user-visible
+    nextBtn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    await wait(60);
+    await env.transport.idle();
+
+    // Step forward with `j` from Issue 1 -> Issue 2
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
+    await env.transport.idle();
+    flush();
+
+    const secondId = env.router.params().issueId;
+    expect(secondId).toBeTruthy();
+    expect(secondId).not.toBe(firstId);
+    expect(secondId).toBe(nextFilteredId);
+    expect(env.client.db.filters.get().status).toBe("backlog");
+
+    // Destination lease MUST have survived Issue 1 unmount -> Issue 2 mount with ZERO duplicate subscribes!
+    expect(getDetailSubMessagesFor(secondId!).length).toBe(1);
+
+    // Persistent 85ms repeat throttle across unmount -> mount (P2-06):
+    // Firing `repeat: true` immediately (< 85ms after the previous step) MUST be throttled!
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", repeat: true, bubbles: true }));
+    await env.transport.idle();
+    flush();
+    expect(env.router.params().issueId).toBe(secondId);
+
+    // After > 85ms, a held `repeat: true` step succeeds!
+    await wait(95);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", repeat: true, bubbles: true }));
+    await env.transport.idle();
+    flush();
+    const thirdId = env.router.params().issueId;
+    expect(thirdId).not.toBe(secondId);
+
+    // Going back via `u` preserves the filter context (`status=backlog`)!
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "u", bubbles: true }));
+    await waitFor(() => env.router.current().id === "issues");
+    flush();
+    expect(env.client.db.filters.get().status).toBe("backlog");
+  });
+
+  it("5. Clear Cache clears previewIssue, siblingList, focusedIssueId (preserving drafts & theme), cancels active warming leases, and enforces 750ms quiet cooldown", async () => {
+    const env = setup("/projects/p-core/issues");
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
+
+    // Populate UI state, user draft, theme, and hover lease
+    env.client.db.theme.set({ mode: "light" });
+    env.client.db.issueDraft.set({
+      byProject: { "p-core": { title: "Keep my unsaved draft", priority: "high" } },
+    });
+    env.client.db.ui.set({
+      focusedIssueId: "solid-5798",
+      previewIssue: {
+        id: "solid-5798",
+        projectId: "p-core",
+        key: "SOLID-5798",
+        title: "Stale preview",
+        status: "backlog",
+        priority: "high",
+        assignee: "Ada",
+      },
+      siblingList: {
+        projectId: "p-core",
+        ids: ["solid-5798"],
+        previews: {},
+      },
+    });
+
+    // Trigger hover lease on a row
+    const firstRow = env.container.querySelector("[data-issue-row]") as HTMLElement;
+    firstRow.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    await wait(60);
+    await env.transport.idle();
+
+    const clearBtn = env.container.querySelector("[data-clear-cache]") as HTMLButtonElement;
+    expect(clearBtn.disabled).toBe(false);
+
+    const setLimitsBeforeClear = env.transport.sentByClient.filter(
+      (m) => m.type === "setLimit",
+    ).length;
+    const bulkSubsBeforeClear = env.transport.sentByClient.filter(
+      (m) => m.type === "subscribe" && m.view === "projectIssueDetails",
+    ).length;
+
+    clearBtn.click();
+    flush();
+
+    // Ephemeral cache/UI state cleared immediately
+    expect(env.client.db.ui.get().previewIssue).toBeNull();
+    expect(env.client.db.ui.get().siblingList).toBeNull();
+    expect(env.client.db.ui.get().focusedIssueId).toBe("");
+
+    // User drafts & theme preserved!
+    expect(env.client.db.theme.get().mode).toBe("light");
+    expect(env.client.db.issueDraft.get().byProject["p-core"]?.title).toBe(
+      "Keep my unsaved draft",
+    );
+
+    // Warmed detail lookup cleared
+    expect(env.warming.getWarmedDetail("p-core", "solid-5798")).toBeUndefined();
+
+    // During the 750ms quiet cooldown (check at 250ms), ZERO background warming fires!
+    await env.transport.idle();
+    await wait(250);
+    flush();
+    expect(env.container.querySelectorAll("[data-issue-row]").length).toBe(25);
+    expect(
+      env.transport.sentByClient.filter((m) => m.type === "setLimit").length,
+    ).toBe(setLimitsBeforeClear);
+    expect(
+      env.transport.sentByClient.filter(
+        (m) => m.type === "subscribe" && m.view === "projectIssueDetails",
+      ).length,
+    ).toBe(bulkSubsBeforeClear);
+
+    // After the 750ms quiet cooldown elapses, background warming resumes cleanly!
+    await waitFor(
+      () =>
+        env.transport.sentByClient.filter((m) => m.type === "setLimit").length >
+        setLimitsBeforeClear,
+      2_000,
+    );
+  });
+});

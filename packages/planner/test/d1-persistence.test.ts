@@ -329,10 +329,12 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
     const seeded = await persistence.seedIfEmpty({ projects, issues });
     expect(seeded).toBe(true);
 
-    // 1st batch: existence check (`SELECT 1 FROM ... LIMIT 1` for 2 bound tables)
+    // 1st batch: seed metadata ensure + check + existence check (`SELECT 1 FROM ... LIMIT 1` for 2 bound tables)
+    // 2nd batch: mark seed `in_progress`
     // Next 8 batches: 363 inserts chunked at 50 -> [50, 50, 50, 50, 50, 50, 50, 13]
-    expect(mock.batchSizes).toEqual([2, 50, 50, 50, 50, 50, 50, 50, 13]);
-    expect(mock.executedQueries.slice(0, 2)).toEqual([
+    // Final batch: mark seed `complete`
+    expect(mock.batchSizes).toEqual([4, 1, 50, 50, 50, 50, 50, 50, 50, 13, 1]);
+    expect(mock.executedQueries.slice(2, 4)).toEqual([
       'SELECT 1 FROM "projects" LIMIT 1',
       'SELECT 1 FROM "issues" LIMIT 1',
     ]);
@@ -375,7 +377,7 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
 
     const seededAgain = await persistence.seedIfEmpty({ projects, issues });
     expect(seededAgain).toBe(false);
-    expect(mock.batchSizes).toEqual([2]); // Only the existence check batch!
+    expect(mock.batchSizes).toEqual([4]); // Only the seed meta + existence check batch!
 
     const afterReseed = await persistence.loadInitial();
     expect(afterReseed.projects?.find((p) => p.id === "p-solid")?.name).toBe("SolidJS Renamed");
@@ -393,9 +395,9 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
 
     // Empty data -> returns false without writing
     expect(await persistence.seedIfEmpty({ projects: [], issues: [] })).toBe(false);
-    expect(mock.batchSizes).toEqual([2]);
+    expect(mock.batchSizes).toEqual([4]);
 
-    // Seed 60 rows (including 1 duplicate key) with chunk size 25 -> [25, 25, 11]
+    // Seed 60 rows (including 1 duplicate key) with chunk size 25 -> [4, 1, 25, 25, 11, 1]
     mock.resetStats();
     const rows = Array.from({ length: 60 }, (_, i) => ({
       id: `p-${i}`,
@@ -406,7 +408,7 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
     rows.push({ id: "p-0", slug: "dup", name: "Duplicate", createdAt: "2026-01-01" });
 
     expect(await persistence.seedIfEmpty({ projects: rows })).toBe(true);
-    expect(mock.batchSizes).toEqual([2, 25, 25, 11]);
+    expect(mock.batchSizes).toEqual([4, 1, 25, 25, 11, 1]);
 
     const loaded = await persistence.loadInitial();
     expect(loaded.projects).toHaveLength(60);
@@ -429,7 +431,7 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
       ],
     });
     expect(reseeded).toBe(false);
-    expect(mock.batchSizes).toEqual([2]);
+    expect(mock.batchSizes).toEqual([4]);
     expect((await persistence.loadInitial()).issues).toEqual([]);
   });
 

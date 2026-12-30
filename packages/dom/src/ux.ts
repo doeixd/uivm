@@ -4,6 +4,7 @@
  * - `createSurfaceOutlet`: zero-flicker atomic swap surface router outlet with transition state
  */
 import {
+  createRoot,
   createSignal,
   flush,
   getOwner,
@@ -15,6 +16,7 @@ import {
 import { isIvmConflictError, isIvmValidationError, type ValidationIssue } from "@doeixd/uivm-core";
 import {
   h,
+  isSafeRowKey,
   mountSurface,
   runDomEffect,
   type AttrDescriptor,
@@ -130,20 +132,11 @@ function issuesToFieldMap(issues: readonly ValidationIssue[]): Record<string, st
   return map;
 }
 
-function extractErrorDetails(error: unknown): {
-  message: string;
-  fieldErrors: Record<string, string>;
-} {
-  if (isIvmValidationError(error)) {
-    const issues = (error as { issues?: readonly ValidationIssue[] }).issues ?? [];
-    const fieldErrors = issues.length > 0 ? issuesToFieldMap(issues) : {};
-    return { message: error.message, fieldErrors };
-  }
-  if (error instanceof Error) {
-    return { message: error.message, fieldErrors: {} };
-  }
-  return { message: String(error), fieldErrors: {} };
-}
+const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const extractErrorDetails = (error: unknown) =>
+  isIvmValidationError(error)
+    ? { message: error.message, fieldErrors: issuesToFieldMap((error as any).issues ?? []) }
+    : { message: errMsg(error), fieldErrors: {} as Record<string, string> };
 
 /**
  * Reactive SolidJS 2.0 tracker for `@doeixd/uivm` transactions (`TxResult`).
@@ -159,7 +152,7 @@ export function createTxState(options: TxStateOptions = {}): TxState {
   const [conflict, setConflict] = createSignal<ConflictDetails | undefined>(undefined, { equals: false });
   const safeWrite = (fn: () => void) => { runWithOwner(null, fn); if (getOwner() === null) flush(); };
   const resetErrs = () => (setError(undefined), setErrorMessage(undefined), setFieldErrors({}), setConflict(undefined));
-  const clear = () => safeWrite(() => { resetErrs(); setStatus(pendingCount() > 0 ? "pending" : "idle"); });
+  const clear = () => safeWrite(() => { resetErrs(); setStatus(untrack(pendingCount) > 0 ? "pending" : "idle"); });
   const setValidationIssues = (issues: readonly ValidationIssue[], message?: string) => {
     const map = issuesToFieldMap(issues);
     const summary = message ?? issues.map((i) => i.message).join("; ");
@@ -184,14 +177,11 @@ export function createTxState(options: TxStateOptions = {}): TxState {
       (err: any) => {
         const d = extractErrorDetails(err);
         const cd: ConflictDetails | undefined = isIvmConflictError(err)
-          ? {
-              message: err.message,
-              ...(err.table !== undefined ? { table: err.table } : {}),
-              ...(err.key !== undefined ? { key: err.key } : {}),
-              ...(err.expectedVersion !== undefined ? { expectedVersion: err.expectedVersion } : {}),
-              ...(err.actualVersion !== undefined ? { actualVersion: err.actualVersion } : {}),
-              ...(err.currentRow !== undefined ? { currentRow: err.currentRow } : {}),
-            }
+          ? Object.fromEntries(
+              "message table key expectedVersion actualVersion currentRow".split(" ")
+                .filter((k) => (err as any)[k] !== undefined)
+                .map((k) => [k, (err as any)[k]]),
+            ) as unknown as ConflictDetails
           : undefined;
         safeWrite(() => {
           setPendingCount((n) => Math.max(0, n - 1));
@@ -225,32 +215,31 @@ export function createTxState(options: TxStateOptions = {}): TxState {
       const c = runStructuralTableValidation(target.table, { ...cur, ...partial } as Record<string, unknown>);
       if (!c.ok) return (setValidationIssues(c.issues, c.message), undefined);
       clear();
-      const m = target.table.__ivmTable;
-      const key = meta?.key ?? (m.getKey ? String(m.getKey(cur)) : String((cur as any)[m.keyColumn ?? "id"] ?? ""));
+      const key = meta?.key ?? rowKeyOf(target.table, cur);
       return track(target.patch(key, partial), meta?.label ? { label: meta.label } : undefined);
     },
     field(handle, row, fieldName, opts) {
-      const ms = opts?.debounceMs ?? 0;
-      const live = (opts?.on ?? (ms > 0 ? "input" : "change")) === "input";
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let hasPending = false;
-      let pendingRaw: unknown;
-      const clearT = () => (clearTimeout(timer), (timer = undefined), (hasPending = false), (pendingRaw = undefined));
+      const ms = opts?.debounceMs ?? 0, live = (opts?.on ?? (ms > 0 ? "input" : "change")) === "input";
+      const keyOf = (r: any) => rowKeyOf(handle.table, r);
+      let timer: ReturnType<typeof setTimeout> | undefined, pending: readonly [unknown, any, string] | undefined;
+      const clearT = () => (clearTimeout(timer), (timer = pending = undefined));
       if (live && ms > 0 && getOwner()) onCleanup(clearT);
-      const commit = (raw: unknown) => {
+      const commit = (raw: unknown, targetRow?: any, targetKey?: string) => {
         let val: any = String(raw ?? "");
         if (opts?.trim) val = val.trim();
         if (opts?.parse) val = opts.parse(val);
-        const cur = untrack(row);
-        if (!Object.is(val, cur[fieldName])) tx.patch(handle, cur, { [fieldName]: val } as any, opts?.label ? { label: opts.label } : undefined);
+        const cur = targetRow ?? untrack(row);
+        if (!cur) return;
+        const meta = opts?.label || targetKey !== undefined ? { ...(opts?.label ? { label: opts.label } : {}), ...(targetKey !== undefined ? { key: targetKey } : {}) } : undefined;
+        if (!Object.is(val, cur[fieldName])) tx.patch(handle, cur, { [fieldName]: val } as any, meta);
         else if (untrack(() => tx.fieldError(fieldName))) clearTxFieldError(tx, fieldName);
       };
-      const flushPending = () => {
-        if (!hasPending) return;
-        const raw = pendingRaw;
-        clearT();
-        commit(raw);
+      const flushP = () => { const p = pending; clearT(); if (p) commit(p[0], p[1], p[2]); };
+      const watchKey = () => {
+        let last = untrack(() => keyOf(row()));
+        runDomEffect(() => keyOf(row()), (next) => { if (next !== last) { last = next; if (pending && pending[2] !== next) flushP(); } });
       };
+      if (live && ms > 0 && getOwner()) watchKey();
       return [
         h.Name(fieldName),
         h.Value(() => String(row()[fieldName] ?? "")),
@@ -258,17 +247,17 @@ export function createTxState(options: TxStateOptions = {}): TxState {
         ...(live
           ? ms > 0
             ? [
-                h.Ref(() => clearT),
+                h.Ref(() => { const d = getOwner() ? undefined : createRoot((r) => (watchKey(), r)); return () => (clearT(), d?.()); }),
                 h.OnInput((raw) => {
-                  hasPending = true;
-                  pendingRaw = raw;
-                  clearTimeout(timer);
-                  timer = setTimeout(flushPending, ms);
+                  const cur = untrack(row), k = keyOf(cur);
+                  if (pending && pending[2] !== k) flushP();
+                  pending = [raw, pending ? pending[1] : cur, pending ? pending[2] : k];
+                  clearTimeout(timer); timer = setTimeout(flushP, ms);
                 }),
-                h.OnBlur(flushPending),
+                h.OnBlur(flushP),
               ]
-            : [h.OnInput(commit)]
-          : [h.OnChange(commit)]),
+            : [h.OnInput((raw) => commit(raw))]
+          : [h.OnChange((raw) => commit(raw))]),
       ];
     },
   };
@@ -374,7 +363,8 @@ export interface DraftHandle<State extends object> {
   ): T | undefined;
 }
 
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const rowKeyOf = (t: DraftTableLike<any>, r: any): string =>
+  r ? (t.__ivmTable.getKey ? String(t.__ivmTable.getKey(r)) : String(r[t.__ivmTable.keyColumn ?? "id"] ?? "")) : "";
 const DEFAULTS_APPLIED = Symbol.for("uivm.defaultsApplied");
 
 function applyStructuralTableDefaults<Row extends object>(
@@ -383,18 +373,13 @@ function applyStructuralTableDefaults<Row extends object>(
 ): Record<string, unknown> {
   const meta = table.__ivmTable;
   const keyColumn = meta.keyColumn ?? "id";
-  const copyClean = (src: unknown, dst: Record<string, unknown>) => {
-    if (!src || typeof src !== "object" || Array.isArray(src)) return;
-    for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
-      if (!FORBIDDEN_KEYS.has(k) && !k.startsWith("$") && v !== undefined) dst[k] = v;
-    }
+  const applyD = (src: unknown, dst: Record<string, unknown>) => {
+    if (src && typeof src === "object" && !Array.isArray(src))
+      for (const [k, v] of Object.entries(src as Record<string, unknown>)) if (isSafeRowKey(k) && v !== undefined) dst[k] = v;
   };
-  const callerPartial: Record<string, unknown> = {};
-  copyClean(partial, callerPartial);
-  const out: Record<string, unknown> = {};
-  if (meta.defaults !== undefined) {
-    copyClean(typeof meta.defaults === "function" ? meta.defaults(callerPartial as any) : meta.defaults, out);
-  }
+  const callerPartial: Record<string, unknown> = {}, out: Record<string, unknown> = {};
+  applyD(partial, callerPartial);
+  if (meta.defaults !== undefined) applyD(typeof meta.defaults === "function" ? meta.defaults(callerPartial as any) : meta.defaults, out);
   Object.assign(out, callerPartial);
   if ((out[keyColumn] == null || out[keyColumn] === "") && meta.defaultId) out[keyColumn] = meta.defaultId();
   if (meta.versionColumn && out[meta.versionColumn] === undefined) out[meta.versionColumn] = 1;
@@ -411,13 +396,15 @@ function runStructuralTableValidation<Row extends object>(
   const issues: ValidationIssue[] = [];
   const schemaFailedFields = new Set<string>();
   let schemaFailed = false;
-  const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
   const standard = (meta.schema as { "~standard"?: { validate(v: unknown): any } } | undefined)?.["~standard"];
   if (standard) {
     try {
       const res = standard.validate(working);
-      if (res?.issues) {
+      if (res && typeof res.then === "function") {
+        schemaFailed = true;
+        issues.push({ message: `Async schema unsupported synchronously for "${meta.name}"` });
+      } else if (res?.issues) {
         schemaFailed = true;
         for (const issue of Array.isArray(res.issues) ? res.issues : [res.issues]) {
           const message = typeof issue?.message === "string" ? issue.message : String(issue);
@@ -511,34 +498,20 @@ export function createDraft<State extends object>(
     return result;
   };
 
+  const draftCtrl = (name: string, extra: readonly AttrDescriptor[]) => [
+    h.Name(name),
+    h.Attr("aria-invalid", () => (tx.fieldError(name) ? "true" : "false")),
+    ...extra,
+  ];
   return Object.assign(read, {
     get: () => singleton.get(),
-    set: (partial: Partial<State>) => {
-      singleton.set(partial);
-    },
-    reset,
-    isDirty,
-    dirtyFields,
-    setInitial,
-    pending: tx.pending,
-    errorMessage: tx.errorMessage,
-    error: (field: string) => tx.fieldError(field),
-    setValidationIssues: tx.setValidationIssues,
-    clearErrors: tx.clear,
-    field<K extends keyof State & string>(name: K): readonly AttrDescriptor[] {
-      return [
-        h.Name(name),
-        h.Attr("aria-invalid", () => (tx.fieldError(name) ? "true" : "false")),
-        ...h.bindInput(() => (singleton() as any)[name], onEdit(name)),
-      ];
-    },
-    select<K extends keyof State & string>(name: K): readonly AttrDescriptor[] {
-      return [
-        h.Name(name),
-        h.Attr("aria-invalid", () => (tx.fieldError(name) ? "true" : "false")),
-        ...h.bindSelect(() => String((singleton() as any)[name] ?? ""), onEdit(name)),
-      ];
-    },
+    set: (p: Partial<State>) => { singleton.set(p); },
+    reset, isDirty, dirtyFields, setInitial,
+    pending: tx.pending, errorMessage: tx.errorMessage,
+    error: (f: string) => tx.fieldError(f),
+    setValidationIssues: tx.setValidationIssues, clearErrors: tx.clear,
+    field: <K extends keyof State & string>(n: K) => draftCtrl(n, h.bindInput(() => (singleton() as any)[n], onEdit(n))),
+    select: <K extends keyof State & string>(n: K) => draftCtrl(n, h.bindSelect(() => String((singleton() as any)[n] ?? ""), onEdit(n))),
     formAttrs(actionUrl: string, onSubmit: (event: SubmitEvent) => void): readonly AttrDescriptor[] {
       return [
         h.Method("post"), h.Action(actionUrl), h.Novalidate(true),
@@ -546,43 +519,21 @@ export function createDraft<State extends object>(
           e.preventDefault();
           const els = ((e.currentTarget ?? e.target) as any)?.elements as ArrayLike<any> | undefined;
           if (els) {
-            const cur = singleton.get() as Record<string, unknown>;
-            const patch: Record<string, unknown> = {};
-            let changed = false;
+            const cur = singleton.get() as Record<string, unknown>, patch: Record<string, unknown> = {};
+            let ch = false;
             for (let i = 0; i < els.length; i++) {
-              const el = els[i];
-              const n = el?.name;
-              if (
-                !n ||
-                el.disabled ||
-                el.tagName === "BUTTON" ||
-                !Object.prototype.hasOwnProperty.call(cur, n) ||
-                el.type === "checkbox" ||
-                el.type === "radio" ||
-                el.type === "submit" ||
-                el.type === "reset" ||
-                el.type === "button"
-              ) continue;
-              if (
-                typeof el.value === "string" &&
-                (typeof cur[n] === "string" || (cur[n] === undefined && el.value !== "")) &&
-                cur[n] !== el.value
-              ) ((patch[n] = el.value), (changed = true));
+              const el = els[i], n = el?.name;
+              if (!n || el.disabled || el.tagName === "BUTTON" || !Object.prototype.hasOwnProperty.call(cur, n) || /^(checkbox|radio|submit|reset|button)$/.test(el.type)) continue;
+              if (typeof el.value === "string" && (typeof cur[n] === "string" || (cur[n] === undefined && el.value !== "")) && cur[n] !== el.value) ((patch[n] = el.value), (ch = true));
             }
-            if (changed) (singleton.set(patch as Partial<State>), flush());
+            if (ch) (singleton.set(patch as Partial<State>), flush());
           }
           onSubmit(e);
         }),
       ];
     },
     submit,
-    insert<Row extends object, T extends { readonly settled: Promise<unknown> }>(
-      target: BoundWriteHandleLike<Row, T>,
-      candidate: Partial<Row>,
-      meta?: { readonly label?: string; readonly reset?: Partial<State> | boolean },
-    ): T | undefined {
-      return submit(target.table, candidate, (v) => target.insert(v), meta);
-    },
+    insert: <Row extends object, T extends { readonly settled: Promise<unknown> }>(t: BoundWriteHandleLike<Row, T>, c: Partial<Row>, m?: any) => submit(t.table, c, (v) => t.insert(v), m),
   }) as DraftHandle<State>;
 }
 
@@ -618,78 +569,47 @@ export function createSurfaceOutlet<Route>(
   client: unknown,
   options: SurfaceOutletOptions<Route> = {},
 ): SurfaceOutletHandle {
-  const owner = getOwner();
-  const [isTransitioning, setTransitioning] = createSignal(false);
-  let activeHandle: SurfaceMountHandle<any> | undefined;
+  const owner = getOwner(), [isTransitioning, setTransitioning] = createSignal(false);
+  let activeHandle: SurfaceMountHandle<any> | undefined, disposed = false, lastRoute: Route | undefined;
   const unsubs: Array<() => void> = [];
-  let disposed = false;
   const detach = () => { for (const u of unsubs.splice(0)) try { u(); } catch {} };
-
+  const setTr = (v: boolean): void => { runWithOwner(null, () => setTransitioning(v)); };
   const watch = (req: any) => {
     detach();
-    const views = req?.views;
-    if (!views) return runWithOwner(null, () => setTransitioning(false));
-    const streams = Object.values(views).map((v: any) => v?.rows).filter((s: any) => typeof s?.subscribe === "function");
+    const streams = req?.views ? Object.values(req.views).map((v: any) => v?.rows).filter((s: any) => typeof s?.subscribe === "function") : [];
+    if (!streams.length) return setTr(false);
     let sched = false;
-    const recompute = (schedFlush: boolean) => {
+    const recompute = (sf: boolean) => {
       if (disposed) return;
-      const waiting = streams.some((s: any) => s.keys().some((k: string) => Boolean(s.get(k)?.waiting)));
-      runWithOwner(null, () => setTransitioning(waiting));
-      if (schedFlush && !sched) {
-        sched = true;
-        queueMicrotask(() => ((sched = false), !disposed && flush()));
-      }
+      setTr(streams.some((s: any) => s.keys().some((k: string) => Boolean(s.get(k)?.waiting))));
+      if (sf && !sched) ((sched = true), queueMicrotask(() => ((sched = false), !disposed && flush())));
     };
     for (const s of streams) unsubs.push(s.subscribe(() => recompute(true)));
     recompute(false);
   };
-
-  let lastRoute: Route | undefined;
   runDomEffect(
     () => ((lastRoute = route()), options.key ? options.key(lastRoute) : String(lastRoute)),
     () => {
       if (disposed) return;
-      const spec = resolveSurface(lastRoute as Route);
-      const prev = activeHandle;
-      activeHandle = undefined;
-      detach();
-      if (!spec) {
-        prev?.unmount();
-        container.textContent = "";
-        runWithOwner(null, () => setTransitioning(false));
-        return;
-      }
+      const spec = resolveSurface(lastRoute as Route), prev = activeHandle;
+      activeHandle = undefined; detach();
+      if (!spec) { prev?.unmount(); container.textContent = ""; return setTr(false); }
       const stage = document.createElement("div");
       let next: SurfaceMountHandle<any>;
       try {
-        next = runWithOwner(owner, () =>
-          mountSurface(stage, spec.surface, client, {
-            ...(spec.props !== undefined ? { props: spec.props } : {}),
-            ...(options.services !== undefined ? { services: options.services } : {}),
-          }),
-        );
-      } catch (err) {
-        prev?.unmount();
-        throw err;
-      }
+        next = runWithOwner(owner, () => mountSurface(stage, spec.surface, client, { ...(spec.props !== undefined ? { props: spec.props } : {}), ...(options.services !== undefined ? { services: options.services } : {}) }));
+      } catch (err) { prev?.unmount(); throw err; }
       activeHandle = next;
       const frag = document.createDocumentFragment();
       while (stage.firstChild) frag.appendChild(stage.firstChild);
       prev?.unmount();
-      while (container.firstChild) container.removeChild(container.firstChild);
+      container.textContent = "";
       container.appendChild(frag);
       watch(next.req);
       if (options.resetScroll && typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
     },
   );
-
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    detach();
-    activeHandle?.unmount();
-    activeHandle = undefined;
-  };
+  const dispose = () => { if (!disposed) ((disposed = true), detach(), activeHandle?.unmount(), (activeHandle = undefined)); };
   if (owner) onCleanup(dispose);
   return { isTransitioning, dispose };
 }

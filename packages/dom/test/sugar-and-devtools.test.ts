@@ -226,7 +226,7 @@ describe("Mountable DevTools overlay (@doeixd/uivm/devtools, #8)", () => {
     const dt = mountDevtools(harness.client, { target: root });
     expect(dt.isOpen()).toBe(false);
     const toggleBtn = root.querySelector("[data-uivm-devtools-toggle]") as HTMLButtonElement;
-    expect(toggleBtn.textContent).toContain("0 cuts");
+    expect(toggleBtn.textContent).toContain("0 queries");
 
     // Mount view & mutate while devtools is attached
     const mounted = harness.client.mount(view);
@@ -234,38 +234,41 @@ describe("Mountable DevTools overlay (@doeixd/uivm/devtools, #8)", () => {
     await harness.client.tx.patch(todos, "t1", { done: true }).when("settled");
     await harness.flush();
 
-    expect(toggleBtn.textContent).toContain("wm:1");
-    expect(toggleBtn.textContent).toContain("1 cuts");
+    expect(toggleBtn.textContent).toContain("1 query");
 
-    // Open drawer -> Cuts tab displays CutPlan details + expandable live row JSON
+    // Open drawer -> Queries tab displays source + expandable live row JSON
     toggleBtn.click();
     expect(dt.isOpen()).toBe(true);
     const panel = root.querySelector("[data-uivm-devtools-panel]")!;
+    expect(panel.textContent).toContain("Sync v1");
     expect(panel.textContent).toContain("devtoolsTodos");
-    expect(panel.textContent).toContain("root=todos");
+    expect(panel.textContent).toContain("Source · todos");
     expect(panel.textContent).toContain("1 row");
-    // Expanding view card reveals live sample rows JSON
+    // Expanding query card reveals live sample rows JSON
     (panel.querySelector('[data-uivm-cut] .uvdt-ch') as HTMLElement).click();
     expect(panel.textContent).toContain("Inspect me");
 
-    // Switch to Events tab -> displays live waterfall events, filters, and Clear
+    // Switch to Activity tab -> displays plain-English summaries, protocol type on expand, filters, and Clear log
     (root.querySelector('[data-uivm-devtools-tab="events"]') as HTMLButtonElement).click();
+    expect(panel.textContent).toContain("Query started");
+    expect(panel.textContent).toContain("Sent update");
+    expect(panel.textContent).toContain("Saved");
+    (panel.querySelector('[data-uivm-event="cut:mount"] .uvdt-ev-row') as HTMLElement).click();
     expect(panel.textContent).toContain("cut:mount");
-    expect(panel.textContent).toContain("mutation:send");
-    expect(panel.textContent).toContain("mutation:ack");
 
     // Filter to writes only -> hides cut:mount, keeps mutation:*
     (root.querySelector('[data-uivm-devtools-filter="writes"]') as HTMLButtonElement).click();
     expect(panel.querySelectorAll('[data-uivm-event="cut:mount"]').length).toBe(0);
     expect(panel.querySelectorAll('[data-uivm-event="mutation:ack"]').length).toBeGreaterThan(0);
 
-    // Clear button empties recorded events
+    // Clear log button empties recorded events
     (root.querySelector('[data-uivm-devtools-clear]') as HTMLButtonElement).click();
     expect(panel.querySelectorAll("[data-uivm-event]").length).toBe(0);
 
     // Switch to State tab -> displays local tables + inline singleton value + expandable JSON
     (root.querySelector('[data-uivm-devtools-tab="state"]') as HTMLButtonElement).click();
-    expect(panel.textContent).toContain("route: 1 row(s)");
+    expect(panel.textContent).toContain("route");
+    expect(panel.textContent).toContain("Single record");
     expect(panel.textContent).toContain("projectId:");
     expect(panel.textContent).toContain('"p1"');
     (panel.querySelector('[data-uivm-local-table="route"] .uvdt-ch') as HTMLElement).click();
@@ -969,18 +972,18 @@ describe("useValue, useStream, and local-only views", () => {
     const devTarget = document.createElement("div");
     document.body.appendChild(devTarget);
     const devtools = mountDevtools(client, { target: devTarget, initiallyOpen: true });
-    expect(devTarget.querySelector('[data-uivm-derived="filteredTasks"]')?.textContent).toContain("derived view");
-    expect(devTarget.querySelector('[data-uivm-derived="totalPoints"]')?.textContent).toContain("derived value");
+    expect(devTarget.querySelector('[data-uivm-derived="filteredTasks"]')?.textContent).toContain("Computed list");
+    expect(devTarget.querySelector('[data-uivm-derived="totalPoints"]')?.textContent).toContain("Computed value");
 
-    // Switch to State tab & verify status + local table trait pills
+    // Switch to State tab & verify status + plain-English local table traits
     (devTarget.querySelector('[data-uivm-devtools-tab="state"]') as HTMLButtonElement).click();
-    expect(devTarget.querySelector('[data-uivm-devtools-status="online"]')?.textContent).toContain("ONLINE");
-    expect(devTarget.querySelector('[data-uivm-local-table="prefs"]')?.textContent).toContain("persist:test:prefs");
-    expect(devTarget.querySelector('[data-uivm-local-table="prefs"]')?.textContent).toContain("broadcast");
+    expect(devTarget.querySelector('[data-uivm-devtools-status="online"]')?.textContent).toContain("Online");
+    expect(devTarget.querySelector('[data-uivm-local-table="prefs"]')?.textContent).toContain("Saved locally (test:prefs)");
+    expect(devTarget.querySelector('[data-uivm-local-table="prefs"]')?.textContent).toContain("Shared across tabs");
 
     offline.setOnline(false);
     await Promise.resolve();
-    expect(devTarget.querySelector('[data-uivm-devtools-status="offline"]')?.textContent).toContain("OFFLINE");
+    expect(devTarget.querySelector('[data-uivm-devtools-status="offline"]')?.textContent).toContain("Offline");
 
     devtools.unmount();
     appHandle.unmount();

@@ -229,6 +229,23 @@ async function execQuery<T = unknown>(q: any): Promise<T> {
   return (await q) as T;
 }
 
+function assertValidPersistOps(ops: readonly PersistenceMutationOp[]): void {
+  for (const item of ops) {
+    if (!item || typeof item !== "object") {
+      throw new TypeError("Invalid persistence mutation op");
+    }
+    if (item.op !== "insert" && item.op !== "update" && item.op !== "delete") {
+      throw new TypeError(`Unsupported persistence op: ${String((item as { op?: unknown }).op)}`);
+    }
+    if (
+      (item.op === "insert" || item.op === "update") &&
+      (!item.row || typeof item.row !== "object" || Array.isArray(item.row))
+    ) {
+      throw new TypeError(`Persistence op "${item.op}" requires a row object`);
+    }
+  }
+}
+
 /**
  * Creates a drop-in, zero-boilerplate transactional Drizzle ORM persistence adapter
  * for `createServer({ persistence })`:
@@ -305,6 +322,7 @@ export function createDrizzlePersistence(
   return {
     async persist(ops) {
       if (ops.length === 0) return;
+      assertValidPersistOps(ops);
       if (ops.length > 1 && typeof db.transaction === "function") {
         return db.transaction((tx) => applyOps(tx, ops));
       }
@@ -381,6 +399,20 @@ export interface SqliteSyncLike {
   prepare(sql: string): SqliteStatementLike;
 }
 
+export type SqliteForeignKeyAction =
+  | "cascade"
+  | "restrict"
+  | "no action"
+  | "set null"
+  | "set default";
+
+export interface SqliteColumnReferenceSpec {
+  readonly table: string;
+  readonly column: string;
+  readonly onDelete?: SqliteForeignKeyAction;
+  readonly onUpdate?: SqliteForeignKeyAction;
+}
+
 export interface SqliteColumnSpec {
   /** JS property name on the UIVM row. */
   readonly prop: string;
@@ -392,6 +424,8 @@ export interface SqliteColumnSpec {
   readonly notNull?: boolean;
   readonly isBoolean?: boolean;
   readonly isJson?: boolean;
+  /** Optional inline foreign key reference (`REFERENCES <table>(<column>) [ON DELETE ...] [ON UPDATE ...]`). */
+  readonly references?: SqliteColumnReferenceSpec;
 }
 
 export interface SqliteTableBinding<Row extends Record<string, unknown> = Record<string, unknown>> {
@@ -521,6 +555,23 @@ function inferSqliteColumnAffinity(col: Record<string, unknown>): "TEXT" | "INTE
   return "TEXT";
 }
 
+interface ResolvedSqliteForeignKey {
+  readonly columns: readonly string[];
+  readonly foreignTable: string;
+  readonly foreignColumns: readonly string[];
+  readonly onDelete?: string;
+  readonly onUpdate?: string;
+}
+
+const VALID_FK_ACTIONS = new Set(["CASCADE", "RESTRICT", "NO ACTION", "SET NULL", "SET DEFAULT"]);
+
+function normalizeFkAction(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const upper = raw.trim().toUpperCase().replace(/\s+/g, " ");
+  if (VALID_FK_ACTIONS.has(upper)) return upper;
+  throw new TypeError(`Invalid SQLite foreign key action: ${String(raw)}`);
+}
+
 interface ResolvedSqliteColumn {
   readonly prop: string;
   readonly name: string;
@@ -529,6 +580,12 @@ interface ResolvedSqliteColumn {
   readonly notNull: boolean;
   readonly isBoolean: boolean;
   readonly isJson: boolean;
+  readonly reference?: {
+    readonly table: string;
+    readonly column: string;
+    readonly onDelete?: string;
+    readonly onUpdate?: string;
+  };
 }
 
 interface ResolvedSqliteTable {
@@ -606,6 +663,19 @@ function resolveColumnsFromSpecs(
       keyColumn !== undefined
         ? spec.prop === keyColumn || sqlName === keyColumn
         : spec.primary === true;
+    let reference: ResolvedSqliteColumn["reference"];
+    if (spec.references) {
+      const refTable = assertSqlIdentifier(spec.references.table, "foreign key table");
+      const refCol = assertSqlIdentifier(spec.references.column, "foreign key column");
+      const onDelete = normalizeFkAction(spec.references.onDelete);
+      const onUpdate = normalizeFkAction(spec.references.onUpdate);
+      reference = {
+        table: refTable,
+        column: refCol,
+        ...(onDelete ? { onDelete } : {}),
+        ...(onUpdate ? { onUpdate } : {}),
+      };
+    }
     return {
       prop: spec.prop,
       name: sqlName,
@@ -614,10 +684,100 @@ function resolveColumnsFromSpecs(
       notNull: spec.notNull === true,
       isBoolean,
       isJson,
+      ...(reference ? { reference } : {}),
     };
   });
 
   return finalizePrimaryKey(cols, keyColumn, adapterName);
+}
+
+function extractColumnReference(colRec: Record<string, unknown>): ResolvedSqliteColumn["reference"] {
+  const rawRef = colRec.references ?? colRec.foreignKey;
+  if (!rawRef || typeof rawRef !== "object") return undefined;
+  const rec = rawRef as Record<string, unknown>;
+  const rawTable =
+    typeof rec.table === "string"
+      ? rec.table
+      : rec.table && typeof rec.table === "object"
+        ? inferDrizzleTableName(rec.table)
+        : undefined;
+  const rawCol =
+    typeof rec.column === "string"
+      ? rec.column
+      : rec.column && typeof rec.column === "object" && typeof (rec.column as { name?: unknown }).name === "string"
+        ? (rec.column as { name: string }).name
+        : undefined;
+  if (!rawTable || !rawCol) return undefined;
+  const onDelete = normalizeFkAction(rec.onDelete);
+  const onUpdate = normalizeFkAction(rec.onUpdate);
+  return {
+    table: assertSqlIdentifier(rawTable, "foreign key table"),
+    column: assertSqlIdentifier(rawCol, "foreign key column"),
+    ...(onDelete ? { onDelete } : {}),
+    ...(onUpdate ? { onUpdate } : {}),
+  };
+}
+
+function extractTableForeignKeys(
+  tableObj: Record<PropertyKey, unknown> | undefined,
+): ResolvedSqliteForeignKey[] {
+  if (!tableObj) return [];
+  const rawList: unknown[] = [];
+  for (const sym of [
+    Symbol.for("drizzle:SQLiteInlineForeignKeys"),
+    Symbol.for("drizzle:PgInlineForeignKeys"),
+    Symbol.for("drizzle:MySqlInlineForeignKeys"),
+    Symbol.for("drizzle:ForeignKeys"),
+  ]) {
+    const val = tableObj[sym];
+    if (Array.isArray(val)) rawList.push(...val);
+  }
+  if (Array.isArray(tableObj["foreignKeys"])) {
+    rawList.push(...(tableObj["foreignKeys"] as unknown[]));
+  }
+
+  const out: ResolvedSqliteForeignKey[] = [];
+  for (const rawFk of rawList) {
+    if (!rawFk || typeof rawFk !== "object") continue;
+    const fkObj = rawFk as Record<string, unknown>;
+    const ref =
+      typeof fkObj.reference === "function"
+        ? ((fkObj.reference as () => Record<string, unknown>)() ?? fkObj)
+        : fkObj;
+    const srcColsRaw = Array.isArray(ref.columns) ? ref.columns : [];
+    const dstColsRaw = Array.isArray(ref.foreignColumns) ? ref.foreignColumns : [];
+    const foreignTableRaw = ref.foreignTable;
+    if (srcColsRaw.length === 0 || dstColsRaw.length === 0 || !foreignTableRaw) continue;
+
+    const foreignTableName =
+      typeof foreignTableRaw === "string"
+        ? foreignTableRaw
+        : inferDrizzleTableName(foreignTableRaw);
+    if (!foreignTableName) continue;
+
+    const columns = srcColsRaw.map((c) =>
+      assertSqlIdentifier(
+        typeof c === "string" ? c : (c as { name?: unknown })?.name,
+        "foreign key column",
+      ),
+    );
+    const foreignColumns = dstColsRaw.map((c) =>
+      assertSqlIdentifier(
+        typeof c === "string" ? c : (c as { name?: unknown })?.name,
+        "foreign key target column",
+      ),
+    );
+    const onDelete = normalizeFkAction(fkObj.onDelete ?? ref.onDelete);
+    const onUpdate = normalizeFkAction(fkObj.onUpdate ?? ref.onUpdate);
+    out.push({
+      columns,
+      foreignTable: assertSqlIdentifier(foreignTableName, "foreign key table"),
+      foreignColumns,
+      ...(onDelete ? { onDelete } : {}),
+      ...(onUpdate ? { onUpdate } : {}),
+    });
+  }
+  return out;
 }
 
 function resolveColumnsFromDrizzleTable(
@@ -648,6 +808,8 @@ function resolveColumnsFromDrizzleTable(
         ? prop === keyColumn || sqlName === keyColumn
         : colRec.primary === true;
 
+    const reference = extractColumnReference(colRec);
+
     cols.push({
       prop,
       name: sqlName,
@@ -656,6 +818,7 @@ function resolveColumnsFromDrizzleTable(
       notNull: colRec.notNull === true,
       isBoolean,
       isJson,
+      ...(reference ? { reference } : {}),
     });
   }
 
@@ -723,10 +886,17 @@ function serializeRowParams(
   const prepared = entry.toDbRow ? sanitizeRowObject(entry.toDbRow(clean)) : clean;
   return entry.columns.map((col) => {
     let rawVal: unknown;
-    if (hasOwn.call(prepared, col.name)) {
+    const toDbSetAlias =
+      entry.toDbRow !== undefined &&
+      col.name !== col.prop &&
+      hasOwn.call(prepared, col.name) &&
+      (!hasOwn.call(clean, col.name) || prepared[col.name] !== clean[col.name]);
+    if (toDbSetAlias) {
       rawVal = prepared[col.name];
     } else if (hasOwn.call(prepared, col.prop)) {
       rawVal = prepared[col.prop];
+    } else if (hasOwn.call(prepared, col.name)) {
+      rawVal = prepared[col.name];
     } else if (col === entry.pkColumn && fallbackKey !== undefined) {
       rawVal = fallbackKey;
     } else {
@@ -835,14 +1005,63 @@ function resolveSqliteBindings(
     const placeholders = columns.map(() => "?").join(", ");
     const quotedPk = quoteSqlIdent(pkColumn.name);
 
-    const colDefs = columns
-      .map((c) => {
-        const parts = [quoteSqlIdent(c.name), c.sqlType];
-        if (c.primary) parts.push("PRIMARY KEY");
-        if (c.notNull) parts.push("NOT NULL");
-        return parts.join(" ");
-      })
-      .join(", ");
+    const tableForeignKeys = extractTableForeignKeys(tableObj);
+    const inlineFkByCol = new Map<string, ResolvedSqliteForeignKey>();
+    const compositeFks: ResolvedSqliteForeignKey[] = [];
+    for (const fk of tableForeignKeys) {
+      if (fk.columns.length === 1 && fk.foreignColumns.length === 1) {
+        if (!inlineFkByCol.has(fk.columns[0]!)) {
+          inlineFkByCol.set(fk.columns[0]!, fk);
+        }
+      } else {
+        compositeFks.push(fk);
+      }
+    }
+
+    const formatRefClause = (
+      foreignTable: string,
+      foreignCols: readonly string[],
+      onDelete?: string,
+      onUpdate?: string,
+    ): string => {
+      const parts = [
+        `REFERENCES ${quoteSqlIdent(foreignTable)}(${foreignCols.map(quoteSqlIdent).join(", ")})`,
+      ];
+      if (onDelete) parts.push(`ON DELETE ${onDelete}`);
+      if (onUpdate) parts.push(`ON UPDATE ${onUpdate}`);
+      return parts.join(" ");
+    };
+
+    const colDefsList = columns.map((c) => {
+      const parts = [quoteSqlIdent(c.name), c.sqlType];
+      if (c.primary) parts.push("PRIMARY KEY");
+      if (c.notNull) parts.push("NOT NULL");
+      const fk = inlineFkByCol.get(c.name);
+      if (fk) {
+        parts.push(formatRefClause(fk.foreignTable, fk.foreignColumns, fk.onDelete, fk.onUpdate));
+      } else if (c.reference) {
+        parts.push(
+          formatRefClause(
+            c.reference.table,
+            [c.reference.column],
+            c.reference.onDelete,
+            c.reference.onUpdate,
+          ),
+        );
+      }
+      return parts.join(" ");
+    });
+    for (const fk of compositeFks) {
+      colDefsList.push(
+        `FOREIGN KEY (${fk.columns.map(quoteSqlIdent).join(", ")}) ${formatRefClause(
+          fk.foreignTable,
+          fk.foreignColumns,
+          fk.onDelete,
+          fk.onUpdate,
+        )}`,
+      );
+    }
+    const colDefs = colDefsList.join(", ");
 
     const nonPkCols = columns.filter((c) => c.name !== pkColumn.name);
     const conflictClause =
@@ -893,18 +1112,25 @@ function buildSqliteSubsetQuery(
     const col = entry.byPropOrName.get(rawKey);
     if (!col) continue;
 
-    if (values.length === 1) {
-      const val = values[0];
-      if (val === null || val === undefined) {
-        clauses.push(`${quoteSqlIdent(col.name)} IS NULL`);
-      } else {
-        clauses.push(`${quoteSqlIdent(col.name)} = ?`);
+    const hasNull = values.some((v) => v === null || v === undefined);
+    const nonNull = values.filter((v) => v !== null && v !== undefined);
+    const quotedCol = quoteSqlIdent(col.name);
+
+    if (nonNull.length === 0 && hasNull) {
+      clauses.push(`${quotedCol} IS NULL`);
+    } else if (nonNull.length === 1 && !hasNull) {
+      clauses.push(`${quotedCol} = ?`);
+      boundValues.push(toSqliteBindValue(nonNull[0], col));
+    } else if (nonNull.length >= 1 && hasNull) {
+      const placeholders = nonNull.map(() => "?").join(", ");
+      clauses.push(`(${quotedCol} IN (${placeholders}) OR ${quotedCol} IS NULL)`);
+      for (const val of nonNull) {
         boundValues.push(toSqliteBindValue(val, col));
       }
     } else {
-      const placeholders = values.map(() => "?").join(", ");
-      clauses.push(`${quoteSqlIdent(col.name)} IN (${placeholders})`);
-      for (const val of values) {
+      const placeholders = nonNull.map(() => "?").join(", ");
+      clauses.push(`${quotedCol} IN (${placeholders})`);
+      for (const val of nonNull) {
         boundValues.push(toSqliteBindValue(val, col));
       }
     }
@@ -1022,7 +1248,7 @@ export function createSqlitePersistence(
     ensureTables,
 
     seedIfEmpty(data) {
-      const pending: Array<{
+      const candidates: Array<{
         readonly entry: ResolvedSqliteTable;
         readonly rows: readonly Record<string, unknown>[];
       }> = [];
@@ -1030,31 +1256,34 @@ export function createSqlitePersistence(
       for (const [tableName, rows] of Object.entries(data)) {
         const entry = resolved.get(tableName);
         if (!entry || !Array.isArray(rows) || rows.length === 0) continue;
-        const countStmt = getCountStmt(entry);
-        const countRow =
-          typeof countStmt.get === "function" ? countStmt.get() : countStmt.all()[0];
-        const count = Number(countRow?.count ?? 0);
-        if (count === 0) {
-          pending.push({ entry, rows });
-        }
+        candidates.push({ entry, rows });
       }
 
-      if (pending.length === 0) return false;
+      if (candidates.length === 0) return false;
 
+      let seeded = false;
       runInTransaction(() => {
-        for (const { entry, rows } of pending) {
-          const stmt = getInsertIgnoreStmt(entry);
-          for (const row of rows) {
-            stmt.run(...serializeRowParams(entry, row));
+        for (const { entry, rows } of candidates) {
+          const countStmt = getCountStmt(entry);
+          const countRow =
+            typeof countStmt.get === "function" ? countStmt.get() : countStmt.all()[0];
+          const count = Number(countRow?.count ?? 0);
+          if (count === 0) {
+            const stmt = getInsertIgnoreStmt(entry);
+            for (const row of rows) {
+              stmt.run(...serializeRowParams(entry, row));
+            }
+            seeded = true;
           }
         }
       });
 
-      return true;
+      return seeded;
     },
 
     persist(ops) {
       if (ops.length === 0) return;
+      assertValidPersistOps(ops);
       if (ops.length === 1) {
         applyOneOp(ops[0]!);
         return;
@@ -1127,6 +1356,10 @@ export interface CreateD1PersistenceOptions {
    * statement and payload limits.
    */
   readonly seedBatchSize?: number;
+  /** Durable seed version recorded in `_uivm_seed_meta` (defaults to `1`). */
+  readonly seedVersion?: number;
+  /** Durable seed marker key recorded in `_uivm_seed_meta` (defaults to `"default"`). */
+  readonly seedKey?: string;
 }
 
 export interface D1PersistenceAdapter extends ServerPersistenceAdapter {
@@ -1196,9 +1429,25 @@ export function createD1Persistence(
   ) {
     throw new TypeError(`Invalid D1 seedBatchSize: ${String(seedBatchSize)}`);
   }
+  const seedVersion = options?.seedVersion ?? 1;
+  if (
+    typeof seedVersion !== "number" ||
+    !Number.isFinite(seedVersion) ||
+    !Number.isInteger(seedVersion) ||
+    seedVersion < 1
+  ) {
+    throw new TypeError(`Invalid D1 seedVersion: ${String(seedVersion)}`);
+  }
+  const seedKey = options?.seedKey ?? "default";
 
   const resolved = resolveSqliteBindings(bindings, "createD1Persistence");
   const entries = [...resolved.values()];
+  const createSeedMetaSql =
+    'CREATE TABLE IF NOT EXISTS "_uivm_seed_meta" ("key" TEXT PRIMARY KEY, "version" INTEGER NOT NULL, "status" TEXT NOT NULL)';
+  const selectSeedMetaSql =
+    'SELECT "version", "status" FROM "_uivm_seed_meta" WHERE "key" = ?';
+  const upsertSeedMetaSql =
+    'INSERT INTO "_uivm_seed_meta" ("key", "version", "status") VALUES (?, ?, ?) ON CONFLICT("key") DO UPDATE SET "version" = excluded."version", "status" = excluded."status"';
 
   return {
     async migrate() {
@@ -1213,33 +1462,75 @@ export function createD1Persistence(
     async seedIfEmpty(data) {
       if (entries.length === 0) return false;
 
-      const checkStmts = entries.map((entry) => db.prepare(entry.existsSql));
+      const checkStmts: D1PreparedStatementLike[] = [
+        db.prepare(createSeedMetaSql),
+        db.prepare(selectSeedMetaSql).bind(seedKey),
+        ...entries.map((entry) => db.prepare(entry.existsSql)),
+      ];
       const checkResults = await db.batch(checkStmts);
-      for (const res of checkResults) {
-        if (extractD1Results(res).length > 0) {
-          return false;
+      assertD1ResultOk(checkResults[0]);
+      const metaRows = extractD1Results(checkResults[1]);
+      const metaRow = metaRows[0];
+      const markerStatus = typeof metaRow?.status === "string" ? metaRow.status : undefined;
+      const markerVersion = metaRow?.version !== undefined ? Number(metaRow.version) : undefined;
+
+      if (
+        markerStatus === "complete" &&
+        markerVersion !== undefined &&
+        markerVersion >= seedVersion
+      ) {
+        return false;
+      }
+
+      const isResuming = markerStatus === "in_progress" && markerVersion === seedVersion;
+      if (!isResuming) {
+        for (let i = 2; i < checkResults.length; i++) {
+          if (extractD1Results(checkResults[i]).length > 0) {
+            return false;
+          }
         }
       }
 
-      const insertStmts: D1PreparedStatementLike[] = [];
+      // Collect lightweight row descriptors (construct bound statements lazily per chunk!)
+      const pendingRows: Array<{
+        readonly entry: ResolvedSqliteTable;
+        readonly row: Record<string, unknown>;
+      }> = [];
       for (const [tableName, rows] of Object.entries(data)) {
         const entry = resolved.get(tableName);
         if (!entry || !Array.isArray(rows) || rows.length === 0) continue;
         for (const row of rows) {
-          const params = serializeRowParams(entry, row);
-          insertStmts.push(db.prepare(entry.insertIgnoreSql).bind(...params));
+          pendingRows.push({ entry, row });
         }
       }
 
-      if (insertStmts.length === 0) return false;
+      if (pendingRows.length === 0) return false;
 
-      for (let i = 0; i < insertStmts.length; i += seedBatchSize) {
-        const chunk = insertStmts.slice(i, i + seedBatchSize);
+      if (!isResuming) {
+        const startResults = await db.batch([
+          db.prepare(upsertSeedMetaSql).bind(seedKey, seedVersion, "in_progress"),
+        ]);
+        for (const res of startResults) assertD1ResultOk(res);
+      }
+
+      for (let i = 0; i < pendingRows.length; i += seedBatchSize) {
+        const end = Math.min(i + seedBatchSize, pendingRows.length);
+        const chunk: D1PreparedStatementLike[] = [];
+        for (let j = i; j < end; j++) {
+          const item = pendingRows[j]!;
+          const params = serializeRowParams(item.entry, item.row);
+          chunk.push(db.prepare(item.entry.insertIgnoreSql).bind(...params));
+        }
         const batchResults = await db.batch(chunk);
         for (const res of batchResults) {
           assertD1ResultOk(res);
         }
       }
+
+      const finishResults = await db.batch([
+        db.prepare(upsertSeedMetaSql).bind(seedKey, seedVersion, "complete"),
+      ]);
+      for (const res of finishResults) assertD1ResultOk(res);
 
       return true;
     },
@@ -1259,6 +1550,7 @@ export function createD1Persistence(
 
     async persist(ops) {
       if (ops.length === 0) return;
+      assertValidPersistOps(ops);
       const stmts: D1PreparedStatementLike[] = [];
       for (const item of ops) {
         const entry = resolved.get(item.table);

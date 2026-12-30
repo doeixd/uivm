@@ -18,7 +18,7 @@ import {
 } from "@doeixd/uivm-core";
 import { validateActionSchema, type ActionImpl } from "./action.js";
 import { applyTableDefaults, getTableMeta, validateTableRow, type Table } from "./query.js";
-import type { IvmServer } from "./server.js";
+import { serverInsertAsync, type IvmServer } from "./server.js";
 
 export type FormFields = Readonly<Record<string, string | readonly string[]>>;
 
@@ -49,7 +49,7 @@ export interface FormHandlerOptions {
 export interface FormHandler {
   readonly basePath: string;
   matches(req: Request): boolean;
-  handle(req: Request): Promise<Response>;
+  handle(req: Request, override?: { readonly session: unknown }): Promise<Response>;
 }
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -317,7 +317,7 @@ export function createFormHandler(server: IvmServer, options: FormHandlerOptions
     }
   };
 
-  const handle = async (req: Request): Promise<Response> => {
+  const handle = async (req: Request, override?: { readonly session: unknown }): Promise<Response> => {
     if (req.method.toUpperCase() !== "POST") {
       return jsonResponse(
         { ok: false, error: { _tag: "MethodNotAllowed", message: "Method Not Allowed" } },
@@ -371,7 +371,7 @@ export function createFormHandler(server: IvmServer, options: FormHandlerOptions
     try {
       const parsed = await parseRequestBody(req);
       fields = parsed.fields;
-      const session = options.getSession ? await options.getSession(req) : undefined;
+      const session = override && "session" in override ? override.session : await options.getSession?.(req);
 
       let result: unknown;
 
@@ -452,37 +452,9 @@ export function createFormHandler(server: IvmServer, options: FormHandlerOptions
           });
         }
 
-        if (meta.authorize) {
-          const allowed = await meta.authorize({
-            op: "insert",
-            key: rowKey,
-            row: validatedRow,
-            session,
-          });
-          if (!allowed) {
-            throw new IvmAuthError({
-              message: `Unauthorized ${meta.name} mutation for key ${rowKey}`,
-              table: meta.name,
-              key: rowKey,
-            });
-          }
-        }
-
-        let canonicalRow: Record<string, unknown> = validatedRow;
-        const persistence = (server as { readonly __ivmPersistence?: { persist(ops: readonly any[]): any } })
-          .__ivmPersistence;
-        if (persistence) {
-          const persisted = await persistence.persist([
-            { table: meta.name, op: "insert", key: rowKey, row: validatedRow },
-          ]);
-          const returned = persisted?.[`${meta.name}:${rowKey}`];
-          if (returned && typeof returned === "object") {
-            canonicalRow = { ...validatedRow, ...returned };
-          }
-        }
-
-        server.insert(table, canonicalRow, { session });
-        result = canonicalRow;
+        // Route through the server's unified serialized async mutation path:
+        // authorize (table + server) -> validate -> duplicate conflict check -> persist -> publish.
+        result = await serverInsertAsync(server, table, validatedRow, { session });
       } else {
         throw new IvmValidationError({
           message: `Form "${formName}" must configure a table or action`,

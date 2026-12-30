@@ -736,7 +736,8 @@ describe("planner runtime (native @tanstack/db)", () => {
     const chunk = await reader.read();
     expect(chunk.done).toBe(false);
     const text = new TextDecoder().decode(chunk.value);
-    expect(text).toContain("id: 42");
+    expect(text).toMatch(/^id: [^:\n]+:1\n/);
+    expect(text).toContain('"watermark":"42"');
     expect(text).toContain("data:");
     expect(text).toContain("c1");
     await reader.cancel();

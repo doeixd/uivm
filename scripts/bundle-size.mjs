@@ -88,7 +88,8 @@ const targets = [
 
 let failed = false;
 console.log("Bundle size report (minified / gzipped):");
-for (const target of targets) {
+
+async function measureTarget(target) {
   const virtualSpec = "virtual:uivm-size-entry";
   const resolvedVirtualId = "\0uivm-size-entry";
   const result = await build({
@@ -126,12 +127,54 @@ for (const target of targets) {
   const chunk = outputs[0].output.find((o) => o.type === "chunk");
   const code = Buffer.from(chunk.code, "utf8");
   const gzip = gzipSync(code, { level: 9 });
-  const minKb = (code.byteLength / 1024).toFixed(2);
-  const gzipKb = gzip.byteLength / 1024;
+  return {
+    minKb: (code.byteLength / 1024).toFixed(2),
+    gzipKb: gzip.byteLength / 1024,
+  };
+}
+
+for (const target of targets) {
+  const { minKb, gzipKb } = await measureTarget(target);
   const ok = gzipKb <= target.maxGzipKb;
   if (!ok) failed = true;
   console.log(
     `  ${ok ? "✓" : "✗"} ${target.name.padEnd(36)} ${minKb.padStart(6)} KB min | ${gzipKb.toFixed(2).padStart(5)} KB gz (budget ${target.maxGzipKb} KB)`,
+  );
+}
+
+const informationalTargets = [
+  {
+    name: "@doeixd/uivm/client (standalone, full)",
+    entry: fromRoot("packages/planner/dist/client-entry.js"),
+    external: [],
+  },
+  {
+    name: "@doeixd/uivm/client (standalone, shaken)",
+    virtualCode: `export { table, defineView, createClient } from ${JSON.stringify(fromRoot("packages/planner/dist/client-entry.js"))};`,
+    external: [],
+  },
+  {
+    name: "@doeixd/uivm/pipeline (own code)",
+    entry: fromRoot("packages/planner/dist/pipeline-entry.js"),
+    external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
+  },
+  {
+    name: "@doeixd/uivm/transports (own code)",
+    entry: fromRoot("packages/planner/dist/transports/client.js"),
+    external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
+  },
+  {
+    name: "@doeixd/uivm/codecs/binary (own code)",
+    entry: fromRoot("packages/planner/dist/codecs/binary.js"),
+    external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
+  },
+];
+
+console.log("\nInformational bundle sizes (not budgeted):");
+for (const target of informationalTargets) {
+  const { minKb, gzipKb } = await measureTarget(target);
+  console.log(
+    `  ℹ ${target.name.padEnd(40)} ${minKb.padStart(7)} KB min | ${gzipKb.toFixed(2).padStart(6)} KB gz`,
   );
 }
 

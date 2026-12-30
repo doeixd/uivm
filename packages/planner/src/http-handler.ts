@@ -15,6 +15,8 @@ import type { RouterDefinition } from "./router.js";
 import type { IvmServer } from "./server.js";
 import {
   createSseTransportHandler,
+  resolveCorsHeaders,
+  type CorsConfig,
   type SseTransportHandler,
   type SseTransportHandlerOptions,
 } from "./transport.js";
@@ -22,6 +24,22 @@ import {
 // ---------------------------------------------------------------------------
 // Unified Web Standard HTTP Handler (`createUivmHandler`)
 // ---------------------------------------------------------------------------
+
+export type RouteKind = "form" | "ssr" | "ssr-html";
+
+export interface RouteMiddlewareContext {
+  readonly request: Request;
+  readonly kind: RouteKind;
+  readonly pathname: string;
+  readonly session: unknown;
+}
+
+export type RouteMiddlewareNext = () => Response | Promise<Response>;
+
+export type RouteMiddleware = (
+  ctx: RouteMiddlewareContext,
+  next: RouteMiddlewareNext,
+) => Response | Promise<Response>;
 
 export interface UivmCustomRoute {
   readonly method?: string | readonly string[];
@@ -52,10 +70,12 @@ export interface UivmHandlerOptions {
   ) => Response | Promise<Response>;
   /** Session extractor shared across `/ssr`, `/form/*`, custom `routes`, and `ssr`. */
   readonly getSession?: (req: Request) => unknown | Promise<unknown>;
-  /** Optional CORS configuration (`true` -> `"*"`, or explicit origin string). */
-  readonly cors?: boolean | string;
+  /** Optional CORS configuration (`true` -> `"*"`, explicit origin string, or `CorsOptions`). */
+  readonly cors?: CorsConfig;
   /** Optional small app-specific HTTP routes (matched in order before `ssr`). */
   readonly routes?: readonly UivmCustomRoute[];
+  /** Optional middleware pipeline for `/form/*`, `/ssr` JSON, and HTML `ssr` routes (never buffers `GET /events`). */
+  readonly routeMiddleware?: readonly RouteMiddleware[];
 }
 
 export interface UivmMatchRequestLike {
@@ -159,15 +179,18 @@ export function createUivmHandler(options: UivmHandlerOptions): UivmHandler {
   const normalizedBase = rawBase === "/" ? "" : rawBase.replace(/\/+$/, "");
   const basePath = normalizedBase || "/";
 
-  const corsOrigin =
-    options.cors === true ? "*" : typeof options.cors === "string" ? options.cors : undefined;
-  const corsHeaders: Record<string, string> = corsOrigin
-    ? {
-        "access-control-allow-origin": corsOrigin,
-        "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-        "access-control-allow-headers": "content-type, last-event-id, authorization",
-      }
-    : {};
+  const hasCors = Boolean(options.cors);
+  if (
+    options.cors &&
+    typeof options.cors === "object" &&
+    options.cors.credentials &&
+    options.cors.origin === "*"
+  ) {
+    throw new TypeError('CORS credentials: true cannot be combined with wildcard "*" origin');
+  }
+
+  const getCorsHeaders = (req: Request): Record<string, string> =>
+    resolveCorsHeaders(options.cors, req, "GET, POST, PUT, PATCH, DELETE, OPTIONS");
 
   let detachTransport: (() => void) | undefined;
   let sse: SseTransportHandler;
@@ -176,16 +199,19 @@ export function createUivmHandler(options: UivmHandlerOptions): UivmHandler {
   } else {
     sse = createSseTransportHandler({
       ...(options.cors !== undefined ? { cors: options.cors } : {}),
+      ...(options.getSession ? { getSession: (req) => options.getSession!(req) } : {}),
       ...(options.sse ?? {}),
     });
     detachTransport = options.server.attachTransport(sse.serverTransport);
   }
 
+  let builtInForms = false;
   let formHandler: FormHandler | undefined;
   if (options.forms) {
     if (isFormHandler(options.forms)) {
       formHandler = options.forms;
     } else {
+      builtInForms = true;
       formHandler = createFormHandler(options.server, {
         basePath: `${normalizedBase}/form`,
         ...(options.getSession ? { getSession: options.getSession } : {}),
@@ -201,12 +227,22 @@ export function createUivmHandler(options: UivmHandlerOptions): UivmHandler {
   const formPrefix = formHandler ? `${formHandler.basePath.replace(/\/+$/, "")}/` : undefined;
   const customRoutes = options.routes ?? [];
 
-  const withCors = (response: Response): Response => {
-    if (!corsOrigin) return response;
-    if (response.headers.has("access-control-allow-origin")) return response;
+  const withCors = (response: Response, req: Request): Response => {
+    if (!hasCors) return response;
+    const reqCorsHeaders = getCorsHeaders(req);
+    if (Object.keys(reqCorsHeaders).length === 0) return response;
     const headers = new Headers(response.headers);
-    for (const [k, v] of Object.entries(corsHeaders)) {
-      if (!headers.has(k)) headers.set(k, v);
+    for (const [k, v] of Object.entries(reqCorsHeaders)) {
+      if (k === "vary") {
+        const existing = headers.get("vary");
+        if (!existing) {
+          headers.set("vary", v);
+        } else if (!existing.toLowerCase().split(",").map((s) => s.trim()).includes(v.toLowerCase())) {
+          headers.set("vary", `${existing}, ${v}`);
+        }
+      } else if (!headers.has(k)) {
+        headers.set(k, v);
+      }
     }
     return new Response(response.body, {
       status: response.status,
@@ -252,7 +288,7 @@ export function createUivmHandler(options: UivmHandlerOptions): UivmHandler {
     if (pathname === null) return false;
     const method = (req.method ?? "GET").toUpperCase();
 
-    if (method === "OPTIONS" && corsOrigin && isPreflightPath(pathname)) {
+    if (method === "OPTIONS" && hasCors && isPreflightPath(pathname)) {
       return true;
     }
     if (method === "GET" && pathname === eventsPath) {
@@ -278,53 +314,117 @@ export function createUivmHandler(options: UivmHandlerOptions): UivmHandler {
     return false;
   };
 
+  const routeMiddleware = options.routeMiddleware;
+
+  const runWithRouteMiddleware = async (
+    req: Request,
+    kind: RouteKind,
+    pathname: string,
+    session: unknown,
+    handler: () => Response | Promise<Response>,
+  ): Promise<Response> => {
+    if (!routeMiddleware || routeMiddleware.length === 0) {
+      return await handler();
+    }
+    const ctx: RouteMiddlewareContext = {
+      request: req,
+      kind,
+      pathname,
+      session,
+    };
+    const dispatch = (index: number): Promise<Response> => {
+      if (index >= routeMiddleware.length) {
+        return Promise.resolve().then(handler);
+      }
+      let called = false;
+      const mw = routeMiddleware[index]!;
+      return Promise.resolve().then(() =>
+        mw(ctx, () => {
+          if (called) {
+            throw new Error("Route middleware called next() multiple times");
+          }
+          called = true;
+          return dispatch(index + 1);
+        }),
+      );
+    };
+    return await dispatch(0);
+  };
+
+  const serviceUnavailable = (req: Request): Response =>
+    new Response("Service Unavailable", {
+      status: 503,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        ...getCorsHeaders(req),
+      },
+    });
+
   const tryHandle = async (req: Request): Promise<Response | null> => {
     const pathname = extractPathname(req.url);
     if (pathname === null) return null;
     const method = req.method.toUpperCase();
 
-    if (method === "OPTIONS" && corsOrigin && isPreflightPath(pathname)) {
-      return new Response(null, { status: 204, headers: corsHeaders });
+    if (method === "OPTIONS" && hasCors && isPreflightPath(pathname)) {
+      return new Response(null, { status: 204, headers: getCorsHeaders(req) });
     }
 
     if (method === "GET" && pathname === eventsPath) {
-      return withCors(sse.GET(req));
+      if (options.server.closed) return serviceUnavailable(req);
+      return withCors(sse.GET(req), req);
     }
 
     if (method === "POST" && pathname === controlPath) {
-      return withCors(await sse.POST(req));
+      if (options.server.closed) return serviceUnavailable(req);
+      return withCors(await sse.POST(req), req);
     }
 
     if (method === "POST" && formHandler && formPrefix && pathname.startsWith(formPrefix)) {
-      return withCors(await formHandler.handle(req));
+      if (options.server.closed) return serviceUnavailable(req);
+      const session =
+        routeMiddleware && routeMiddleware.length > 0 && options.getSession
+          ? await options.getSession(req)
+          : undefined;
+      return withCors(
+        await runWithRouteMiddleware(req, "form", pathname, session, () =>
+          builtInForms && routeMiddleware?.length ? formHandler!.handle(req, { session }) : formHandler!.handle(req)),
+        req,
+      );
     }
 
     if (method === "GET" && options.router && pathname === ssrPath) {
+      if (options.server.closed) return serviceUnavailable(req);
       const url = new URL(req.url, "http://uivm.local");
       const targetPath = sanitizeRelativeSsrPath(url.searchParams.get("path"));
       const session = options.getSession ? await options.getSession(req) : undefined;
-      const snapshot = options.router.dehydrate(options.server, targetPath, { session });
-      return new Response(JSON.stringify(snapshot), {
-        status: 200,
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "no-store",
-          ...corsHeaders,
-        },
-      });
+      return withCors(
+        await runWithRouteMiddleware(req, "ssr", pathname, session, () => {
+          const snapshot = options.router!.dehydrate(options.server, targetPath, { session });
+          return new Response(JSON.stringify(snapshot), {
+            status: 200,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          });
+        }),
+        req,
+      );
     }
 
     for (const route of customRoutes) {
       if (matchesRouteMethod(route.method, method) && matchesRoutePath(route.path, pathname)) {
         const session = options.getSession ? await options.getSession(req) : undefined;
         const res = await route.handle(req, { server: options.server, session });
-        return withCors(res);
+        return withCors(res, req);
       }
     }
 
     if (options.ssr && isSsrEligible(req, method, pathname)) {
       const session = options.getSession ? await options.getSession(req) : undefined;
-      return await options.ssr(req, { server: options.server, session });
+      return await runWithRouteMiddleware(req, "ssr-html", pathname, session, () =>
+        options.ssr!(req, { server: options.server, session }),
+      );
     }
 
     return null;
@@ -337,7 +437,7 @@ export function createUivmHandler(options: UivmHandlerOptions): UivmHandler {
       status: 404,
       headers: {
         "content-type": "text/plain; charset=utf-8",
-        ...corsHeaders,
+        ...getCorsHeaders(req),
       },
     });
   };

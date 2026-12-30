@@ -29,8 +29,12 @@ import {
   extractFieldDemands,
   extractModuleBindingsAndDemands,
   extractProjectFieldDemands,
+  resolveProjectSymbolMaps,
+  type DiscoveredFileSymbols,
   type ExtractFieldDemandsOptions,
   type ModuleDemandAnalysis,
+  type ResolvedFileSymbolMaps,
+  type ResolvedProjectSymbolMaps,
   type RowFieldReadSite,
   type ViewReactiveReadSite,
 } from "./field-demand.js";
@@ -57,7 +61,9 @@ import {
   CONTROL_FLOW_TAGS,
   DELEGATED_EVENTS,
   DOM_PROP_MAP,
+  HTML_TAGS,
   MATHML_TAGS,
+  NATIVE_CAPTURE_EVENTS,
   NON_BUBBLING_EVENTS,
   SPECIAL_JSX_ATTR_NAMES,
   SVG_CASE_SENSITIVE_ATTRS,
@@ -96,7 +102,9 @@ export {
   CONTROL_FLOW_TAGS,
   DELEGATED_EVENTS,
   DOM_PROP_MAP,
+  HTML_TAGS,
   MATHML_TAGS,
+  NATIVE_CAPTURE_EVENTS,
   NON_BUBBLING_EVENTS,
   SPECIAL_JSX_ATTR_NAMES,
   SVG_CASE_SENSITIVE_ATTRS,
@@ -117,6 +125,7 @@ export {
   extractFieldDemands,
   extractModuleBindingsAndDemands,
   extractProjectFieldDemands,
+  resolveProjectSymbolMaps,
   findHoistableHSubtrees,
   findIncrementalKeyedListLowerings,
   inferScriptKind,
@@ -132,6 +141,7 @@ export {
   type ComponentPropIR,
   type ControlFlowIR,
   type ControlFlowKind,
+  type DiscoveredFileSymbols,
   type ElementNamespace,
   type ExpressionIR,
   type ExtractFieldDemandsOptions,
@@ -141,6 +151,8 @@ export {
   type ModuleDemandAnalysis,
   type ParsedSource,
   type ParserAdapter,
+  type ResolvedFileSymbolMaps,
+  type ResolvedProjectSymbolMaps,
   type RowFieldReadSite,
   type SourceMapV3,
   type SpanInfo,
@@ -226,9 +238,33 @@ export function buildKnownViewsFromGraph(
 }
 
 /**
+ * Derives `knownRelations` (`viewName -> declared include field names`) from an
+ * `ApplicationGraph` so `.length` on scalar columns is never mistaken for a
+ * count-only relation read.
+ */
+export function buildKnownRelationsFromGraph(
+  graph: ApplicationGraph,
+): Record<string, readonly string[]> {
+  const knownRelations: Record<string, readonly string[]> = {};
+  for (const node of graph.nodes) {
+    if (node.kind !== "view" && node.kind !== "derivedView" && node.kind !== "derivedValue") {
+      continue;
+    }
+    const rels = new Set<string>();
+    for (const inc of node.metadata.includes ?? []) {
+      rels.add(inc.field);
+    }
+    knownRelations[node.name] = [...rels].sort();
+  }
+  return knownRelations;
+}
+
+/**
  * Closed-loop whole-app Solid + UIVM compilation pipeline:
- *   1. Extract JSX / `h.*` `FieldDemand[]` across all project files.
- *   2. Run `analyzeApplication({ entry, rootDir, files })` to produce `ApplicationGraph`.
+ *   1. Run `analyzeApplication({ entry, rootDir, files })` to produce `ApplicationGraph`
+ *      (including canonical `knownViews` and declared `knownRelations`).
+ *   2. Resolve cross-file symbol maps via module-qualified import/export paths and
+ *      extract JSX / `h.*` `FieldDemand[]` across all project files.
  *   3. Run `optimizeApplication({ graph, externalDemands })` to prune unused columns,
  *      rewrite count-only `include()`s to `relCount`, merge route cuts, and push predicates.
  *   4. Compile UI modules via `compileSolidModule` with `knownViews` wired for `UIVM401`–`UIVM403`.
@@ -236,24 +272,36 @@ export function buildKnownViewsFromGraph(
 export function compileSolidApp(options: CompileSolidAppOptions): CompileSolidAppResult {
   const parser = options.parser ?? defaultParserAdapter;
 
-  // 1. Discover cross-file view/surface symbol maps & extract JSX/`h.*` field demands
-  const globalViewNames: Record<string, string> = {};
-  const globalSurfaceViews: Record<string, Record<string, string>> = {};
-  for (const filename of Object.keys(options.files).sort()) {
-    const parsed = parser.parse(options.files[filename]!, filename);
-    const local = discoverSymbolMapsInFile(parsed);
-    Object.assign(globalViewNames, local.viewNames);
-    Object.assign(globalSurfaceViews, local.surfaceViews);
-  }
-  const fieldDemands = extractProjectFieldDemands(options.files, { parser });
-
-  // 2. Analyze ApplicationGraph
+  // 1. Analyze ApplicationGraph first so declared relations and views are exact
   const graph = analyzeApplication({
     entry: options.entry,
     ...(options.rootDir ? { rootDir: options.rootDir } : {}),
     files: options.files,
     ...(options.analyzeOptions ?? {}),
   });
+  const knownViews = buildKnownViewsFromGraph(graph);
+  const knownRelations = buildKnownRelationsFromGraph(graph);
+
+  // 2. Resolve module-qualified cross-file symbol maps & extract JSX/`h.*` field demands
+  const sortedFilenames = Object.keys(options.files).sort();
+  const parsedFiles = sortedFilenames.map((filename) =>
+    parser.parse(options.files[filename]!, filename),
+  );
+  const resolvedSymbols = resolveProjectSymbolMaps(parsedFiles, knownRelations);
+
+  const fieldDemands: FieldDemand[] = [];
+  for (const parsed of parsedFiles) {
+    const fileMaps = resolvedSymbols.byFile.get(parsed.filename);
+    const analysis = extractModuleBindingsAndDemands(parsed, {
+      parser,
+      viewNameMap: fileMaps?.viewNameMap ?? {},
+      surfaceViewMap: fileMaps?.surfaceViewMap ?? {},
+      namespaceViewMap: fileMaps?.namespaceViewMap ?? {},
+      ambiguousViewNames: fileMaps?.ambiguousViewNames,
+      knownRelations: fileMaps?.knownRelations ?? resolvedSymbols.knownRelations,
+    });
+    fieldDemands.push(...analysis.demands);
+  }
 
   // 3. Optimize whole app with extracted UI demands
   const externalDemands: readonly FieldDemand[] = [
@@ -266,12 +314,11 @@ export function compileSolidApp(options: CompileSolidAppOptions): CompileSolidAp
     externalDemands,
   });
 
-  // 4. Compile UI modules with `knownViews` for UIVM401–UIVM403
-  const knownViews = buildKnownViewsFromGraph(graph);
+  // 4. Compile UI modules with module-qualified symbol maps & `knownViews` for UIVM401–UIVM403
   const compiledModules: Record<string, CompileSolidModuleResult> = {};
   const uiDiagnostics: UiDiagnostic[] = [];
 
-  for (const filename of Object.keys(options.files).sort()) {
+  for (const filename of sortedFilenames) {
     const lower = filename.toLowerCase();
     const isJsx = lower.endsWith(".tsx") || lower.endsWith(".jsx");
     const isTs = lower.endsWith(".ts") || lower.endsWith(".js");
@@ -279,12 +326,16 @@ export function compileSolidApp(options: CompileSolidAppOptions): CompileSolidAp
     if (!isJsx && !(isTs && (src.includes("h.") || src.includes("useView(")))) {
       continue;
     }
+    const fileMaps = resolvedSymbols.byFile.get(filename);
     const compiled = compileSolidModule(src, {
       ...(options.compileOptions ?? {}),
       filename,
       knownViews,
-      viewNameMap: globalViewNames,
-      surfaceViewMap: globalSurfaceViews,
+      knownRelations: fileMaps?.knownRelations ?? resolvedSymbols.knownRelations,
+      viewNameMap: fileMaps?.viewNameMap ?? {},
+      surfaceViewMap: fileMaps?.surfaceViewMap ?? {},
+      namespaceViewMap: fileMaps?.namespaceViewMap ?? {},
+      ...(fileMaps?.ambiguousViewNames ? { ambiguousViewNames: fileMaps.ambiguousViewNames } : {}),
       parser,
     });
     compiledModules[filename] = compiled;

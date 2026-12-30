@@ -19,12 +19,30 @@ export const onRequest = async (context: { readonly request: Request }): Promise
     method: incoming.method,
     headers,
     redirect: "manual",
+    signal: incoming.signal,
   };
   if (incoming.method !== "GET" && incoming.method !== "HEAD") {
     init.body = incoming.body;
   }
 
-  const upstream = await fetch(targetUrl.toString(), init);
+  let upstream: Response;
+  try {
+    upstream = await fetch(targetUrl.toString(), init);
+  } catch (err) {
+    if (incoming.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      return new Response(null, { status: 499 });
+    }
+    console.error("[Pages API Proxy] upstream fetch failed", {
+      method: incoming.method,
+      pathname: srcUrl.pathname,
+      name: err instanceof Error ? err.name : typeof err,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return Response.json(
+      { ok: false, error: "Upstream service unavailable" },
+      { status: 502 },
+    );
+  }
   const resHeaders = new Headers(upstream.headers);
   if (resHeaders.get("content-type")?.includes("text/event-stream")) {
     resHeaders.set("cache-control", "no-cache, no-transform");

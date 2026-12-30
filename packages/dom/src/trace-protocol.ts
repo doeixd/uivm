@@ -589,6 +589,9 @@ export function createTraceRecorder(
     const rec = event as unknown as Record<string, unknown>;
     const meta: Record<string, unknown> = { eventType: event.type };
     for (const k of Object.getOwnPropertyNames(rec)) {
+      // The Queries tab reads plans from activeCuts. Copying the whole plan on
+      // every mount makes recording and exporting navigation traces expensive.
+      if (k === "plan" && event.type === "cut:mount") continue;
       if (k === "type" || isSensitiveTraceKey(k) || RAW_PAYLOAD_KEYS.has(k)) continue;
       const d = Object.getOwnPropertyDescriptor(rec, k);
       if (d && d.enumerable && "value" in d && d.value !== undefined) meta[k] = d.value;

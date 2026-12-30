@@ -20,7 +20,7 @@ export const ProjectLayout = defineSurface(
   },
   (req, props: { readonly child: HTMLElement; readonly params: Readonly<Record<string, string>> }) => {
     const projectParams = () => ({
-      projectId: req.services.router.params().projectId || props.params.projectId || "p-core",
+      projectId: props.params.projectId || req.services.router.params().projectId || "p-core",
     });
 
     return h.div(

@@ -80,6 +80,12 @@ export interface StaticHandlerOptions {
    * Defaults to `false` so SSR handlers handle root HTML by default.
    */
   readonly serveIndex?: boolean;
+  /**
+   * Negotiate precompressed sibling assets (`.br` preferred over `.gz`) based on
+   * `Accept-Encoding` with `Content-Encoding`, `Content-Length`, and `Vary: Accept-Encoding`.
+   * Defaults to `true`.
+   */
+  readonly precompressed?: boolean;
 }
 
 export interface StaticHandler {
@@ -113,11 +119,41 @@ function extractRawPathname(rawUrl: string | undefined): string | null {
   return pathPart;
 }
 
+function parseAcceptedEncodings(rawHeader: string | string[] | undefined): Set<string> {
+  const accepted = new Set<string>();
+  if (!rawHeader) return accepted;
+  const headerStr = Array.isArray(rawHeader) ? rawHeader.join(",") : rawHeader;
+  for (const token of headerStr.split(",")) {
+    const parts = token.trim().toLowerCase().split(";");
+    const enc = parts[0]?.trim();
+    if (!enc) continue;
+    let q = 1;
+    for (let i = 1; i < parts.length; i++) {
+      const param = parts[i]!.trim();
+      if (param.startsWith("q=")) {
+        const parsed = Number(param.slice(2));
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (q > 0) accepted.add(enc);
+  }
+  return accepted;
+}
+
+function tryStatFile(filePath: string): fs.Stats | null {
+  try {
+    const st = fs.statSync(filePath);
+    return st.isFile() ? st : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Creates a safe, zero-dependency static file handler for Node.js `http.Server`.
  *
  * Enforces strict path traversal protection, rejects dotfiles by default,
- * supports `GET` and `HEAD`, and applies sensible cache headers.
+ * supports `GET` and `HEAD`, precompressed `.br`/`.gz` negotiation, and sensible cache headers.
  */
 export function createStaticHandler(
   dir: string,
@@ -127,6 +163,7 @@ export function createStaticHandler(
   const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
   const allowDotfiles = options?.dotfiles ?? false;
   const serveIndex = options?.serveIndex ?? false;
+  const precompressed = options?.precompressed !== false;
 
   const rawImmutablePrefix =
     options?.immutablePrefix === undefined ? "/assets/" : options.immutablePrefix;
@@ -210,18 +247,48 @@ export function createStaticHandler(
         : options?.cacheControl ??
           (ext === ".html" ? DEFAULT_HTML_CACHE_CONTROL : DEFAULT_ASSET_CACHE_CONTROL);
 
+    let fileToServe = resolved;
+    let statToServe = stat;
+    let contentEncoding: "br" | "gzip" | undefined;
+    let hasPrecompressedVariant = false;
+
+    if (precompressed && ext !== ".br" && ext !== ".gz") {
+      const accepted = parseAcceptedEncodings(req.headers["accept-encoding"]);
+      const brPath = `${resolved}.br`;
+      const gzPath = `${resolved}.gz`;
+      const brStat = tryStatFile(brPath);
+      const gzStat = tryStatFile(gzPath);
+      hasPrecompressedVariant = brStat !== null || gzStat !== null;
+
+      if (brStat !== null && accepted.has("br")) {
+        fileToServe = brPath;
+        statToServe = brStat;
+        contentEncoding = "br";
+      } else if (gzStat !== null && accepted.has("gzip")) {
+        fileToServe = gzPath;
+        statToServe = gzStat;
+        contentEncoding = "gzip";
+      }
+    }
+
     res.statusCode = 200;
     res.setHeader("content-type", contentType);
-    res.setHeader("content-length", stat.size);
+    res.setHeader("content-length", statToServe.size);
     res.setHeader("cache-control", cacheControl);
     res.setHeader("x-content-type-options", "nosniff");
+    if (contentEncoding) {
+      res.setHeader("content-encoding", contentEncoding);
+    }
+    if (hasPrecompressedVariant) {
+      res.setHeader("vary", "Accept-Encoding");
+    }
 
-    if (method === "HEAD" || stat.size === 0) {
+    if (method === "HEAD" || statToServe.size === 0) {
       res.end();
       return true;
     }
 
-    const stream = fs.createReadStream(resolved);
+    const stream = fs.createReadStream(fileToServe);
     stream.on("error", () => {
       if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         res.statusCode = 500;

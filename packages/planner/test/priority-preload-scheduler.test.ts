@@ -1176,8 +1176,15 @@ describe("RFC #4: Priority-aware background preloading, negotiated windows & fai
     server.attachTransport(t1.server);
     server.attachTransport(t2.server);
 
-    const unsubTrack = t1.client.onMessage((m: ServerMessage) => {
-      if (m.type === "frame") receivedFramesT1.push(m.frame);
+    const receivedFramesAll: DeltaFrame[] = [];
+    const unsubTrack1 = t1.client.onMessage((m: ServerMessage) => {
+      if (m.type === "frame") {
+        receivedFramesT1.push(m.frame);
+        receivedFramesAll.push(m.frame);
+      }
+    });
+    const unsubTrack2 = t2.client.onMessage((m: ServerMessage) => {
+      if (m.type === "frame") receivedFramesAll.push(m.frame);
     });
 
     // Send 2 background subscribes from client 1 AND a foreground mutation in the same turn!
@@ -1218,12 +1225,15 @@ describe("RFC #4: Priority-aware background preloading, negotiated windows & fai
 
     await t1.idle();
     await t2.idle();
-    unsubTrack();
+    unsubTrack1();
+    unsubTrack2();
 
     // Foreground subscribe (c2:fg1) & @ack MUST arrive before queued background work (c1:bg2)!
-    const fgIdx = receivedFramesT1.findIndex((f) => f.cutId === "c2:fg1");
-    const ackIdx = receivedFramesT1.findIndex((f) => f.cutId === "@ack");
-    const bg2Idx = receivedFramesT1.findIndex((f) => f.cutId === "c1:bg2");
+    // And t2's private cut c2:fg1 MUST NOT leak to t1!
+    expect(receivedFramesT1.some((f) => f.cutId === "c2:fg1")).toBe(false);
+    const fgIdx = receivedFramesAll.findIndex((f) => f.cutId === "c2:fg1");
+    const ackIdx = receivedFramesAll.findIndex((f) => f.cutId === "@ack");
+    const bg2Idx = receivedFramesAll.findIndex((f) => f.cutId === "c1:bg2");
     expect(fgIdx).toBeGreaterThanOrEqual(0);
     expect(ackIdx).toBeGreaterThanOrEqual(0);
     expect(bg2Idx).toBeGreaterThanOrEqual(0);
@@ -2006,12 +2016,15 @@ describe("RFC #4: Priority-aware background preloading, negotiated windows & fai
 
     // (Bug 10C) Already-done parked cut preserves Math.max(remainingParkedTtlMs, ttlMs)
     await clock.advanceBy(5_000); // 55s remaining on p1
+    const beforeHit = transport.sentByClient.length;
     const quickHit = client.preload(projectIssuesView, { projectId: ["p1"] }, {
-      priority: "background",
+      priority: "user-visible",
       strategy: "eager",
       ttlMs: 1_000,
     });
     expect(await quickHit.done).toEqual({ state: "completed", reason: "target" });
+    // A fully covered user-visible hit must not promote then demote the parked cut.
+    expect(transport.sentByClient).toHaveLength(beforeHit);
     await clock.advanceBy(2_000); // Would have expired if 1_000 overwrote 55_000!
     expect(client.inspect().scheduler.cache.parkedViews).toBe(1);
 

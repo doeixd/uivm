@@ -19,6 +19,7 @@ import {
   DELEGATED_EVENTS,
   DOM_PROP_MAP,
   MATHML_TAGS,
+  NATIVE_CAPTURE_EVENTS,
   NON_BUBBLING_EVENTS,
   SPECIAL_JSX_ATTR_NAMES,
   SVG_CASE_SENSITIVE_ATTRS,
@@ -77,8 +78,11 @@ export interface CompileSolidModuleOptions {
   readonly aotTemplates?: boolean;
   readonly sourceMap?: boolean;
   readonly knownViews?: Readonly<Record<string, readonly string[]>>;
+  readonly knownRelations?: Readonly<Record<string, readonly string[] | ReadonlySet<string>>>;
   readonly viewNameMap?: Readonly<Record<string, string>>;
   readonly surfaceViewMap?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly namespaceViewMap?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly ambiguousViewNames?: ReadonlySet<string>;
   readonly parser?: ParserAdapter;
 }
 
@@ -185,21 +189,90 @@ function escapeHtmlAttr(s: string): string {
   return escapeHtmlText(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: "\u00A0",
+  copy: "\u00A9",
+  reg: "\u00AE",
+  trade: "\u2122",
+  mdash: "\u2014",
+  ndash: "\u2013",
+  hellip: "\u2026",
+  lsquo: "\u2018",
+  rsquo: "\u2019",
+  ldquo: "\u201C",
+  rdquo: "\u201D",
+  bull: "\u2022",
+  middot: "\u00B7",
+  times: "\u00D7",
+  divide: "\u00F7",
+  plusmn: "\u00B1",
+  laquo: "\u00AB",
+  raquo: "\u00BB",
+  larr: "\u2190",
+  rarr: "\u2192",
+  uarr: "\u2191",
+  darr: "\u2193",
+  euro: "\u20AC",
+  pound: "\u00A3",
+  yen: "\u00A5",
+  cent: "\u00A2",
+  deg: "\u00B0",
+  sect: "\u00A7",
+  para: "\u00B6",
+  shy: "\u00AD",
+  zwj: "\u200D",
+  zwnj: "\u200C",
+};
+
+function decodeJsxEntities(raw: string): string {
+  if (!raw.includes("&")) return raw;
+  return raw.replace(/&(?:#x([0-9a-fA-F]+)|#([0-9]+)|([a-zA-Z]+));/g, (match, hex?: string, dec?: string, named?: string) => {
+    if (hex !== undefined) {
+      const cp = parseInt(hex, 16);
+      if (cp >= 0 && cp <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(cp);
+        } catch {
+          return match;
+        }
+      }
+      return match;
+    }
+    if (dec !== undefined) {
+      const cp = parseInt(dec, 10);
+      if (cp >= 0 && cp <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(cp);
+        } catch {
+          return match;
+        }
+      }
+      return match;
+    }
+    if (named !== undefined) {
+      return NAMED_HTML_ENTITIES[named] ?? match;
+    }
+    return match;
+  });
+}
+
 function cleanJsxText(raw: string): string {
   if (!raw.includes("\n") && !raw.includes("\r")) {
     return raw;
   }
-  const lines = raw.split(/\r\n|\n|\r/);
-  let out = "";
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i]!.replace(/\t/g, " ");
-    if (i !== 0) line = line.replace(/^ +/, "");
-    if (i !== lines.length - 1) line = line.replace(/ +$/, "");
-    if (line.length > 0) {
-      if (out.length > 0) out += " ";
-      out += line;
-    }
-  }
+  // Preserve significant spaces before/after newlines while removing indentation around newlines
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  // Pure whitespace containing at least one newline and no leading/trailing inline space:
+  // Leading newline + indent is stripped; trailing newline + indent is stripped;
+  // internal newline + surrounding horizontal whitespace collapses to a single space.
+  let out = normalized.replace(/^\n[ \t]*/, "");
+  out = out.replace(/\n[ \t]*$/, "");
+  out = out.replace(/[ \t]*\n[ \t]*/g, " ");
   return out;
 }
 
@@ -316,7 +389,15 @@ export function isReactiveExpression(expr: ts.Expression): boolean {
   // Object literal
   if (ts.isObjectLiteralExpression(clean)) {
     return clean.properties.some((p) => {
-      if (ts.isPropertyAssignment(p)) return isReactiveExpression(p.initializer);
+      if (ts.isPropertyAssignment(p)) {
+        if (ts.isComputedPropertyName(p.name) && isReactiveExpression(p.name.expression)) {
+          return true;
+        }
+        return isReactiveExpression(p.initializer);
+      }
+      if (ts.isShorthandPropertyAssignment(p)) {
+        return isReactiveExpression(p.name);
+      }
       if (ts.isSpreadAssignment(p)) return true;
       return false;
     });
@@ -378,22 +459,292 @@ function findEnclosingComponentName(node: ts.Node): string | undefined {
 }
 
 // ============================================================================
-// Compilation Context
+// Module Scope & Collision-Free Helper Resolution
 // ============================================================================
+
+const CONTROL_FLOW_IMPORT_SOURCES = new Set([
+  "solid-js",
+  "solid-js/web",
+  "@doeixd/uivm",
+  "@doeixd/uivm/solid",
+  "@doeixd/uivm/dom",
+  "@doeixd/uivm-dom",
+]);
+
+function bindingHasIdent(pattern: ts.BindingName, name: string): boolean {
+  if (ts.isIdentifier(pattern)) return pattern.text === name;
+  if (ts.isObjectBindingPattern(pattern)) {
+    return pattern.elements.some((e) => bindingHasIdent(e.name, name));
+  }
+  if (ts.isArrayBindingPattern(pattern)) {
+    return pattern.elements.some((e) => !ts.isOmittedExpression(e) && bindingHasIdent(e.name, name));
+  }
+  return false;
+}
+
+function collectBindingIdents(pattern: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(pattern)) {
+    out.add(pattern.text);
+  } else if (ts.isObjectBindingPattern(pattern)) {
+    for (const el of pattern.elements) collectBindingIdents(el.name, out);
+  } else if (ts.isArrayBindingPattern(pattern)) {
+    for (const el of pattern.elements) {
+      if (!ts.isOmittedExpression(el)) collectBindingIdents(el.name, out);
+    }
+  }
+}
+
+interface ModuleScopeInfo {
+  readonly usedIdentifiers: Set<string>;
+  readonly topLevelDecls: Set<string>;
+  readonly importedFromSolid: Map<string, string>; // exportedName -> localName (from solidImport)
+  readonly importedFromRuntime: Map<string, string>; // exportedName -> localName (from runtimeImport)
+  readonly allImportByLocal: Map<string, { readonly source: string; readonly imported: string }>;
+  readonly controlFlowSources: Set<string>;
+}
+
+function analyzeModuleScope(
+  parsed: ParsedSource,
+  solidImport: string,
+  runtimeImport: string,
+): ModuleScopeInfo {
+  const usedIdentifiers = new Set<string>();
+  const topLevelDecls = new Set<string>();
+  const importedFromSolid = new Map<string, string>();
+  const importedFromRuntime = new Map<string, string>();
+  const allImportByLocal = new Map<string, { readonly source: string; readonly imported: string }>();
+  const controlFlowSources = new Set<string>([
+    ...CONTROL_FLOW_IMPORT_SOURCES,
+    solidImport,
+    runtimeImport,
+  ]);
+
+  const walkIdents = (n: ts.Node): void => {
+    if (ts.isIdentifier(n)) usedIdentifiers.add(n.text);
+    ts.forEachChild(n, walkIdents);
+  };
+  walkIdents(parsed.sourceFile);
+
+  for (const stmt of parsed.sourceFile.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.importClause) {
+      if (stmt.importClause.isTypeOnly) continue;
+      const spec = stmt.moduleSpecifier.text;
+      if (stmt.importClause.name) {
+        allImportByLocal.set(stmt.importClause.name.text, { source: spec, imported: "default" });
+        topLevelDecls.add(stmt.importClause.name.text);
+      }
+      const nb = stmt.importClause.namedBindings;
+      if (nb && ts.isNamespaceImport(nb)) {
+        allImportByLocal.set(nb.name.text, { source: spec, imported: "*" });
+        topLevelDecls.add(nb.name.text);
+      } else if (nb && ts.isNamedImports(nb)) {
+        for (const el of nb.elements) {
+          if (el.isTypeOnly) continue;
+          const imported = el.propertyName ? el.propertyName.text : el.name.text;
+          const local = el.name.text;
+          allImportByLocal.set(local, { source: spec, imported });
+          topLevelDecls.add(local);
+          if (spec === solidImport) importedFromSolid.set(imported, local);
+          if (spec === runtimeImport) importedFromRuntime.set(imported, local);
+        }
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        collectBindingIdents(decl.name, topLevelDecls);
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      topLevelDecls.add(stmt.name.text);
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      topLevelDecls.add(stmt.name.text);
+    } else if (ts.isEnumDeclaration(stmt)) {
+      topLevelDecls.add(stmt.name.text);
+    }
+  }
+
+  return {
+    usedIdentifiers,
+    topLevelDecls,
+    importedFromSolid,
+    importedFromRuntime,
+    allImportByLocal,
+    controlFlowSources,
+  };
+}
+
+function isIdentShadowedLexically(
+  parsed: ParsedSource,
+  node: ts.Node,
+  name: string,
+): boolean {
+  const pos = node.getStart(parsed.sourceFile);
+  let cur: ts.Node | undefined = node.parent;
+  while (cur && !ts.isSourceFile(cur)) {
+    if (
+      (ts.isArrowFunction(cur) ||
+        ts.isFunctionExpression(cur) ||
+        ts.isFunctionDeclaration(cur) ||
+        ts.isMethodDeclaration(cur)) &&
+      cur.parameters.some((p) => bindingHasIdent(p.name, name))
+    ) {
+      return true;
+    }
+    if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingHasIdent(cur.variableDeclaration.name, name)) {
+      return true;
+    }
+    if (ts.isBlock(cur)) {
+      for (const stmt of cur.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (bindingHasIdent(decl.name, name) && decl.getStart(parsed.sourceFile) <= pos) {
+              return true;
+            }
+          }
+        } else if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === name) {
+          return true;
+        } else if (ts.isClassDeclaration(stmt) && stmt.name?.text === name) {
+          return true;
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function resolveControlFlowKind(
+  ctx: CompileContext,
+  node: ts.Node,
+  tagName: string,
+): ControlFlowKind | undefined {
+  if (tagName.includes(".")) return undefined;
+
+  // 1. If shadowed by a local function/variable/param/class in enclosing block/function -> user component!
+  if (isIdentShadowedLexically(ctx.parsed, node, tagName)) return undefined;
+
+  // 2. Check top-level imports
+  const imp = ctx.scopeInfo.allImportByLocal.get(tagName);
+  if (imp) {
+    if (
+      ctx.scopeInfo.controlFlowSources.has(imp.source) &&
+      CONTROL_FLOW_TAGS.has(imp.imported)
+    ) {
+      return imp.imported as ControlFlowKind;
+    }
+    return undefined;
+  }
+
+  // 3. If declared locally at top level (e.g. `function Portal() {}`, `const Show = ...`) -> user component!
+  if (ctx.scopeInfo.topLevelDecls.has(tagName)) return undefined;
+
+  // 4. Completely unbound ambient identifier (e.g. minimal snippets) -> recognized control flow
+  if (CONTROL_FLOW_TAGS.has(tagName)) {
+    return tagName as ControlFlowKind;
+  }
+  return undefined;
+}
 
 interface CompileContext {
   readonly parsed: ParsedSource;
   readonly target: CompileTarget;
   readonly dev: boolean;
+  readonly scopeInfo: ModuleScopeInfo;
   readonly runtimeHelpers: Set<string>;
   readonly solidHelpers: Set<string>;
+  readonly runtimeLocalNames: Map<string, string>;
+  readonly solidLocalNames: Map<string, string>;
   readonly hoistedTemplates: string[];
   readonly loweringByStart: ReadonlyMap<number, KeyedListLoweringEdit>;
   readonly viewByComponent: ReadonlyMap<string, string>;
-  needHydrateStripHelper: boolean;
+  readonly devAttrFn: string;
+  readonly devAttrMapVar: string;
   needDevAttrHelper: boolean;
   templateCounter: number;
   styleVarCounter: number;
+  rt(name: string): string;
+  solid(name: string): string;
+  allocSafeIdent(preferred: string): string;
+}
+
+function createCompileContext(params: {
+  parsed: ParsedSource;
+  target: CompileTarget;
+  dev: boolean;
+  scopeInfo: ModuleScopeInfo;
+  loweringByStart: ReadonlyMap<number, KeyedListLoweringEdit>;
+  viewByComponent: ReadonlyMap<string, string>;
+}): CompileContext {
+  const allocated = new Set<string>(params.scopeInfo.usedIdentifiers);
+  const runtimeHelpers = new Set<string>();
+  const solidHelpers = new Set<string>();
+  const runtimeLocalNames = new Map<string, string>();
+  const solidLocalNames = new Map<string, string>();
+
+  const allocSafeIdent = (preferred: string): string => {
+    if (!allocated.has(preferred)) {
+      allocated.add(preferred);
+      return preferred;
+    }
+    let idx = 1;
+    while (allocated.has(`${preferred}_${idx}`)) idx++;
+    const name = `${preferred}_${idx}`;
+    allocated.add(name);
+    return name;
+  };
+
+  const rt = (name: string): string => {
+    runtimeHelpers.add(name);
+    const existing = runtimeLocalNames.get(name);
+    if (existing) return existing;
+    const importedLocal = params.scopeInfo.importedFromRuntime.get(name);
+    if (importedLocal) {
+      runtimeLocalNames.set(name, importedLocal);
+      return importedLocal;
+    }
+    // Check if `name` collides with any local declaration or non-runtime import
+    const local = params.scopeInfo.topLevelDecls.has(name) || allocated.has(name)
+      ? allocSafeIdent(`_$uivm_${name}`)
+      : (allocated.add(name), name);
+    runtimeLocalNames.set(name, local);
+    return local;
+  };
+
+  const solid = (name: string): string => {
+    solidHelpers.add(name);
+    const existing = solidLocalNames.get(name);
+    if (existing) return existing;
+    const importedLocal = params.scopeInfo.importedFromSolid.get(name);
+    if (importedLocal) {
+      solidLocalNames.set(name, importedLocal);
+      return importedLocal;
+    }
+    const local = params.scopeInfo.topLevelDecls.has(name) || allocated.has(name)
+      ? allocSafeIdent(`_$uivm_${name}`)
+      : (allocated.add(name), name);
+    solidLocalNames.set(name, local);
+    return local;
+  };
+
+  return {
+    parsed: params.parsed,
+    target: params.target,
+    dev: params.dev,
+    scopeInfo: params.scopeInfo,
+    runtimeHelpers,
+    solidHelpers,
+    runtimeLocalNames,
+    solidLocalNames,
+    hoistedTemplates: [],
+    loweringByStart: params.loweringByStart,
+    viewByComponent: params.viewByComponent,
+    devAttrFn: allocSafeIdent("_$devAttr"),
+    devAttrMapVar: allocSafeIdent("_$devAttrMap"),
+    needDevAttrHelper: false,
+    templateCounter: 0,
+    styleVarCounter: 0,
+    rt,
+    solid,
+    allocSafeIdent,
+  };
 }
 
 function compileNestedExpressionCode(ctx: CompileContext, expr: ts.Expression): string {
@@ -469,7 +820,6 @@ function compileRewrittenForSource(
   // Sync counters & flags back to parent ctx
   ctx.templateCounter = subCtx.templateCounter;
   ctx.styleVarCounter = subCtx.styleVarCounter;
-  if (subCtx.needHydrateStripHelper) ctx.needHydrateStripHelper = true;
   if (subCtx.needDevAttrHelper) ctx.needDevAttrHelper = true;
   return emitted;
 }
@@ -511,13 +861,54 @@ function jsxNodeToIR(
     for (const attr of opening.attributes.properties) {
       const aSpan = ctx.parsed.nodeSpan(attr);
       if (ts.isJsxSpreadAttribute(attr)) {
-        props.push({
-          name: "...",
-          expression: compileNestedExpressionCode(ctx, attr.expression),
-          reactive: true,
-          isSpread: true,
-          span: aSpan,
-        });
+        const cleanSpread = unwrapExpr(attr.expression);
+        // Inline plain object literal spreads (e.g. `<Show {...{ when: ok() }}>`) as direct
+        // getter-backed props so static/sibling props (like `keyed`) avoid reactive proxy reads.
+        let inlinedObjectSpread = false;
+        if (ts.isObjectLiteralExpression(cleanSpread)) {
+          const allSimpleProps = cleanSpread.properties.every(
+            (p) =>
+              (ts.isPropertyAssignment(p) &&
+                (ts.isIdentifier(p.name) ||
+                  ts.isStringLiteral(p.name) ||
+                  ts.isNumericLiteral(p.name) ||
+                  ts.isNoSubstitutionTemplateLiteral(p.name))) ||
+              ts.isShorthandPropertyAssignment(p),
+          );
+          if (allSimpleProps) {
+            inlinedObjectSpread = true;
+            for (const p of cleanSpread.properties) {
+              const pSpan = ctx.parsed.nodeSpan(p);
+              if (ts.isShorthandPropertyAssignment(p)) {
+                props.push({
+                  name: p.name.text,
+                  expression: p.name.text,
+                  reactive: false,
+                  span: pSpan,
+                });
+              } else if (ts.isPropertyAssignment(p)) {
+                const keyName = ts.isIdentifier(p.name)
+                  ? p.name.text
+                  : (p.name as ts.StringLiteral | ts.NumericLiteral | ts.NoSubstitutionTemplateLiteral).text;
+                props.push({
+                  name: keyName,
+                  expression: compileNestedExpressionCode(ctx, p.initializer),
+                  reactive: isReactiveExpression(p.initializer),
+                  span: pSpan,
+                });
+              }
+            }
+          }
+        }
+        if (!inlinedObjectSpread) {
+          props.push({
+            name: "...",
+            expression: compileNestedExpressionCode(ctx, attr.expression),
+            reactive: isReactiveExpression(attr.expression),
+            isSpread: true,
+            span: aSpan,
+          });
+        }
       } else {
         const name = ctx.parsed.nodeText(attr.name);
         if (!attr.initializer) {
@@ -525,7 +916,7 @@ function jsxNodeToIR(
         } else if (ts.isStringLiteral(attr.initializer)) {
           props.push({
             name,
-            expression: JSON.stringify(attr.initializer.text),
+            expression: JSON.stringify(decodeJsxEntities(attr.initializer.text)),
             reactive: false,
             span: aSpan,
           });
@@ -542,10 +933,12 @@ function jsxNodeToIR(
     }
 
     const children = rawChildren ? jsxChildrenToIR(ctx, rawChildren, parentNs) : [];
-    if (CONTROL_FLOW_TAGS.has(tagName)) {
+    const controlKind = resolveControlFlowKind(ctx, node, tagName);
+    if (controlKind) {
       return {
         kind: "control-flow",
-        control: tagName as ControlFlowKind,
+        control: controlKind,
+        callee: tagName,
         props,
         children,
         span,
@@ -640,7 +1033,7 @@ function jsxNodeToIR(
       continue;
     }
 
-    // Event handler `onClick={...}`, `onFocus={...}`
+    // Event handler `onClick={...}`, `onClickCapture={...}`, `onFocus={...}`
     if (
       rawName.length > 2 &&
       rawName.startsWith("on") &&
@@ -648,9 +1041,18 @@ function jsxNodeToIR(
       rawName.charCodeAt(2) <= 90
     ) {
       const lower = rawName.slice(2).toLowerCase();
-      const eventName = lower === "doubleclick" ? "dblclick" : lower;
+      const isCapture =
+        rawName.endsWith("Capture") &&
+        rawName.length > "onCapture".length &&
+        !NATIVE_CAPTURE_EVENTS.has(lower);
+      const rawEventLower = isCapture
+        ? rawName.slice(2, -"Capture".length).toLowerCase()
+        : lower;
+      const eventName = rawEventLower === "doubleclick" ? "dblclick" : rawEventLower;
       const delegated =
-        DELEGATED_EVENTS.has(eventName) && !NON_BUBBLING_EVENTS.has(eventName);
+        !isCapture &&
+        DELEGATED_EVENTS.has(eventName) &&
+        !NON_BUBBLING_EVENTS.has(eventName);
       const exprCode =
         attr.initializer && ts.isJsxExpression(attr.initializer) && attr.initializer.expression
           ? compileNestedExpressionCode(ctx, attr.initializer.expression)
@@ -661,6 +1063,7 @@ function jsxNodeToIR(
         expression: exprCode,
         delegated,
         custom: false,
+        ...(isCapture ? { capture: true } : {}),
         span: aSpan,
       });
       continue;
@@ -673,7 +1076,7 @@ function jsxNodeToIR(
         attributes.push({
           kind: "static-attr",
           name: "class",
-          value: attr.initializer.text,
+          value: decodeJsxEntities(attr.initializer.text),
           span: aSpan,
         });
       } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
@@ -711,7 +1114,7 @@ function jsxNodeToIR(
     if (rawName === "style") {
       if (!attr.initializer) continue;
       if (ts.isStringLiteral(attr.initializer)) {
-        attributes.push({ kind: "static-attr", name: "style", value: attr.initializer.text, span: aSpan });
+        attributes.push({ kind: "static-attr", name: "style", value: decodeJsxEntities(attr.initializer.text), span: aSpan });
       } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
         const expr = attr.initializer.expression;
         if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
@@ -737,7 +1140,7 @@ function jsxNodeToIR(
         attributes.push({
           kind: "static-attr",
           name: rawName.toLowerCase(),
-          value: attr.initializer.text,
+          value: decodeJsxEntities(attr.initializer.text),
           span: aSpan,
         });
       } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
@@ -761,7 +1164,7 @@ function jsxNodeToIR(
       attributes.push({
         kind: "static-attr",
         name: attrName,
-        value: attr.initializer.text,
+        value: decodeJsxEntities(attr.initializer.text),
         span: aSpan,
       });
     } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
@@ -808,7 +1211,7 @@ function jsxChildrenToIR(
   const out: UiNodeIR[] = [];
   for (const ch of jsxChildren) {
     if (ts.isJsxText(ch)) {
-      const text = cleanJsxText(ch.getText(ctx.parsed.sourceFile));
+      const text = decodeJsxEntities(cleanJsxText(ch.getFullText(ctx.parsed.sourceFile)));
       if (text.length > 0) {
         out.push({ kind: "text", value: text, span: ctx.parsed.nodeSpan(ch) });
       }
@@ -860,6 +1263,87 @@ function jsxChildrenToIR(
 }
 
 // ============================================================================
+// IR Normalization Helpers (Fragment Flattening & Implicit Table <tbody>)
+// ============================================================================
+
+function flattenFragmentChildren(children: readonly UiNodeIR[]): UiNodeIR[] {
+  const out: UiNodeIR[] = [];
+  for (const ch of children) {
+    if (ch.kind === "control-flow" && ch.control === "Fragment") {
+      out.push(...flattenFragmentChildren(ch.children));
+    } else {
+      out.push(ch);
+    }
+  }
+  return out;
+}
+
+function normalizeElementIR(el: TemplateElementIR): TemplateElementIR {
+  const flat = flattenFragmentChildren(el.children).map((ch) =>
+    ch.kind === "element" ? normalizeElementIR(ch) : ch,
+  );
+
+  if (el.namespace === "html" && el.tag.toLowerCase() === "table") {
+    const normalized: UiNodeIR[] = [];
+    let i = 0;
+    while (i < flat.length) {
+      const ch = flat[i]!;
+      if (ch.kind === "element" && ch.tag.toLowerCase() === "tr") {
+        const trGroup: UiNodeIR[] = [];
+        while (i < flat.length) {
+          const cur = flat[i]!;
+          if (cur.kind === "element" && cur.tag.toLowerCase() === "tr") {
+            trGroup.push(cur);
+            i++;
+          } else {
+            break;
+          }
+        }
+        normalized.push({
+          kind: "element",
+          tag: "tbody",
+          namespace: "html",
+          isCustomElement: false,
+          isVoid: false,
+          attributes: [],
+          children: trGroup,
+          span: ch.span,
+        });
+        continue;
+      }
+      if (ch.kind === "element" && ch.tag.toLowerCase() === "col") {
+        const colGroup: UiNodeIR[] = [];
+        while (i < flat.length) {
+          const cur = flat[i]!;
+          if (cur.kind === "element" && cur.tag.toLowerCase() === "col") {
+            colGroup.push(cur);
+            i++;
+          } else {
+            break;
+          }
+        }
+        normalized.push({
+          kind: "element",
+          tag: "colgroup",
+          namespace: "html",
+          isCustomElement: false,
+          isVoid: false,
+          attributes: [],
+          children: colGroup,
+          span: ch.span,
+        });
+        continue;
+      }
+      normalized.push(ch);
+      i++;
+    }
+    return { ...el, children: normalized };
+  }
+
+  return { ...el, children: flat };
+}
+
+// ============================================================================
 // Dual-Target Codegen Entrypoint (`dom` | `ssr` | `hydrate`)
 // ============================================================================
 
@@ -871,7 +1355,7 @@ export function emitUiNode(
   switch (node.kind) {
     case "text":
       return ctx.target === "ssr"
-        ? (ctx.runtimeHelpers.add("_$ssr"), `_$ssr([${JSON.stringify(escapeHtmlText(node.value))}])`)
+        ? `${ctx.rt("_$ssr")}([${JSON.stringify(escapeHtmlText(node.value))}])`
         : JSON.stringify(node.value);
     case "expression":
       return node.code;
@@ -899,6 +1383,7 @@ function buildPropsObjectCode(
 ): string {
   const segments: string[] = [];
   let currentEntries: string[] = [];
+  let hasReactiveSpread = false;
 
   const flushEntries = () => {
     if (currentEntries.length > 0) {
@@ -910,7 +1395,12 @@ function buildPropsObjectCode(
   for (const p of props) {
     if (p.isSpread) {
       flushEntries();
-      segments.push(p.expression);
+      if (p.reactive) {
+        hasReactiveSpread = true;
+        segments.push(`() => (${p.expression})`);
+      } else {
+        segments.push(p.expression);
+      }
       continue;
     }
     const key = formatObjectKey(p.name);
@@ -940,9 +1430,9 @@ function buildPropsObjectCode(
   flushEntries();
 
   if (segments.length === 0) return "{}";
-  if (segments.length === 1) return segments[0]!;
-  ctx.solidHelpers.add("merge");
-  return `merge(${segments.join(", ")})`;
+  if (segments.length === 1 && !hasReactiveSpread) return segments[0]!;
+  const mergeFn = ctx.solid("merge");
+  return `${mergeFn}(${segments.join(", ")})`;
 }
 
 function isFunctionSource(code: string): boolean {
@@ -955,13 +1445,13 @@ function emitComponentCall(
   node: ComponentCallIR,
   enclosingComponent?: string,
 ): string {
-  ctx.solidHelpers.add("createComponent");
+  const ccFn = ctx.solid("createComponent");
   const propsCode = buildPropsObjectCode(ctx, node.props, node.children, enclosingComponent, true);
   if (ctx.dev) {
     const loc = `${ctx.parsed.filename}:${node.span.line}:${node.span.column}`;
-    return `createComponent(${node.callee}, ${propsCode}, ${JSON.stringify(node.callee)}, ${JSON.stringify(loc)})`;
+    return `${ccFn}(${node.callee}, ${propsCode}, ${JSON.stringify(node.callee)}, ${JSON.stringify(loc)})`;
   }
-  return `createComponent(${node.callee}, ${propsCode})`;
+  return `${ccFn}(${node.callee}, ${propsCode})`;
 }
 
 function emitControlFlow(
@@ -971,49 +1461,65 @@ function emitControlFlow(
 ): string {
   // Fragment `<>...</>`
   if (node.control === "Fragment") {
+    const flatChildren = flattenFragmentChildren(node.children);
+
     if (ctx.target === "ssr") {
-      ctx.runtimeHelpers.add("_$ssr");
-      if (node.children.length === 0) return `_$ssr([""])`;
+      const ssrFn = ctx.rt("_$ssr");
+      if (flatChildren.length === 0) return `${ssrFn}([""])`;
       const chunks: string[] = [""];
       const vals: string[] = [];
-      for (const ch of node.children) {
+      for (const ch of flatChildren) {
         if (ch.kind === "text") {
           chunks[chunks.length - 1] += escapeHtmlText(ch.value);
-        } else if (ch.kind === "expression") {
-          ctx.runtimeHelpers.add("_$escape");
-          vals.push(`((_v$) => typeof _v$ === "string" ? _$escape(_v$) : _v$)(${ch.code})`);
+        } else if (ch.kind === "element") {
+          vals.push(emitUiNode(ctx, ch, enclosingComponent));
           chunks.push("");
         } else {
-          vals.push(emitUiNode(ctx, ch, enclosingComponent));
+          // Escape plain string returns from expressions, components, and control-flow
+          const escFn = ctx.rt("_$escape");
+          const exprCode = ch.kind === "expression" ? ch.code : emitUiNode(ctx, ch, enclosingComponent);
+          vals.push(`((_v$) => typeof _v$ === "string" ? ${escFn}(_v$) : _v$)(${exprCode})`);
           chunks.push("");
         }
       }
-      if (vals.length === 0) return `_$ssr([${JSON.stringify(chunks[0])}])`;
-      return `_$ssr([${chunks.map((c) => JSON.stringify(c)).join(", ")}], ${vals.join(", ")})`;
+      if (vals.length === 0) return `${ssrFn}([${JSON.stringify(chunks[0])}])`;
+      return `${ssrFn}([${chunks.map((c) => JSON.stringify(c)).join(", ")}], ${vals.join(", ")})`;
     }
 
     // DOM / hydrate fragment
-    if (node.children.length === 0) return `[]`;
-    if (node.children.length === 1) {
-      return emitUiNode(ctx, node.children[0]!, enclosingComponent);
-    }
-    const items = node.children.map((ch) => {
-      if (ch.kind === "expression" && ch.reactive) {
-        return `() => ${ch.code}`;
+    if (flatChildren.length === 0) return `[]`;
+    if (flatChildren.length === 1) {
+      const only = flatChildren[0]!;
+      if (only.kind === "expression" && only.reactive) {
+        return `() => (${only.code})`;
       }
-      return emitUiNode(ctx, ch, enclosingComponent);
-    });
+      return emitUiNode(ctx, only, enclosingComponent);
+    }
+    const hasReactiveExpr = flatChildren.some((ch) => ch.kind === "expression" && ch.reactive);
+    if (hasReactiveExpr) {
+      // Instantiate stable siblings once, outside the reactive accessor.
+      const stable: string[] = [], refs: string[] = [];
+      const items = flatChildren.map(ch => {
+        if (ch.kind === "expression" && ch.reactive) return ch.code;
+        stable.push(emitUiNode(ctx, ch, enclosingComponent));
+        const ref = ctx.allocSafeIdent("_$sibling");
+        refs.push(ref);
+        return ref;
+      });
+      return `((${refs.join(", ")}) => () => [${items.join(", ")}])(${stable.join(", ")})`;
+    }
+    const items = flatChildren.map((ch) => emitUiNode(ctx, ch, enclosingComponent));
     return `[${items.join(", ")}]`;
   }
 
   // Portal in SSR emits empty HTML chunk (portals are client-only)
   if (node.control === "Portal" && ctx.target === "ssr") {
-    ctx.runtimeHelpers.add("_$ssr");
-    return `_$ssr([""])`;
+    return `${ctx.rt("_$ssr")}([""])`;
   }
 
   // For, Show, Switch, Match, Portal, Loading, Errored -> Solid 2 createComponent
-  ctx.solidHelpers.add("createComponent");
+  const ccFn = ctx.solid("createComponent");
+  const callee = node.callee ?? node.control;
   const allowRenderFn =
     node.control === "For" ||
     node.control === "Show" ||
@@ -1028,9 +1534,9 @@ function emitControlFlow(
   );
   if (ctx.dev) {
     const loc = `${ctx.parsed.filename}:${node.span.line}:${node.span.column}`;
-    return `createComponent(${node.control}, ${propsCode}, ${JSON.stringify(node.control)}, ${JSON.stringify(loc)})`;
+    return `${ccFn}(${callee}, ${propsCode}, ${JSON.stringify(callee)}, ${JSON.stringify(loc)})`;
   }
-  return `createComponent(${node.control}, ${propsCode})`;
+  return `${ccFn}(${callee}, ${propsCode})`;
 }
 
 // ----------------------------------------------------------------------------
@@ -1049,13 +1555,15 @@ interface BindingStmt {
 
 function emitElementDomOrHydrate(
   ctx: CompileContext,
-  root: TemplateElementIR,
+  rawRoot: TemplateElementIR,
   enclosingComponent?: string,
 ): string {
-  ctx.runtimeHelpers.add("_$template");
-  if (ctx.target === "hydrate") {
-    ctx.runtimeHelpers.add("_$hydrateAdopt");
-  }
+  const root = normalizeElementIR(rawRoot);
+  const templateFn = ctx.rt("_$template");
+  const hydrateAdoptFn = ctx.target === "hydrate" ? ctx.rt("_$hydrateAdopt") : "";
+  const elVar = ctx.scopeInfo.usedIdentifiers.has("_el$") ? ctx.allocSafeIdent("_el$") : "_el$";
+  const nVar = ctx.scopeInfo.usedIdentifiers.has("_n$") ? ctx.allocSafeIdent("_n$") : "_n$";
+  const adVar = ctx.scopeInfo.usedIdentifiers.has("_ad$") ? ctx.allocSafeIdent("_ad$") : "_ad$";
 
   let nextSlot = 0;
   const statements: BindingStmt[] = [];
@@ -1082,7 +1590,7 @@ function emitElementDomOrHydrate(
       return elSlot;
     };
 
-    // Check if class/style have both static and dynamic values (merge cleanly)
+    // Aggregate static class + dynamic class + classList into a single unified class update
     const dynamicClasses = el.attributes.filter(
       (a): a is Extract<TemplateAttributeIR, { kind: "class" }> => a.kind === "class",
     );
@@ -1090,12 +1598,13 @@ function emitElementDomOrHydrate(
       (a): a is Extract<TemplateAttributeIR, { kind: "static-attr" }> =>
         a.kind === "static-attr" && a.name === "class",
     );
-    const mergeClassDynamically = dynamicClasses.length > 0 && staticClasses.length > 0;
+    const hasAnyDynamicClass = dynamicClasses.length > 0;
+    let emittedCombinedClass = false;
 
     let openTag = `<${el.tag}`;
     for (const attr of el.attributes) {
       if (attr.kind === "static-attr") {
-        if (attr.name === "class" && mergeClassDynamically) continue;
+        if (attr.name === "class" && hasAnyDynamicClass) continue;
         if (typeof attr.value === "boolean") {
           if (attr.value) openTag += ` ${attr.name}`;
         } else {
@@ -1105,90 +1614,96 @@ function emitElementDomOrHydrate(
       }
 
       const slotIdx = ensureElSlot();
-      const targetExpr = isRoot && slotIdx === 0 ? `_el$` : `_n$[${slotIdx}]`;
+      const targetExpr = isRoot && slotIdx === 0 ? elVar : `${nVar}[${slotIdx}]`;
 
       if (attr.kind === "dynamic-attr") {
-        ctx.runtimeHelpers.add("_$setAttr");
+        const setAttrFn = ctx.rt("_$setAttr");
         if (attr.reactive) {
-          ctx.solidHelpers.add("createEffect");
+          const effFn = ctx.solid("createEffect");
           statements.push({
-            code: `createEffect(() => (${attr.expression}), (_v$) => _$setAttr(${targetExpr}, ${JSON.stringify(attr.name)}, _v$));`,
+            code: `${effFn}(() => (${attr.expression}), (_v$) => ${setAttrFn}(${targetExpr}, ${JSON.stringify(attr.name)}, _v$));`,
           });
         } else {
           statements.push({
-            code: `_$setAttr(${targetExpr}, ${JSON.stringify(attr.name)}, ${attr.expression});`,
+            code: `${setAttrFn}(${targetExpr}, ${JSON.stringify(attr.name)}, ${attr.expression});`,
           });
         }
       } else if (attr.kind === "prop") {
-        ctx.runtimeHelpers.add("_$setProp");
+        const setPropFn = ctx.rt("_$setProp");
         if (attr.reactive) {
-          ctx.solidHelpers.add("createEffect");
+          const effFn = ctx.solid("createEffect");
           statements.push({
-            code: `createEffect(() => (${attr.expression}), (_v$) => _$setProp(${targetExpr}, ${JSON.stringify(attr.name)}, _v$));`,
+            code: `${effFn}(() => (${attr.expression}), (_v$) => ${setPropFn}(${targetExpr}, ${JSON.stringify(attr.name)}, _v$));`,
           });
         } else {
           statements.push({
-            code: `_$setProp(${targetExpr}, ${JSON.stringify(attr.name)}, ${attr.expression});`,
+            code: `${setPropFn}(${targetExpr}, ${JSON.stringify(attr.name)}, ${attr.expression});`,
           });
         }
       } else if (attr.kind === "class") {
-        ctx.runtimeHelpers.add("_$setClass");
-        const classExpr = mergeClassDynamically
-          ? `[${staticClasses.map((s) => JSON.stringify(s.value)).join(", ")}, ${attr.expression}]`
-          : attr.expression;
-        if (attr.reactive) {
-          ctx.solidHelpers.add("createEffect");
+        if (emittedCombinedClass) continue;
+        emittedCombinedClass = true;
+        const setClassFn = ctx.rt("_$setClass");
+        const parts: string[] = [
+          ...staticClasses.map((s) => JSON.stringify(s.value)),
+          ...dynamicClasses.map((d) => d.expression),
+        ];
+        const classExpr = parts.length === 1 ? parts[0]! : `[${parts.join(", ")}]`;
+        const anyReactive = dynamicClasses.some((d) => d.reactive);
+        if (anyReactive) {
+          const effFn = ctx.solid("createEffect");
           statements.push({
-            code: `createEffect(() => (${classExpr}), (_v$) => _$setClass(${targetExpr}, _v$));`,
+            code: `${effFn}(() => (${classExpr}), (_v$) => ${setClassFn}(${targetExpr}, _v$));`,
           });
         } else {
           statements.push({
-            code: `_$setClass(${targetExpr}, ${classExpr});`,
+            code: `${setClassFn}(${targetExpr}, ${classExpr});`,
           });
         }
       } else if (attr.kind === "style") {
-        ctx.runtimeHelpers.add("_$setStyle");
+        const setStyleFn = ctx.rt("_$setStyle");
         if (attr.reactive) {
-          ctx.solidHelpers.add("createEffect");
+          const effFn = ctx.solid("createEffect");
           const sv = `_s$${ctx.styleVarCounter++}`;
           statements.push({
-            code: `let ${sv}; createEffect(() => (${attr.expression}), (_v$) => { ${sv} = _$setStyle(${targetExpr}, _v$, ${sv}); });`,
+            code: `let ${sv}; ${effFn}(() => (${attr.expression}), (_v$) => { ${sv} = ${setStyleFn}(${targetExpr}, _v$, ${sv}); });`,
           });
         } else {
           statements.push({
-            code: `_$setStyle(${targetExpr}, ${attr.expression});`,
+            code: `${setStyleFn}(${targetExpr}, ${attr.expression});`,
           });
         }
       } else if (attr.kind === "event") {
         if (attr.delegated) {
-          ctx.runtimeHelpers.add("_$delegateEvent");
+          const delFn = ctx.rt("_$delegateEvent");
           statements.push({
-            code: `_$delegateEvent(${targetExpr}, ${JSON.stringify(attr.eventName)}, ${attr.expression});`,
+            code: `${delFn}(${targetExpr}, ${JSON.stringify(attr.eventName)}, ${attr.expression});`,
           });
         } else {
-          // Non-bubbling (`focus`/`blur`/etc.) or custom (`on:foo`) event -> direct addEventListener + onCleanup
-          ctx.solidHelpers.add("onCleanup");
+          // Capture (`onClickCapture`), non-bubbling (`focus`/`blur`/etc.), or custom (`on:foo`) -> direct addEventListener + onCleanup
+          const cleanFn = ctx.solid("onCleanup");
           const hVar = `_ev$${ctx.styleVarCounter++}`;
+          const captureArg = attr.capture ? ", true" : "";
           statements.push({
-            code: `{ const ${hVar} = ${attr.expression}; if (typeof ${hVar} === "function") { ${targetExpr}.addEventListener(${JSON.stringify(attr.eventName)}, ${hVar}); onCleanup(() => ${targetExpr}.removeEventListener(${JSON.stringify(attr.eventName)}, ${hVar})); } }`,
+            code: `{ const ${hVar} = ${attr.expression}; if (typeof ${hVar} === "function") { ${targetExpr}.addEventListener(${JSON.stringify(attr.eventName)}, ${hVar}${captureArg}); ${cleanFn}(() => ${targetExpr}.removeEventListener(${JSON.stringify(attr.eventName)}, ${hVar}${captureArg})); } }`,
           });
         }
       } else if (attr.kind === "ref") {
         const rVar = `_r$${ctx.styleVarCounter++}`;
         const rcVar = `_rc$${ctx.styleVarCounter++}`;
-        ctx.solidHelpers.add("onCleanup");
+        const cleanFn = ctx.solid("onCleanup");
         statements.push({
-          code: `{ const ${rVar} = ${attr.expression}; if (typeof ${rVar} === "function") { const ${rcVar} = ${rVar}(${targetExpr}); if (typeof ${rcVar} === "function") onCleanup(${rcVar}); } }`,
+          code: `{ const ${rVar} = ${attr.expression}; if (typeof ${rVar} === "function") { const ${rcVar} = ${rVar}(${targetExpr}); if (typeof ${rcVar} === "function") ${cleanFn}(${rcVar}); } }`,
         });
       } else if (attr.kind === "spread") {
-        ctx.runtimeHelpers.add("_$spread");
+        const spreadFn = ctx.rt("_$spread");
         if (attr.reactive) {
           statements.push({
-            code: `_$spread(${targetExpr}, () => (${attr.expression}));`,
+            code: `${spreadFn}(${targetExpr}, () => (${attr.expression}));`,
           });
         } else {
           statements.push({
-            code: `_$spread(${targetExpr}, ${attr.expression});`,
+            code: `${spreadFn}(${targetExpr}, ${attr.expression});`,
           });
         }
       }
@@ -1198,6 +1713,15 @@ function emitElementDomOrHydrate(
       return { html: `${openTag}>`, walkNode };
     }
 
+    // RCDATA parses comment markers as literal text.
+    if (/^(textarea|title)$/i.test(el.tag) && el.children.some(c => c.kind !== "text")) {
+      const slot = ensureElSlot();
+      const target = isRoot && slot === 0 ? elVar : `${nVar}[${slot}]`;
+      const parts = el.children.map(c => c.kind === "text" ? JSON.stringify(c.value)
+        : `((_v$) => _v$ == null || typeof _v$ === "boolean" ? "" : String(_v$))(${emitUiNode(ctx, c, enclosingComponent)})`);
+      statements.push({ code: `${ctx.solid("createEffect")}(() => [${parts.join(", ")}].join(""), _v$ => { ${target}.textContent = _v$; });` });
+      return { html: `${openTag}></${el.tag}>`, walkNode };
+    }
     let innerHtml = "";
     let prevWasText = false;
 
@@ -1228,11 +1752,14 @@ function emitElementDomOrHydrate(
       } else {
         // Dynamic child: expression, component, or control-flow
         const parentSlot = ensureElSlot();
-        const parentTarget = isRoot && parentSlot === 0 ? `_el$` : `_n$[${parentSlot}]`;
+        const parentTarget = isRoot && parentSlot === 0 ? elVar : `${nVar}[${parentSlot}]`;
 
-        // Single pure-text reactive child fast path? Only when expression is a proven template literal
+        // Single pure-text reactive child fast path in DOM mode ONLY.
+        // In hydrate mode, always use comment anchors matching SSR `<!--$-->...<!--/-->`
+        // so empty reactive text (`""`) never triggers a Template walker mismatch!
         const isOnlyChild = el.children.length === 1;
         const isGuaranteedText =
+          ctx.target === "dom" &&
           ch.kind === "expression" &&
           ch.reactive &&
           isOnlyChild &&
@@ -1246,10 +1773,10 @@ function emitElementDomOrHydrate(
             children: [],
             hasDescendantCapture: false,
           });
-          ctx.runtimeHelpers.add("_$setText");
-          ctx.solidHelpers.add("createEffect");
+          const setTextFn = ctx.rt("_$setText");
+          const effFn = ctx.solid("createEffect");
           statements.push({
-            code: `createEffect(() => (${ch.code}), (_v$) => _$setText(_n$[${textSlot}], _v$));`,
+            code: `${effFn}(() => (${ch.code}), (_v$) => ${setTextFn}(${nVar}[${textSlot}], _v$));`,
           });
           prevWasText = true;
         } else {
@@ -1261,24 +1788,29 @@ function emitElementDomOrHydrate(
             children: [],
             hasDescendantCapture: false,
           });
-          ctx.runtimeHelpers.add("_$insert");
-          const anchorExpr = `_n$[${anchorSlot}]`;
+          const insertFn = ctx.rt("_$insert");
+          const anchorExpr = `${nVar}[${anchorSlot}]`;
           if (ch.kind === "expression") {
             if (ch.reactive) {
               statements.push({
-                code: `_$insert(${parentTarget}, () => { const _r$ = (${ch.code}); return typeof _r$ === "function" ? _r$() : _r$; }, ${anchorExpr});`,
+                code: `${insertFn}(${parentTarget}, () => { const _r$ = (${ch.code}); return typeof _r$ === "function" ? _r$() : _r$; }, ${anchorExpr});`,
               });
             } else {
               const cVar = `_c$${ctx.styleVarCounter++}`;
               statements.push({
-                code: `{ const ${cVar} = (${ch.code}); if (typeof ${cVar} === "function") _$insert(${parentTarget}, () => ${cVar}(), ${anchorExpr}); else _$insert(${parentTarget}, ${cVar}, ${anchorExpr}); }`,
+                code: `{ const ${cVar} = (${ch.code}); if (typeof ${cVar} === "function") ${insertFn}(${parentTarget}, () => ${cVar}(), ${anchorExpr}); else ${insertFn}(${parentTarget}, ${cVar}, ${anchorExpr}); }`,
               });
             }
           } else {
             const subCode = emitUiNode(ctx, ch, enclosingComponent);
+            if (ctx.target === "hydrate") {
+              statements.push({ code: `${insertFn}(${parentTarget}, () => (${subCode}), ${anchorExpr});` });
+              prevWasText = false;
+              continue;
+            }
             const cVar = `_c$${ctx.styleVarCounter++}`;
             statements.push({
-              code: `{ const ${cVar} = ${subCode}; _$insert(${parentTarget}, () => (typeof ${cVar} === "function" ? ${cVar}() : ${cVar}), ${anchorExpr}); }`,
+              code: `{ const ${cVar} = ${subCode}; ${insertFn}(${parentTarget}, () => (typeof ${cVar} === "function" ? ${cVar}() : ${cVar}), ${anchorExpr}); }`,
             });
           }
           prevWasText = false;
@@ -1294,14 +1826,17 @@ function emitElementDomOrHydrate(
 
   const { html, walkNode } = serializeElement(root, true);
 
-  // Hoist `<template>` factory
-  const tplName = `_tmpl$${++ctx.templateCounter}`;
+  // Hoist `<template>` factory with collision-free template identifier
+  let tplName = `_tmpl$${++ctx.templateCounter}`;
+  while (ctx.scopeInfo.usedIdentifiers.has(tplName)) {
+    tplName = `_tmpl$${++ctx.templateCounter}`;
+  }
   const tplOpts: Record<string, unknown> = {};
   if (root.namespace === "svg") tplOpts.svg = true;
   if (root.tableWrapper) tplOpts.wrapper = root.tableWrapper;
   const tplOptsCode = Object.keys(tplOpts).length > 0 ? `, ${JSON.stringify(tplOpts)}` : "";
   ctx.hoistedTemplates.push(
-    `const ${tplName} = /*#__PURE__*/ _$template(${JSON.stringify(html)}${tplOptsCode});`,
+    `const ${tplName} = /*#__PURE__*/ ${templateFn}(${JSON.stringify(html)}${tplOptsCode});`,
   );
 
   // Compute linear walk bytecode for all non-root captures
@@ -1330,13 +1865,13 @@ function emitElementDomOrHydrate(
       line: root.span.line,
       column: root.span.column,
     };
-    devStampStmt = `_$devAttr(_el$, ${JSON.stringify(meta)});`;
+    devStampStmt = `${ctx.devAttrFn}(${elVar}, ${JSON.stringify(meta)});`;
   }
 
   // Pure static element with no bindings & no dev stamp
   if (statements.length === 0 && !devStampStmt) {
     if (ctx.target === "hydrate") {
-      return `(_$hydrateAdopt(${JSON.stringify(root.tag)}${enclosingComponent ? `, ${JSON.stringify(enclosingComponent)}` : ""}) ?? ${tplName}())`;
+      return `(${hydrateAdoptFn}(${JSON.stringify(root.tag)}${enclosingComponent ? `, ${JSON.stringify(enclosingComponent)}` : ""}) ?? ${tplName}())`;
     }
     return `${tplName}()`;
   }
@@ -1347,19 +1882,18 @@ function emitElementDomOrHydrate(
       ? `${JSON.stringify(root.tag)}, ${JSON.stringify(enclosingComponent)}`
       : JSON.stringify(root.tag);
     if (hasDynamicChildAnchor) {
-      ctx.needHydrateStripHelper = true;
-      lines.push(`const _ad$ = _$hydrateAdopt(${adoptArgs});`);
-      lines.push(`const _el$ = _ad$ ? _$prepareHydrate(_ad$) : ${tplName}();`);
+      lines.push(`const ${adVar} = ${hydrateAdoptFn}(${adoptArgs});`);
+      lines.push(`const ${elVar} = ${adVar} ? ${ctx.rt("_$prepareHydrate")}(${adVar}) : ${tplName}();`);
     } else {
-      lines.push(`const _el$ = _$hydrateAdopt(${adoptArgs}) ?? ${tplName}();`);
+      lines.push(`const ${elVar} = ${hydrateAdoptFn}(${adoptArgs}) ?? ${tplName}();`);
     }
   } else {
-    lines.push(`const _el$ = ${tplName}();`);
+    lines.push(`const ${elVar} = ${tplName}();`);
   }
 
   if (walkOps.length > 0) {
-    ctx.runtimeHelpers.add("_$walk");
-    lines.push(`const _n$ = _$walk(_el$, [${walkOps.join(", ")}], ${nextSlot});`);
+    const walkFn = ctx.rt("_$walk");
+    lines.push(`const ${nVar} = ${walkFn}(${elVar}, [${walkOps.join(", ")}], ${nextSlot});`);
   }
 
   for (const s of statements) {
@@ -1368,7 +1902,7 @@ function emitElementDomOrHydrate(
   if (devStampStmt) {
     lines.push(devStampStmt);
   }
-  lines.push(`return _el$;`);
+  lines.push(`return ${elVar};`);
 
   return `(() => { ${lines.join(" ")} })()`;
 }
@@ -1430,10 +1964,11 @@ function emitWalkOps(node: WalkerTreeNode, ops: number[], isRoot: boolean): void
 
 function emitElementSsr(
   ctx: CompileContext,
-  root: TemplateElementIR,
+  rawRoot: TemplateElementIR,
   enclosingComponent?: string,
 ): string {
-  ctx.runtimeHelpers.add("_$ssr");
+  const root = normalizeElementIR(rawRoot);
+  const ssrFn = ctx.rt("_$ssr");
 
   const chunks: string[] = [""];
   const vals: string[] = [];
@@ -1456,7 +1991,8 @@ function emitElementSsr(
       (a): a is Extract<TemplateAttributeIR, { kind: "static-attr" }> =>
         a.kind === "static-attr" && a.name === "class",
     );
-    const mergeClass = dynamicClasses.length > 0 && staticClasses.length > 0;
+    const hasAnyDynamicClass = dynamicClasses.length > 0;
+    let emittedCombinedClass = false;
 
     for (const attr of el.attributes) {
       if (attr.kind === "event" || attr.kind === "ref") {
@@ -1465,7 +2001,7 @@ function emitElementSsr(
       }
 
       if (attr.kind === "static-attr") {
-        if (attr.name === "class" && mergeClass) continue;
+        if (attr.name === "class" && hasAnyDynamicClass) continue;
         if (typeof attr.value === "boolean") {
           if (attr.value) pushStatic(` ${attr.name}`);
         } else {
@@ -1475,25 +2011,25 @@ function emitElementSsr(
       }
 
       if (attr.kind === "dynamic-attr") {
-        ctx.runtimeHelpers.add("_$escapeAttr");
+        const escAttrFn = ctx.rt("_$escapeAttr");
         const isBool = BOOLEAN_HTML_ATTRS.has(attr.name.toLowerCase());
         const isAriaOrData = attr.name.startsWith("aria-") || attr.name.startsWith("data-");
         if (isBool && !isAriaOrData) {
           pushDynamic(`(${attr.expression} ? ${JSON.stringify(` ${attr.name}`)} : "")`);
         } else {
           pushDynamic(
-            `((_v$) => _v$ == null || _v$ === false ? "" : _v$ === true ? ${JSON.stringify(isAriaOrData ? ` ${attr.name}="true"` : ` ${attr.name}`)} : ${JSON.stringify(` ${attr.name}="`)} + _$escapeAttr(String(_v$)) + '"')(${attr.expression})`,
+            `((_v$) => _v$ == null || _v$ === false ? "" : _v$ === true ? ${JSON.stringify(isAriaOrData ? ` ${attr.name}="true"` : ` ${attr.name}`)} : ${JSON.stringify(` ${attr.name}="`)} + ${escAttrFn}(String(_v$)) + '"')(${attr.expression})`,
           );
         }
         continue;
       }
 
       if (attr.kind === "prop") {
-        ctx.runtimeHelpers.add("_$escapeAttr");
+        const escAttrFn = ctx.rt("_$escapeAttr");
         const htmlAttr = attr.name === "readOnly" ? "readonly" : attr.name.toLowerCase();
         if (attr.name === "value") {
           pushDynamic(
-            `((_v$) => _v$ == null ? "" : ' value="' + _$escapeAttr(String(_v$)) + '"')(${attr.expression})`,
+            `((_v$) => _v$ == null ? "" : ' value="' + ${escAttrFn}(String(_v$)) + '"')(${attr.expression})`,
           );
         } else if (attr.name !== "indeterminate") {
           pushDynamic(`(${attr.expression} ? ${JSON.stringify(` ${htmlAttr}`)} : "")`);
@@ -1502,34 +2038,39 @@ function emitElementSsr(
       }
 
       if (attr.kind === "class") {
-        ctx.runtimeHelpers.add("_$escapeAttr");
-        const expr = mergeClass
-          ? `[${staticClasses.map((s) => JSON.stringify(s.value)).join(", ")}, ${attr.expression}]`
-          : attr.expression;
+        if (emittedCombinedClass) continue;
+        emittedCombinedClass = true;
+        const escAttrFn = ctx.rt("_$escapeAttr");
+        const parts: string[] = [
+          ...staticClasses.map((s) => JSON.stringify(s.value)),
+          ...dynamicClasses.map((d) => d.expression),
+        ];
+        const expr = parts.length === 1 ? parts[0]! : `[${parts.join(", ")}]`;
         pushDynamic(
-          `((_v$) => { const _c$ = typeof _v$ === "string" ? _v$ : Array.isArray(_v$) ? _v$.flatMap((x) => typeof x === "string" ? [x] : x && typeof x === "object" ? Object.entries(x).filter(([, on]) => on).map(([k]) => k) : []).join(" ") : _v$ && typeof _v$ === "object" ? Object.entries(_v$).filter(([, on]) => on).map(([k]) => k).join(" ") : ""; return _c$ ? ' class="' + _$escapeAttr(_c$) + '"' : ""; })(${expr})`,
+          `((_v$) => { const _seen$ = new Set(); const _out$ = []; const _addStr$ = (s) => { for (const t of s.split(/\\s+/)) if (t && !_seen$.has(t)) { _seen$.add(t); _out$.push(t); } }; const _add$ = (x) => { if (!x) return; if (typeof x === "string") _addStr$(x); else if (Array.isArray(x)) for (let i = 0; i < x.length; i++) _add$(x[i]); else if (typeof x === "object") for (const [k, on] of Object.entries(x)) if (on) _addStr$(k); }; _add$(_v$); const _c$ = _out$.join(" "); return _c$ ? ' class="' + ${escAttrFn}(_c$) + '"' : ""; })(${expr})`,
         );
         continue;
       }
 
       if (attr.kind === "style") {
-        ctx.runtimeHelpers.add("_$escapeAttr");
+        const escAttrFn = ctx.rt("_$escapeAttr");
         pushDynamic(
-          `((_v$) => { if (!_v$) return ""; const _s$ = typeof _v$ === "string" ? _v$ : Object.entries(_v$).filter(([, val]) => val != null).map(([k, val]) => (k.startsWith("--") ? k : k.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase()) + ":" + String(val)).join(";"); return _s$ ? ' style="' + _$escapeAttr(_s$) + '"' : ""; })(${attr.expression})`,
+          `((_v$) => { if (!_v$) return ""; const _s$ = typeof _v$ === "string" ? _v$ : Object.entries(_v$).filter(([, val]) => val != null).map(([k, val]) => (k.startsWith("--") ? k : k.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase()) + ":" + String(val)).join(";"); return _s$ ? ' style="' + ${escAttrFn}(_s$) + '"' : ""; })(${attr.expression})`,
         );
         continue;
       }
 
       if (attr.kind === "spread") {
-        ctx.runtimeHelpers.add("_$escapeAttr");
+        const escAttrFn = ctx.rt("_$escapeAttr");
         pushDynamic(
-          `((_p$) => { if (!_p$ || typeof _p$ !== "object") return ""; let _out$ = ""; for (const [_k$, _v$] of Object.entries(_p$)) { if (_v$ == null || _v$ === false || _k$ === "children" || _k$ === "ref" || (_k$.startsWith("on") && _k$.length > 2 && _k$.charCodeAt(2) >= 65 && _k$.charCodeAt(2) <= 90)) continue; const _an$ = _k$ === "className" ? "class" : _k$ === "htmlFor" ? "for" : _k$; _out$ += _v$ === true ? " " + _an$ : " " + _an$ + '="' + _$escapeAttr(String(_v$)) + '"'; } return _out$; })(${attr.expression})`,
+          `((_p$) => { if (!_p$ || typeof _p$ !== "object") return ""; let _out$ = ""; for (const [_k$, _v$] of Object.entries(_p$)) { if (_v$ == null || _v$ === false || _k$ === "children" || _k$ === "ref" || (_k$.startsWith("on") && _k$.length > 2 && _k$.charCodeAt(2) >= 65 && _k$.charCodeAt(2) <= 90)) continue; const _an$ = _k$ === "className" ? "class" : _k$ === "htmlFor" ? "for" : _k$; _out$ += _v$ === true ? " " + _an$ : " " + _an$ + '="' + ${escAttrFn}(String(_v$)) + '"'; } return _out$; })(${attr.expression})`,
         );
       }
     }
 
     pushStatic(">");
     if (el.isVoid) return;
+    const rcdata = /^(textarea|title)$/i.test(el.tag);
 
     for (let i = 0; i < el.children.length; i++) {
       const ch = el.children[i]!;
@@ -1538,22 +2079,18 @@ function emitElementSsr(
       } else if (ch.kind === "element") {
         serializeSsrElement(ch);
       } else if (ch.kind === "expression") {
-        ctx.runtimeHelpers.add("_$escape");
-        const isOnlyGuaranteedText =
-          el.children.length === 1 && ch.reactive && isGuaranteedTextCode(ch.code);
-        if (isOnlyGuaranteedText) {
-          pushDynamic(`_$escape(String(${ch.code} ?? ""))`);
-        } else {
-          // Hydration comment anchors around dynamic expression slots
-          pushStatic("<!--$-->");
-          pushDynamic(`((_v$) => typeof _v$ === "string" ? _$escape(_v$) : _v$)(${ch.code})`);
-          pushStatic("<!--/-->");
-        }
+        const escFn = ctx.rt("_$escape");
+        // Always emit hydration comment anchors so empty reactive text (`""`) hydrates cleanly!
+        if (!rcdata) pushStatic("<!--$-->");
+        pushDynamic(`((_v$) => typeof _v$ === "string" ? ${escFn}(_v$) : _v$)(${ch.code})`);
+        if (!rcdata) pushStatic("<!--/-->");
       } else {
-        // Control flow or component inside element
-        pushStatic("<!--$-->");
-        pushDynamic(emitUiNode(ctx, ch, enclosingComponent));
-        pushStatic("<!--/-->");
+        // Control flow or component inside element: escape plain string returns (P0-03),
+        // while leaving branded SsrHtmlNode chunks from _$ssr(...) unescaped!
+        const escFn = ctx.rt("_$escape");
+        if (!rcdata) pushStatic("<!--$-->");
+        pushDynamic(`((_v$) => typeof _v$ === "string" ? ${escFn}(_v$) : _v$)(${emitUiNode(ctx, ch, enclosingComponent)})`);
+        if (!rcdata) pushStatic("<!--/-->");
       }
     }
 
@@ -1563,18 +2100,40 @@ function emitElementSsr(
   serializeSsrElement(root);
 
   if (vals.length === 0) {
-    return `_$ssr([${JSON.stringify(chunks[0])}])`;
+    return `${ssrFn}([${JSON.stringify(chunks[0])}])`;
   }
-  return `_$ssr([${chunks.map((c) => JSON.stringify(c)).join(", ")}], ${vals.join(", ")})`;
+  return `${ssrFn}([${chunks.map((c) => JSON.stringify(c)).join(", ")}], ${vals.join(", ")})`;
 }
 
 // ============================================================================
 // Main Module Compiler (`compileSolidModule`)
 // ============================================================================
 
-const HYDRATE_PREPARE_HELPER = `function _$prepareHydrate(root) { const walk = (p) => { for (let n = p.firstChild; n; ) { if (n.nodeType === 8 && n.data === "$") { const start = n; n = n.nextSibling; p.removeChild(start); while (n && !(n.nodeType === 8 && n.data === "/")) { const next = n.nextSibling; p.removeChild(n); n = next; } if (n) n = n.nextSibling; } else { if (n.nodeType === 1) walk(n); n = n.nextSibling; } } }; walk(root); return root; }`;
+function buildDevAttrHelper(mapVar: string, fnName: string): string {
+  return `const ${mapVar} = (globalThis.__UIVM_DEV_ATTRIBUTION__ ??= new WeakMap()); function ${fnName}(el, meta) { if (el && typeof el === "object") ${mapVar}.set(el, meta); }`;
+}
 
-const DEV_ATTR_HELPER = `const _$devAttrMap = (globalThis.__UIVM_DEV_ATTRIBUTION__ ??= new WeakMap()); function _$devAttr(el, meta) { if (el && typeof el === "object") _$devAttrMap.set(el, meta); }`;
+function splitLinesPreservingEndings(text: string): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
+        i++;
+      }
+      chunks.push(text.slice(start, i + 1));
+      start = i + 1;
+    } else if (ch === 10) {
+      chunks.push(text.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < text.length || chunks.length === 0) {
+    chunks.push(text.slice(start));
+  }
+  return chunks;
+}
 
 export function compileSolidModule(
   code: string,
@@ -1606,12 +2165,16 @@ export function compileSolidModule(
   const enableAotTemplates = options.aotTemplates !== false && enableUivmPasses;
 
   const parsed = parser.parse(code, options.filename);
+  const scopeInfo = analyzeModuleScope(parsed, solidImport, runtimeImport);
 
   // 2. UIVM Field-Demand Extraction & Compile-Time Diagnostics (`UIVM401`–`UIVM403`)
   const demandOpts: ExtractFieldDemandsOptions = {
     parser,
     ...(options.viewNameMap ? { viewNameMap: options.viewNameMap } : {}),
     ...(options.surfaceViewMap ? { surfaceViewMap: options.surfaceViewMap } : {}),
+    ...(options.namespaceViewMap ? { namespaceViewMap: options.namespaceViewMap } : {}),
+    ...(options.ambiguousViewNames ? { ambiguousViewNames: options.ambiguousViewNames } : {}),
+    ...(options.knownRelations ? { knownRelations: options.knownRelations } : {}),
   };
   const demandAnalysis = extractModuleBindingsAndDemands(parsed, demandOpts);
 
@@ -1640,20 +2203,14 @@ export function compileSolidModule(
   );
 
   // 4. Collect Top-Level JSX & AOT `h.*` Replacements
-  const ctx: CompileContext = {
+  const ctx = createCompileContext({
     parsed,
     target,
     dev,
-    runtimeHelpers: new Set<string>(),
-    solidHelpers: new Set<string>(),
-    hoistedTemplates: [],
+    scopeInfo,
     loweringByStart,
     viewByComponent,
-    needHydrateStripHelper: false,
-    needDevAttrHelper: false,
-    templateCounter: 0,
-    styleVarCounter: 0,
-  };
+  });
 
   interface TopReplacement {
     readonly start: number;
@@ -1693,12 +2250,12 @@ export function compileSolidModule(
 
   // UIVM Pass 2: AOT `h.*` static subtree hoisting (for `.ts` / `.js` or non-JSX subtrees)
   if (enableAotTemplates) {
-    const hCalls = findHoistableHSubtrees(parsed);
+    const hCalls = findHoistableHSubtrees(parsed, runtimeImport);
     for (const hCall of hCalls) {
       const start = hCall.call.getStart(parsed.sourceFile);
       const end = hCall.call.getEnd();
-      // Skip if inside an already-replaced JSX span
-      const overlaps = replacements.some((r) => start >= r.start && end <= r.end);
+      // Reject overlapping intervals in BOTH directions (`<div>{h.span()}</div>` AND `h.div(() => <Child />)`)
+      const overlaps = replacements.some((r) => start < r.end && end > r.start);
       if (overlaps) continue;
       const replacement = emitUiNode(ctx, hCall.ir, findEnclosingComponentName(hCall.call));
       replacements.push({
@@ -1741,63 +2298,41 @@ export function compileSolidModule(
     };
   }
 
-  // 5. Build Header (runtime helper imports + solid imports + hoisted templates + helpers)
+  // 5. Build Header (collision-free runtime helper imports + solid imports + hoisted templates + helpers)
   const headerLines: string[] = [];
 
-  // Avoid colliding with existing named imports from the same specifier
-  const existingSolidImports = new Set<string>();
-  const existingRuntimeImports = new Set<string>();
-  for (const stmt of parsed.sourceFile.statements) {
-    if (
-      ts.isImportDeclaration(stmt) &&
-      ts.isStringLiteral(stmt.moduleSpecifier) &&
-      stmt.importClause?.namedBindings &&
-      ts.isNamedImports(stmt.importClause.namedBindings)
-    ) {
-      const spec = stmt.moduleSpecifier.text;
-      const targetSet =
-        spec === solidImport
-          ? existingSolidImports
-          : spec === runtimeImport
-            ? existingRuntimeImports
-            : undefined;
-      if (targetSet) {
-        for (const el of stmt.importClause.namedBindings.elements) {
-          targetSet.add(el.name.text);
-        }
-      }
-    }
-  }
-
   const neededRuntime = [...ctx.runtimeHelpers]
-    .filter((h) => !existingRuntimeImports.has(h))
-    .sort();
+    .filter((h) => !scopeInfo.importedFromRuntime.has(h))
+    .sort()
+    .map((h) => {
+      const local = ctx.runtimeLocalNames.get(h) ?? h;
+      return local === h ? h : `${h} as ${local}`;
+    });
   if (neededRuntime.length > 0) {
     headerLines.push(`import { ${neededRuntime.join(", ")} } from ${JSON.stringify(runtimeImport)};`);
   }
 
   const neededSolid = [...ctx.solidHelpers]
-    .filter((h) => !existingSolidImports.has(h))
-    .sort();
+    .filter((h) => !scopeInfo.importedFromSolid.has(h))
+    .sort()
+    .map((h) => {
+      const local = ctx.solidLocalNames.get(h) ?? h;
+      return local === h ? h : `${h} as ${local}`;
+    });
   if (neededSolid.length > 0) {
     headerLines.push(`import { ${neededSolid.join(", ")} } from ${JSON.stringify(solidImport)};`);
   }
 
-  if (ctx.needHydrateStripHelper) {
-    headerLines.push(HYDRATE_PREPARE_HELPER);
-  }
   if (ctx.needDevAttrHelper) {
-    headerLines.push(DEV_ATTR_HELPER);
+    headerLines.push(buildDevAttrHelper(ctx.devAttrMapVar, ctx.devAttrFn));
   }
   for (const tpl of ctx.hoistedTemplates) {
     headerLines.push(tpl);
   }
 
-  // Find insertion point right after leading import declarations (or start of file)
-  // Actually: placing generated imports at top of file guarantees valid ESM even if user imports follow!
   const header = headerLines.length > 0 ? headerLines.join("\n") + "\n" : "";
 
-  // 6. Stitch final code & build exact VLQ v3 source map simultaneously
+  // 6. Stitch final code & build exact VLQ v3 source map simultaneously (CRLF-safe)
   replacements.sort((a, b) => a.start - b.start);
 
   const mappingPoints: SourceMappingPoint[] = [];
@@ -1806,7 +2341,14 @@ export function compileSolidModule(
 
   const advanceGenCursor = (text: string): void => {
     for (let i = 0; i < text.length; i++) {
-      if (text.charCodeAt(i) === 10) {
+      const ch = text.charCodeAt(i);
+      if (ch === 13) {
+        if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
+          i++;
+        }
+        genLine++;
+        genCol = 0;
+      } else if (ch === 10) {
         genLine++;
         genCol = 0;
       } else {
@@ -1820,13 +2362,14 @@ export function compileSolidModule(
 
   let origCursor = 0;
   for (const rep of replacements) {
+    // Defensive guard against any overlapping replacement spans
+    if (rep.start < origCursor) continue;
     if (rep.start > origCursor) {
       const unchanged = code.slice(origCursor, rep.start);
-      // Record line-by-line mappings for untouched code slice
       if (options.sourceMap) {
         let localOffset = origCursor;
-        const lines = unchanged.split("\n");
-        for (let i = 0; i < lines.length; i++) {
+        const chunks = splitLinesPreservingEndings(unchanged);
+        for (const chunk of chunks) {
           const lc = parsed.positionToLineCol(localOffset);
           mappingPoints.push({
             genLine,
@@ -1834,7 +2377,6 @@ export function compileSolidModule(
             origLine: lc.line - 1,
             origCol: lc.column - 1,
           });
-          const chunk = i < lines.length - 1 ? lines[i]! + "\n" : lines[i]!;
           advanceGenCursor(chunk);
           localOffset += chunk.length;
         }
@@ -1862,8 +2404,8 @@ export function compileSolidModule(
     const tail = code.slice(origCursor);
     if (options.sourceMap) {
       let localOffset = origCursor;
-      const lines = tail.split("\n");
-      for (let i = 0; i < lines.length; i++) {
+      const chunks = splitLinesPreservingEndings(tail);
+      for (const chunk of chunks) {
         const lc = parsed.positionToLineCol(localOffset);
         mappingPoints.push({
           genLine,
@@ -1871,7 +2413,6 @@ export function compileSolidModule(
           origLine: lc.line - 1,
           origCol: lc.column - 1,
         });
-        const chunk = i < lines.length - 1 ? lines[i]! + "\n" : lines[i]!;
         advanceGenCursor(chunk);
         localOffset += chunk.length;
       }

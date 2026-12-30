@@ -4,6 +4,7 @@ import {
   createDraft,
   defineComponent,
   h,
+  onCleanup,
   useHead,
   type DomChild,
   type Html,
@@ -100,17 +101,25 @@ export const OverviewPage = defineSurface(
       },
     );
 
+    let disposed = false;
+    onCleanup(() => {
+      disposed = true;
+    });
+
     const createProject = (e: Event) => {
       e.preventDefault();
+      if (modal.pending()) return;
       const name = (nameInputEl?.value ?? modal().name).trim();
       const desc = (descInputEl?.value ?? modal().description).trim();
+      const color = modal().color || COLORS[0];
+      const snapshot = { name, description: desc, color };
       let createdId = "";
       const tx = modal.submit(
         projects,
         {
           name,
           ...(desc ? { description: desc } : {}),
-          color: modal().color || COLORS[0],
+          color,
         },
         (created) => {
           createdId = created.id;
@@ -118,14 +127,34 @@ export const OverviewPage = defineSurface(
         },
         {
           label: `Created project "${name}"`,
-          reset: { open: false, name: "", description: "" },
         },
       );
       if (!tx) {
         nameInputEl?.focus();
         return;
       }
-      req.services.router.navigate("issues", { projectId: createdId });
+      const settled = tx.settled;
+      if (settled) {
+        void settled.then(
+          () => {
+            modal.set({ open: false, name: "", description: "" });
+            if (!disposed && createdId) {
+              req.services.router.navigate("issues", { projectId: createdId });
+            }
+          },
+          () => {
+            modal.set({
+              open: true,
+              name: snapshot.name,
+              description: snapshot.description,
+              color: snapshot.color,
+            });
+          },
+        );
+      } else {
+        modal.set({ open: false, name: "", description: "" });
+        req.services.router.navigate("issues", { projectId: createdId });
+      }
     };
 
     return h.div(
@@ -369,6 +398,7 @@ export const OverviewPage = defineSurface(
                   {
                     type: "submit",
                     class: "btn btn-primary",
+                    disabled: () => modal.pending(),
                     "aria-busy": () => (modal.pending() ? "true" : "false"),
                   },
                   h.show(

@@ -1195,7 +1195,8 @@ export interface ForLiveOptions<
   readonly tag?: TTag;
   readonly itemTag?: TItemTag;
   readonly attrs?: TagAttrsInput<TTag>;
-  readonly itemAttrs?: (key: TKey) => TagAttrsInput<TItemTag>;
+  /** Reuse the list's row signal in attributes without opening a second subscription. */
+  readonly itemAttrs?: (key: TKey, entry: Accessor<Entry<A, E>>) => TagAttrsInput<TItemTag>;
   readonly loading?: () => DomChild;
   readonly empty?: () => DomChild;
   readonly onInitial?: (entry: Accessor<Entry<A, E>>) => DomChild;

@@ -1724,6 +1724,7 @@ export function defineRouter<
       let navSeq = 0;
       let activeNavController: AbortController | undefined;
       let activeNavHoldRelease: (() => void) | undefined;
+      let activeNavHoldSeq = 0;
       let activeSpeculativeCancels: Array<() => void> = [];
       let activeSpeculativeController: AbortController | undefined;
       let pendingDeferredSpecCancel: (() => void) | undefined;
@@ -1731,9 +1732,11 @@ export function defineRouter<
       let ignoringAdapter = false;
       let initialized = false;
 
-      const releaseNavHold = () => {
+      const releaseNavHold = (seq?: number) => {
+        if (seq !== undefined && seq !== activeNavHoldSeq) return;
         activeNavHoldRelease?.();
         activeNavHoldRelease = undefined;
+        activeNavHoldSeq = 0;
       };
 
       const flushDeferredSpecCancel = () => pendingDeferredSpecCancel?.();
@@ -1803,13 +1806,7 @@ export function defineRouter<
                 signal: controller.signal,
               };
               const res = client.preload(spec.view, spec.params, opts);
-              if (typeof res === "function") {
-                cancels.push(() => res());
-                const maybeHandle = res as PreloadHandle;
-                if (maybeHandle.done && typeof maybeHandle.done.then === "function") {
-                  maybeHandle.done.catch(() => {});
-                }
-              }
+              if (typeof res === "function") cancels.push(() => res());
             } catch {
               // Speculation failure must NEVER fail navigation!
             }
@@ -1918,8 +1915,9 @@ export function defineRouter<
         navOpts: RouterNavigationOptions | undefined,
         forcedReplace: boolean,
         isInitial: boolean,
+        seq: number,
       ) => {
-        if (disposed) return;
+        if (disposed || seq !== navSeq) return;
         activeNavController = undefined;
 
         if (!isInitial) saveCurrentScroll();
@@ -1951,9 +1949,13 @@ export function defineRouter<
           if (!isInitial) {
             (client as { expireHydration?: () => void }).expireHydration?.();
           }
-          for (const listener of [...beforeCommitListeners]) listener(committed);
+          for (const listener of [...beforeCommitListeners]) {
+            listener(committed);
+            if (disposed || seq !== navSeq) return;
+          }
           // Launch ALL entering route loaders in parallel BEFORE mounting DOM (zero waterfall!)
           startChainLoadersInParallel(committed);
+          if (disposed || seq !== navSeq) return;
         }
         const prevSpecCancels = activeSpeculativeCancels;
         const prevSpecController = activeSpeculativeController;
@@ -1967,7 +1969,7 @@ export function defineRouter<
         syncRouteTable(committed);
         for (const qs of querySyncs) qs.syncFromUrl(committed.url);
         if (!same && (initialized || !isInitial)) notify();
-        releaseNavHold();
+        releaseNavHold(seq);
         if (!same) {
           flushDeferredSpecCancel();
           // Defer cancelling previous speculative leases if destination has uncached lazy surfaces
@@ -2008,13 +2010,13 @@ export function defineRouter<
         const { match: candidate } = matchNode(targetUrl);
 
         if (candidate.notFound) {
-          finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+          finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial, seq);
           return;
         }
 
         const hasGuard = candidate.chain.some((l) => typeof l.route.beforeEnter === "function");
         if (!hasGuard) {
-          finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+          finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial, seq);
           return;
         }
 
@@ -2031,7 +2033,7 @@ export function defineRouter<
 
         const abortGuard = () => {
           if (activeNavController === controller) activeNavController = undefined;
-          releaseNavHold();
+          releaseNavHold(seq);
           if (!isInitial && !disposed && seq === navSeq && (fromPopState || adapter.getUrl() !== currentMatch.url)) {
             restorePopUrl();
           }
@@ -2078,7 +2080,7 @@ export function defineRouter<
 
         const applyNotFound = (nf: RouteNotFound) => {
           const { match: nfMatch } = createNotFoundNodeAndMatch(candidate.url, nf.message);
-          finalizeCommit(nfMatch, fromPopState, navOpts, forcedReplace, isInitial);
+          finalizeCommit(nfMatch, fromPopState, navOpts, forcedReplace, isInitial, seq);
         };
 
         for (let i = 0; i < candidate.chain.length; i++) {
@@ -2116,13 +2118,14 @@ export function defineRouter<
                     return;
                   }
                 }
-                finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+                finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial, seq);
               } catch {
                 if (!disposed && seq === navSeq) abortGuard();
               }
             })();
             return;
           }
+          if (disposed || seq !== navSeq || signal.aborted) return;
           const step = handleGuardResult(res);
           if (step === "stop") return;
           if (typeof step === "object") {
@@ -2132,7 +2135,7 @@ export function defineRouter<
           }
         }
 
-        finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+        finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial, seq);
       };
 
       // Hydrate `routeTable` synchronously AND kick off all initial route loaders in parallel!
@@ -2156,10 +2159,13 @@ export function defineRouter<
         if (disposed) return;
         const seq = ++navSeq;
         if (activeNavController) {
-          activeNavController.abort();
+          const previous = activeNavController;
           activeNavController = undefined;
+          previous.abort();
+          if (disposed || seq !== navSeq) return;
         }
         releaseNavHold();
+        if (disposed || seq !== navSeq) return;
 
         const initialTarget = matchNode(nextUrl).match;
         const sameTarget =
@@ -2168,6 +2174,7 @@ export function defineRouter<
           Boolean(initialTarget.notFound) === Boolean(currentMatch.notFound);
 
         if (!sameTarget && typeof client.acquireForegroundHold === "function") {
+          activeNavHoldSeq = seq;
           activeNavHoldRelease = client.acquireForegroundHold("navigation", "critical");
         }
 
@@ -2182,7 +2189,15 @@ export function defineRouter<
           };
           const blockerList = [...blockers];
           for (let i = 0; i < blockerList.length; i++) {
-            const res = blockerList[i]!(blockerCtx);
+            let res: boolean | Promise<boolean>;
+            try {
+              res = blockerList[i]!(blockerCtx);
+            } catch {
+              if (disposed || seq !== navSeq) return;
+              releaseNavHold(seq);
+              if (fromPopState || adapter.getUrl() !== currentMatch.url) restorePopUrl();
+              return;
+            }
             if (isPromiseLike(res)) {
               void (async () => {
                 try {
@@ -2199,13 +2214,13 @@ export function defineRouter<
                     }
                   }
                   if (blocked) {
-                    releaseNavHold();
+                    releaseNavHold(seq);
                     if (fromPopState || adapter.getUrl() !== currentMatch.url) restorePopUrl();
                     return;
                   }
                   runGuardsAndCommit(nextUrl, fromPopState, navOpts, seq, 0, false, false);
                 } catch {
-                  releaseNavHold();
+                  releaseNavHold(seq);
                   if (!disposed && seq === navSeq && (fromPopState || adapter.getUrl() !== currentMatch.url)) {
                     restorePopUrl();
                   }
@@ -2213,8 +2228,9 @@ export function defineRouter<
               })();
               return;
             }
+            if (disposed || seq !== navSeq) return;
             if (res === true) {
-              releaseNavHold();
+              releaseNavHold(seq);
               if (fromPopState || adapter.getUrl() !== currentMatch.url) restorePopUrl();
               return;
             }
@@ -2222,7 +2238,7 @@ export function defineRouter<
         }
 
         if (sameTarget) {
-          finalizeCommit(initialTarget, fromPopState, navOpts, false, false);
+          finalizeCommit(initialTarget, fromPopState, navOpts, false, false, seq);
           return;
         }
 

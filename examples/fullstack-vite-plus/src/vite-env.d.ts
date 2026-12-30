@@ -8,4 +8,7 @@ interface ImportMetaEnv {
 
 interface ImportMeta {
   readonly env: ImportMetaEnv;
+  readonly hot?: {
+    dispose(cb: () => void): void;
+  };
 }

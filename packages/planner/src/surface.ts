@@ -8,6 +8,7 @@
  * `dehydrate(server)` — while staying 100% opt-in and server-free for browsers.
  */
 import type { ActionDef } from "./action.js";
+import { canonicalParams } from "./canonical-params.js";
 import type { ActionResult, IvmClient, MountedView, SingletonHandle, ClientTx } from "./client.js";
 import { bindTableHandle, type BoundDbEntry, type BoundTableHandle } from "./db.js";
 import {
@@ -174,24 +175,20 @@ export function mergeRequirements<
 export function mergeRequirements(
   ...specs: readonly RequirementsSpec<any, any, any, any, any, any, any>[]
 ): RequirementsSpec<any, any, any, any, any, any, any> {
-  const views: Record<string, AnyViewDef<any>> = {};
-  const values: Record<string, DerivedValueDef<any, any, any>> = {};
-  const writes: Record<string, Table<any, any, any>> = {};
-  const state: Record<string, LocalStateSource> = {};
-  const collections: Record<string, NativeSource> = {};
-  const services: Record<string, ServiceTag<any>> = {};
-  const actions: Record<string, ActionDef<any, any>> = {};
+  const out: Record<string, Record<string, unknown>> = {
+    views: {},
+    values: {},
+    writes: {},
+    state: {},
+    collections: {},
+    services: {},
+    actions: {},
+  };
   for (const spec of specs) {
     if (!spec) continue;
-    if (spec.views) Object.assign(views, spec.views);
-    if (spec.values) Object.assign(values, spec.values);
-    if (spec.writes) Object.assign(writes, spec.writes);
-    if (spec.state) Object.assign(state, spec.state);
-    if (spec.collections) Object.assign(collections, spec.collections);
-    if (spec.services) Object.assign(services, spec.services);
-    if (spec.actions) Object.assign(actions, spec.actions);
+    for (const k of Object.keys(out)) if ((spec as any)[k]) Object.assign(out[k]!, (spec as any)[k]);
   }
-  return { views, values, writes, state, collections, services, actions };
+  return out;
 }
 
 export interface SurfaceDisposeOptions {
@@ -307,6 +304,26 @@ function createSurface<
   render: (req: ResolvedRequirements<Spec>, props: Props) => Out,
   surfaceName?: string,
 ): Surface<Spec, Props, Out> {
+  const forEachBaseView = (
+    params: Record<string, Params> | undefined,
+    fn: (base: ViewDef<any, any>, p?: Params) => void,
+  ) => {
+    const seen = new Set<string>();
+    const visit = (base: ViewDef<any, any>, p?: Params) => {
+      const key = base.name + "\u0000" + canonicalParams(p ?? {});
+      if (seen.has(key)) return;
+      seen.add(key);
+      fn(base, p);
+    };
+    for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<[string, AnyViewDef<any>]>) {
+      const vp = params?.[alias];
+      const root = isDerivedView(viewDef) ? viewDef.from : viewDef;
+      for (const base of unwrapViewDefs(viewDef)) visit(base, base === root ? vp : undefined);
+    }
+    for (const valDef of Object.values(requires.values ?? {}) as DerivedValueDef<any, any, any>[]) {
+      for (const base of unwrapDerivedValueViews(valDef)) visit(base);
+    }
+  };
   return {
     __ivmSurface: true,
     ...(surfaceName !== undefined ? { surfaceName } : {}),
@@ -372,7 +389,7 @@ function createSurface<
         return Object.create(o, d);
       };
       const wrapNoopDispose = <M extends MountedView<any>>(m: M): M =>
-        bindNoop(m, "loadMore,prefetchMore,updateParams,windowLimit,coverage,values,value,first,params,stats", {
+        bindNoop(m, "loadMore,prefetchMore,warmWindow,updateParams,windowLimit,coverage,values,value,first,params,stats", {
           rows: def(bindNoop(m.rows, "keys,get,entries,values,value,subscribe,orderVersion")),
         });
       try {
@@ -482,23 +499,10 @@ function createSurface<
 
     preload(client, options) {
       const cancels: Array<() => void> = [];
-      const seen = new Set<string>();
-      const add = (base: ViewDef<any, any>, p?: Params) => {
-        if (seen.has(base.name)) return;
-        seen.add(base.name);
-        cancels.push(
-          client.preload(base, p, options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : undefined),
-        );
-      };
-      for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<[string, AnyViewDef<any>]>) {
-        const vp = (options?.params as Record<string, Params> | undefined)?.[alias];
-        for (const base of unwrapViewDefs(viewDef)) {
-          add(base, base === (isDerivedView(viewDef) ? viewDef.from : viewDef) ? vp : undefined);
-        }
-      }
-      for (const valDef of Object.values(requires.values ?? {}) as DerivedValueDef<any, any, any>[]) {
-        for (const base of unwrapDerivedValueViews(valDef)) add(base);
-      }
+      const opts = options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : undefined;
+      forEachBaseView(options?.params as Record<string, Params> | undefined, (base, p) => {
+        cancels.push(client.preload(base, p, opts));
+      });
       return () => {
         for (const cancel of cancels) cancel();
       };
@@ -508,10 +512,7 @@ function createSurface<
       const mergedTables: Record<string, Map<string, Record<string, unknown>>> = {};
       const tableMetas = new Map<string, TableMeta>();
       let watermark = server.stats().lsn;
-      const seen = new Set<string>();
-      const dehydrateBase = (base: ViewDef<any, any>, viewParams?: Params) => {
-        if (seen.has(base.name)) return;
-        seen.add(base.name);
+      forEachBaseView(params as Record<string, Params> | undefined, (base, viewParams) => {
         for (const tbl of Object.values(base.tables ?? {}) as Array<Table<any, any, any>>) {
           try {
             const meta = getTableMeta(tbl);
@@ -524,8 +525,7 @@ function createSurface<
         const snapWm = BigInt(snap.watermark);
         if (snapWm > watermark) watermark = snapWm;
         for (const [tableName, rows] of Object.entries(snap.tables)) {
-          let map = mergedTables[tableName];
-          if (!map) mergedTables[tableName] = map = new Map();
+          const map = (mergedTables[tableName] ??= new Map());
           const meta = tableMetas.get(tableName);
           for (const row of rows) {
             let key: string;
@@ -537,27 +537,9 @@ function createSurface<
             map.set(key, row);
           }
         }
-      };
-      for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
-        [string, AnyViewDef<any>]
-      >) {
-        const viewParams = (params as Record<string, Params> | undefined)?.[alias];
-        for (const base of unwrapViewDefs(viewDef)) {
-          dehydrateBase(
-            base,
-            base === (isDerivedView(viewDef) ? viewDef.from : viewDef) ? viewParams : undefined,
-          );
-        }
-      }
-      for (const valDef of Object.values(requires.values ?? {}) as DerivedValueDef<any, any, any>[]) {
-        for (const base of unwrapDerivedValueViews(valDef)) {
-          dehydrateBase(base);
-        }
-      }
+      });
       const tables: Record<string, ReadonlyArray<Record<string, unknown>>> = {};
-      for (const [tableName, map] of Object.entries(mergedTables)) {
-        tables[tableName] = [...map.values()];
-      }
+      for (const [tableName, map] of Object.entries(mergedTables)) tables[tableName] = [...map.values()];
       return { watermark: watermark.toString(), tables };
     },
   };

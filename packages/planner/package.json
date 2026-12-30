@@ -1,6 +1,6 @@
 {
   "name": "@doeixd/uivm-planner",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Single-graph IVM query planner, server cut-line runtime, client optimistic mirrors, SSR hydration, and transports over @tanstack/db for @doeixd/uivm",
   "license": "MIT",
   "repository": {
@@ -58,10 +58,46 @@
     "./compiler": {
       "types": "./dist/compiler.d.ts",
       "import": "./dist/compiler.js"
+    },
+    "./pipeline": {
+      "types": "./dist/pipeline-entry.d.ts",
+      "import": "./dist/pipeline-entry.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol/index.d.ts",
+      "import": "./dist/protocol/index.js"
+    },
+    "./codecs/binary": {
+      "types": "./dist/codecs/binary.d.ts",
+      "import": "./dist/codecs/binary.js"
+    },
+    "./transports": {
+      "types": "./dist/transports/client.d.ts",
+      "import": "./dist/transports/client.js"
+    },
+    "./transports/server": {
+      "types": "./dist/transports/server.d.ts",
+      "import": "./dist/transports/server.js"
+    },
+    "./effect/socket": {
+      "types": "./dist/effect/socket.d.ts",
+      "import": "./dist/effect/socket.js"
+    },
+    "./effect/worker": {
+      "types": "./dist/effect/worker.d.ts",
+      "import": "./dist/effect/worker.js"
+    },
+    "./effect/rpc": {
+      "types": "./dist/effect/rpc.d.ts",
+      "import": "./dist/effect/rpc.js"
+    },
+    "./cloudflare": {
+      "types": "./dist/cloudflare/durable-object.d.ts",
+      "import": "./dist/cloudflare/durable-object.js"
     }
   },
   "dependencies": {
-    "@doeixd/uivm-core": "0.5.0",
+    "@doeixd/uivm-core": "0.6.0",
     "@tanstack/db": "1.0.0-rc.1.10",
     "effect": "4.1.7"
   }

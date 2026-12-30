@@ -4,9 +4,14 @@
  * - Real Cloudflare D1 SQLite persistence via `@doeixd/uivm/drizzle` (`createD1Persistence`)
  * - Single Durable Object (`PulseRoom`) guarantees 100% consistent HTTP SSE (`/api/uivm/events`)
  *   + control POST (`/api/uivm/control`) routing and real-time multi-tab sync at the edge
- * - Per-clientId artificial delay (`0ms` / `500ms` / `2s`) so one visitor testing slow networks
- *   in Chrome DevTools never slows down other visitors
+ * - Per-clientId RBAC role & artificial delay (`0ms` / `500ms` / `2s`) via `@doeixd/uivm/pipeline`
+ *   with bounded LRU + TTL isolation and arrival-deadline FIFO scheduling so one visitor never
+ *   degrades another
  */
+import {
+  delayControl,
+  type LatencyController,
+} from "@doeixd/uivm/pipeline";
 import {
   createServer,
   createUivmHandler,
@@ -18,10 +23,16 @@ import { createD1Persistence, type D1DatabaseLike } from "@doeixd/uivm/drizzle";
 import { commentsTable, issuesTable, projectsTable } from "../src/db/schema.js";
 import { SEED_COMMENTS, SEED_ISSUES, SEED_PROJECTS } from "../src/db/solid-seed.js";
 import { setApiDelayAction, switchRoleAction } from "../src/shared/actions.js";
+import {
+  clampPulseDelayMs,
+  createPulseLatency,
+  isDelayAction,
+} from "../src/shared/latency.js";
 import { pulseRouterDef } from "../src/shared/routes.js";
 import { comments, issues, pulseDb } from "../src/shared/tables.js";
+import { projectIssueDetailsView } from "../src/shared/views.js";
 
-type DemoRole = "admin" | "member";
+export type DemoRole = "admin" | "member";
 
 interface DurableObjectIdLike {
   toString(): string;
@@ -41,11 +52,11 @@ export interface Env {
   readonly PULSE_ROOM: DurableObjectNamespaceLike;
 }
 
-const clampDelayMs = (value: unknown): number => {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.min(2000, Math.round(n));
-};
+import {
+  CLIENT_STATE_TTL_MS, MAX_CLIENT_STATE_ENTRIES, MAX_QUEUED_CONTROLS_PER_CLIENT,
+  ExpiringClientMap, extractClientId, sessionClientIdOf,
+} from "../src/shared/demo-session.js";
+export { ExpiringClientMap };
 
 const issuesRedirect = (fields: Readonly<Record<string, string | readonly string[]>>) =>
   `/projects/${encodeURIComponent(String(fields.projectId ?? "p-core").trim() || "p-core")}/issues`;
@@ -55,19 +66,61 @@ const issueDetailRedirect = (fields: Readonly<Record<string, string | readonly s
 
 const seeOther = (location: string) => new Response(null, { status: 303, headers: { location } });
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+function sanitizeErrorResponse(scope: string, err: unknown): Response {
+  console.error(`[${scope}] unhandled error`, {
+    name: err instanceof Error ? err.name : typeof err,
+    message: err instanceof Error ? err.message : String(err),
+    stack: err instanceof Error ? err.stack : undefined,
+  });
+  return Response.json(
+    { ok: false, error: "Internal server error" },
+    { status: 500 },
+  );
+}
 
 export class PulseRoom {
   private readonly env: Env;
   private ready?: Promise<void>;
   private server!: IvmServer;
   private uivmHandler!: UivmHandler;
-  private currentRole: DemoRole = "admin";
-  private readonly delayByClient = new Map<string, number>();
-  private readonly controlQueueByClient = new Map<string, Promise<unknown>>();
+  private readonly roleByClient: ExpiringClientMap<DemoRole>;
+  private readonly latency: LatencyController;
 
-  constructor(_state: unknown, env: Env) {
+  constructor(
+    _state: unknown,
+    env: Env,
+    options?: {
+      readonly maxClientStateEntries?: number;
+      readonly clientStateTtlMs?: number;
+    },
+  ) {
     this.env = env;
+    const maxEntries = options?.maxClientStateEntries ?? MAX_CLIENT_STATE_ENTRIES;
+    const ttlMs = options?.clientStateTtlMs ?? CLIENT_STATE_TTL_MS;
+    this.roleByClient = new ExpiringClientMap<DemoRole>(maxEntries, ttlMs);
+    this.latency = createPulseLatency({
+      maxLanes: maxEntries,
+      idleTtlMs: ttlMs,
+      maxPendingPerLane: MAX_QUEUED_CONTROLS_PER_CLIENT,
+    });
+  }
+
+  private getRoleForClient(clientId: string): DemoRole {
+    return this.roleByClient.get(clientId) ?? "admin";
+  }
+
+  private setRoleForClient(clientId: string, role: DemoRole): void {
+    if (role === "admin") {
+      this.roleByClient.delete(clientId);
+    } else {
+      this.roleByClient.set(clientId, role);
+    }
+  }
+
+  close(): void {
+    this.latency.close();
+    this.uivmHandler?.close();
+    this.server?.close();
   }
 
   private ensureReady(): Promise<void> {
@@ -95,31 +148,62 @@ export class PulseRoom {
     });
     const initialData = await persistence.loadInitial();
 
+    // All tables are fully hydrated in memory via `loadInitial()` above — pass ONLY
+    // `persist` (NOT `loadSubset`) so cuts never trigger redundant full D1 table scans!
     this.server = createServer({
-      views: pulseRouterDef.views,
+      views: [...pulseRouterDef.views, projectIssueDetailsView],
       tables: pulseDb,
-      persistence,
+      persistence: { persist: (ops) => persistence.persist(ops) },
       initialData,
+      scheduler: {
+        maxBackgroundQueries: 8,
+        maxBackgroundQueriesPerClient: 2,
+        maxBackgroundBytesPerSecond: 512 * 1024,
+      },
       actions: [
         implementAction(switchRoleAction, {
-          handler: ({ input }) => {
-            this.currentRole = input.role;
-            return { role: this.currentRole };
+          handler: ({ input, session }) => {
+            const clientId = sessionClientIdOf(session);
+            this.setRoleForClient(clientId, input.role);
+            return { role: this.getRoleForClient(clientId) };
           },
         }),
         implementAction(setApiDelayAction, {
-          handler: ({ input }) => ({ delayMs: clampDelayMs(input.delayMs) }),
+          handler: ({ input, session }) => {
+            const clientId = sessionClientIdOf(session);
+            const delayMs = this.latency.set(clampPulseDelayMs(input.delayMs), clientId);
+            return { delayMs };
+          },
         }),
       ],
-      authorize: ({ op, table }) =>
-        !(this.currentRole === "member" && op === "delete" && (table === "issues" || table === "projects")),
+      authorize: ({ op, table, session }) => {
+        const role = this.getRoleForClient(sessionClientIdOf(session));
+        return !(role === "member" && op === "delete" && (table === "issues" || table === "projects"));
+      },
     });
+
+    const corsConfig = {
+      origin: "*",
+      allowHeaders: ["x-pulse-client-id"],
+    } as const;
 
     this.uivmHandler = createUivmHandler({
       server: this.server,
-      sse: { heartbeatMs: 25_000 },
-      cors: true,
+      cors: corsConfig,
       router: pulseRouterDef,
+      getSession: (req) => ({ clientId: extractClientId(req, new URL(req.url)) }),
+      sse: {
+        heartbeatMs: 25_000,
+        getSession: (req, messages) => ({
+          clientId: extractClientId(req, new URL(req.url), messages),
+        }),
+        control: [
+          delayControl(this.latency, {
+            lane: (ctx) => sessionClientIdOf(ctx.session),
+            bypass: isDelayAction,
+          }),
+        ],
+      },
       forms: {
         issue: {
           table: issues,
@@ -136,15 +220,53 @@ export class PulseRoom {
         {
           method: "GET",
           path: /^\/api\/(?:uivm|pulse)\/health$/,
-          handle: async () => {
+          handle: async (req) => {
             const snap = this.server.inspect();
+            const cid = extractClientId(req, new URL(req.url));
             return Response.json({
               ok: true,
               backend: "cloudflare-d1",
-              role: this.currentRole,
+              role: this.getRoleForClient(cid),
               tables: snap.tables,
               activeCuts: snap.activeCuts.length,
             });
+          },
+        },
+        {
+          method: ["GET", "POST"],
+          path: /^\/api\/(?:uivm|pulse)\/role$/,
+          handle: async (req) => {
+            const cid = extractClientId(req, new URL(req.url));
+            if (req.method === "POST") {
+              try {
+                const body = (await req.json()) as { role?: unknown };
+                if (body.role === "admin" || body.role === "member") {
+                  this.setRoleForClient(cid, body.role);
+                }
+              } catch {
+                return Response.json({ ok: false }, { status: 400 });
+              }
+            }
+            return Response.json({
+              role: this.getRoleForClient(cid),
+              apiDelayMs: this.latency.get(cid),
+            });
+          },
+        },
+        {
+          method: ["GET", "POST"],
+          path: /^\/api\/(?:uivm|pulse)\/delay$/,
+          handle: async (req) => {
+            const cid = extractClientId(req, new URL(req.url));
+            if (req.method === "POST") {
+              try {
+                const body = (await req.json()) as { delayMs?: unknown };
+                this.latency.set(clampPulseDelayMs(body.delayMs), cid);
+              } catch {
+                return Response.json({ ok: false }, { status: 400 });
+              }
+            }
+            return Response.json({ delayMs: this.latency.get(cid) });
           },
         },
       ],
@@ -154,65 +276,9 @@ export class PulseRoom {
   async fetch(request: Request): Promise<Response> {
     try {
       await this.ensureReady();
-
-      if (request.method === "OPTIONS") {
-        return (await this.uivmHandler.handle(request)) ?? new Response(null, { status: 204 });
-      }
-
-      const url = new URL(request.url);
-      if (request.method === "POST" && url.pathname.endsWith("/control")) {
-        let clientId = "anon";
-        let isSetDelayAction = false;
-        try {
-          const preview = (await request.clone().json()) as {
-            clientId?: string;
-            message?: { type?: string; action?: string; input?: { delayMs?: unknown } };
-            action?: string;
-            name?: string;
-            input?: { delayMs?: unknown };
-          };
-          if (typeof preview.clientId === "string" && preview.clientId) {
-            clientId = preview.clientId;
-          }
-          const msg = preview.message;
-          const actionName = msg?.action ?? preview.action ?? preview.name;
-          if (actionName === "demo.setApiDelay") {
-            isSetDelayAction = true;
-            const nextDelay = clampDelayMs(msg?.input?.delayMs ?? preview.input?.delayMs);
-            if (nextDelay > 0) this.delayByClient.set(clientId, nextDelay);
-            else this.delayByClient.delete(clientId);
-          }
-        } catch {
-          /* ignore malformed preview; baseHandler validates */
-        }
-
-        if (isSetDelayAction) {
-          return (await this.uivmHandler.handle(request)) ?? new Response("Not Found", { status: 404 });
-        }
-
-        const delay = this.delayByClient.get(clientId) ?? 0;
-        if (delay > 0) {
-          const prev = this.controlQueueByClient.get(clientId) ?? Promise.resolve();
-          const task = prev
-            .catch(() => {})
-            .then(async () => {
-              const current = this.delayByClient.get(clientId) ?? 0;
-              if (current > 0) await sleep(Math.min(delay, current));
-              return (await this.uivmHandler.handle(request)) ?? new Response("Not Found", { status: 404 });
-            });
-          this.controlQueueByClient.set(clientId, task);
-          return task.finally(() => {
-            if (this.controlQueueByClient.get(clientId) === task) {
-              this.controlQueueByClient.delete(clientId);
-            }
-          });
-        }
-      }
-
       return (await this.uivmHandler.handle(request)) ?? new Response("Not Found", { status: 404 });
     } catch (err) {
-      const msg = err instanceof Error ? `${err.name}: ${err.message}\n${err.stack ?? ""}` : String(err);
-      return new Response(msg, { status: 500, headers: { "content-type": "text/plain" } });
+      return sanitizeErrorResponse("PulseRoom", err);
     }
   }
 }
@@ -224,8 +290,7 @@ export default {
       const stub = env.PULSE_ROOM.get(id);
       return await stub.fetch(request);
     } catch (err) {
-      const msg = err instanceof Error ? `${err.name}: ${err.message}\n${err.stack ?? ""}` : String(err);
-      return new Response(msg, { status: 500, headers: { "content-type": "text/plain" } });
+      return sanitizeErrorResponse("PulseWorker", err);
     }
   },
 };

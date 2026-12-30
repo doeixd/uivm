@@ -160,7 +160,11 @@ describe("SSE client transport (#1)", () => {
     expect(sseClient.status).toBe("reconnecting");
     await new Promise((r) => setTimeout(r, 40));
     expect(openedUrls.length).toBe(2);
-    expect(openedUrls[1]).toBe("http://localhost/events?lastWatermark=1");
+    const reconnectUrl = new URL(openedUrls[1]!);
+    expect(reconnectUrl.origin + reconnectUrl.pathname).toBe("http://localhost/events");
+    expect(reconnectUrl.searchParams.get("connId")).toBe(sseClient.connId);
+    expect(reconnectUrl.searchParams.get("lastWatermark")).toBe("1");
+    expect(reconnectUrl.searchParams.get("lastEventId")).toMatch(/^[^:]+:\d+$/);
     expect(connectedWatermarks).toEqual([undefined, 1n]);
     expect(statuses).toContain("reconnecting");
 

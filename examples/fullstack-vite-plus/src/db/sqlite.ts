@@ -44,6 +44,10 @@ export function openPulseSqlite(dbPath = "./data/pulse.db"): PulseSqliteRepo {
     comments: SEED_COMMENTS,
   });
 
+  const countsStmt = db.prepare(
+    "SELECT (SELECT COUNT(*) FROM projects) AS projects, (SELECT COUNT(*) FROM issues) AS issues, (SELECT COUNT(*) FROM comments) AS comments",
+  );
+
   const loadAll = () => {
     const initial = persistence.loadInitial();
     return {
@@ -58,8 +62,14 @@ export function openPulseSqlite(dbPath = "./data/pulse.db"): PulseSqliteRepo {
     persistence,
     loadAll,
     counts() {
-      const { projects, issues, comments } = loadAll();
-      return { projects: projects.length, issues: issues.length, comments: comments.length };
+      const row = countsStmt.get() as
+        | { projects: number | bigint; issues: number | bigint; comments: number | bigint }
+        | undefined;
+      return {
+        projects: Number(row?.projects ?? 0),
+        issues: Number(row?.issues ?? 0),
+        comments: Number(row?.comments ?? 0),
+      };
     },
     close() {
       db.close();

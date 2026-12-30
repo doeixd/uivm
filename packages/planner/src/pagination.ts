@@ -215,17 +215,21 @@ export function computeCursorBindingKey(descriptor: CursorBindingDescriptor): st
 // Strict total-order validation & comparison
 // ---------------------------------------------------------------------------
 
+const assertPositiveInt = (n: number, label: string): void => {
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    throw new RangeError(`${label} must be a finite integer >= 1 (received ${String(n)}).`);
+  }
+};
+
 export function validatePaginateConfig<Row extends object>(
   config: PaginateConfig<Row>,
 ): PaginateConfig<Row> {
   if (!config || typeof config !== "object") {
     throw new TypeError("paginate() requires a configuration object.");
   }
-  if (!Number.isFinite(config.size) || !Number.isInteger(config.size) || config.size < 1) {
-    throw new RangeError(`paginate.size must be a finite integer >= 1 (received ${String(config.size)}).`);
-  }
+  assertPositiveInt(config.size, "paginate.size");
   if (!Array.isArray(config.cursor) || config.cursor.length === 0) {
-    throw new Error("paginate.cursor must be a non-empty tuple of column names ending in a unique tie-breaker.");
+    throw new Error("paginate.cursor must be a non-empty tuple.");
   }
   const seen = new Set<string>();
   for (const col of config.cursor) {
@@ -238,15 +242,7 @@ export function validatePaginateConfig<Row extends object>(
     seen.add(col);
   }
   if (config.retainPages !== undefined) {
-    if (
-      !Number.isFinite(config.retainPages) ||
-      !Number.isInteger(config.retainPages) ||
-      config.retainPages < 1
-    ) {
-      throw new RangeError(
-        `paginate.retainPages must be a finite integer >= 1 (received ${String(config.retainPages)}).`,
-      );
-    }
+    assertPositiveInt(config.retainPages, "paginate.retainPages");
   }
   if (
     config.direction !== undefined &&
@@ -267,23 +263,15 @@ export function resolveCursorOrderClauses<Row extends object>(
   const orderMap = new Map<string, CursorOrderClause>();
   const normalizedOrder: CursorOrderClause[] = [];
   for (const item of orderBy ?? []) {
-    if (Array.isArray(item)) {
-      const clause: CursorOrderClause = {
-        column: item[0],
-        direction: item[1] === "desc" ? "desc" : "asc",
-        nulls: defaultNulls,
-      };
-      normalizedOrder.push(clause);
-      orderMap.set(clause.column, clause);
-    } else {
-      const clause: CursorOrderClause = {
-        column: (item as CursorOrderClause).column,
-        direction: (item as CursorOrderClause).direction === "desc" ? "desc" : "asc",
-        nulls: (item as CursorOrderClause).nulls ?? defaultNulls,
-      };
-      normalizedOrder.push(clause);
-      orderMap.set(clause.column, clause);
-    }
+    const clause: CursorOrderClause = Array.isArray(item)
+      ? { column: item[0], direction: item[1] === "desc" ? "desc" : "asc", nulls: defaultNulls }
+      : {
+          column: (item as CursorOrderClause).column,
+          direction: (item as CursorOrderClause).direction === "desc" ? "desc" : "asc",
+          nulls: (item as CursorOrderClause).nulls ?? defaultNulls,
+        };
+    normalizedOrder.push(clause);
+    orderMap.set(clause.column, clause);
   }
 
   // If explicit orderBy is provided, verify the cursor tuple matches its columns in order
@@ -327,28 +315,18 @@ export function compareScalarValues(
   if (aNull) return nulls === "first" ? -1 : 1;
   if (bNull) return nulls === "first" ? 1 : -1;
 
+  const ord = (x: any, y: any): number => (x < y ? -1 : x > y ? 1 : 0);
   let cmp = 0;
   if (a instanceof Date && b instanceof Date) {
-    const ta = a.getTime();
-    const tb = b.getTime();
-    cmp = ta < tb ? -1 : ta > tb ? 1 : 0;
+    cmp = ord(a.getTime(), b.getTime());
   } else if (typeof a === "number" && typeof b === "number") {
     const aNaN = Number.isNaN(a);
     const bNaN = Number.isNaN(b);
-    if (aNaN && bNaN) cmp = 0;
-    else if (aNaN) cmp = -1;
-    else if (bNaN) cmp = 1;
-    else cmp = a < b ? -1 : a > b ? 1 : 0;
-  } else if (typeof a === "bigint" && typeof b === "bigint") {
-    cmp = a < b ? -1 : a > b ? 1 : 0;
-  } else if (typeof a === "boolean" && typeof b === "boolean") {
-    cmp = a === b ? 0 : a ? 1 : -1;
-  } else if (typeof a === "string" && typeof b === "string") {
-    cmp = a < b ? -1 : a > b ? 1 : 0;
+    cmp = aNaN && bNaN ? 0 : aNaN ? -1 : bNaN ? 1 : ord(a, b);
+  } else if (typeof a === typeof b && (typeof a === "bigint" || typeof a === "boolean" || typeof a === "string")) {
+    cmp = ord(a, b);
   } else {
-    const sa = String(a);
-    const sb = String(b);
-    cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
+    cmp = ord(String(a), String(b));
   }
 
   return direction === "desc" ? -cmp : cmp;
@@ -379,19 +357,11 @@ export function compareRowsByCursor<Row extends object>(
   b: Readonly<Row>,
   clauses: readonly CursorOrderClause[],
 ): number {
-  const recA = a as Record<string, unknown>;
-  const recB = b as Record<string, unknown>;
-  for (let i = 0; i < clauses.length; i++) {
-    const clause = clauses[i]!;
-    const cmp = compareScalarValues(
-      recA[clause.column],
-      recB[clause.column],
-      clause.direction,
-      clause.nulls,
-    );
-    if (cmp !== 0) return cmp;
-  }
-  return 0;
+  return compareCursorTuples(
+    extractCursorValues(a as Record<string, unknown>, clauses),
+    extractCursorValues(b as Record<string, unknown>, clauses),
+    clauses,
+  );
 }
 
 export function makeCursorToken(
@@ -410,11 +380,12 @@ export function encodeCursorToken(token: CursorToken): string {
 }
 
 export function decodeCursorToken(encoded: string, expectedBinding: string): CursorToken {
+  const invalidCursor = () => new Error("Invalid cursor token.");
   let parsed: unknown;
   try {
     parsed = JSON.parse(encoded);
   } catch {
-    throw new Error("Invalid cursor token: malformed JSON.");
+    throw invalidCursor();
   }
   if (
     !parsed ||
@@ -422,7 +393,7 @@ export function decodeCursorToken(encoded: string, expectedBinding: string): Cur
     typeof (parsed as { b?: unknown }).b !== "string" ||
     !Array.isArray((parsed as { v?: unknown }).v)
   ) {
-    throw new Error("Invalid cursor token structure.");
+    throw invalidCursor();
   }
   const token = makeCursorToken(
     (parsed as { b: string }).b,
@@ -434,9 +405,7 @@ export function decodeCursorToken(encoded: string, expectedBinding: string): Cur
 
 export function assertCursorBinding(token: CursorToken, expectedBinding: string): void {
   if (token.binding !== expectedBinding) {
-    throw new Error(
-      `Cursor binding mismatch: cursor was created for a different filter, ordering, or scope.`,
-    );
+    throw new Error("Cursor binding mismatch.");
   }
 }
 
@@ -466,30 +435,21 @@ export function sliceRowsByCursor<Row extends object>(
   }
 
   const cursorVals = request.cursor.values;
-  if (request.direction === "next") {
-    const after = sorted.filter(
-      (row) =>
-        compareCursorTuples(
-          extractCursorValues(row as Record<string, unknown>, clauses),
-          cursorVals,
-          clauses,
-        ) > 0,
+  const isNext = request.direction === "next";
+  const matched = sorted.filter((row) => {
+    const cmp = compareCursorTuples(
+      extractCursorValues(row as Record<string, unknown>, clauses),
+      cursorVals,
+      clauses,
     );
-    const hasMore = after.length > limit;
-    return { rows: after.slice(0, limit), hasMore };
-  }
-
-  // Backward: take the `limit` rows immediately preceding `cursorVals` in window order
-  const before = sorted.filter(
-    (row) =>
-      compareCursorTuples(
-        extractCursorValues(row as Record<string, unknown>, clauses),
-        cursorVals,
-        clauses,
-      ) < 0,
-  );
-  const hasMore = before.length > limit;
-  const rows = before.length > limit ? before.slice(before.length - limit) : before;
+    return isNext ? cmp > 0 : cmp < 0;
+  });
+  const hasMore = matched.length > limit;
+  const rows = isNext
+    ? matched.slice(0, limit)
+    : hasMore
+      ? matched.slice(matched.length - limit)
+      : matched;
   return { rows, hasMore };
 }
 
@@ -828,133 +788,69 @@ export function createCursorWindow<Row extends object>(
     }
   };
 
-  const startCursor = (): CursorToken | undefined => {
+  const edgeCursor = (isEnd: boolean): CursorToken | undefined => {
     if (orderedKeys.length > 0) {
-      const firstRow = keyToRow.get(orderedKeys[0]!);
-      if (firstRow) {
+      const row = keyToRow.get(orderedKeys[isEnd ? orderedKeys.length - 1 : 0]!);
+      if (row) {
         return makeCursorToken(
           bindingKey,
-          extractCursorValues(firstRow as Record<string, unknown>, clauses),
+          extractCursorValues(row as Record<string, unknown>, clauses),
         );
       }
     }
-    return headAnchorTuple ? makeCursorToken(bindingKey, headAnchorTuple) : undefined;
+    const anchor = isEnd ? tailAnchorTuple : headAnchorTuple;
+    return anchor ? makeCursorToken(bindingKey, anchor) : undefined;
   };
+  const startCursor = () => edgeCursor(false);
+  const endCursor = () => edgeCursor(true);
 
-  const endCursor = (): CursorToken | undefined => {
-    if (orderedKeys.length > 0) {
-      const lastRow = keyToRow.get(orderedKeys[orderedKeys.length - 1]!);
-      if (lastRow) {
-        return makeCursorToken(
-          bindingKey,
-          extractCursorValues(lastRow as Record<string, unknown>, clauses),
-        );
-      }
+  const loadEdge = async (isNext: boolean): Promise<boolean> => {
+    if (
+      disposed ||
+      (isNext ? direction === "backward" || !hasNextVal : direction === "forward" || !hasPrevVal)
+    ) {
+      return false;
     }
-    return tailAnchorTuple ? makeCursorToken(bindingKey, tailAnchorTuple) : undefined;
-  };
-
-  const loadNext = async (): Promise<boolean> => {
-    if (disposed || direction === "backward" || !hasNextVal) return false;
-    const cursor = endCursor();
+    const cursor = edgeCursor(isNext);
     if (!cursor) return false;
 
-    activeNextCtrl?.abort();
+    if (isNext) activeNextCtrl?.abort();
+    else activePrevCtrl?.abort();
     const myGen = generation;
     const ctrl = new AbortController();
-    activeNextCtrl = ctrl;
-    setLoadingNext(true);
+    if (isNext) {
+      activeNextCtrl = ctrl;
+      setLoadingNext(true);
+    } else {
+      activePrevCtrl = ctrl;
+      setLoadingPrev(true);
+    }
+
+    const disposeRes = (res: CursorPageResult<Row>) => {
+      try {
+        res.dispose?.();
+      } catch {
+        /* ignore */
+      }
+    };
 
     try {
       const res = await options.fetchPage({
-        direction: "next",
+        direction: isNext ? "next" : "previous",
         cursor,
         limit: paginate.size,
         signal: ctrl.signal,
         generation: myGen,
       });
       if (disposed || ctrl.signal.aborted || myGen !== generation) {
-        try {
-          res.dispose?.();
-        } catch {
-          /* ignore */
-        }
+        disposeRes(res);
         return false;
       }
       if (res.watermark !== undefined) watermark = res.watermark;
       if (res.rows.length === 0) {
-        try {
-          res.dispose?.();
-        } catch {
-          /* ignore */
-        }
-        setHasNext(false);
-        return false;
-      }
-
-      // Deduplicate any keys already held by earlier retained pages
-      const existingKeys = new Set(keyToRow.keys());
-      const page = makePageFromResult({
-        ...res,
-        rows: res.rows.filter((r) => !existingKeys.has(getKey(r))),
-      });
-      pages.push(page);
-
-      let evictedHead = false;
-      while (pages.length > retainPages) {
-        const dropped = pages.shift()!;
-        disposePages([dropped]);
-        evictedHead = true;
-      }
-      if (evictedHead && direction !== "forward") {
-        setHasPrev(true);
-      }
-      setHasNext(res.hasMore);
-      recompute(true);
-      return true;
-    } finally {
-      if (activeNextCtrl === ctrl) {
-        activeNextCtrl = undefined;
-        setLoadingNext(false);
-      }
-    }
-  };
-
-  const loadPrevious = async (): Promise<boolean> => {
-    if (disposed || direction === "forward" || !hasPrevVal) return false;
-    const cursor = startCursor();
-    if (!cursor) return false;
-
-    activePrevCtrl?.abort();
-    const myGen = generation;
-    const ctrl = new AbortController();
-    activePrevCtrl = ctrl;
-    setLoadingPrev(true);
-
-    try {
-      const res = await options.fetchPage({
-        direction: "previous",
-        cursor,
-        limit: paginate.size,
-        signal: ctrl.signal,
-        generation: myGen,
-      });
-      if (disposed || ctrl.signal.aborted || myGen !== generation) {
-        try {
-          res.dispose?.();
-        } catch {
-          /* ignore */
-        }
-        return false;
-      }
-      if (res.watermark !== undefined) watermark = res.watermark;
-      if (res.rows.length === 0) {
-        try {
-          res.dispose?.();
-        } catch {
-          /* ignore */
-        }
-        setHasPrev(false);
+        disposeRes(res);
+        if (isNext) setHasNext(false);
+        else setHasPrev(false);
         return false;
       }
 
@@ -963,27 +859,37 @@ export function createCursorWindow<Row extends object>(
         ...res,
         rows: res.rows.filter((r) => !existingKeys.has(getKey(r))),
       });
-      pages.unshift(page);
+      if (isNext) pages.push(page);
+      else pages.unshift(page);
 
-      let evictedTail = false;
+      let evicted = false;
       while (pages.length > retainPages) {
-        const dropped = pages.pop()!;
-        disposePages([dropped]);
-        evictedTail = true;
+        disposePages([isNext ? pages.shift()! : pages.pop()!]);
+        evicted = true;
       }
-      if (evictedTail && direction !== "backward") {
-        setHasNext(true);
+      if (evicted) {
+        if (isNext && direction !== "forward") setHasPrev(true);
+        else if (!isNext && direction !== "backward") setHasNext(true);
       }
-      setHasPrev(res.hasMore);
+      if (isNext) setHasNext(res.hasMore);
+      else setHasPrev(res.hasMore);
       recompute(true);
       return true;
     } finally {
-      if (activePrevCtrl === ctrl) {
+      if (isNext) {
+        if (activeNextCtrl === ctrl) {
+          activeNextCtrl = undefined;
+          setLoadingNext(false);
+        }
+      } else if (activePrevCtrl === ctrl) {
         activePrevCtrl = undefined;
         setLoadingPrev(false);
       }
     }
   };
+
+  const loadNext = () => loadEdge(true);
+  const loadPrevious = () => loadEdge(false);
 
   const refresh = async (): Promise<void> => {
     initialReadyPromise = loadInitial();
@@ -1006,19 +912,24 @@ export function createCursorWindow<Row extends object>(
     }
     disposePages(pages);
     pages = [];
-    exposed.clear();
-    keyToRow.clear();
     orderedKeys = [];
-    rowListeners.clear();
-    countListeners.clear();
-    hasNextListeners.clear();
-    hasPrevListeners.clear();
-    loadingNextListeners.clear();
-    loadingPrevListeners.clear();
-    loadingListeners.clear();
-    partialListeners.clear();
+    for (const c of [
+      exposed,
+      keyToRow,
+      rowListeners,
+      countListeners,
+      hasNextListeners,
+      hasPrevListeners,
+      loadingNextListeners,
+      loadingPrevListeners,
+      loadingListeners,
+      partialListeners,
+    ]) {
+      c.clear();
+    }
   };
 
+  const track = <T>(fn: () => T, fb: T): T => (trackLiveStream(rowsStream), disposed ? fb : fn());
   const rowsStream: LiveStream<Row> & {
     values(): readonly Row[];
     value(key: string): Row | undefined;
@@ -1026,96 +937,45 @@ export function createCursorWindow<Row extends object>(
     orderVersion(): number;
   } = Object.assign(
     {
-      keys: () => {
-        trackLiveStream(rowsStream);
-        return disposed ? [] : [...orderedKeys];
-      },
-      get: (key: string) => {
-        trackLiveStream(rowsStream);
-        return disposed ? undefined : exposed.get(key);
-      },
-      entries: () => {
-        trackLiveStream(rowsStream);
-        const out = new Map<string, Entry<Row, unknown>>();
-        if (disposed) return out;
-        for (const k of orderedKeys) {
-          const e = exposed.get(k);
-          if (e) out.set(k, e);
-        }
-        return out;
-      },
-      values: () => {
-        trackLiveStream(rowsStream);
-        if (disposed) return [];
-        const out: Row[] = [];
-        for (const k of orderedKeys) {
-          const r = keyToRow.get(k);
-          if (r !== undefined) out.push(r);
-        }
-        return out;
-      },
-      value: (key: string) => {
-        trackLiveStream(rowsStream);
-        return disposed ? undefined : keyToRow.get(key);
-      },
-      subscribe: (l: (deltas: readonly Delta<Row, unknown>[]) => void) => {
-        rowListeners.add(l);
-        return () => rowListeners.delete(l);
-      },
+      keys: () => track(() => [...orderedKeys], []),
+      get: (key: string) => track(() => exposed.get(key), undefined),
+      entries: () =>
+        track(() => {
+          const out = new Map<string, Entry<Row, unknown>>();
+          for (const k of orderedKeys) {
+            const e = exposed.get(k);
+            if (e) out.set(k, e);
+          }
+          return out;
+        }, new Map<string, Entry<Row, unknown>>()),
+      values: () =>
+        track(() => {
+          const out: Row[] = [];
+          for (const k of orderedKeys) {
+            const r = keyToRow.get(k);
+            if (r !== undefined) out.push(r);
+          }
+          return out;
+        }, []),
+      value: (key: string) => track(() => keyToRow.get(key), undefined),
+      subscribe: (l: (deltas: readonly Delta<Row, unknown>[]) => void) => (
+        rowListeners.add(l),
+        () => rowListeners.delete(l)
+      ),
       dispose,
     },
     { orderVersion: () => orderVer },
   );
 
-  const count = createLiveValue<number>(
-    () => (disposed ? 0 : exposed.size),
-    (l) => {
-      countListeners.add(l);
-      return () => countListeners.delete(l);
-    },
-  );
-  const hasNext = createLiveValue<boolean>(
-    () => (disposed ? false : hasNextVal),
-    (l) => {
-      hasNextListeners.add(l);
-      return () => hasNextListeners.delete(l);
-    },
-  );
-  const hasPrevious = createLiveValue<boolean>(
-    () => (disposed ? false : hasPrevVal),
-    (l) => {
-      hasPrevListeners.add(l);
-      return () => hasPrevListeners.delete(l);
-    },
-  );
-  const loadingNext = createLiveValue<boolean>(
-    () => (disposed ? false : loadingNextVal),
-    (l) => {
-      loadingNextListeners.add(l);
-      return () => loadingNextListeners.delete(l);
-    },
-  );
-  const loadingPrevious = createLiveValue<boolean>(
-    () => (disposed ? false : loadingPrevVal),
-    (l) => {
-      loadingPrevListeners.add(l);
-      return () => loadingPrevListeners.delete(l);
-    },
-  );
-  const loading = createLiveValue<boolean>(
-    () => (disposed ? false : loadingVal),
-    (l) => {
-      loadingListeners.add(l);
-      return () => loadingListeners.delete(l);
-    },
-  );
-  const isPartial = createLiveValue<boolean>(
-    () => !disposed && (hasNextVal || hasPrevVal),
-    (l) => {
-      partialListeners.add(l);
-      return () => partialListeners.delete(l);
-    },
-  );
+  const lv = <T>(read: () => T, fb: T, set: Set<(v: T) => void>) =>
+    createLiveValue<T>(() => (disposed ? fb : read()), (l) => (set.add(l), () => set.delete(l)));
+  const count = lv(() => exposed.size, 0, countListeners);
+  const hasNext = lv(() => hasNextVal, false, hasNextListeners);
+  const hasPrevious = lv(() => hasPrevVal, false, hasPrevListeners);
+  const loadingNext = lv(() => loadingNextVal, false, loadingNextListeners);
+  const loadingPrevious = lv(() => loadingPrevVal, false, loadingPrevListeners);
+  const loading = lv(() => loadingVal, false, loadingListeners);
+  const isPartial = lv(() => hasNextVal || hasPrevVal, false, partialListeners);
 
   if (options.autoLoad !== false) {
     initialReadyPromise = loadInitial();

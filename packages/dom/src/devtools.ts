@@ -34,6 +34,15 @@ export interface DevtoolsClientEvent {
   readonly fromPreload?: boolean;
 }
 
+export interface DevtoolsPlanHalf {
+  readonly where?: readonly unknown[];
+  readonly rootWhere?: readonly unknown[];
+  readonly joins: readonly unknown[];
+  readonly includes: readonly unknown[];
+  readonly orderBy?: readonly unknown[];
+  readonly limit?: { readonly count: number; readonly overscan?: number };
+}
+
 export interface DevtoolsCutSnapshot {
   readonly cutId: string;
   readonly view: string;
@@ -42,16 +51,10 @@ export interface DevtoolsCutSnapshot {
   readonly plan: {
     readonly root: string;
     readonly placement: string;
+    readonly serverAggregate?: boolean;
     readonly params: readonly { readonly key: string; readonly table: string; readonly column: string }[];
-    readonly server: {
-      readonly joins: readonly unknown[];
-      readonly includes: readonly unknown[];
-      readonly limit?: { readonly count: number; readonly overscan: number };
-    };
-    readonly client: {
-      readonly joins: readonly unknown[];
-      readonly includes: readonly unknown[];
-    };
+    readonly server: DevtoolsPlanHalf;
+    readonly client: DevtoolsPlanHalf;
   };
   readonly stats: {
     readonly active: boolean;
@@ -59,11 +62,30 @@ export interface DevtoolsCutSnapshot {
     readonly nestedStreams: number;
     readonly nestedEntries: number;
     readonly mirrorRows: number;
+    readonly waiting?: number;
+    readonly failed?: number;
+  };
+  readonly confirmedRows?: number;
+  readonly targetRows?: number;
+  readonly expanding?: boolean;
+  readonly hasMore?: boolean;
+  readonly freshness?: string;
+  readonly role?: string;
+  readonly error?: unknown;
+  readonly waiting?: boolean;
+  readonly loading?: boolean;
+  readonly coverage?: {
+    readonly confirmedRows?: number;
+    readonly targetRows?: number;
+    readonly expanding?: boolean;
+    readonly hasMore?: boolean;
+    readonly freshness?: string;
   };
   readonly sampleRows?: readonly unknown[];
 }
 
 export interface DevtoolsDerivedSnapshot {
+  readonly id?: string;
   readonly name: string;
   readonly kind: "view" | "value";
   readonly sources: readonly string[];
@@ -161,6 +183,7 @@ export interface DevtoolsNavigationRecord {
   readonly policySource?: string;
   readonly holdMs?: number;
   readonly holdRemainingMs?: number;
+  readonly remainingMs?: number;
   readonly holdReason?: string;
   readonly timeToShellMs?: number;
   readonly timeToUsableMs?: number;
@@ -188,10 +211,21 @@ export interface DevtoolsOutletLike {
     readonly pendingRequired: readonly string[];
     readonly pendingDeferred: readonly string[];
     readonly holdRemainingMs: number;
+    readonly remainingMs?: number;
+    readonly holdReason?: string;
     readonly policySource?: string;
     readonly supersessionReason?: string;
   };
   getTransitionHistory?(): readonly DevtoolsNavigationRecord[];
+}
+
+export interface DevtoolsPendingWrite {
+  readonly clientSeq: number;
+  readonly kind?: "mutation" | "action";
+  readonly table?: string;
+  readonly op?: string;
+  readonly key?: string;
+  readonly action?: string;
 }
 
 export interface DevtoolsInspectSnapshot {
@@ -199,18 +233,12 @@ export interface DevtoolsInspectSnapshot {
   readonly status?: DevtoolsStatusSnapshot;
   readonly activeCuts: readonly DevtoolsCutSnapshot[];
   readonly derivedViews?: readonly DevtoolsDerivedSnapshot[];
-  readonly pendingMutations: readonly {
-    readonly clientSeq: number;
-    readonly table: string;
-    readonly op: string;
-    readonly key: string;
-  }[];
+  readonly pendingMutations: readonly DevtoolsPendingWrite[];
+  readonly pendingActions?: readonly DevtoolsPendingWrite[];
   readonly localTables: Readonly<Record<string, number>>;
   readonly localTableDetails?: readonly DevtoolsLocalTableDetail[];
   readonly preloadCount: number;
-  /** Passive scheduler & warm-cache snapshot (reading never starts or retains queries). */
   readonly scheduler?: DevtoolsSchedulerSnapshot;
-  /** Optional passive navigation lane history records. */
   readonly navigationHistory?: readonly DevtoolsNavigationRecord[];
 }
 
@@ -224,40 +252,24 @@ export interface DevtoolsClientLike {
 }
 
 export interface MountDevtoolsOptions {
-  /** DOM target to append the overlay into (defaults to `document.body`). */
   readonly target?: Element | string;
-  /** Open the drawer initially. Defaults to `false` (floating launcher). */
   readonly initiallyOpen?: boolean;
-  /** Maximum rolling event waterfall entries. Defaults to `100`. */
   readonly maxEvents?: number;
-  /** Initial corner position of the floating launcher. Defaults to `"bottom-right"`. */
   readonly position?: "bottom-right" | "bottom-left";
-  /** Color theme. Defaults to saved preference, or `"dark"`. */
   readonly theme?: "dark" | "light" | "system";
-  /** Optional external TraceRecorder to share with Vite DevTools / CLI adapters. */
   readonly recorder?: TraceRecorder;
-  /** Optional router outlet handle for passive Navigation lane inspection. */
   readonly outlet?: DevtoolsOutletLike;
 }
 
 export interface DevtoolsHandle {
-  /** Shared passive TraceEvent v1 recorder. */
   readonly recorder: TraceRecorder;
-  /** Force a snapshot refresh from `client.inspect()`. */
   refresh(): void;
-  /** Toggle drawer open/closed state. */
   setOpen(open: boolean): void;
-  /** Current open state. */
   isOpen(): boolean;
-  /** Switch color theme (`"dark"` or `"light"`). */
   setTheme(theme: "dark" | "light"): void;
-  /** Current active theme. */
   getTheme(): "dark" | "light";
-  /** Inspect a DOM node using the WeakMap attribution registry. */
   inspectNode(node: Node | null): DomAttributionChain | undefined;
-  /** Export a sanitized, JSON-safe TraceEvent v1 trace bundle. */
   exportTrace(): RedactedTraceExport;
-  /** Remove the overlay and detach all listeners. */
   unmount(): void;
 }
 
@@ -272,411 +284,261 @@ type TabKey = "cuts" | "scheduler" | "state" | "events";
 type EventFilter = "all" | "writes" | "views" | "errors";
 type Child = Node | string | number | false | null | undefined | readonly Child[];
 
-const THEME_STORAGE_KEY = "uivm:devtools:theme";
-const POS_STORAGE_KEY = "uivm:devtools:pos";
+const THEME_KEY = "uivm:devtools:theme";
+const POS_KEY = "uivm:devtools:pos";
+const TABS = [["cuts", "Queries"], ["scheduler", "Loading"], ["state", "State"], ["events", "Activity"]] as const;
 
-/* Tailwind Zinc palette (dark + light) with restrained emerald/amber/red status tokens. */
-const CSS = `
-[data-uivm-devtools],[data-uivm-devtools] *{box-sizing:border-box}
-[data-uivm-devtools]{--bg:#09090b;--sf:#18181b;--hv:#27272a;--bd:#27272a;--bh:#3f3f46;--tx:#f4f4f5;--st:#fafafa;--mu:#a1a1aa;--dm:#71717a;--cd:#050507;--cf:#d4d4d8;--ok:#34d399;--wn:#fbbf24;--er:#f87171;--d1:#10b981;--d2:#f59e0b;--d3:#ef4444;--sh:0 16px 40px rgba(0,0,0,.55)}
-[data-uivm-devtools][data-theme="light"]{--bg:#fff;--sf:#fafafa;--hv:#f4f4f5;--bd:#e4e4e7;--bh:#d4d4d8;--tx:#18181b;--st:#09090b;--mu:#52525b;--dm:#71717a;--cd:#f4f4f5;--cf:#27272a;--ok:#059669;--wn:#d97706;--er:#dc2626;--sh:0 12px 32px rgba(9,9,11,.12),0 1px 3px rgba(9,9,11,.06)}
-.uvdt-root{position:fixed;z-index:999999;font:12px system-ui,-apple-system,sans-serif;color:var(--tx);contain:layout style}
-.uvdt-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.uvdt-pill,.uvdt-grip,.uvdt-tab,.uvdt-seg{display:inline-flex;align-items:center}
-.uvdt-hdr,.uvdt-prof-bar,.uvdt-row,.uvdt-bar,.uvdt-sec,.uvdt-top{display:flex;align-items:center}
-.uvdt-hdr,.uvdt-prof-bar,.uvdt-bar,.uvdt-sec,.uvdt-top{justify-content:space-between}
-.uvdt-pill{gap:8px;background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:6px 11px;cursor:grab;font:inherit;box-shadow:var(--sh);user-select:none;touch-action:none}
-.uvdt-pill:hover{background:var(--sf);border-color:var(--bh)}
-.uvdt-pill.drag,.uvdt-hdr.drag{cursor:grabbing}
-.uvdt-grip{color:var(--dm);flex:none}
-.uvdt-grip svg{display:block}
-.uvdt-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--d1)}
-.uvdt-dot.warn{background:var(--d2)}
-.uvdt-dot.off{background:var(--d3)}
-.uvdt-brand{font-weight:600;color:var(--st)}
-.uvdt-muted,.uvdt-sub,.uvdt-sub-r{color:var(--mu)}
-.uvdt-dim,.uvdt-stat-l,.uvdt-empty{color:var(--dm)}
-.uvdt-ok{color:var(--ok)}
-.uvdt-warn{color:var(--wn)}
-.uvdt-err{color:var(--er)}
-.uvdt-panel{width:460px;max-width:94vw;max-height:74vh;display:flex;flex-direction:column;background:var(--bg);border:1px solid var(--bd);border-radius:10px;box-shadow:var(--sh);overflow:hidden}
-.uvdt-panel.wide{width:660px}
-.uvdt-hdr,.uvdt-prof-bar{gap:8px;background:var(--sf);border-bottom:1px solid var(--bd)}
-.uvdt-hdr{padding:9px 12px;cursor:grab;user-select:none;touch-action:none}
-.uvdt-prof-bar,.uvdt-btn,.uvdt-cnt,.uvdt-sub,.uvdt-sub-r,.uvdt-stat-v,.uvdt-pre,.uvdt-seg-btn,.uvdt-ev-row,.uvdt-tbl,.uvdt-chain-step{font-size:11px}
-.uvdt-prof-bar{padding:5px 12px}
-.uvdt-row{gap:7px;min-width:0}
-.uvdt-btn,.uvdt-tab,.uvdt-seg-btn{background:transparent;cursor:pointer;font:inherit}
-.uvdt-btn{color:var(--mu);border:1px solid transparent;border-radius:5px;padding:3px 7px}
-.uvdt-btn:hover,.uvdt-btn.on{background:var(--hv);color:var(--st)}
-.uvdt-btn.on{border-color:var(--bh)}
-.uvdt-btn.rec{color:var(--er);border-color:var(--er)}
-.uvdt-insp{margin:8px 12px 0;padding:8px 10px;border:1px solid var(--bh);border-radius:8px;background:var(--sf)}
-.uvdt-chain{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding-top:6px;border-top:1px solid var(--bd)}
-.uvdt-chain-step{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px}
-.uvdt-hl{position:fixed;pointer-events:none;z-index:999998;border:2px solid #10b981;background:rgba(16,185,129,.12);border-radius:3px}
-.uvdt-tabs{display:flex;gap:14px;padding:0 12px;background:var(--bg);border-bottom:1px solid var(--bd)}
-.uvdt-tab{color:var(--dm);border:none;border-bottom:2px solid transparent;padding:8px 2px;margin-bottom:-1px;font-weight:500;gap:5px}
-.uvdt-tab:hover{color:var(--tx)}
-.uvdt-tab.on{color:var(--st);border-bottom-color:var(--st)}
-.uvdt-cnt{color:var(--dm);font-weight:400}
-.uvdt-tab.on .uvdt-cnt{color:var(--mu)}
-.uvdt-body{padding:10px 12px;overflow-y:auto;flex:1;line-height:1.45}
-.uvdt-bar{gap:8px;margin-bottom:8px}
-.uvdt-in{flex:1;background:var(--sf);color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:5px 9px;font:inherit;outline:none}
-.uvdt-in::placeholder{color:var(--dm)}
-.uvdt-in:focus{border-color:var(--bh)}
-.uvdt-sec{font-size:11px;font-weight:500;color:var(--dm);margin:12px 0 6px}
-.uvdt-sec:first-child{margin-top:0}
-.uvdt-list,.uvdt-status,.uvdt-seg{border:1px solid var(--bd);background:var(--sf)}
-.uvdt-list,.uvdt-status{border-radius:8px}
-.uvdt-list{overflow:hidden}
-.uvdt-card,.uvdt-ev{border-bottom:1px solid var(--bd)}
-.uvdt-card:last-child,.uvdt-ev:last-child{border-bottom:none}
-.uvdt-ch{display:flex;flex-direction:column;gap:3px;padding:8px 10px;cursor:pointer;user-select:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
-.uvdt-ch:active,.uvdt-ev:active,.uvdt-tr:active{background:var(--hv)}
-@media(hover:hover){.uvdt-ch:hover,.uvdt-ev:hover,.uvdt-tr:hover{background:var(--hv)}}
-.uvdt-top{gap:10px}
-.uvdt-name{font-weight:500;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.uvdt-chev{color:var(--dm);font-size:10px;width:10px;flex:none}
-.uvdt-sub{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding-left:17px}
-.uvdt-sub-r{white-space:nowrap;flex:none}
-.uvdt-exp{padding:8px 10px 10px;border-top:1px solid var(--bd);background:var(--bg)}
-.uvdt-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--bd)}
-.uvdt-kv-row{display:flex;flex-direction:column;gap:1px}
-.uvdt-stat-l,.uvdt-tbl th{font-size:10px}
-.uvdt-stat-v{color:var(--tx)}
-.uvdt-pre{margin:0;padding:8px;border-radius:6px;background:var(--cd);border:1px solid var(--bd);color:var(--cf);max-height:210px;overflow:auto;white-space:pre-wrap;word-break:break-word}
-.uvdt-status{padding:9px 10px;margin-bottom:10px}
-.uvdt-sgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--bd)}
-.uvdt-seg{gap:2px;border-radius:6px;padding:2px}
-.uvdt-seg-btn{color:var(--mu);border:none;border-radius:4px;padding:2px 8px}
-.uvdt-seg-btn:hover{color:var(--st)}
-.uvdt-seg-btn.on{background:var(--hv);color:var(--st);font-weight:500}
-.uvdt-ev{padding:6px 8px;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
-.uvdt-ev-row{display:flex;align-items:baseline;gap:8px}
-.uvdt-ev-type{font-weight:500;flex:none}
-.uvdt-tbl{width:100%;border-collapse:collapse}
-.uvdt-tbl th,.uvdt-tbl td{padding:5px 7px;text-align:left;border-bottom:1px solid var(--bd);vertical-align:top}
-.uvdt-tbl th{font-weight:500;color:var(--dm);background:var(--sf)}
-.uvdt-tbl tr:last-child td{border-bottom:none}
-.uvdt-tr{cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
-.uvdt-tr-exp td{padding:8px 10px;background:var(--bg)}
-.uvdt-empty{text-align:center;padding:20px 8px}
-@media(max-width:640px){
-[data-uivm-devtools][data-open="true"]{left:0!important;right:0!important;top:auto!important;bottom:0!important;width:100vw}
-[data-uivm-devtools][data-open="true"] .uvdt-panel{width:100vw!important;max-width:100vw!important;height:74dvh;max-height:calc(100dvh - 48px - env(safe-area-inset-top));border-radius:14px 14px 0 0;border-left:none;border-right:none;border-bottom:none;padding-bottom:env(safe-area-inset-bottom)}
-.uvdt-pill{padding:5px 9px;gap:6px;font-size:11px;max-width:calc(100vw - 20px)}
-.uvdt-pill .uvdt-mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.uvdt-hdr{cursor:default;padding:8px 10px;gap:6px}
-.uvdt-hdr .uvdt-dim{display:none}
-[data-uivm-devtools-wide]{display:none}
-.uvdt-btn{min-height:28px;padding:4px 8px}
-.uvdt-tabs{overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;gap:12px;padding:0 10px}
-.uvdt-tabs::-webkit-scrollbar{display:none}
-.uvdt-tab{flex:none;white-space:nowrap;padding:9px 2px}
-.uvdt-prof-bar{flex-wrap:wrap;gap:6px;padding:6px 10px}
-.uvdt-body{padding:8px 10px;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
-.uvdt-bar{flex-wrap:wrap;gap:6px}
-.uvdt-in{font-size:16px;min-height:34px}
-.uvdt-sgrid{grid-template-columns:repeat(2,minmax(0,1fr))}
-.uvdt-tbl{display:block;overflow-x:auto}
-}
-`;
+const CSS =
+  '[data-uivm-devtools],[data-uivm-devtools] *{box-sizing:border-box}' +
+  '[data-uivm-devtools]{--b:#09090b;--s:#18181b;--h:#27272a;--d:#27272a;--e:#3f3f46;--t:#f4f4f5;--k:#fafafa;--m:#a1a1aa;--z:#71717a;--g:#34d399;--w:#fbbf24;--r:#f87171;--x:0 16px 40px rgba(0,0,0,.55)}' +
+  '[data-uivm-devtools][data-theme="light"]{--b:#fff;--s:#fafafa;--h:#f4f4f5;--d:#e4e4e7;--e:#d4d4d8;--t:#18181b;--k:#09090b;--m:#52525b;--z:#71717a;--g:#059669;--w:#d97706;--r:#dc2626;--x:0 12px 32px rgba(9,9,11,.12)}' +
+  '[data-uivm-devtools] button,[data-uivm-devtools] input{font:inherit}' +
+  '.u-rt{position:fixed;z-index:999999;font:12px system-ui,-apple-system,sans-serif;color:var(--t);contain:layout style}' +
+  '.u-m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}' +
+  '.u-pl,.u-gr,.u-tb,.u-sg{display:inline-flex;align-items:center}' +
+  '.uvdt-hdr,.u-pb,.u-r,.u-br,.u-sc,.u-tp,.u-ts,.uvdt-ev-row,.u-cs,.u-sb{display:flex}' +
+  '.uvdt-hdr,.u-pb,.u-r,.u-br,.u-sc,.u-tp{align-items:center;gap:8px}' +
+  '.uvdt-hdr,.u-pb,.u-br,.u-sc,.u-tp{justify-content:space-between}' +
+  '.u-pn,.uvdt-body,.uvdt-ch,.u-ch2,.u-kv{display:flex;flex-direction:column}' +
+  '.u-pl,.u-pn{background:var(--b);border:1px solid var(--d);box-shadow:var(--x)}' +
+  '.u-pl,.uvdt-hdr,.uvdt-ch,.u-de summary{user-select:none}' +
+  '.u-pl,.uvdt-hdr{cursor:grab;touch-action:none}' +
+  '.u-pl{gap:7px;color:var(--t);border-radius:8px;padding:6px 11px}.u-pl:hover{background:var(--s);border-color:var(--e)}' +
+  '.drag{cursor:grabbing!important}.u-gr{color:var(--z);flex:none}.u-gr svg{display:block}' +
+  '.u-dt,.u-cv,.u-sr,.u-et,.u-tb,.uvdt-body>*{flex:none}' +
+  '.u-dt{width:7px;height:7px;border-radius:50%;background:var(--g)}.u-dt.w{background:var(--w)}.u-dt.o{background:var(--r)}' +
+  '.u-bd{font-weight:600;color:var(--k)}' +
+  '.u-mu,.u-sb,.u-sr,.u-bt,.u-sb2,.u-de summary{color:var(--m)}' +
+  '.u-dm,.u-sl,.u-em,.u-tb,.u-cn,.u-sc,.u-cv{color:var(--z)}' +
+  '.u-ok{color:var(--g)}.u-wn{color:var(--w)}.u-er{color:var(--r)}' +
+  '.u-pn{width:460px;max-width:94vw;max-height:74vh;border-radius:10px}.u-pn.w{width:660px}' +
+  '.u-pn,.uvdt-list,.u-nm{overflow:hidden}' +
+  '.uvdt-hdr,.u-pb,.u-ts,.u-cd,.u-ev,.u-gr2{border-bottom:1px solid var(--d)}' +
+  '.u-ch2,.u-ex,.u-sg2{border-top:1px solid var(--d)}' +
+  '.uvdt-hdr,.u-pb{background:var(--s)}.uvdt-hdr{padding:9px 12px}.u-pb{padding:5px 12px}' +
+  '.u-pb,.u-bt,.u-cn,.u-sb,.u-sr,.u-sv,.u-pr,.u-sb2,.uvdt-ev-row,.u-cs,.u-de summary,.u-nt,.u-sc{font-size:11px}' +
+  '.u-r,.u-kv{min-width:0}.u-bt,.u-tb,.u-sb2{background:transparent;cursor:pointer}' +
+  '.u-bt{border:1px solid transparent;border-radius:5px;padding:3px 7px}' +
+  '.u-bt:hover,.u-bt.on,.u-sb2.on,.uvdt-ch:hover,.u-ev:hover{background:var(--h)}' +
+  '.u-bt:hover,.u-bt.on,.u-sb2.on,.u-tb.on{color:var(--k)}' +
+  '.u-bt.on{border-color:var(--e)}.u-bt.rec{color:var(--r);border-color:var(--r)}' +
+  '[data-uivm-devtools] :focus-visible{outline:2px solid var(--g);outline-offset:-2px;border-radius:4px}' +
+  '.u-iw{order:-1}' +
+  '.u-in,.u-st,.uvdt-list,.u-sg,.u-fi{border:1px solid var(--d);background:var(--s);border-radius:8px}' +
+  '.u-in,.u-st{padding:8px 10px;margin-bottom:10px}.u-in{border-color:var(--e)}' +
+  '.u-ch2{gap:4px;margin-top:6px;padding-top:6px}' +
+  '.u-cs,.u-sb,.uvdt-ev-row,.u-sv,.u-pr{overflow-wrap:anywhere}' +
+  '.u-cs,.u-sb,.uvdt-ev-row{flex-wrap:wrap;gap:4px 8px}' +
+  '.u-hl{position:fixed;pointer-events:none;z-index:999998;border:2px solid #10b981;background:rgba(16,185,129,.12);border-radius:3px}' +
+  '.u-ts{gap:14px;padding:0 12px}' +
+  '.u-tb{border:none;border-bottom:2px solid transparent;padding:8px 2px;margin-bottom:-1px;gap:5px}' +
+  '.u-tb:hover,.u-nm,.u-sv,.u-pr,.u-fi,.u-de[open] summary{color:var(--t)}.u-tb.on{border-bottom-color:var(--k)}.u-cn{font-weight:400}' +
+  '.u-tb,.u-sc,.u-nm,.u-sb2.on,.u-et{font-weight:500}' +
+  '.uvdt-body{padding:10px 12px;overflow-y:auto;flex:1;line-height:1.45}' +
+  '.u-br{margin-bottom:8px}.u-fi{flex:1;padding:5px 9px;outline:none}.u-fi:focus{border-color:var(--e)}' +
+  '.u-fi,.u-pr,.u-sg{border-radius:6px}' +
+  '.u-sc{margin:12px 0 6px}.u-sc:first-child{margin-top:0}' +
+  '.u-cd:last-child,.u-ev:last-child{border-bottom:none}' +
+  '.uvdt-ch,.u-ev,.u-de summary{cursor:pointer}.uvdt-ch{gap:3px;padding:8px 10px}' +
+  '.u-nm,.u-sr,.u-tb{white-space:nowrap}.u-nm{text-overflow:ellipsis}' +
+  '.u-cv,.u-sl{font-size:10px}.u-cv{width:10px}.u-sb{padding-left:17px}' +
+  '.u-ex{padding:8px 10px 10px;background:var(--b)}' +
+  '.u-gr2,.u-sg2{display:grid;gap:6px 10px}.u-gr2{grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:8px;padding-bottom:8px}' +
+  '.u-kv{gap:1px}.u-de[open] summary{margin-bottom:4px}' +
+  '.u-pr{margin:4px 0 0;padding:8px;background:var(--s);border:1px solid var(--d);max-height:210px;overflow:auto;white-space:pre-wrap}' +
+  '.u-sg2{grid-template-columns:repeat(4,minmax(0,1fr));margin-top:8px;padding-top:8px}' +
+  '.u-sg{gap:2px;padding:2px}.u-sb2{border:none;border-radius:4px;padding:2px 8px}' +
+  '.u-ev{padding:6px 8px}.uvdt-ev-row{align-items:baseline}.u-em{text-align:center;padding:20px 8px}.u-nt{margin:4px 0 8px}' +
+  '@media(max-width:640px){' +
+  '.u-rt[data-open="true"]{inset:auto 0 0!important;width:100vw}' +
+  '.u-rt[data-open="true"] .u-pn{width:100%!important;max-width:none!important;height:74dvh;max-height:calc(100dvh - 48px);border-radius:14px 14px 0 0;border:none;border-top:1px solid var(--d)}' +
+  '.u-pl{max-width:calc(100vw - 20px)}.uvdt-hdr{cursor:default;padding:8px 10px}.uvdt-hdr .u-dm,[data-uivm-devtools-wide]{display:none}' +
+  '.u-bt,.u-sb2{min-height:34px;padding:5px 9px}.u-ts{overflow-x:auto;padding:0 10px}.u-tb,.u-fi{min-height:36px}' +
+  '.uvdt-ch{padding:10px}.u-nm,.u-sr{white-space:normal;overflow-wrap:anywhere;flex:auto}.uvdt-hdr,.uvdt-hdr .u-r,.u-pb,.u-br{flex-wrap:wrap}.uvdt-body{padding:8px 10px;overscroll-behavior:contain}' +
+  '[data-uivm-devtools] input{font-size:16px}.u-sg2{grid-template-columns:repeat(2,minmax(0,1fr))}}';
 
-function append(parent: Node, child: Child): void {
-  if (child === false || child === null || child === undefined) return;
-  if (Array.isArray(child)) {
-    for (const c of child) append(parent, c);
-    return;
-  }
-  parent.appendChild(
-    typeof child === "string" || typeof child === "number" ? document.createTextNode(String(child)) : (child as Node),
-  );
+function append(p: Node, ch: Child): void {
+  if (ch === false || ch == null) return;
+  if (Array.isArray(ch)) return void ch.forEach((c) => append(p, c));
+  p.appendChild(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : (ch as Node));
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  props?: Record<string, unknown>,
-  children?: Child,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, props?: Record<string, unknown>, ch?: Child): HTMLElementTagNameMap[K] {
+  const n = document.createElement(tag);
   if (props) {
     for (const [k, v] of Object.entries(props)) {
       if (v === undefined || v === null || v === false) continue;
-      if (k === "class") node.className = String(v);
-      else if (k === "style") node.setAttribute("style", String(v));
-      else if (k === "onClick" && typeof v === "function") node.addEventListener("click", v as EventListener);
-      else if (k === "onInput" && typeof v === "function") node.addEventListener("input", v as EventListener);
-      else if (k === "onKeyDown" && typeof v === "function") node.addEventListener("keydown", v as EventListener);
-      else node.setAttribute(k, v === true ? "" : String(v));
+      if (k.startsWith("on")) n.addEventListener(k.slice(2).toLowerCase(), v as EventListener);
+      else n.setAttribute(k, v === true ? "" : String(v));
     }
   }
-  if (children !== undefined) append(node, children);
-  return node;
+  if (ch !== undefined) append(n, ch);
+  return n;
 }
 
 const div = (c?: string, ch?: Child, p?: Record<string, unknown>) => el("div", c ? { class: c, ...p } : p, ch);
 const sp = (c?: string, ch?: Child) => el("span", c ? { class: c } : undefined, ch);
 const mkBtn = (label: Child, onClick: (e: Event) => void, p?: Record<string, unknown>) =>
-  el("button", { type: "button", class: "uvdt-btn", onClick, ...p }, label);
-const expProps = (isExp: boolean, onToggle: () => void) => ({
-  role: "button",
-  tabindex: "0",
-  "aria-expanded": isExp ? "true" : "false",
+  el("button", { type: "button", class: "u-bt", onClick, ...p }, label);
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const cap = (s?: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : "");
+const unref = (t: unknown) => (t as { unref?: () => void } | undefined)?.unref?.();
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+const show = (e: HTMLElement, on: boolean) => (e.style.display = on ? "" : "none");
+const aria = (e: HTMLElement, k: string, on: boolean) => e.setAttribute(k, on ? "true" : "false");
+const join = (...a: readonly unknown[]) => a.filter(Boolean).join(" · ");
+const sec = (a: string, b?: string) => div("u-sc", b ? [sp("", a), sp("", b)] : sp("", a));
+const statCell = (l: string, v: string) => div("u-kv", [div("u-sl", l), div("u-sv u-m", v)]);
+type KvItem = readonly [string, string] | false | "" | null | undefined;
+const kv = (l: string, v?: string | readonly string[]): KvItem =>
+  typeof v === "string" ? (v ? [l, v] : false) : v?.length ? [l, v.join(", ")] : false;
+const kvGrid = (pairs: readonly KvItem[]) => {
+  const cs = pairs.filter((x): x is readonly [string, string] => Boolean(x)).map(([l, v]) => statCell(l, v));
+  return cs.length > 0 && div("u-gr2", cs);
+};
+const listen = (t: EventTarget, evs: readonly [string, EventListener][], capture?: boolean) => {
+  for (const [k, fn] of evs) t.addEventListener(k, fn, capture);
+  return () => { for (const [k, fn] of evs) t.removeEventListener(k, fn, capture); };
+};
+const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const expProps = (key: string, isExp: boolean, onToggle: () => void, extra?: Record<string, unknown>) => ({
+  role: "button", tabindex: "0", "aria-expanded": isExp ? "true" : "false", "data-uivm-focus": key,
   onClick: onToggle,
-  onKeyDown: (e: KeyboardEvent) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      onToggle();
-    }
-  },
+  onKeyDown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") (e.preventDefault(), onToggle()); },
+  ...extra,
 });
 
-function readStorage(key: string): string | null {
+const stor = (k: string, v?: string): string | null => {
   try {
-    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
-  } catch {
-    return null;
-  }
-}
+    if (v !== undefined) return (localStorage.setItem(k, v), null);
+    return localStorage.getItem(k);
+  } catch { return null; }
+};
 
-function writeStorage(key: string, value: string): void {
-  try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
-  } catch {
-    /* ignore */
-  }
-}
+const safeJson = (v: unknown, space = 2): string => JSON.stringify(redactTraceValue(v), null, space) ?? "";
 
-function resolveInitialTheme(opt?: "dark" | "light" | "system"): Theme {
-  if (opt === "dark" || opt === "light") return opt;
-  const saved = readStorage(THEME_STORAGE_KEY);
-  if (saved === "dark" || saved === "light") return saved;
-  if (opt === "system" && typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-  }
-  return "dark";
-}
-
-function safeJson(value: unknown, space = 2): string {
-  try {
-    return JSON.stringify(redactTraceValue(value), null, space) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
-
-function compactValue(value: unknown, maxLen = 40): string {
-  if (value === undefined) return "undefined";
-  if (value === null) return "null";
-  if (typeof value === "string") {
-    const s = value.length > maxLen ? `${value.slice(0, maxLen - 1)}…` : value;
-    return JSON.stringify(s);
-  }
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (typeof value === "bigint") return `${value.toString()}n`;
-  const raw = safeJson(value, 0);
-  return raw.length > maxLen ? `${raw.slice(0, maxLen - 1)}…` : raw;
+function compactVal(v: unknown, max = 40): string {
+  const s = redactTraceValue(v);
+  if (typeof s === "string") return JSON.stringify(s.length > max ? `${s.slice(0, max - 1)}…` : s);
+  if (s == null || typeof s !== "object") return String(s);
+  const r = JSON.stringify(s) ?? String(s);
+  return r.length > max ? `${r.slice(0, max - 1)}…` : r;
 }
 
 function formatParams(params: Record<string, readonly unknown[]>): Array<[string, string]> {
-  const out: Array<[string, string]> = [];
-  for (const [k, vals] of Object.entries(params)) {
-    const label = k.includes(".") ? k.slice(k.lastIndexOf(".") + 1) : k;
-    const display = vals.length === 1 ? compactValue(vals[0], 24) : compactValue(vals, 24);
-    out.push([label, display]);
-  }
-  return out;
+  const s = redactTraceValue(params);
+  return isRec(s)
+    ? Object.entries(s).map(([k, vals]) => {
+        const a = Array.isArray(vals) ? vals : [vals];
+        return [k.slice(k.lastIndexOf(".") + 1), compactVal(a.length === 1 ? a[0] : a, 24)];
+      })
+    : [];
 }
 
-function placementLabel(placement: string): string {
-  if (placement === "local") return "Local";
-  if (placement === "split") return "Split";
-  return "Server";
+async function copyText(btn: HTMLButtonElement, text: string, idle: string): Promise<void> {
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    ok = true;
+  } catch {}
+  if (!btn.isConnected) return;
+  btn.textContent = ok ? "Copied" : "Copy failed";
+  unref(setTimeout(() => { if (btn.isConnected) btn.textContent = idle; }, 1500));
 }
 
-function summarizeEvent(event: DevtoolsClientEvent): string {
-  switch (event.type) {
-    case "cut:mount":
-      return `${event.view ?? event.cutId ?? ""}${event.fromPreload ? " (preloaded)" : ""}`;
-    case "cut:frame":
-      return `${event.view ?? event.cutId ?? ""} · ${event.deltaCount ?? 0} delta(s) · wm:${String(event.watermark ?? 0n)}`;
-    case "cut:params":
-      return `${event.view ?? event.cutId ?? ""} params updated`;
-    case "cut:dispose":
-      return `${event.view ?? event.cutId ?? ""} unmounted`;
-    case "mutation:send":
-      return `#${event.clientSeq ?? "?"} ${event.op ?? ""} ${event.table ?? ""}:${event.key ?? ""}`;
-    case "mutation:ack": {
-      const outcome = event.ok
-        ? "Saved"
-        : event.conflict || event.errorTag === "IvmConflictError"
-          ? "Conflict"
-          : "Rejected";
-      return `${outcome} #${event.clientSeq ?? "?"} ${event.table ?? ""}:${event.key ?? ""} · wm:${String(event.watermark ?? 0n)}`;
-    }
-    case "action:send":
-      return `#${event.clientSeq ?? "?"} ${event.action ?? ""}`;
-    case "action:ack": {
-      const outcome = event.ok ? "OK" : event.errorTag ? `Err:${event.errorTag}` : "Rejected";
-      return `${outcome} #${event.clientSeq ?? "?"} ${event.action ?? ""} · wm:${String(event.watermark ?? 0n)}`;
-    }
-    case "session:reset":
-      return "Session reset & caches cleared";
-    default:
-      return /^(?:preload|scheduler|transition):/.test(event.type)
-        ? `${event.view ?? event.cutId ?? "job"} · ${event.type}`
-        : safeJson(redactTraceValue(event), 0);
-  }
-}
-
-const fmtBytes = (n = 0): string => (n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`);
-
-const schedTone = (s: string): string =>
-  /^(?:active|running|promoted|completed|committed)$/i.test(s)
-    ? "uvdt-ok"
-    : /^(?:suspended|parked|holding|fallback)$/i.test(s)
-      ? "uvdt-warn"
-      : /^(?:failed|cancelled|superseded|error)$/i.test(s)
-        ? "uvdt-err"
-        : "uvdt-muted";
+const ST_LBL: Record<string, string> = {
+  suspended: "Paused", parked: "Cached for reuse", running: "Loading", dispatching: "Loading", completed: "Ready",
+  holding: "Waiting", fallback: "Showing fallback", committed: "Ready", superseded: "Replaced", error: "Failed",
+};
+const stLbl = (s?: string, fb = "") => (s && ST_LBL[s]) || cap(s) || fb;
+const placeLbl = (p: string) => (p === "local" ? "Local" : p === "split" ? "Server + browser" : "Server");
+const prioLbl = (p?: string) => (p === "user-visible" ? "User-visible" : cap(p));
+const fmtBytes = (n = 0) => (n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`);
+const fmtList = (a: readonly string[]) => (a.length <= 2 ? a.join(", ") : `${a.slice(0, 2).join(", ")} +${a.length - 2}`);
+const tone = (s: string) =>
+  /^(act|run|pro|com)/i.test(s) ? "u-ok" : /^(sus|par|hol|fal|war|sta)/i.test(s) ? "u-wn" : /^(fai|can|sup|err)/i.test(s) ? "u-er" : "u-mu";
 
 function redactParamLabel(params?: Readonly<Record<string, unknown>>, redacted?: boolean): string {
-  if (redacted) return "params:[redacted]";
+  if (redacted) return "params [redacted]";
   if (!params) return "";
-  const keys = Object.keys(redactTraceValue(params) as Record<string, unknown>);
-  return keys.length ? `params(${keys.join(",")}):[redacted]` : "params:[redacted]";
+  const s = redactTraceValue(params);
+  const ks = isRec(s) ? Object.keys(s) : [];
+  return ks.length ? `params(${ks.join(",")}) [redacted]` : "params [redacted]";
 }
 
-function eventToneClass(event: DevtoolsClientEvent): string {
-  if (event.type === "session:reset") return "uvdt-warn";
-  if ((event.type === "mutation:ack" || event.type === "action:ack") && event.ok === false) return "uvdt-err";
-  if (event.type === "mutation:ack" || event.type === "action:ack") return "uvdt-ok";
-  if (event.type === "mutation:send" || event.type === "action:send") return "uvdt-warn";
-  return "uvdt-muted";
-}
-
-function matchesEventFilter(event: DevtoolsClientEvent, filter: EventFilter): boolean {
-  if (filter === "all") return true;
-  if (filter === "writes") return event.type.startsWith("mutation:") || event.type.startsWith("action:");
-  if (filter === "views") return event.type.startsWith("cut:");
-  return (
-    event.type === "session:reset" ||
-    ((event.type === "mutation:ack" || event.type === "action:ack") && event.ok === false)
-  );
-}
-
-function describeHalf(half: {
-  readonly joins: readonly unknown[];
-  readonly includes: readonly unknown[];
-  readonly limit?: { readonly count: number; readonly overscan: number };
-}): string {
-  const parts: string[] = [];
-  if (half.joins.length > 0) parts.push(`${half.joins.length} join${half.joins.length === 1 ? "" : "s"}`);
-  if (half.includes.length > 0) parts.push(`${half.includes.length} include${half.includes.length === 1 ? "" : "s"}`);
-  if (half.limit) parts.push(`limit ${half.limit.count} (+${half.limit.overscan})`);
-  return parts.length > 0 ? parts.join(" · ") : "direct scan";
-}
-
-/**
- * Fast, low-allocation fingerprint for the currently visible tab only.
- * Avoids eagerly evaluating lazy `sampleRows` getters on collapsed cards.
- */
-function tabFingerprint(
-  snap: DevtoolsInspectSnapshot,
-  activeTab: TabKey,
-  expanded: ReadonlySet<string>,
-  navRecords?: readonly DevtoolsNavigationRecord[],
-): string {
-  const st = snap.status;
-  let out = `${snap.lastWatermark}|${st?.online ?? 1}|${st?.queuedMutations ?? 0}|${st?.pendingMutations ?? 0}|${snap.preloadCount}|${snap.pendingMutations.length}`;
-  if (activeTab === "cuts") {
-    for (const c of snap.activeCuts) {
-      out += `|c:${c.cutId}:${c.watermark}:${c.stats.visible}:${c.stats.nestedStreams}:${c.stats.nestedEntries}:${c.stats.mirrorRows}:${safeJson(c.params, 0)}`;
-      if (expanded.has(`cut:${c.cutId}`)) out += `:${safeJson(c.sampleRows, 0)}`;
-    }
-    if (snap.derivedViews) {
-      for (const d of snap.derivedViews) {
-        out += `|d:${d.name}:${d.visible ?? ""}`;
-        if (d.kind === "value" || expanded.has(`derived:${d.name}`)) out += `:${safeJson(d.sample, 0)}`;
-      }
-    }
-  } else if (activeTab === "scheduler") {
-    const sch = snap.scheduler, m = sch?.metrics;
-    out += `|s:${snap.activeCuts.length}:${sch?.activeHolds ?? sch?.activeHoldReasons}:${m?.prefetchedBytesUsed}:${m?.unusedBytesEvicted ?? m?.prefetchedBytesWasted}:${m?.activeCuts}:${m?.parkedCuts ?? sch?.cache?.parkedViews}`;
-    if (sch) for (const j of sch.jobs) {
-      const js = j.status ?? j;
-      out += `|j:${j.id}:${js.state}:${j.confirmedRows ?? js.loadedRows}/${js.targetRows ?? j.requestedLimit}:${j.effectivePriority}:${j.promotionReason}:${js.reason}:${js.bytes}`;
-    }
-    const n = navRecords?.at(-1);
-    if (n) out += `|n:${navRecords!.length}:${n.navigationId}:${n.phase}:${n.outcome}:${n.holdRemainingMs}:${n.timeToShellMs}:${n.timeToUsableMs}:${n.indicatorVisible ?? n.indicatorShown}:${n.skeletonVisible ?? n.fallbackRevealed}:${n.pendingRequired?.length}:${n.pendingDeferred?.length}:${n.supersessionReason}`;
-  } else if (activeTab === "state") {
-    for (const m of snap.pendingMutations) out += `|m:${m.clientSeq}:${m.op}:${m.table}:${m.key}`;
-    const locals = snap.localTableDetails;
-    if (locals) {
-      for (const t of locals) {
-        out += `|l:${t.name}:${t.rows}:${t.readiness ?? ""}:${t.ownership ?? ""}:${t.execution ?? ""}:${t.singleton ? 1 : 0}:${String(t.persist)}:${t.broadcast ? 1 : 0}`;
-        if (t.singleton || expanded.has(`local:${t.name}`)) out += `:${safeJson(t.sampleRows, 0)}`;
-      }
-    } else {
-      for (const [k, v] of Object.entries(snap.localTables)) out += `|l:${k}:${v}`;
-    }
-  }
+function getPendingWrites(snap: DevtoolsInspectSnapshot): DevtoolsPendingWrite[] {
+  const out: DevtoolsPendingWrite[] = [], seen = new Set<string>();
+  const add = (w: DevtoolsPendingWrite, fb: "mutation" | "action") => {
+    const kind = w.kind ?? (w.action && !w.table ? "action" : fb);
+    const id = `${kind}:${w.clientSeq}`;
+    if (!seen.has(id)) (seen.add(id), out.push({ ...w, kind }));
+  };
+  for (const m of snap.pendingMutations) add(m, "mutation");
+  for (const a of snap.pendingActions ?? []) add(a, "action");
   return out;
 }
 
-const dotCls = (online: boolean, pending: number): string =>
-  !online ? "uvdt-dot off" : pending > 0 ? "uvdt-dot warn" : "uvdt-dot";
-
-function renderDataBlock(title: string, data: unknown): HTMLElement {
-  const json = safeJson(data, 2);
-  const copyBtn = mkBtn("Copy", (e) => {
-    e.stopPropagation();
-    try {
-      void navigator.clipboard?.writeText(json);
-    } catch {}
-    copyBtn.textContent = "Copied";
-    const t = setTimeout(() => (copyBtn.textContent = "Copy"), 1200);
-    (t as { unref?: () => void }).unref?.();
-  });
-  return div("", [
-    div("uvdt-sec", [sp("", title), copyBtn], { style: "margin:0 0 5px" }),
-    el("pre", { class: "uvdt-pre uvdt-mono" }, json),
-  ]);
+function describeHalf(h: DevtoolsPlanHalf, agg?: boolean): string | null {
+  const f = (h.where?.length ?? 0) + (h.rootWhere?.length ?? 0);
+  const s = join(
+    f > 0 && plural(f, "filter"),
+    h.joins.length > 0 && plural(h.joins.length, "join"),
+    h.includes.length > 0 && plural(h.includes.length, "include"),
+    Boolean(h.orderBy?.length) && "sorted",
+    agg && "grouped",
+    h.limit && ((h.limit.overscan ?? 0) > 0
+      ? `${plural(h.limit.count, "row")} · ${h.limit.overscan} buffered`
+      : plural(h.limit.count, "row")),
+  );
+  return s || null;
 }
 
-function statCell(label: string, value: string): HTMLElement {
-  return div("uvdt-kv-row", [div("uvdt-stat-l", label), div("uvdt-stat-v uvdt-mono", value)]);
-}
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
-
-function loadSavedPos(): { x: number; y: number } | null {
-  const raw = readStorage(POS_STORAGE_KEY);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
-    if (typeof parsed.x === "number" && typeof parsed.y === "number" && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
-      return { x: parsed.x, y: parsed.y };
-    }
-  } catch {
-    /* ignore */
+function describeEvent(ev: DevtoolsClientEvent): [string, string] {
+  const wm = `Sync v${String(ev.watermark ?? 0n)}`, tgt = ev.action ?? `${ev.table ?? ""}${ev.key ? `:${ev.key}` : ""}`, v = ev.view ?? ev.cutId ?? "";
+  switch (ev.type) {
+    case "cut:mount": return [ev.fromPreload ? "Query reused preload" : "Query started", v];
+    case "cut:frame": return [`Received ${plural(ev.deltaCount ?? 0, "change")} · ${wm}`, v];
+    case "cut:params": return ["Query filters updated", v];
+    case "cut:dispose": return ["Query stopped", v];
+    case "mutation:send":
+    case "action:send": return [ev.type === "action:send" ? "Sent action" : "Sent update", `${ev.op ?? ""} ${tgt} (#${ev.clientSeq ?? "?"})`.trim()];
+    case "mutation:ack":
+    case "action:ack": return [ev.ok ? "Saved" : ev.conflict || ev.errorTag === "IvmConflictError" ? "Conflict" : ev.errorTag ? `Rejected (${ev.errorTag})` : "Rejected", `${tgt} · ${wm}`.trim()];
+    case "session:reset": return ["Session changed", "Activity cleared"];
+    default: return /^(?:preload|scheduler|transition):/.test(ev.type) ? [ev.type.replace(":", " · "), v] : [ev.type, safeJson(ev, 0)];
   }
-  return null;
+}
+
+const evTone = (ev: DevtoolsClientEvent) =>
+  ev.type === "session:reset" || ev.type.endsWith(":send") ? "u-wn" : ev.type.endsWith(":ack") ? (ev.ok === false ? "u-er" : "u-ok") : "u-mu";
+
+const matchEvFilter = (ev: DevtoolsClientEvent, f: EventFilter) =>
+  f === "all" ? true : f === "writes" ? ev.type.startsWith("mutation:") || ev.type.startsWith("action:") : f === "views" ? ev.type.startsWith("cut:") : ev.type.endsWith(":ack") && ev.ok === false;
+
+function tabFingerprint(s: DevtoolsInspectSnapshot, t: TabKey, navs?: readonly DevtoolsNavigationRecord[]): string {
+  const data = t === "cuts" ? [s.activeCuts, s.derivedViews]
+    : t === "scheduler" ? [s.activeCuts.length, s.scheduler, navs]
+    : [getPendingWrites(s), s.localTableDetails ?? s.localTables];
+  // Compare all records, even when there are more than the trace export limit.
+  return JSON.stringify(redactTraceValue([s.lastWatermark, s.status, s.preloadCount, data], {
+    maxArrayLength: Number.MAX_SAFE_INTEGER, maxStringLength: Number.MAX_SAFE_INTEGER, maxDepth: 12,
+  }));
+}
+
+const dotCls = (on: boolean, pend: number) => (!on ? "u-dt o" : pend > 0 ? "u-dt w" : "u-dt");
+
+function dataBlock(title: string, data: unknown): HTMLElement {
+  const json = safeJson(data, 2);
+  const copy = mkBtn("Copy", (e) => { e.stopPropagation(); void copyText(copy, json, "Copy"); }, { "aria-label": `Copy ${title}` });
+  return el("details", { class: "u-de" }, [el("summary", undefined, title), copy, el("pre", { class: "u-pr u-m" }, json)]);
 }
 
 export function mountDevtools(
   client: DevtoolsClientLike,
   options: MountDevtoolsOptions = {},
 ): DevtoolsHandle {
-  const targetNode =
-    typeof options.target === "string"
-      ? document.querySelector(options.target)
-      : (options.target ?? document.body);
-  if (!targetNode) throw new Error("mountDevtools: target element not found");
+  const targetNode = typeof options.target === "string" ? document.querySelector(options.target) : (options.target ?? document.body);
+  if (!targetNode) throw new Error("mountDevtools: target not found");
 
   const maxEvents = Math.max(10, options.maxEvents ?? 100);
   const pos = options.position ?? "bottom-right";
@@ -685,1132 +547,693 @@ export function mountDevtools(
 
   const hasStatusGet = typeof client.status?.get === "function";
   let open = Boolean(options.initiallyOpen);
-  let theme: Theme = resolveInitialTheme(options.theme);
-  let wide = false;
-  let tab: TabKey = "cuts";
+  const savedTheme = stor(THEME_KEY);
+  const hasWin = typeof window !== "undefined";
+  let theme: Theme =
+    options.theme === "dark" || options.theme === "light" ? options.theme
+      : savedTheme === "dark" || savedTheme === "light" ? savedTheme
+        : options.theme === "system" && hasWin && window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  let wide = false, tab: TabKey = "cuts";
   let snapshot!: DevtoolsInspectSnapshot;
   if (open || !hasStatusGet) snapshot = client.inspect();
-  let lastPaneFp = "";
-  let lastPillText = "";
-  let lastPillDot = "";
+  let lastPaneFp = "", lastPillText = "", lastPillDot = "";
   let events: RecordedEvent[] = [];
-  let eventSeq = 0;
-  let viewSearch = "";
-  let eventFilter: EventFilter = "all";
-  const expanded = new Set<string>();
-  let pointerDownInBody = false;
-  let deferredPaneSync = false;
+  let eventSeq = 0, viewSearch = "", eventFilter: EventFilter = "all";
+  const expanded = new Set<string>(), tabScroll = new Map<TabKey, number>();
+  let pointer: number | undefined, deferredPaneSync = false, unmounted = false;
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
-  let unmounted = false;
 
-  // Element picker & attribution inspector state (never stores DOM Node references!)
   let pickerActive = false;
   let inspectedChain: DomAttributionChain | null = null;
   let inspectedMissTarget: string | null = null;
   let highlightEl: HTMLDivElement | null = null;
   let pickerCleanup: (() => void) | undefined;
 
-  // Custom draggable position (null = anchored to default bottom-left / bottom-right corner)
-  let customPos: { x: number; y: number } | null = loadSavedPos();
+  let customPos: { x: number; y: number } | null = null;
+  try {
+    const p = JSON.parse(stor(POS_KEY) ?? "null") as { x?: unknown; y?: unknown } | null;
+    if (p && typeof p.x === "number" && typeof p.y === "number" && Number.isFinite(p.x) && Number.isFinite(p.y)) customPos = { x: p.x, y: p.y };
+  } catch {}
   let suppressNextPillClick = false;
   let suppressTimer: ReturnType<typeof setTimeout> | undefined;
   let activeDragCleanup: (() => void) | undefined;
-  const clearSuppress = () => {
-    if (suppressTimer) {
-      clearTimeout(suppressTimer);
-      suppressTimer = undefined;
-    }
-    suppressNextPillClick = false;
-  };
+  const clearSuppress = () => { if (suppressTimer) (clearTimeout(suppressTimer), (suppressTimer = undefined)); suppressNextPillClick = false; };
 
-  const rootEl = el(
-    "div",
-    {
-      "data-uivm-devtools": "true",
-      "data-theme": theme,
-      "data-open": open ? "true" : "false",
-      class: "uvdt-root",
-    },
-    el("style", undefined, CSS),
-  );
+  const rootEl = el("div", { "data-uivm-devtools": "true", "data-theme": theme, "data-open": open ? "true" : "false", class: "u-rt" }, el("style", undefined, CSS));
 
-  function applyPosition(clampToViewport = true): void {
-    if (!customPos) {
-      rootEl.style.top = "auto";
-      rootEl.style.bottom = "14px";
-      if (pos === "bottom-left") {
-        rootEl.style.left = "14px";
-        rootEl.style.right = "auto";
-      } else {
-        rootEl.style.right = "14px";
-        rootEl.style.left = "auto";
-      }
-      return;
+  function applyPosition(): void {
+    if (!customPos) return void Object.assign(rootEl.style, { top: "auto", bottom: "14px", left: pos === "bottom-left" ? "14px" : "auto", right: pos === "bottom-left" ? "auto" : "14px" });
+    let { x, y } = customPos;
+    if (hasWin && window.innerWidth > 0 && window.innerHeight > 0) {
+      const r = rootEl.getBoundingClientRect();
+      x = clamp(x, 8, Math.max(8, window.innerWidth - (r.width || (open ? (wide ? 660 : 460) : 200)) - 8));
+      y = clamp(y, 8, Math.max(8, window.innerHeight - (r.height || (open ? 360 : 34)) - 8));
     }
-    let x = customPos.x;
-    let y = customPos.y;
-    if (clampToViewport && typeof window !== "undefined") {
-      const vw = window.innerWidth || 0;
-      const vh = window.innerHeight || 0;
-      if (vw > 0 && vh > 0) {
-        const rect = rootEl.getBoundingClientRect();
-        const w = rect.width || (open ? (wide ? 660 : 460) : 200);
-        const h = rect.height || (open ? 360 : 34);
-        x = clamp(x, 8, Math.max(8, vw - w - 8));
-        y = clamp(y, 8, Math.max(8, vh - h - 8));
-      }
-    }
-    rootEl.style.left = `${Math.round(x)}px`;
-    rootEl.style.top = `${Math.round(y)}px`;
-    rootEl.style.right = "auto";
-    rootEl.style.bottom = "auto";
+    Object.assign(rootEl.style, { left: `${Math.round(x)}px`, top: `${Math.round(y)}px`, right: "auto", bottom: "auto" });
   }
 
   function attachDrag(handleEl: HTMLElement, isLauncher: boolean): void {
     handleEl.addEventListener("pointerdown", (e: PointerEvent) => {
       if (e.button !== 0) return;
-      // Don't start drag when clicking header action buttons, or on mobile full-width bottom sheet
-      if (!isLauncher && ((e.target as HTMLElement | null)?.closest("button") || (typeof window !== "undefined" && window.innerWidth <= 640))) return;
+      if (!isLauncher && ((e.target as HTMLElement | null)?.closest("button") || (hasWin && window.innerWidth <= 640))) return;
       if (isLauncher) clearSuppress();
-
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const rect = rootEl.getBoundingClientRect();
-      const origLeft = rect.left;
-      const origTop = rect.top;
-      const dragW = rect.width;
-      const dragH = rect.height;
+      const pid = e.pointerId, r = rootEl.getBoundingClientRect();
       let moved = false;
 
       const onMove = (ev: PointerEvent) => {
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
+        if (ev.pointerId !== pid) return;
+        const dx = ev.clientX - e.clientX, dy = ev.clientY - e.clientY;
         if (!moved && Math.hypot(dx, dy) < 4) return;
-        if (!moved) {
-          moved = true;
-          handleEl.classList.add("drag");
-        }
-        const vw = window.innerWidth || 0;
-        const vh = window.innerHeight || 0;
-        const maxX = vw > 0 ? Math.max(8, vw - dragW - 8) : origLeft + dx;
-        const maxY = vh > 0 ? Math.max(8, vh - dragH - 8) : origTop + dy;
-        const nx = clamp(origLeft + dx, 8, maxX);
-        const ny = clamp(origTop + dy, 8, maxY);
-        customPos = { x: nx, y: ny };
-        rootEl.style.left = `${Math.round(nx)}px`;
-        rootEl.style.top = `${Math.round(ny)}px`;
-        rootEl.style.right = "auto";
-        rootEl.style.bottom = "auto";
+        if (!moved) { moved = true; handleEl.classList.add("drag"); try { handleEl.setPointerCapture?.(pid); } catch {} }
+        customPos = { x: r.left + dx, y: r.top + dy };
+        applyPosition();
       };
 
-      const stop = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", stop);
-        window.removeEventListener("pointercancel", stop);
+      let offDrag = () => {};
+      const stop = (ev?: Event) => {
+        if (ev && "pointerId" in ev && (ev as PointerEvent).pointerId !== pid) return;
+        offDrag();
         activeDragCleanup = undefined;
         handleEl.classList.remove("drag");
+        try { handleEl.releasePointerCapture?.(pid); } catch {}
         if (moved) {
-          if (isLauncher) {
-            clearSuppress();
-            suppressNextPillClick = true;
-            suppressTimer = setTimeout(clearSuppress, 0);
-            (suppressTimer as { unref?: () => void }).unref?.();
-          }
-          if (customPos) writeStorage(POS_STORAGE_KEY, JSON.stringify(customPos));
+          if (isLauncher) (clearSuppress(), (suppressNextPillClick = true), unref((suppressTimer = setTimeout(clearSuppress, 0))));
+          if (customPos) stor(POS_KEY, JSON.stringify(customPos));
         }
       };
 
       activeDragCleanup?.();
-      activeDragCleanup = stop;
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", stop);
-      window.addEventListener("pointercancel", stop);
+      activeDragCleanup = () => stop();
+      offDrag = listen(window, [["pointermove", onMove as EventListener], ["pointerup", stop], ["pointercancel", stop], ["blur", stop]]);
     });
   }
 
-  // Collapsed launcher
-  const pillDot = el("span", { class: "uvdt-dot" });
-  const pillSummary = el("span", { class: "uvdt-muted uvdt-mono" });
-  const grip = el("span", { class: "uvdt-grip", "aria-hidden": "true" });
-  grip.innerHTML = '<svg width="8" height="12" viewBox="0 0 8 12" fill="currentColor"><path d="M2 1a1 1 0 1 0 0 2 1 1 0 0 0 0-2m4 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2M2 5a1 1 0 1 0 0 2 1 1 0 0 0 0-2m4 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2M2 9a1 1 0 1 0 0 2 1 1 0 0 0 0-2m4 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2"/></svg>';
-  const pillBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "uvdt-pill",
-      title: "Open DevTools",
-      "data-uivm-devtools-toggle": "true",
-      onClick: () => {
-        if (suppressNextPillClick) {
-          clearSuppress();
-          return;
-        }
-        setOpen(true);
-      },
-    },
-    [grip, pillDot, sp("uvdt-brand", "UIVM"), pillSummary],
-  );
+  const pillDot = sp("u-dt"), pillSummary = sp("u-mu");
+  const grip = sp("u-gr");
+  grip.setAttribute("aria-hidden", "true");
+  grip.innerHTML = `<svg width="8" height="12" fill="currentColor">${[2, 6, 10].map((y) => `<circle cx="2" cy="${y}" r="1"/><circle cx="6" cy="${y}" r="1"/>`).join("")}</svg>`;
+  const pillBtn = el("button", {
+    type: "button", class: "u-pl", title: "Open DevTools", "aria-label": "Open DevTools", "data-uivm-devtools-toggle": "true",
+    onClick: () => (suppressNextPillClick ? clearSuppress() : (setOpen(true), tabBtns[tab].focus({ preventScroll: true }))),
+  }, [grip, pillDot, sp("u-bd", "UIVM"), sp("u-dm", "·"), pillSummary]);
   attachDrag(pillBtn, true);
 
-  const hdrDot = sp("uvdt-dot");
-  const hdrWm = sp("uvdt-dim uvdt-mono");
+  const hdrDot = sp("u-dt"), hdrWm = sp("u-dm u-m");
+  const tabBtns = {} as Record<TabKey, HTMLButtonElement>, tabCnts = {} as Record<TabKey, HTMLSpanElement>;
 
-  const tabBtns: Record<TabKey, HTMLButtonElement> = {} as Record<TabKey, HTMLButtonElement>;
-  const tabCnts: Record<TabKey, HTMLSpanElement> = {} as Record<TabKey, HTMLSpanElement>;
-
-  const tabsRow = el(
-    "div",
-    { class: "uvdt-tabs" },
-    (
-      [
-        ["cuts", "Views"],
-        ["scheduler", "Scheduler"],
-        ["state", "State"],
-        ["events", "Activity"],
-      ] as const
-    ).map(([key, label]) => {
-      const cnt = el("span", { class: "uvdt-cnt uvdt-mono" }, "0");
-      const btn = el(
-        "button",
-        {
-          type: "button",
-          "data-uivm-devtools-tab": key,
-          class: "uvdt-tab",
-          onClick: () => {
-            if (tab === key) return;
-            tab = key;
-            lastPaneFp = "";
-            renderTabs();
-            renderActivePane(true);
-            if (customPos) applyPosition(true);
-          },
+  const tabsRow = el("div", { class: "u-ts", role: "group", "aria-label": "Sections" },
+    TABS.map(([key, label]) => {
+      const cnt = sp("u-cn u-m");
+      const btn = el("button", {
+        type: "button", "data-uivm-devtools-tab": key, class: "u-tb",
+        onClick: () => {
+          if (tab === key) return;
+          tabScroll.set(tab, bodyEl.scrollTop);
+          tab = key;
+          lastPaneFp = "";
+          const navs = getPassiveNavRecords();
+          renderTabs(navs);
+          renderActivePane(true, navs);
+          bodyEl.scrollTop = tabScroll.get(tab) ?? 0;
         },
-        [label, cnt],
-      );
-      tabBtns[key] = btn;
-      tabCnts[key] = cnt;
-      return btn;
+      }, [label, cnt]);
+      return (tabBtns[key] = btn, tabCnts[key] = cnt, btn);
     }),
   );
 
-  // Views pane
   const searchInput = el("input", {
-    class: "uvdt-in",
-    "data-uivm-devtools-search": "true",
-    placeholder: "Filter views…",
-    onInput: () => {
-      viewSearch = searchInput.value;
-      clearSearchBtn.style.display = viewSearch ? "" : "none";
-      renderViewsList();
-    },
+    class: "u-fi", "aria-label": "Filter queries", "data-uivm-devtools-search": "true", placeholder: "Filter queries…",
+    onInput: () => { viewSearch = searchInput.value; show(clearSearchBtn, Boolean(viewSearch)); renderQueriesList(); },
   });
-  const clearSearchBtn = mkBtn(
-    "Clear",
-    () => {
-      viewSearch = "";
-      searchInput.value = "";
-      clearSearchBtn.style.display = "none";
-      renderViewsList();
-    },
-    { style: "display:none" },
-  );
-  const viewsSearchBar = div("uvdt-bar", [searchInput, clearSearchBtn]);
-  const viewsListEl = div();
-  const cutsPane = div("", [viewsSearchBar, viewsListEl]);
-  const schedulerPane = div();
-  const statePane = div();
+  const clearSearchBtn = mkBtn("Clear", () => { viewSearch = searchInput.value = ""; show(clearSearchBtn, false); renderQueriesList(); }, { style: "display:none" });
+  const viewsSearchBar = div("u-br", [searchInput, clearSearchBtn]);
+  const viewsListEl = div(), cutsPane = div("", [viewsSearchBar, viewsListEl]), schedulerPane = div(), statePane = div();
 
-  const filterBtns: Record<EventFilter, HTMLButtonElement> = {} as Record<EventFilter, HTMLButtonElement>;
-  const eventsBar = div("uvdt-bar", [
-    div(
-      "uvdt-seg",
-      ([["all", "All"], ["writes", "Writes"], ["views", "Views"], ["errors", "Errors"]] as const).map(([key, label]) =>
-        (filterBtns[key] = mkBtn(label, () => {
-          eventFilter = key;
-          for (const k of Object.keys(filterBtns) as EventFilter[]) {
-            filterBtns[k].className = k === eventFilter ? "uvdt-seg-btn on" : "uvdt-seg-btn";
-          }
-          renderEventsList();
-        }, { "data-uivm-devtools-filter": key, class: key === "all" ? "uvdt-seg-btn on" : "uvdt-seg-btn" })),
-      ),
-    ),
-    mkBtn("Clear", () => {
-      events = [];
-      renderTabs();
-      renderEventsList();
-    }, { "data-uivm-devtools-clear": "true" }),
+  const filterBtns = {} as Record<EventFilter, HTMLButtonElement>;
+  const eventsBar = div("u-br", [
+    div("u-sg", ([["all", "All"], ["writes", "Writes"], ["views", "Queries"], ["errors", "Errors"]] as const).map(([key, label]) =>
+      (filterBtns[key] = mkBtn(label, () => {
+        eventFilter = key;
+        for (const k of Object.keys(filterBtns) as EventFilter[]) (filterBtns[k].className = k === key ? "u-sb2 on" : "u-sb2", aria(filterBtns[k], "aria-pressed", k === key));
+        renderEventsList();
+      }, { "data-uivm-devtools-filter": key, "aria-pressed": key === "all" ? "true" : "false", class: key === "all" ? "u-sb2 on" : "u-sb2" })),
+    )),
+    mkBtn("Clear log", () => { events = []; renderTabs(); renderEventsList(); }, { "data-uivm-devtools-clear": "true" }),
   ]);
-  const eventsListEl = div();
-  let eventsContainerEl: HTMLElement | null = null;
-  const eventsPane = div("", [eventsBar, eventsListEl]);
-  const bodyEl = div("uvdt-body", [cutsPane, schedulerPane, statePane, eventsPane]);
-  const flushDeferredPane = () => {
-    pointerDownInBody = false;
-    if (releaseTimer) {
-      clearTimeout(releaseTimer);
-      releaseTimer = undefined;
-    }
-    if (deferredPaneSync) {
-      deferredPaneSync = false;
-      if (open) {
-        if (tab === "events") renderEventsList();
-        else renderActivePane(false);
+  const eventsCapEl = div("u-dm u-sl", undefined, { style: "display:none;margin-bottom:5px" });
+  const eventsListEl = div(), eventsPane = div("", [eventsBar, eventsCapEl, eventsListEl]);
+  const panes: Record<TabKey, HTMLElement> = { cuts: cutsPane, scheduler: schedulerPane, state: statePane, events: eventsPane };
+
+  const inspectorCardEl = div("u-iw", undefined, { style: "display:none" });
+  const bodyEl = div("uvdt-body", [cutsPane, schedulerPane, statePane, eventsPane, inspectorCardEl]);
+
+  const clrRel = () => releaseTimer && (clearTimeout(releaseTimer), (releaseTimer = undefined));
+  const flushDeferred = () => {
+    pointer = undefined;
+    clrRel();
+    if (deferredPaneSync) { deferredPaneSync = false; if (open) tab === "events" ? renderEventsList() : renderActivePane(false); }
+  };
+  const onBodyDown = (e: PointerEvent) => {
+    if (e.button === 0 && pointer === undefined) (pointer = e.pointerId, clrRel());
+  };
+  const delayRelease = () => { clrRel(); unref(releaseTimer = setTimeout(flushDeferred, 120)); };
+  const onBodyEnd = (e: Event) => {
+    if (pointer === (e as PointerEvent).pointerId) (pointer = undefined, delayRelease());
+  };
+  const offBody = listen(bodyEl, [["pointerdown", onBodyDown as EventListener], ["click", flushDeferred],
+    ["contextmenu", flushDeferred], ["scroll", () => { if (pointer === undefined) delayRelease(); }]]);
+
+  const toggleExpanded = (key: string) => {
+    expanded.has(key) ? expanded.delete(key) : expanded.add(key);
+    lastPaneFp = "";
+    renderActivePane(true);
+  };
+
+  function card(
+    key: string, title: Child, right: Child, rightCls: string, subs: readonly Child[],
+    bodyFn: () => Child, attrs?: Record<string, unknown>, headAttrs?: Record<string, unknown>,
+  ): HTMLElement {
+    const isExp = expanded.has(key);
+    return div("u-cd", [
+      div("uvdt-ch", [
+        div("u-tp", [div("u-r", [sp("u-cv", isExp ? "▾" : "▸"), title]), right !== undefined && right !== false && sp(`u-sr u-m ${rightCls}`.trim(), right)]),
+        ...subs,
+      ], expProps(key, isExp, () => toggleExpanded(key), headAttrs)),
+      isExp && div("u-ex", bodyFn()),
+    ], attrs);
+  }
+
+  function replacePane(container: HTMLElement, build: (frag: DocumentFragment) => void): void {
+    const top = bodyEl.scrollTop;
+    const act = document.activeElement;
+    const opened = new Set<string>();
+    let key: string | undefined;
+    const visit = (restore: boolean) => {
+      for (const head of container.querySelectorAll<HTMLElement>("[data-uivm-focus]")) {
+        const id = head.dataset.uivmFocus!;
+        const detail = head.nextElementSibling?.querySelector("details");
+        if (detail) {
+          if (restore) detail.open = opened.has(id);
+          else if (detail.open) opened.add(id);
+        }
+        if (restore && id === key) {
+          const node = head.tagName === act?.tagName ? head : detail?.querySelector<HTMLElement>(act!.tagName);
+          node?.focus({ preventScroll: true });
+        } else if (head === act || detail?.contains(act)) key = id;
       }
-    }
-  };
-  const onBodyPointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    pointerDownInBody = true;
-    if (releaseTimer) {
-      clearTimeout(releaseTimer);
-      releaseTimer = undefined;
-    }
-  };
-  const onBodyPointerEnd = () => {
-    if (!pointerDownInBody) return;
-    if (releaseTimer) clearTimeout(releaseTimer);
-    releaseTimer = setTimeout(flushDeferredPane, 80);
-    (releaseTimer as { unref?: () => void }).unref?.();
-  };
-  bodyEl.addEventListener("pointerdown", onBodyPointerDown);
-  bodyEl.addEventListener("click", flushDeferredPane);
-  bodyEl.addEventListener("contextmenu", flushDeferredPane);
-  const inspectorCardEl = div("", undefined, { style: "display:none" });
+    };
+    visit(false);
+    const frag = document.createDocumentFragment();
+    build(frag);
+    container.replaceChildren(frag);
+    visit(true);
+    bodyEl.scrollTop = top;
+    if (customPos) applyPosition();
+  }
 
   function renderInspectorCard(): void {
     if (!open) return;
-    if (!inspectedChain && !inspectedMissTarget) {
-      inspectorCardEl.style.display = "none";
-      inspectorCardEl.replaceChildren();
-      return;
-    }
-    inspectorCardEl.style.display = "";
-    const closeBtn = el(
-      "button",
-      {
-        type: "button",
-        class: "uvdt-btn",
-        title: "Dismiss inspector",
-        onClick: () => {
-          inspectedChain = null;
-          inspectedMissTarget = null;
-          renderInspectorCard();
-        },
-      },
-      "✕",
-    );
-
-    if (!inspectedChain) {
-      inspectorCardEl.replaceChildren(
-        div("uvdt-insp", [
-          div("uvdt-top", [sp("uvdt-name uvdt-mono", `Picked: ${inspectedMissTarget ?? "unknown"}`), closeBtn]),
-          div("uvdt-dim", "No UIVM attribution metadata registered on this node or its ancestors.", { style: "margin-top:4px" }),
-        ], { "data-uivm-dt-inspector": "empty" }),
-      );
-    } else {
-      const r = inspectedChain.resolved;
-      const summaryRows: HTMLElement[] = [];
-      if (r.binding) summaryRows.push(statCell("Binding", r.binding));
-      if (r.component || r.surface) summaryRows.push(statCell("Component / Surface", [r.component, r.surface].filter(Boolean).join(" · ")));
-      if (r.view) summaryRows.push(statCell("View", r.parentViews?.length ? `${r.view} ← ${r.parentViews.join(" ← ")}` : r.view));
-      if (r.fragment || r.relation) summaryRows.push(statCell("Fragment / Relation", [r.fragment, r.relation].filter(Boolean).join(" · ")));
-      if (r.cutId || r.placement) summaryRows.push(statCell("Cut / Placement", [r.cutId, r.placement].filter(Boolean).join(" · ")));
-      if (r.table || r.key) summaryRows.push(statCell("Table / Key", [r.table, r.key].filter(Boolean).join(":")));
-      if (r.source) summaryRows.push(statCell("Source", `${r.source.file}${r.source.line !== undefined ? `:${r.source.line}` : ""}${r.source.column !== undefined ? `:${r.source.column}` : ""}`));
-
-      const chainSteps = inspectedChain.chain.map((entry, idx) => {
-        const m = entry.meta;
-        const parts = [m.label, m.binding && `binding=${m.binding}`, m.component && `component=${m.component}`, m.surface && `surface=${m.surface}`, m.view && `view=${m.view}`, m.fragment && `fragment=${m.fragment}`, m.relation && `rel=${m.relation}`, m.cutId && `cut=${m.cutId}`].filter(Boolean);
-        return div("uvdt-chain-step uvdt-mono", [
-          sp("uvdt-dim", idx === 0 ? "Node" : "↑"),
-          sp("uvdt-ok", entry.tagName),
-          parts.length > 0 && sp("uvdt-muted", parts.join(" · ")),
-        ]);
-      });
-
-      inspectorCardEl.replaceChildren(
-        div("uvdt-insp", [
-          div("uvdt-top", [sp("uvdt-name uvdt-mono", `Picked: ${inspectedChain.target}`), closeBtn]),
-          summaryRows.length > 0 && div("uvdt-grid", summaryRows, { style: "margin-top:6px;margin-bottom:4px" }),
-          div("uvdt-chain", chainSteps),
-        ], { "data-uivm-dt-inspector": "true" }),
-      );
-    }
-    if (customPos) applyPosition(true);
+    if (!inspectedChain && !inspectedMissTarget) return (show(inspectorCardEl, false), inspectorCardEl.replaceChildren());
+    show(inspectorCardEl, true);
+    const closeBtn = mkBtn("✕", () => { inspectedChain = inspectedMissTarget = null; renderInspectorCard(); }, { "aria-label": "Dismiss" });
+    const r = inspectedChain?.resolved;
+    inspectorCardEl.replaceChildren(div("u-in", [
+      div("u-tp", [sp("u-nm u-m", `Inspected: ${inspectedChain ? inspectedChain.target : (inspectedMissTarget ?? "node")}`), closeBtn]),
+      ...(inspectedChain && r
+        ? [
+            kvGrid([
+              kv("Binding", r.binding),
+              kv("Component", join(r.component, r.surface)),
+              kv("Query", r.view && (r.parentViews?.length ? `${r.view} ← ${r.parentViews.join(" ← ")}` : r.view)),
+              kv("Fragment", join(r.fragment, r.relation)),
+              kv("Runs on", join(r.placement && placeLbl(r.placement), r.cutId)),
+              kv("Record", [r.table, r.key].filter(Boolean).join(":")),
+              kv("Source", r.source && [r.source.file, r.source.line, r.source.column].filter((x) => x != null).join(":")),
+            ]),
+            div("u-ch2", inspectedChain.chain.map((entry, idx) => {
+              const m = entry.meta as Record<string, unknown>;
+              const ps = join(m.label, ...(["binding", "component", "surface", "view", "fragment", "relation", "cutId"] as const).map((k) => m[k] && `${k === "relation" ? "rel" : k === "cutId" ? "cut" : k}=${m[k]}`));
+              return div("u-cs u-m", [sp("u-dm", idx ? "↑" : "Node"), sp("u-ok", entry.tagName), ps && sp("u-mu", ps)]);
+            })),
+          ]
+        : [div("u-dm u-nt", "No attribution on this node.")]),
+    ], { "data-uivm-dt-inspector": inspectedChain ? "true" : "empty" }));
+    if (customPos) applyPosition();
   }
 
-  function removeHighlight(): void {
-    if (highlightEl) {
-      highlightEl.remove();
-      highlightEl = null;
-    }
-  }
-
-  function updateHighlight(target: Element): void {
-    if (!highlightEl) {
-      highlightEl = el("div", { class: "uvdt-hl", "data-uivm-dt-highlight": "true" });
-      document.body.appendChild(highlightEl);
-    }
-    const rect = target.getBoundingClientRect();
-    highlightEl.style.left = `${Math.round(rect.left)}px`;
-    highlightEl.style.top = `${Math.round(rect.top)}px`;
-    highlightEl.style.width = `${Math.max(0, Math.round(rect.width))}px`;
-    highlightEl.style.height = `${Math.max(0, Math.round(rect.height))}px`;
-  }
-
-  const pickerBtn = mkBtn("Pick", () => setPickerActive(!pickerActive), {
-    "data-uivm-dt-picker": "true",
-    "aria-pressed": "false",
-  });
+  const removeHl = () => { highlightEl?.remove(); highlightEl = null; };
+  const pickerBtn = mkBtn("Inspect", () => setPickerActive(!pickerActive), { "data-uivm-dt-picker": "true", "aria-label": "Inspect", "aria-pressed": "false" });
 
   function setPickerActive(next: boolean): void {
     if (pickerActive === next) return;
     pickerActive = next;
-    pickerBtn.className = pickerActive ? "uvdt-btn on" : "uvdt-btn";
-    pickerBtn.setAttribute("aria-pressed", pickerActive ? "true" : "false");
-    pickerBtn.textContent = pickerActive ? "Picking…" : "Pick";
-
+    pickerBtn.className = next ? "u-bt on" : "u-bt";
+    aria(pickerBtn, "aria-pressed", next);
+    pickerBtn.textContent = next ? "Inspecting…" : "Inspect";
     pickerCleanup?.();
     pickerCleanup = undefined;
-    removeHighlight();
+    removeHl();
+    if (!next) return;
 
-    if (!pickerActive || typeof document === "undefined") return;
-
-    const resolveEventTarget = (e: Event): EventTarget | null => {
-      if (typeof e.composedPath === "function") {
-        const path = e.composedPath();
-        if (path.length > 0 && path[0] !== undefined) return path[0];
-      }
-      return e.target;
-    };
-
-    const isInsideDevtools = (n: EventTarget | null): boolean =>
-      n instanceof Node && (rootEl.contains(n) || n === highlightEl);
-
+    const resolveT = (e: Event): EventTarget | null => (typeof e.composedPath === "function" ? e.composedPath()[0] : undefined) ?? e.target;
+    const isIn = (n: EventTarget | null) => n instanceof Node && (rootEl.contains(n) || n === highlightEl);
     const onHover = (e: Event) => {
-      const rawTarget = resolveEventTarget(e);
-      if (isInsideDevtools(rawTarget)) {
-        removeHighlight();
-        return;
-      }
-      const hoverEl =
-        rawTarget instanceof Element
-          ? rawTarget
-          : rawTarget instanceof Node
-            ? rawTarget.parentElement
-            : null;
-      if (hoverEl) {
-        updateHighlight(hoverEl);
-      }
+      const t = resolveT(e);
+      if (isIn(t)) return removeHl();
+      const h = t instanceof Element ? t : t instanceof Node ? t.parentElement : null;
+      if (!h) return;
+      if (!highlightEl) document.body.appendChild((highlightEl = el("div", { class: "u-hl", "data-uivm-dt-highlight": "true" })));
+      const r = h.getBoundingClientRect();
+      Object.assign(highlightEl.style, { left: `${Math.round(r.left)}px`, top: `${Math.round(r.top)}px`, width: `${Math.max(0, Math.round(r.width))}px`, height: `${Math.max(0, Math.round(r.height))}px` });
     };
-
     const onClick = (e: MouseEvent) => {
-      const rawTarget = resolveEventTarget(e);
-      if (isInsideDevtools(rawTarget)) return;
+      const t = resolveT(e);
+      if (isIn(t)) return;
       e.preventDefault();
       e.stopPropagation();
-      const target = rawTarget instanceof Node ? rawTarget : null;
-      const chain = inspectDomNode(target);
-      if (chain) {
-        inspectedChain = chain;
-        inspectedMissTarget = null;
-      } else {
-        inspectedChain = null;
-        inspectedMissTarget =
-          target instanceof Element ? target.tagName.toLowerCase() : (target?.nodeName ?? "node");
-      }
+      const node = t instanceof Node ? t : null, chain = inspectDomNode(node);
+      inspectedChain = chain ?? null;
+      inspectedMissTarget = chain ? null : node instanceof Element ? node.tagName.toLowerCase() : (node?.nodeName ?? "node");
       setPickerActive(false);
       renderInspectorCard();
     };
-
-    document.addEventListener("mouseover", onHover, true);
-    document.addEventListener("pointermove", onHover, true);
-    document.addEventListener("click", onClick, true);
-    pickerCleanup = () => {
-      document.removeEventListener("mouseover", onHover, true);
-      document.removeEventListener("pointermove", onHover, true);
-      document.removeEventListener("click", onClick, true);
-      removeHighlight();
-    };
+    const off = listen(document, [["mouseover", onHover], ["pointermove", onHover], ["click", onClick as EventListener]], true);
+    pickerCleanup = () => (off(), removeHl());
   }
 
-  // Profiler bar (Record / Stop, Export Redacted Trace, live summary counters)
-  const profileSummaryEl = el("span", { class: "uvdt-dim uvdt-mono", "data-uivm-dt-summary": "true" });
-  const profileBtn = mkBtn("Record", () => {
-    if (recorder.isProfiling()) recorder.stopProfiling();
-    else recorder.startProfiling();
-    renderProfilerBar();
-  }, { "data-uivm-dt-profile": "true" });
-  const exportBtn = mkBtn("Export", () => {
-    try {
-      void navigator.clipboard?.writeText(safeJson(recorder.exportRedactedTrace(), 2));
-    } catch {}
-    exportBtn.textContent = "Exported";
-    const t = setTimeout(() => (exportBtn.textContent = "Export"), 1200);
-    (t as { unref?: () => void }).unref?.();
-  }, { "data-uivm-dt-export": "true" });
-  const profilerBarEl = div("uvdt-prof-bar", [div("uvdt-row", [profileBtn, exportBtn]), profileSummaryEl]);
+  const profileSummaryEl = el("span", { class: "u-dm u-m", "data-uivm-dt-summary": "true" });
+  const profileBtn = mkBtn("Record", () => { recorder.isProfiling() ? recorder.stopProfiling() : recorder.startProfiling(); renderProfilerBar(); }, { "data-uivm-dt-profile": "true", "aria-pressed": "false" });
+  const exportBtn = mkBtn("Copy trace", () => void copyText(exportBtn, JSON.stringify(recorder.exportRedactedTrace(), null, 2), "Copy trace"), { "data-uivm-dt-export": "true" });
+  const profilerBarEl = div("u-pb", [div("u-r", [profileBtn, exportBtn]), profileSummaryEl]);
 
   function renderProfilerBar(): void {
     if (!open) return;
     const sum = recorder.getProfileSummary();
     profileBtn.textContent = sum.active ? "Stop" : "Record";
-    profileBtn.className = sum.active ? "uvdt-btn rec" : "uvdt-btn";
-    profileSummaryEl.textContent = `${sum.totalEvents} ev · ${sum.deltas} Δ · ${fmtBytes(sum.bytes)} · ${sum.rejects} rej`;
+    profileBtn.className = sum.active ? "u-bt rec" : "u-bt";
+    aria(profileBtn, "aria-pressed", sum.active);
+    profileSummaryEl.textContent = `${plural(sum.totalEvents, "event")} · ${plural(sum.deltas, "update")} · ${sum.rejects} rejected`;
   }
 
-  const themeBtn = mkBtn("", () => setTheme(theme === "dark" ? "light" : "dark"), { "data-uivm-devtools-theme": "true" });
-  const syncThemeBtn = () => {
-    themeBtn.textContent = theme === "dark" ? "Light" : "Dark";
-  };
-  syncThemeBtn();
+  const themeBtn = mkBtn("", () => setTheme(theme === "dark" ? "light" : "dark"), { "data-uivm-devtools-theme": "true", "aria-label": "Theme" });
+  const syncTheme = () => (themeBtn.textContent = theme === "dark" ? "Light" : "Dark");
+  syncTheme();
 
-  const wideBtn = mkBtn("⤢", () => {
-    wide = !wide;
-    panelEl.className = wide ? "uvdt-panel wide" : "uvdt-panel";
-    wideBtn.textContent = wide ? "⤡" : "⤢";
-    applyPosition(true);
-  }, { "data-uivm-devtools-wide": "true" });
+  const wideBtn = mkBtn("⤢", () => { wide = !wide; panelEl.className = wide ? "u-pn w" : "u-pn"; wideBtn.textContent = wide ? "⤡" : "⤢"; applyPosition(); }, { "data-uivm-devtools-wide": "true", "aria-label": "Resize" });
 
   const hdrEl = div("uvdt-hdr", [
-    div("uvdt-row", [hdrDot, sp("uvdt-brand", "UIVM"), hdrWm]),
-    div("uvdt-row", [
-      pickerBtn,
-      themeBtn,
-      mkBtn("Refresh", () => syncSnapshot(true), { "data-uivm-devtools-refresh": "true" }),
-      wideBtn,
-      mkBtn("✕", () => setOpen(false), { "data-uivm-devtools-close": "true" }),
-    ]),
+    div("u-r", [hdrDot, sp("u-bd", "UIVM"), hdrWm]),
+    div("u-r", [pickerBtn, themeBtn, mkBtn("Refresh", () => syncSnapshot(true), { "data-uivm-devtools-refresh": "true" }), wideBtn, mkBtn("✕", () => setOpen(false), { "data-uivm-devtools-close": "true", "aria-label": "Close" })]),
   ]);
   attachDrag(hdrEl, false);
 
-  const panelEl = div("uvdt-panel", [hdrEl, tabsRow, profilerBarEl, inspectorCardEl, bodyEl], { "data-uivm-devtools-panel": "true" });
-
-  const toggleExpanded = (key: string) => {
-    if (expanded.has(key)) expanded.delete(key);
-    else expanded.add(key);
-    lastPaneFp = "";
-    renderActivePane(true);
-    if (customPos) applyPosition(true);
-  };
+  const panelEl = div("u-pn", [hdrEl, tabsRow, profilerBarEl, bodyEl], { "data-uivm-devtools-panel": "true", role: "dialog", "aria-label": "UIVM DevTools" });
 
   function setTheme(next: Theme): void {
     if (theme === next) return;
     theme = next;
     rootEl.setAttribute("data-theme", theme);
-    syncThemeBtn();
-    writeStorage(THEME_STORAGE_KEY, theme);
+    syncTheme();
+    stor(THEME_KEY, theme);
   }
+
+  function getPassiveNavRecords(): readonly DevtoolsNavigationRecord[] {
+    const byId = new Map<number, DevtoolsNavigationRecord>();
+    for (const src of [snapshot.navigationHistory, options.outlet?.getTransitionHistory?.()]) if (src) for (const r of src) byId.set(r.navigationId, r);
+    const l = options.outlet?.transition?.();
+    if (l && l.navigationId > 0) {
+      const p = byId.get(l.navigationId), rem = l.holdRemainingMs ?? l.remainingMs, act = l.phase === "holding" || l.phase === "fallback";
+      byId.set(l.navigationId, {
+        ...p, ...l,
+        ...(rem !== undefined ? { holdRemainingMs: rem } : {}),
+        from: l.from ?? p?.from, to: l.to ?? p?.to,
+        displayedRoute: l.phase === "holding" ? (l.from ?? p?.displayedRoute ?? p?.from) : (l.to ?? p?.displayedRoute ?? p?.to),
+        requestedRoute: l.to ?? p?.requestedRoute ?? p?.to,
+        outcome: act ? undefined : (p?.outcome ?? l.phase),
+      });
+    }
+    return [...byId.values()];
+  }
+
+  function pruneExpanded(navs?: readonly DevtoolsNavigationRecord[]): void {
+    if (!expanded.size) return;
+    const ok = new Set<string>();
+    const add = <T>(a: readonly T[] | undefined, p: string, f: (x: T) => unknown) => a?.forEach((x) => ok.add(`${p}:${f(x)}`));
+    add(snapshot.activeCuts, "c", (c) => c.cutId);
+    add(snapshot.derivedViews, "d", (d) => d.id ?? d.name);
+    add(snapshot.scheduler?.jobs, "j", (j) => j.id);
+    add(navs, "n", (n) => n.navigationId);
+    add(getPendingWrites(snapshot), "m", (w) => `${w.kind}:${w.clientSeq}`);
+    if (snapshot.localTableDetails) add(snapshot.localTableDetails, "l", (t) => t.name);
+    else add(Object.keys(snapshot.localTables), "l", (k) => k);
+    add(events, "e", (e) => e.id);
+    for (const k of expanded) if (!ok.has(k)) expanded.delete(k);
+  }
+
+  const pendCount = () => Math.max(getPendingWrites(snapshot).length, snapshot.status?.pendingMutations ?? 0);
 
   function renderPill(): void {
     const st = !open && hasStatusGet ? client.status!.get!() : undefined;
     const online = st ? st.online : (snapshot.status?.online ?? true);
-    const pending = st ? st.pendingMutations : snapshot.pendingMutations.length;
-    const nextDot = dotCls(online, pending);
-    if (nextDot !== lastPillDot) pillDot.className = lastPillDot = nextDot;
+    const pending = st ? st.pendingMutations : pendCount();
+    const queued = st ? st.queuedMutations : (snapshot.status?.queuedMutations ?? 0);
     const cuts = st ? st.activeCuts : snapshot.activeCuts.length;
-    const derived = st ? 0 : (snapshot.derivedViews?.length ?? 0);
-    const parts: string[] = [];
-    if (!online) parts.push(`Offline (${st ? st.queuedMutations : snapshot.status?.queuedMutations ?? 0}q)`);
-    parts.push(derived > 0 ? `${cuts} cuts +${derived}` : `${cuts} cuts`, `wm:${st ? st.watermark : snapshot.lastWatermark}`);
-    if (pending > 0) parts.push(`${pending} pending`);
-    const nextText = parts.join(" · ");
-    if (nextText !== lastPillText) pillSummary.textContent = lastPillText = nextText;
+    const d = dotCls(online, Math.max(pending, queued));
+    if (d !== lastPillDot) pillDot.className = lastPillDot = d;
+    const txt = !online ? (queued > 0 ? `Offline · ${queued} queued` : "Offline") : pending > 0 ? `${plural(pending, "write")} pending` : plural(cuts, "query", "queries");
+    if (txt !== lastPillText) pillSummary.textContent = lastPillText = txt;
   }
 
   function renderHeader(): void {
-    hdrDot.className = dotCls(snapshot.status?.online ?? true, snapshot.pendingMutations.length);
-    hdrWm.textContent = `wm:${snapshot.lastWatermark.toString()}`;
+    hdrDot.className = dotCls(snapshot.status?.online ?? true, Math.max(pendCount(), snapshot.status?.queuedMutations ?? 0));
+    hdrWm.textContent = `Sync v${snapshot.lastWatermark}`;
   }
 
-  function getPassiveNavRecords(): readonly DevtoolsNavigationRecord[] {
-    const seen = new Set<number>();
-    const out: DevtoolsNavigationRecord[] = [];
-    for (const r of [...(snapshot.navigationHistory ?? []), ...(options.outlet?.getTransitionHistory?.() ?? [])]) {
-      if (!seen.has(r.navigationId)) (seen.add(r.navigationId), out.push(r));
-    }
-    const live = options.outlet?.transition?.();
-    if (live && live.navigationId > 0 && !seen.has(live.navigationId)) {
-      out.push({ ...live, displayedRoute: live.phase === "holding" ? live.from : live.to, requestedRoute: live.to });
-    }
-    return out;
-  }
-
-  function renderTabs(): void {
+  function renderTabs(navs = getPassiveNavRecords()): void {
     const s = snapshot;
-    const derived = s.derivedViews?.length ?? 0;
-    const jobCount = s.scheduler?.jobs.length ?? 0;
-    const navCount = getPassiveNavRecords().length;
-    tabCnts.cuts.textContent = derived > 0 ? `${s.activeCuts.length}+${derived}` : String(s.activeCuts.length);
-    tabCnts.scheduler.textContent = navCount > 0 ? `${jobCount}+${navCount}` : String(jobCount);
+    const loading = (s.scheduler?.jobs ?? []).filter((j) => !/^(com|can|fai|evi|par)/i.test((j.status ?? j).state ?? "queued")).length + navs.filter((n) => n.phase === "holding" || n.phase === "fallback").length;
+    const out = Math.max(pendCount(), s.status?.queuedMutations ?? 0);
+    tabCnts.cuts.textContent = String(s.activeCuts.length);
+    tabCnts.scheduler.textContent = loading ? String(loading) : "";
+    tabCnts.state.textContent = out ? String(out) : "";
     tabCnts.events.textContent = String(events.length);
-    tabCnts.state.textContent =
-      s.pendingMutations.length > 0
-        ? `${s.pendingMutations.length} pending`
-        : String(s.localTableDetails?.length ?? Object.keys(s.localTables).length);
-    for (const k of ["cuts", "scheduler", "state", "events"] as const) {
-      tabBtns[k].className = k === tab ? "uvdt-tab on" : "uvdt-tab";
+    for (const [k] of TABS) {
+      const on = k === tab;
+      tabBtns[k].className = on ? "u-tb on" : "u-tb";
+      aria(tabBtns[k], "aria-pressed", on);
+      show(panes[k], on);
     }
-    cutsPane.style.display = tab === "cuts" ? "" : "none";
-    schedulerPane.style.display = tab === "scheduler" ? "" : "none";
-    statePane.style.display = tab === "state" ? "" : "none";
-    eventsPane.style.display = tab === "events" ? "" : "none";
   }
 
-  function renderViewsList(): void {
-    const scrollTop = bodyEl.scrollTop;
-    const s = snapshot;
-    const derived = s.derivedViews ?? [];
-    viewsSearchBar.style.display = s.activeCuts.length + derived.length >= 2 || viewSearch ? "" : "none";
-    const q = viewSearch.trim().toLowerCase();
-    const matchText = (parts: readonly string[]) => !q || parts.some((p) => p.toLowerCase().includes(q));
-    const cuts = s.activeCuts.filter((c) => matchText([c.view, c.plan.root, c.cutId, ...Object.keys(c.params)]));
-    const filteredDerived = derived.filter((d) => matchText([d.name, ...d.sources]));
+  function renderQueriesList(): void {
+    replacePane(viewsListEl, (frag) => {
+      const s = snapshot, derived = s.derivedViews ?? [];
+      show(viewsSearchBar, s.activeCuts.length + derived.length >= 2 || Boolean(viewSearch));
+      const q = viewSearch.trim().toLowerCase(), hit = (ps: readonly string[]) => !q || ps.some((p) => p.toLowerCase().includes(q));
+      const cuts = s.activeCuts.filter((c) => hit([c.view, c.plan.root, c.cutId, ...Object.keys(c.params)]));
+      const fDer = derived.filter((d) => hit([d.name, ...d.sources]));
 
-    const frag = document.createDocumentFragment();
-    if (s.activeCuts.length === 0 && derived.length === 0) {
-      append(frag, el("div", { class: "uvdt-empty" }, "No active views mounted."));
-      viewsListEl.replaceChildren(frag);
-      return;
-    }
-    if (cuts.length === 0 && filteredDerived.length === 0) {
-      append(frag, el("div", { class: "uvdt-empty" }, `No views match "${viewSearch}".`));
-      viewsListEl.replaceChildren(frag);
-      return;
-    }
+      if (!s.activeCuts.length && !derived.length) return append(frag, div("u-em", "No active queries."));
+      if (!cuts.length && !fDer.length) return append(frag, div("u-em", `No queries match "${viewSearch}".`));
 
-    if (cuts.length > 0) {
-      append(frag, div("uvdt-sec", [sp("", `Views (${cuts.length})`), sp("", "Click to inspect")]));
-      const list = div("uvdt-list");
-      for (const cut of cuts) {
-        const cardKey = `cut:${cut.cutId}`;
-        const isExp = expanded.has(cardKey);
-        const paramPairs = formatParams(cut.params);
-        const rightMeta = [placementLabel(cut.plan.placement), `${cut.stats.visible} row${cut.stats.visible === 1 ? "" : "s"}`, cut.stats.nestedStreams > 0 && `${cut.stats.nestedStreams} nested`].filter(Boolean).join(" · ");
-        const samples = isExp ? cut.sampleRows : undefined;
-        append(
-          list,
-          div("uvdt-card", [
-            div("uvdt-ch", [
-              div("uvdt-top", [
-                div("uvdt-row", [sp("uvdt-chev", isExp ? "▾" : "▸"), sp("uvdt-name", cut.view)]),
-                sp("uvdt-sub-r uvdt-mono", rightMeta),
-              ]),
-              div("uvdt-sub uvdt-mono", [
-                sp("uvdt-dim", `root=${cut.plan.root}`),
-                ...paramPairs.map(([k, v]) => sp("", [sp("uvdt-dim", `${k}:`), v])),
-              ]),
-            ], expProps(isExp, () => toggleExpanded(cardKey))),
-            isExp &&
-              div("uvdt-exp", [
-                div("uvdt-grid", [
-                  statCell("Server work", describeHalf(cut.plan.server)),
-                  statCell("Client work", describeHalf(cut.plan.client)),
-                  statCell("Cut / Watermark", `${cut.cutId} · wm:${cut.watermark.toString()}`),
-                  statCell("Mirror / Nested", `${cut.stats.mirrorRows} mirror · ${cut.stats.nestedEntries} nested`),
+      if (cuts.length) {
+        append(frag, [sec(`Queries (${cuts.length})`), div("uvdt-list", cuts.map((c) => {
+          const cov = c.coverage ?? {}, conf = c.confirmedRows ?? cov.confirmedRows, tgt = c.targetRows ?? cov.targetRows;
+          const exp = c.expanding ?? cov.expanding ?? false, more = c.hasMore ?? cov.hasMore, fresh = c.freshness ?? cov.freshness;
+          const isErr = Boolean(c.error) || (c.stats.failed ?? 0) > 0;
+          const isWait = !isErr && Boolean(c.waiting || c.loading || (c.stats.waiting ?? 0) > 0 || (!c.stats.visible && (!c.stats.active || (fresh === "warming" && !exp))));
+          const stLbl = isErr ? "Failed" : isWait ? "Loading…" : join(fresh === "stale" ? "Stale" : "Live", plural(c.stats.visible, "row"), c.stats.nestedStreams > 0 && `${c.stats.nestedStreams} nested`);
+          const page = join(tgt !== undefined && `${conf ?? c.stats.visible} of ${tgt} requested`, exp ? "Loading more…" : more === true ? "More available" : more === false ? "End reached" : false);
+
+          return card(
+            `c:${c.cutId}`, sp("u-nm", c.view), stLbl, isErr ? "u-er" : isWait || fresh === "stale" ? "u-wn" : "u-ok",
+            [
+              div("u-sb", [sp("u-dm", `Source · ${c.plan.root}`), sp("u-dm", placeLbl(c.plan.placement)), ...formatParams(c.params).map(([pk, pv]) => sp("u-m", [sp("u-dm", `${pk}: `), pv]))]),
+              page && div("u-sb u-m", page),
+            ],
+            () => {
+              const cli = describeHalf(c.plan.client), samples = c.sampleRows;
+              return [
+                kvGrid([
+                  ["Runs on", placeLbl(c.plan.placement)],
+                  ["Sync", `Sync v${c.watermark}`],
+                  c.plan.placement !== "local" && ["Server", describeHalf(c.plan.server, c.plan.serverAggregate) ?? "All rows"],
+                  (c.plan.placement !== "server" || Boolean(cli)) && ["Browser", cli ?? "All rows"],
+                  c.role && ["Role", c.role],
+                  (c.stats.mirrorRows > 0 || c.stats.nestedEntries > 0) && ["Cached", `${c.stats.mirrorRows} mirror · ${c.stats.nestedEntries} nested`],
                 ]),
-                samples && samples.length > 0
-                  ? renderDataBlock(`Rows (${samples.length}${cut.stats.visible > samples.length ? ` of ${cut.stats.visible}` : ""})`, samples)
-                  : div("uvdt-dim", "No rows currently match this view."),
-              ]),
-          ], { "data-uivm-cut": cut.cutId }),
-        );
+                isErr ? div("u-er", typeof c.error === "string" ? `Query failed: ${c.error}` : "Query failed.")
+                  : samples?.length ? dataBlock(c.stats.visible > samples.length ? `Sample rows · ${samples.length} of ${c.stats.visible}` : `Sample rows · ${samples.length}`, samples)
+                    : div("u-dm", isWait ? "Waiting for data…" : c.stats.visible > 0 ? "Row preview unavailable." : "No matching rows."),
+              ];
+            },
+            { "data-uivm-cut": c.cutId },
+          );
+        }))]);
       }
-      append(frag, list);
-    }
 
-    if (filteredDerived.length > 0) {
-      append(frag, div("uvdt-sec", [sp("", `Derived (${filteredDerived.length})`), sp("", "Local · 0 server cuts")]));
-      const list = div("uvdt-list");
-      for (const d of filteredDerived) {
-        const cardKey = `derived:${d.name}`;
-        const isExp = expanded.has(cardKey);
-        const rightMeta = [d.kind === "value" ? "derived value" : "derived view", d.visible !== undefined && `${d.visible} row${d.visible === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
-        const sample = d.kind === "value" || isExp ? d.sample : undefined;
-        append(
-          list,
-          div("uvdt-card", [
-            div("uvdt-ch", [
-              div("uvdt-top", [
-                div("uvdt-row", [sp("uvdt-chev", isExp ? "▾" : "▸"), sp("uvdt-name", d.name)]),
-                sp("uvdt-sub-r uvdt-mono", rightMeta),
-              ]),
-              div("uvdt-sub", [
-                sp("uvdt-dim", `from ${d.sources.join(", ") || "local"}`),
-                d.kind === "value" && sample !== undefined && sp("uvdt-mono", compactValue(sample, 48)),
-              ]),
-            ], expProps(isExp, () => toggleExpanded(cardKey))),
-            isExp &&
-              div("uvdt-exp", sample !== undefined ? renderDataBlock(d.kind === "value" ? "Current value" : "Derived rows", sample) : div("uvdt-dim", "No sample available.")),
-          ], { "data-uivm-derived": d.name }),
-        );
+      if (fDer.length) {
+        append(frag, [sec(`Computed locally (${fDer.length})`, "Uses existing data"), div("uvdt-list", fDer.map((d) => {
+          const valSample = d.kind === "value" ? d.sample : undefined;
+          return card(
+            `d:${d.id ?? d.name}`, sp("u-nm", d.name),
+            join(d.kind === "value" ? "Computed value" : "Computed list", d.visible !== undefined && plural(d.visible, "row")),
+            "",
+            [div("u-sb", [sp("u-dm", `Uses ${d.sources.join(", ") || "local data"}`), valSample !== undefined && sp("u-m", compactVal(valSample, 48))])],
+            () => (d.sample !== undefined ? dataBlock(d.kind === "value" ? "Current value" : "Sample rows", d.sample) : div("u-dm", "Row preview unavailable.")),
+            { "data-uivm-derived": d.name },
+          );
+        }))]);
       }
-      append(frag, list);
-    }
-    viewsListEl.replaceChildren(frag);
-    bodyEl.scrollTop = scrollTop;
+    });
+  }
+
+  function renderLoadingPane(navs = getPassiveNavRecords()): void {
+    replacePane(schedulerPane, (frag) => {
+      const sch = snapshot.scheduler, holds = sch?.activeHolds ?? sch?.activeHoldReasons ?? [], jobs = sch?.jobs ?? [], m = sch?.metrics;
+      if (sch) {
+        append(frag, div("u-st", [
+          div("u-tp", [sp(holds.length ? "u-nm u-wn" : "u-nm", holds.length ? `Background work paused · ${holds.join(", ")}` : "Background work active"), sp("u-dm u-m", plural(jobs.length, "job"))]),
+          div("u-sg2", [
+            statCell("Used", fmtBytes(m?.prefetchedBytesUsed)),
+            statCell("Unused", fmtBytes(m?.unusedBytesEvicted ?? m?.prefetchedBytesWasted)),
+            statCell("Active", String(m?.activeCuts ?? snapshot.activeCuts.length)),
+            statCell("Cached for reuse", String(m?.parkedCuts ?? sch.cache?.parkedViews ?? snapshot.preloadCount)),
+          ]),
+        ], { "data-uivm-devtools-scheduler-summary": "true" }));
+      }
+
+      append(frag, [
+        sec(`Preloading (${jobs.length})`),
+        !jobs.length ? div("u-em", "No preloading jobs.") : div("uvdt-list", jobs.map((j) => {
+          const js = j.status ?? j, st = js.state ?? "queued";
+          const conf = j.confirmedRows ?? js.loadedRows ?? 0, tgt = js.targetRows ?? j.requestedLimit, reqP = j.priority ?? j.requestedPriority;
+          const prio = reqP && reqP !== j.effectivePriority ? `${prioLbl(reqP)} → ${prioLbl(j.effectivePriority)}` : prioLbl(j.effectivePriority);
+          const rows = tgt !== undefined ? `${conf} of ${tgt} rows` : plural(conf, "row");
+          const det = join(j.explanation, j.promotionReason && `Promoted (${j.promotionReason})`, js.reason && `Paused (${js.reason})`, redactParamLabel(j.params, j.paramsRedacted));
+          return card(
+            `j:${j.id}`, sp("u-nm", j.view), stLbl(st, "Queued"), tone(st),
+            [div("u-sb", [sp("", prio), sp("u-m", rows), js.bytes !== undefined && sp("u-m u-dm", fmtBytes(js.bytes))]), det && div("u-sb u-dm", det)],
+            () => dataBlock("Details", j), undefined, { "data-uivm-scheduler-job": j.id },
+          );
+        }), { "data-uivm-devtools-preloading": "true" }),
+        sec(`Navigation (${navs.length})`),
+        !navs.length ? div("u-em", "No navigations.") : div("uvdt-list", [...navs].reverse().map((n) => {
+          const st = n.outcome ?? n.phase, act = st === "holding" || st === "fallback";
+          const rem = n.holdRemainingMs ?? n.remainingMs, bl = n.pendingRequired ?? [], df = n.pendingDeferred ?? [];
+          const parts = join(
+            act && bl.length ? `Waiting for ${fmtList(bl)}${n.phase === "holding" && rem !== undefined ? ` · ${Math.round(rem)} ms remaining` : ""}`
+              : act && n.phase === "holding" && rem !== undefined ? `Waiting · ${Math.round(rem)} ms remaining` : false,
+            !act && n.timeToUsableMs !== undefined && `Ready in ${Math.round(n.timeToUsableMs)} ms`,
+            !act && n.timeToShellMs !== undefined && `Shell in ${Math.round(n.timeToShellMs)} ms`,
+            n.holdMs !== undefined && `Wait budget ${n.holdMs} ms`,
+            (n.indicatorVisible ?? n.indicatorShown) && "Loading indicator",
+            (n.skeletonVisible ?? n.fallbackRevealed) && "Fallback shown",
+            n.warmHit && "Warm cache",
+            n.cacheAdopted && "Cached for reuse",
+            n.supersessionReason && `Replaced (${n.supersessionReason})`,
+            redactParamLabel(n.params),
+          );
+          return card(
+            `n:${n.navigationId}`,
+            sp("u-nm u-m", `#${n.navigationId} ${n.displayedRoute ?? n.from ?? "—"} → ${n.requestedRoute ?? n.to ?? "—"}`),
+            stLbl(st, "Idle"), tone(st),
+            [div("u-sb", parts || stLbl(n.phase)), df.length > 0 && div("u-sb u-dm", `Deferred: ${fmtList(df)}`)],
+            () => [
+              kvGrid([kv("Policy", n.policySource), kv("Reason", n.holdReason), kv("Required", n.requiredKeys), kv("Deferred", n.deferredKeys), kv("Waiting on", bl), kv("Loading", df)]),
+              dataBlock("Details", n),
+            ],
+            { "data-uivm-nav-entry": String(n.navigationId) },
+          );
+        }), { "data-uivm-devtools-nav-lane": "true" }),
+      ]);
+    });
   }
 
   function renderStatePane(): void {
-    const scrollTop = bodyEl.scrollTop;
-    const s = snapshot;
-    const st = s.status;
-    const localList: readonly DevtoolsLocalTableDetail[] =
-      s.localTableDetails ??
-      Object.entries(s.localTables).map(([name, rows]) => ({
-        name,
-        rows,
-        persist: false,
-        broadcast: false,
-        singleton: false,
-      }));
+    replacePane(statePane, (frag) => {
+      const s = snapshot, st = s.status, online = st?.online ?? true, writes = getPendingWrites(s);
+      const pend = Math.max(writes.length, st?.pendingMutations ?? 0), queued = st?.queuedMutations ?? 0, out = Math.max(pend, queued);
+      const locals: readonly DevtoolsLocalTableDetail[] = s.localTableDetails ?? Object.entries(s.localTables).map(([name, rows]) => ({ name, rows }) as DevtoolsLocalTableDetail);
 
-    const frag = document.createDocumentFragment();
-    if (st) {
-      append(
-        frag,
-        div("uvdt-status", [
-          div("uvdt-top", [
-            div("uvdt-row", [sp(st.online ? "uvdt-dot" : "uvdt-dot off"), sp(st.online ? "uvdt-name uvdt-ok" : "uvdt-name uvdt-warn", st.online ? "ONLINE" : "OFFLINE")]),
-            sp("uvdt-dim", st.online ? "Sync connected" : "Queueing writes locally"),
-          ]),
-          div("uvdt-sgrid", [
-            statCell("Watermark", s.lastWatermark.toString()),
-            statCell("Pending", String(st.pendingMutations)),
-            statCell("Queued", String(st.queuedMutations)),
-            statCell("Preloaded", String(s.preloadCount)),
-          ]),
-        ], { "data-uivm-devtools-status": st.online ? "online" : "offline" }),
-      );
-    }
-
-    append(frag, div("uvdt-sec", sp("", `Pending writes (${s.pendingMutations.length})`)));
-    if (s.pendingMutations.length === 0) {
-      append(frag, div("uvdt-dim", "All writes synced.", { style: "margin-bottom:10px" }));
-    } else {
-      const list = div("uvdt-list");
-      for (const m of s.pendingMutations) {
-        const mutKey = `mut:${m.clientSeq}`;
-        const isExp = expanded.has(mutKey);
-        append(
-          list,
-          div("uvdt-card", [
-            div("uvdt-ch", div("uvdt-row uvdt-mono", [
-              sp("uvdt-chev", isExp ? "▾" : "▸"),
-              sp("uvdt-warn", m.op),
-              sp("", `#${m.clientSeq} ${m.table}:${m.key}`),
-            ]), expProps(isExp, () => toggleExpanded(mutKey))),
-            isExp && div("uvdt-exp", renderDataBlock("Mutation", m)),
-          ]),
-        );
-      }
-      append(frag, list);
-    }
-
-    append(frag, div("uvdt-sec", [sp("", `Local state (${localList.length})`), sp("", "Click to inspect")]));
-    if (localList.length === 0) {
-      append(frag, div("uvdt-empty", "No local tables configured."));
-    } else {
-      const list = div("uvdt-list");
-      for (const t of localList) {
-        const cardKey = `local:${t.name}`;
-        const isExp = expanded.has(cardKey);
-        const samples = t.singleton || isExp ? t.sampleRows : undefined;
-        const singletonObj = t.singleton && samples?.[0] && typeof samples[0] === "object" && !Array.isArray(samples[0]) ? (samples[0] as Record<string, unknown>) : undefined;
-        const kvEntries = singletonObj ? Object.entries(singletonObj).slice(0, 6) : [];
-        const traits = [t.ownership && t.ownership !== "owned" && t.ownership, t.readiness && t.readiness !== "ready" && t.readiness, t.singleton && "singleton", t.persist && (typeof t.persist === "string" ? `persist:${t.persist}` : "persist"), t.broadcast && "broadcast"].filter(Boolean).join(" · ");
-
-        append(
-          list,
-          div("uvdt-card", [
-            div("uvdt-ch", [
-              div("uvdt-top", [
-                div("uvdt-row", [
-                  sp("uvdt-chev", isExp ? "▾" : "▸"),
-                  sp("uvdt-name", t.name === "__uivm_route" ? "Router params (__uivm_route)" : [t.name, el("span", { class: "uvdt-dim uvdt-mono", style: "font-weight:400" }, `: ${t.rows} row(s)`)]),
-                ]),
-                traits && sp("uvdt-sub-r uvdt-mono", traits),
-              ]),
-              kvEntries.length > 0 && div("uvdt-sub uvdt-mono", kvEntries.map(([k, v]) => sp("", [sp("uvdt-dim", `${k}:`), " ", compactValue(v, 24)]))),
-            ], expProps(isExp, () => toggleExpanded(cardKey))),
-            isExp &&
-              div("uvdt-exp", [
-                (t.sourceId || t.ownership || t.readiness) &&
-                  div("uvdt-grid", [
-                    statCell("Source ID", t.sourceId ?? t.name),
-                    statCell("Ownership", t.ownership ?? "owned"),
-                    statCell("Readiness", t.readiness ?? "ready"),
-                    statCell("Execution", t.execution ?? "client"),
-                  ]),
-                samples && samples.length > 0
-                  ? renderDataBlock(t.singleton ? "Current state" : `Rows (${samples.length})`, t.singleton ? samples[0] : samples)
-                  : div("uvdt-dim", "Empty table."),
-              ]),
-          ], { "data-uivm-local-table": t.name }),
-        );
-      }
-      append(frag, list);
-    }
-    statePane.replaceChildren(frag);
-    bodyEl.scrollTop = scrollTop;
-  }
-
-  function buildEventRow(item: RecordedEvent): HTMLElement {
-    const evKey = `ev:${item.id}`;
-    const isExp = expanded.has(evKey);
-    return div("uvdt-ev", [
-      div("uvdt-ev-row", [
-        sp("uvdt-dim uvdt-mono", item.time),
-        sp(`uvdt-ev-type uvdt-mono ${eventToneClass(item.event)}`, item.event.type),
-        sp("uvdt-muted", summarizeEvent(item.event)),
-      ], expProps(isExp, () => toggleExpanded(evKey))),
-      isExp && div("", renderDataBlock("Event payload", item.event), { style: "margin-top:6px" }),
-    ], { "data-uivm-event": item.event.type });
-  }
-
-  function updateErrorFilterLabel(): void {
-    let errCount = 0;
-    for (const item of events) {
-      if (matchesEventFilter(item.event, "errors")) errCount++;
-    }
-    filterBtns.errors.textContent = errCount > 0 ? `Errors (${errCount})` : "Errors";
+      append(frag, [
+        div("u-st", [
+          div("u-tp", [div("u-r", [sp(online ? "u-dt" : "u-dt o"), sp(online ? "u-nm u-ok" : "u-nm u-wn", online ? "Online" : "Offline")]), sp("u-m u-mu", `Sync v${s.lastWatermark}`)]),
+          div("u-dm u-nt", online ? "Connected" : "Offline · queueing writes"),
+          div("u-sg2", [statCell("Sync", `v${s.lastWatermark}`), statCell("Pending", String(pend)), statCell("Queued", String(queued)), statCell("Cached", String(s.preloadCount))]),
+        ], { "data-uivm-devtools-status": online ? "online" : "offline" }),
+        sec(`Outstanding writes (${out})`),
+        !out ? div("u-dm u-nt", "No outstanding writes.") : [
+          writes.length > 0 && div("uvdt-list", writes.map((w) => {
+            const isAct = w.kind === "action";
+            return card(
+              `m:${w.kind}:${w.clientSeq}`,
+              div("u-r u-m", [sp("u-wn", isAct ? "Action" : (w.op ?? "Write")), sp("u-nm", isAct ? `${w.action ?? "action"} (#${w.clientSeq})` : `${w.table ?? ""}${w.key ? `:${w.key}` : ""} (#${w.clientSeq})`)]),
+              online ? "In flight" : "Queued", "u-wn", [], () => dataBlock("Details", w),
+            );
+          })),
+          (queued > writes.length || (!writes.length && pend > 0)) && div("u-wn u-nt", queued > writes.length ? `${plural(queued, "write")} queued offline.` : `${plural(pend, "write")} in flight.`),
+        ],
+        sec(`Local data (${locals.length})`),
+        !locals.length ? div("u-em", "No local data.") : div("uvdt-list", locals.map((t) => {
+          const safeS = t.singleton && isRec(t.sampleRows?.[0]) ? redactTraceValue(t.sampleRows![0]) : undefined;
+          const kvs = isRec(safeS) ? Object.entries(safeS).slice(0, 6) : [];
+          const traits = join(
+            t.singleton ? "Single record" : plural(t.rows, "row"),
+            t.persist && (typeof t.persist === "string" ? `Saved locally (${t.persist})` : "Saved locally"),
+            t.broadcast && "Shared across tabs",
+            t.ownership && t.ownership !== "owned" && t.ownership,
+            t.readiness && t.readiness !== "ready" && t.readiness,
+          );
+          return card(
+            `l:${t.name}`, sp("u-nm", t.name === "__uivm_route" ? "Router parameters" : t.name), traits, "",
+            [kvs.length > 0 && div("u-sb u-m", kvs.map(([pk, pv]) => sp("", [sp("u-dm", `${pk}: `), compactVal(pv, 24)])))],
+            () => {
+              const samples = t.sampleRows;
+              return [
+                kvGrid([kv("Source", t.sourceId), kv("Ownership", t.ownership), kv("Readiness", t.readiness), kv("Runs on", t.execution)]),
+                samples?.length ? dataBlock(t.singleton ? "Current state" : `Sample rows · ${samples.length}`, t.singleton ? samples[0] : samples) : div("u-dm", "Empty."),
+              ];
+            },
+            { "data-uivm-local-table": t.name },
+          );
+        })),
+      ]);
+    });
   }
 
   function renderEventsList(): void {
-    const scrollTop = bodyEl.scrollTop;
-    updateErrorFilterLabel();
-    const visible = events.filter((item) => matchesEventFilter(item.event, eventFilter));
-    eventsContainerEl = null;
-    if (visible.length === 0) {
-      eventsListEl.replaceChildren(
-        el(
-          "div",
-          { class: "uvdt-empty" },
-          events.length === 0 ? "No activity recorded yet." : "No events match this filter.",
-        ),
-      );
-      return;
-    }
-    const list = el("div", { class: "uvdt-list" });
-    const frag = document.createDocumentFragment();
-    for (const item of visible) frag.appendChild(buildEventRow(item));
-    list.appendChild(frag);
-    eventsContainerEl = list;
-    eventsListEl.replaceChildren(list);
-    bodyEl.scrollTop = scrollTop;
+    replacePane(eventsListEl, (frag) => {
+      let errs = 0;
+      for (const i of events) if (matchEvFilter(i.event, "errors")) errs++;
+      filterBtns.errors.textContent = errs ? `Errors (${errs})` : "Errors";
+      const vis = events.filter((i) => matchEvFilter(i.event, eventFilter));
+      show(eventsCapEl, events.length > 0);
+      if (events.length) eventsCapEl.textContent = `Showing ${vis.length} of ${events.length} · last ${maxEvents}`;
+      if (!vis.length) return append(frag, div("u-em", events.length ? "No matching events." : "No activity yet."));
+      frag.appendChild(div("uvdt-list", vis.map((item) => {
+        const k = `e:${item.id}`, isExp = expanded.has(k), [head, det] = describeEvent(item.event);
+        return div("u-ev", [
+          div("uvdt-ev-row", [sp("u-dm u-m", item.time), sp(`u-et ${evTone(item.event)}`, head), det && sp("u-mu", det)], expProps(k, isExp, () => toggleExpanded(k))),
+          isExp && div("", [div("u-dm u-m u-sl", `Event: ${item.event.type}`), dataBlock("Details", item.event)]),
+        ], { "data-uivm-event": item.event.type });
+      })));
+    });
   }
 
-  /** O(batch) incremental prepend for live Activity updates without rebuilding the list. */
-  function prependEvents(batchNewestFirst: readonly RecordedEvent[]): void {
-    updateErrorFilterLabel();
-    if (eventFilter !== "all" && events.length >= maxEvents) {
-      renderEventsList();
-      return;
-    }
-    const matching = batchNewestFirst.filter((item) => matchesEventFilter(item.event, eventFilter));
-    if (matching.length === 0) return;
-    if (!eventsContainerEl) {
-      renderEventsList();
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    for (const item of matching) frag.appendChild(buildEventRow(item));
-    eventsContainerEl.insertBefore(frag, eventsContainerEl.firstChild);
-    while (eventsContainerEl.childNodes.length > maxEvents) {
-      eventsContainerEl.removeChild(eventsContainerEl.lastChild!);
-    }
-  }
-
-  function renderSchedulerPane(): void {
-    const scrollTop = bodyEl.scrollTop;
-    const sch = snapshot.scheduler;
-    const holds = sch?.activeHolds ?? sch?.activeHoldReasons ?? [];
-    const jobs = sch?.jobs ?? [];
-    const navs = getPassiveNavRecords();
-    const m = sch?.metrics;
-    const frag = document.createDocumentFragment();
-    if (sch) {
-      append(
-        frag,
-        div("uvdt-status", [
-          div("uvdt-top", [
-            sp("uvdt-name", holds.length ? `Holds: ${holds.join(", ")}` : "No foreground holds"),
-            sp("uvdt-dim uvdt-mono", `${jobs.length} job(s)`),
-          ]),
-          div("uvdt-sgrid", [
-            statCell("Used", fmtBytes(m?.prefetchedBytesUsed)),
-            statCell("Wasted", fmtBytes(m?.unusedBytesEvicted ?? m?.prefetchedBytesWasted)),
-            statCell("Active", String(m?.activeCuts ?? snapshot.activeCuts.length)),
-            statCell("Parked", String(m?.parkedCuts ?? sch.cache?.parkedViews ?? snapshot.preloadCount)),
-          ]),
-        ], { "data-uivm-devtools-scheduler-summary": "true" }),
-      );
-    }
-
-    append(frag, div("uvdt-sec", [sp("", `Scheduler (${jobs.length})`), sp("", "Passive")]));
-    if (!jobs.length) {
-      append(frag, div("uvdt-empty", "No scheduled preload jobs."));
-    } else {
-      const tbody = el("tbody");
-      for (const j of jobs) {
-        const js = j.status ?? j;
-        const st = js.state ?? "queued";
-        const conf = j.confirmedRows ?? js.loadedRows ?? 0;
-        const tgt = js.targetRows ?? j.requestedLimit;
-        const reqP = j.priority ?? j.requestedPriority;
-        const expl = [j.explanation, j.promotionReason && `promoted:${j.promotionReason}`, js.reason && `reason:${js.reason}`, js.bytes !== undefined && fmtBytes(js.bytes), redactParamLabel(j.params, j.paramsRedacted)].filter(Boolean).join(" · ");
-        const jobKey = `job:${j.id}`;
-        const isExp = expanded.has(jobKey);
-        append(
-          tbody,
-          el("tr", { class: "uvdt-tr", "data-uivm-scheduler-job": j.id, ...expProps(isExp, () => toggleExpanded(jobKey)) }, [
-            el("td", { class: "uvdt-name uvdt-mono" }, `${isExp ? "▾" : "▸"} ${j.view}`),
-            el("td", { class: "uvdt-mono uvdt-muted" }, reqP && reqP !== j.effectivePriority ? `${j.effectivePriority} (←${reqP})` : j.effectivePriority),
-            el("td", { class: "uvdt-mono" }, tgt !== undefined ? `${conf}/${tgt}` : String(conf)),
-            el("td", { class: `uvdt-mono ${schedTone(st)}` }, st[0]!.toUpperCase() + st.slice(1)),
-            el("td", { class: "uvdt-muted" }, expl || "—"),
-          ]),
-        );
-        if (isExp) {
-          append(
-            tbody,
-            el("tr", { class: "uvdt-tr-exp" }, el("td", { colspan: "5" }, renderDataBlock("Job details", j))),
-          );
-        }
-      }
-      append(
-        frag,
-        div("uvdt-list", el("table", { class: "uvdt-tbl", "data-uivm-devtools-scheduler-table": "true" }, [
-          el("thead", undefined, el("tr", undefined, ["View", "Class", "Confirmed", "State", "Explanation"].map((h) => el("th", undefined, h)))),
-          tbody,
-        ])),
-      );
-    }
-
-    append(frag, div("uvdt-sec", [sp("", `Navigation (${navs.length})`), sp("", "Displayed → Requested")]));
-    if (!navs.length) {
-      append(frag, div("uvdt-empty", "No navigation transitions recorded."));
-    } else {
-      const list = div("uvdt-list", undefined, { "data-uivm-devtools-nav-lane": "true" });
-      for (const n of [...navs].reverse()) {
-        const st = n.outcome ?? n.phase;
-        const reqD = n.requiredKeys ?? n.pendingRequired ?? [];
-        const defD = n.deferredKeys ?? n.pendingDeferred ?? [];
-        const meta = [
-          n.policySource && `policy:${n.policySource}`,
-          n.holdMs !== undefined && `hold:${n.holdMs}ms`,
-          n.holdRemainingMs !== undefined && n.phase === "holding" && `rem:${Math.round(n.holdRemainingMs)}ms`,
-          n.timeToShellMs !== undefined && `shell:${Math.round(n.timeToShellMs)}ms`,
-          n.timeToUsableMs !== undefined && `usable:${Math.round(n.timeToUsableMs)}ms`,
-          (n.indicatorVisible ?? n.indicatorShown) && "indicator",
-          (n.skeletonVisible ?? n.fallbackRevealed) && "skeleton",
-          n.warmHit && "warm",
-          n.cacheAdopted && "adopted",
-          n.supersessionReason && `superseded:${n.supersessionReason}`,
-          redactParamLabel(n.params),
-        ].filter(Boolean).join(" · ");
-        const deps = [reqD.length && `req:[${reqD.join(",")}]`, defD.length && `def:[${defD.join(",")}]`].filter(Boolean).join(" · ");
-        const navKey = `nav:${n.navigationId}`;
-        const isExp = expanded.has(navKey);
-        append(
-          list,
-          div("uvdt-card", [
-            div("uvdt-ch", [
-              div("uvdt-top", [
-                div("uvdt-row", [
-                  sp("uvdt-chev", isExp ? "▾" : "▸"),
-                  sp("uvdt-name uvdt-mono", `#${n.navigationId} ${n.displayedRoute ?? n.from ?? "(none)"} → ${n.requestedRoute ?? n.to ?? "(unknown)"}`),
-                ]),
-                sp(`uvdt-sub-r uvdt-mono ${schedTone(st)}`, st),
-              ]),
-              div("uvdt-sub uvdt-mono", meta || n.phase),
-              deps && div("uvdt-sub uvdt-mono", deps),
-            ], expProps(isExp, () => toggleExpanded(navKey))),
-            isExp && div("uvdt-exp", renderDataBlock("Transition details", n)),
-          ], { "data-uivm-nav-entry": String(n.navigationId) }),
-        );
-      }
-      append(frag, list);
-    }
-
-    schedulerPane.replaceChildren(frag);
-    bodyEl.scrollTop = scrollTop;
-  }
-
-  function renderActivePane(force = false): void {
+  function renderActivePane(force = false, navRecords?: readonly DevtoolsNavigationRecord[]): void {
     if (!open) return;
-    if (!force && pointerDownInBody) {
-      deferredPaneSync = true;
-      return;
-    }
-    if (tab === "events") {
-      if (force) renderEventsList();
-      return;
-    }
-    const navRecords = tab === "scheduler" ? getPassiveNavRecords() : undefined;
-    const fp = tabFingerprint(snapshot, tab, expanded, navRecords);
+    if (!force && (pointer !== undefined || releaseTimer)) return void (deferredPaneSync = true);
+    if (tab === "events") return void (force && renderEventsList());
+    const navs = navRecords ?? (tab === "scheduler" ? getPassiveNavRecords() : undefined);
+    const fp = tabFingerprint(snapshot, tab, navs);
     if (!force && fp === lastPaneFp) return;
     lastPaneFp = fp;
-    if (tab === "cuts") renderViewsList();
-    else if (tab === "scheduler") renderSchedulerPane();
-    else renderStatePane();
+    tab === "cuts" ? renderQueriesList() : tab === "scheduler" ? renderLoadingPane(navs) : renderStatePane();
   }
 
-  function renderShell(): void {
+  function renderOpen(force: boolean, didReset = false, isEventBatch = false): void {
+    const navs = getPassiveNavRecords();
+    pruneExpanded(navs);
+    renderHeader();
+    renderTabs(navs);
+    renderProfilerBar();
+    if (didReset) renderInspectorCard();
+    if (isEventBatch && tab === "events") {
+      if ((pointer !== undefined || releaseTimer) && !didReset) deferredPaneSync = true;
+      else renderEventsList();
+    } else renderActivePane(force || didReset, navs);
+  }
+
+  function renderShell(returnFocus = false): void {
     if (open) {
-      if (pillBtn.parentNode === rootEl) rootEl.removeChild(pillBtn);
+      pillBtn.remove();
       if (panelEl.parentNode !== rootEl) rootEl.appendChild(panelEl);
-      renderHeader();
-      renderTabs();
-      renderProfilerBar();
-      renderInspectorCard();
-      renderActivePane(true);
-      applyPosition(true);
+      renderOpen(true, true);
+      bodyEl.scrollTop = tabScroll.get(tab) ?? 0;
     } else {
       if (pickerActive) setPickerActive(false);
-      if (panelEl.parentNode === rootEl) rootEl.removeChild(panelEl);
+      panelEl.remove();
       if (pillBtn.parentNode !== rootEl) rootEl.appendChild(pillBtn);
       renderPill();
-      applyPosition(true);
     }
+    applyPosition();
+    if (!open && returnFocus) pillBtn.focus({ preventScroll: true });
   }
 
-  function setPolling(active: boolean): void {
-    if (active && !pollTimer) {
-      pollTimer = setInterval(() => {
-        if (typeof document !== "undefined" && document.hidden) return;
-        syncSnapshot(false);
-      }, 600);
-      (pollTimer as { unref?: () => void }).unref?.();
-    } else if (!active && pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = undefined;
-    }
-  }
+  const syncPoll = (on = open) => {
+    if (on && !pollTimer) unref((pollTimer = setInterval(() => { if (!document.hidden) syncSnapshot(false); }, 600)));
+    else if (!on && pollTimer) (clearInterval(pollTimer), (pollTimer = undefined));
+  };
 
-  function syncSnapshot(force = false): void {
+  function syncSnapshot(force = false, insp = false, evs = false): void {
     if (unmounted) return;
-    if (open) {
-      snapshot = client.inspect();
-      renderHeader();
-      renderTabs();
-      renderProfilerBar();
-      renderActivePane(force);
-    } else {
-      if (!hasStatusGet) snapshot = client.inspect();
-      renderPill();
-    }
+    if (open) (snapshot = client.inspect(), renderOpen(force, insp, evs));
+    else { if (!hasStatusGet) snapshot = client.inspect(); renderPill(); }
   }
 
   function setOpen(next: boolean): void {
     if (unmounted) return;
-    pointerDownInBody = false;
+    const wasOpen = open;
+    const act = document.activeElement;
+    const retFocus = wasOpen && !next && (!act || act === document.body || rootEl.contains(act));
+    pointer = undefined;
     deferredPaneSync = false;
-    if (releaseTimer) {
-      clearTimeout(releaseTimer);
-      releaseTimer = undefined;
-    }
+    clrRel();
+    if (wasOpen && !next) tabScroll.set(tab, bodyEl.scrollTop);
     open = next;
-    rootEl.setAttribute("data-open", open ? "true" : "false");
-    if (open) {
-      snapshot = client.inspect();
-      lastPaneFp = "";
-    }
-    setPolling(open);
-    renderShell();
+    aria(rootEl, "data-open", open);
+    if (open) (snapshot = client.inspect(), (lastPaneFp = ""));
+    syncPoll();
+    renderShell(retFocus);
   }
 
   renderShell();
-  if (open) setPolling(true);
+  syncPoll();
   targetNode.appendChild(rootEl);
-  if (customPos) applyPosition(true);
+  if (customPos) applyPosition();
 
-  let onKeyDown: ((e: KeyboardEvent) => void) | undefined;
-  let onResize: (() => void) | undefined;
-  if (typeof window !== "undefined") {
-    onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (pickerActive) {
-        e.preventDefault();
-        e.stopPropagation();
-        setPickerActive(false);
-        return;
-      }
+  const offWin = hasWin ? listen(window, [
+    ["keydown", ((e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (pickerActive) return (e.preventDefault(), e.stopPropagation(), setPickerActive(false));
       if (!open) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      setOpen(false);
-    };
-    onResize = () => {
-      if (customPos) applyPosition(true);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", onResize);
-    window.addEventListener("pointerup", onBodyPointerEnd);
-    window.addEventListener("pointercancel", onBodyPointerEnd);
-    window.addEventListener("blur", flushDeferredPane);
-  }
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") setOpen(false);
+    }) as EventListener],
+    ["resize", () => { if (customPos) applyPosition(); }],
+    ["pointerup", onBodyEnd],
+    ["pointercancel", onBodyEnd],
+    ["blur", flushDeferred],
+  ]) : undefined;
 
-  let unsubEvents: (() => void) | undefined;
-  if (client.subscribeEvents) {
-    let pendingRecords: RecordedEvent[] = [];
-    let scheduled = false;
-    let disposed = false;
-    const rawUnsub = client.subscribeEvents((event) => {
-      const time = new Date().toISOString().slice(11, 23);
-      pendingRecords.push({ id: ++eventSeq, time, event });
-      if (scheduled) return;
-      scheduled = true;
-      queueMicrotask(() => {
-        scheduled = false;
-        if (disposed || unmounted) return;
-        const batch = pendingRecords.splice(0).reverse();
-        if (batch.length > 0) {
-          events = [...batch, ...events].slice(0, maxEvents);
-        }
-        if (open) {
-          snapshot = client.inspect();
-          renderHeader();
-          renderTabs();
-          renderProfilerBar();
-          if (tab === "events") {
-            if (pointerDownInBody) deferredPaneSync = true;
-            else prependEvents(batch);
-          } else {
-            renderActivePane(false);
-          }
-        } else {
-          if (!hasStatusGet) snapshot = client.inspect();
-          renderPill();
-        }
-      });
-    });
-    unsubEvents = () => {
-      disposed = true;
-      pendingRecords = [];
-      rawUnsub();
-    };
-  }
+  let pendingRecords: RecordedEvent[] = [], sessionResetPending = false, flushScheduled = false;
 
-  let unsubStatus: (() => void) | undefined;
-  if (client.status && typeof client.status.subscribe === "function") {
-    let statusScheduled = false;
-    let statusDisposed = false;
-    const rawUnsub = client.status.subscribe(() => {
-      if (statusScheduled || statusDisposed) return;
-      statusScheduled = true;
-      queueMicrotask(() => {
-        statusScheduled = false;
-        if (statusDisposed || unmounted) return;
-        syncSnapshot(false);
-      });
+  const scheduleFlush = () => {
+    if (flushScheduled || unmounted) return;
+    flushScheduled = true;
+    queueMicrotask(() => {
+      flushScheduled = false;
+      if (unmounted) return;
+      const didReset = sessionResetPending;
+      sessionResetPending = false;
+      const batch = pendingRecords.splice(0).reverse();
+      if (didReset) { events = []; expanded.clear(); tabScroll.clear(); inspectedChain = inspectedMissTarget = null; lastPaneFp = ""; }
+      if (batch.length) events = [...batch, ...events].slice(0, maxEvents);
+      syncSnapshot(false, didReset, true);
     });
-    unsubStatus = () => {
-      statusDisposed = true;
-      rawUnsub();
-    };
-  }
+  };
+
+  const unsubEvents = client.subscribeEvents?.((event) => {
+    const time = new Date().toISOString().slice(11, 23);
+    if (event.type === "session:reset") {
+      pendingRecords = [{ id: ++eventSeq, time, event: { type: "session:reset" } }];
+      sessionResetPending = true;
+    } else pendingRecords.push({ id: ++eventSeq, time, event });
+    scheduleFlush();
+  });
+  const unsubStatus = client.status?.subscribe?.(() => scheduleFlush());
 
   return {
     recorder,
@@ -1824,47 +1247,15 @@ export function mountDevtools(
     unmount() {
       if (unmounted) return;
       unmounted = true;
-      setPolling(false);
+      pendingRecords = [];
+      syncPoll(false);
       setPickerActive(false);
       activeDragCleanup?.();
       clearSuppress();
-      if (releaseTimer) {
-        clearTimeout(releaseTimer);
-        releaseTimer = undefined;
-      }
-      bodyEl.removeEventListener("contextmenu", flushDeferredPane);
-      if (typeof window !== "undefined") {
-        window.removeEventListener("pointerup", onBodyPointerEnd);
-        window.removeEventListener("pointercancel", onBodyPointerEnd);
-        window.removeEventListener("blur", flushDeferredPane);
-        if (onKeyDown) {
-          window.removeEventListener("keydown", onKeyDown);
-          onKeyDown = undefined;
-        }
-        if (onResize) {
-          window.removeEventListener("resize", onResize);
-          onResize = undefined;
-        }
-      }
-      try {
-        unsubEvents?.();
-      } catch {
-        /* ignore */
-      }
-      try {
-        unsubStatus?.();
-      } catch {
-        /* ignore */
-      }
-      if (ownsRecorder) {
-        try {
-          recorder.dispose();
-        } catch {
-          /* ignore */
-        }
-      }
-      unsubEvents = undefined;
-      unsubStatus = undefined;
+      clrRel();
+      offBody();
+      offWin?.();
+      for (const fn of [unsubEvents, unsubStatus, ownsRecorder ? () => recorder.dispose() : undefined]) try { fn?.(); } catch {}
       rootEl.remove();
     },
   };

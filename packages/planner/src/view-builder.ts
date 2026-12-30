@@ -15,11 +15,8 @@ import {
   mapEntry,
   matchesFilter,
   observeReactive,
-  trackLiveStream,
   type Delta,
   type Entry,
-  type LiveStream,
-  type LiveValue,
 } from "@doeixd/uivm-core";
 import {
   Query,
@@ -29,6 +26,7 @@ import {
 } from "@tanstack/db";
 import type { MountedView, MountStats, SingletonHandle } from "./client.js";
 import {
+  createExposedStream,
   defineDerivedValue,
   defineDerivedView,
   isDerivedView,
@@ -385,55 +383,15 @@ function createBoundRefinement<BaseRow, OutRow>(
     }
   };
 
-  const rows: LiveStream<OutRow> & {
-    values(): readonly OutRow[];
-    value(key: string): OutRow | undefined;
-    dispose(): void;
-    orderVersion(): number;
-  } = {
-    keys: () => {
-      ensureFresh();
-      trackLiveStream(rows);
-      return disposed ? [] : [...orderedKeys];
-    },
-    get: (key: string) => {
-      ensureFresh();
-      trackLiveStream(rows);
-      return disposed ? undefined : exposed.get(key);
-    },
-    entries: () => {
-      ensureFresh();
-      trackLiveStream(rows);
-      const out = new Map<string, Entry<OutRow, unknown>>();
-      for (const k of orderedKeys) {
-        const e = exposed.get(k);
-        if (e) out.set(k, e);
-      }
-      return out;
-    },
-    values: () => {
-      ensureFresh();
-      trackLiveStream(rows);
-      const out: OutRow[] = [];
-      for (const k of orderedKeys) {
-        const e = exposed.get(k);
-        if (e && AsyncResult.isSuccess(e)) out.push(e.value);
-      }
-      return out;
-    },
-    value: (key: string) => {
-      ensureFresh();
-      trackLiveStream(rows);
-      const e = exposed.get(key);
-      return e && AsyncResult.isSuccess(e) ? e.value : undefined;
-    },
-    subscribe: (l) => {
-      listeners.add(l);
-      return () => listeners.delete(l);
-    },
+  const rows = createExposedStream<OutRow>(
+    () => orderedKeys,
+    (k) => exposed.get(k),
+    () => disposed,
+    listeners,
     dispose,
-    orderVersion: () => orderVer,
-  };
+    ensureFresh,
+    () => orderVer,
+  );
 
   const one = createLiveValue<Entry<OutRow, unknown> | undefined>(
     () => {
@@ -479,7 +437,8 @@ function createBoundRefinement<BaseRow, OutRow>(
     params: () => parent.params(),
     updateParams: (p) => parent.updateParams(p),
     loadMore: (d) => parent.loadMore(d),
-    prefetchMore: (d) => parent.prefetchMore(d),
+    prefetchMore: (d, opts) => parent.prefetchMore(d, opts),
+    warmWindow: (opts) => parent.warmWindow(opts),
     windowLimit: () => parent.windowLimit(),
     coverage: () => parent.coverage(),
     dispose,

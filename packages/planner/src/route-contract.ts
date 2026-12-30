@@ -198,35 +198,24 @@ export function isRouteViewRequirement(value: unknown): value is RouteViewRequir
   );
 }
 
+function throwContradictory(viewName: string, label: string, a: string, b: string): never {
+  throw new RouteContractError(
+    "CONTRADICTORY_MODIFIERS",
+    `View "${viewName}": contradictory ${label} ${a} and ${b} cannot be combined.`,
+  );
+}
+
 function validateModifierCombination(flags: InternalModifierFlags, viewName: string): void {
-  if (flags.availability === "required" && flags.scheduling === "preloadOnly") {
-    throw new RouteContractError(
-      "CONTRADICTORY_MODIFIERS",
-      `View "${viewName}": contradictory modifiers required() and preloadOnly() cannot be combined (preloadOnly adds no page data and cannot gate 404).`,
-    );
-  }
-  if (flags.availability === "required" && flags.scheduling === "defer") {
-    throw new RouteContractError(
-      "CONTRADICTORY_MODIFIERS",
-      `View "${viewName}": contradictory modifiers required() and defer() cannot be combined (required data must resolve before SSR headers).`,
-    );
-  }
-  if (flags.availability === "required" && flags.scheduling === "lazy") {
-    throw new RouteContractError(
-      "CONTRADICTORY_MODIFIERS",
-      `View "${viewName}": contradictory modifiers required() and lazy() cannot be combined (lazy views do not resolve before SSR headers).`,
-    );
+  if (flags.availability === "required" && flags.scheduling !== "eager") {
+    throwContradictory(viewName, "modifiers", "required()", `${flags.scheduling}()`);
   }
   if (flags.freshness === "static" && flags.retainMs !== undefined) {
-    throw new RouteContractError(
-      "CONTRADICTORY_MODIFIERS",
-      `View "${viewName}": contradictory modifiers static() and retain(${flags.retainMs}) cannot be combined (static releases its subscription after snapshot).`,
-    );
+    throwContradictory(viewName, "modifiers", "static()", `retain(${flags.retainMs})`);
   }
   if (flags.retainMs !== undefined && (!Number.isFinite(flags.retainMs) || flags.retainMs <= 0)) {
     throw new RouteContractError(
       "INVALID_MODIFIER",
-      `View "${viewName}": retain(ms) requires a finite positive number of milliseconds, got ${String(flags.retainMs)}.`,
+      `View "${viewName}": retain(ms) requires a finite positive number, got ${String(flags.retainMs)}.`,
     );
   }
 }
@@ -275,35 +264,12 @@ function makeRouteViewRequirement<
 
   const nextWith = (patch: Partial<InternalModifierFlags>, nextParams = params): any => {
     // Reject contradictory explicit overrides on the same axis (e.g. defer().preloadOnly())
-    if (
-      patch.scheduling !== undefined &&
-      flags.schedulingExplicit &&
-      patch.scheduling !== flags.scheduling
-    ) {
-      throw new RouteContractError(
-        "CONTRADICTORY_MODIFIERS",
-        `View "${viewName}": contradictory scheduling modifiers ${flags.scheduling}() and ${patch.scheduling}() cannot be combined.`,
-      );
-    }
-    if (
-      patch.freshness !== undefined &&
-      flags.freshnessExplicit &&
-      patch.freshness !== flags.freshness
-    ) {
-      throw new RouteContractError(
-        "CONTRADICTORY_MODIFIERS",
-        `View "${viewName}": contradictory freshness modifiers ${flags.freshness}() and ${patch.freshness}() cannot be combined.`,
-      );
-    }
-    if (
-      patch.availability !== undefined &&
-      flags.availabilityExplicit &&
-      patch.availability !== flags.availability
-    ) {
-      throw new RouteContractError(
-        "CONTRADICTORY_MODIFIERS",
-        `View "${viewName}": contradictory availability modifiers ${flags.availability}() and ${patch.availability}() cannot be combined.`,
-      );
+    for (const axis of ["scheduling", "freshness", "availability"] as const) {
+      const nextVal = patch[axis];
+      const curVal = flags[axis];
+      if (nextVal !== undefined && flags[`${axis}Explicit`] && nextVal !== curVal) {
+        throwContradictory(viewName, `${axis} modifiers`, `${curVal}()`, `${nextVal}()`);
+      }
     }
     return makeRouteViewRequirement(view, nextParams, { ...flags, ...patch });
   };
@@ -1486,17 +1452,15 @@ function makeRouteContract(internal: RouteContractInternal): AnyRouteContract {
       signal,
     });
 
-    const views: Record<string, RouteViewRequirement<any, any>> = { ...fragResult.views };
-    const viewOwners = new Map<string, string>();
-    for (const alias of Object.keys(fragResult.views)) viewOwners.set(alias, "fragment");
-
-    const state: Record<string, LocalStateSource> = { ...fragResult.state };
-    const stateOwners = new Map<string, string>();
-    for (const alias of Object.keys(fragResult.state)) stateOwners.set(alias, "fragment");
-
-    const actions: Record<string, RouteActionInput> = { ...fragResult.actions };
-    const actionOwners = new Map<string, string>();
-    for (const alias of Object.keys(fragResult.actions)) actionOwners.set(alias, "fragment");
+    const copyWithOwners = <T>(src: Readonly<Record<string, T>>) => {
+      const rec: Record<string, T> = { ...src };
+      const owners = new Map<string, string>();
+      for (const alias of Object.keys(src)) owners.set(alias, "fragment");
+      return [rec, owners] as const;
+    };
+    const [views, viewOwners] = copyWithOwners(fragResult.views);
+    const [state, stateOwners] = copyWithOwners(fragResult.state);
+    const [actions, actionOwners] = copyWithOwners(fragResult.actions);
 
     const ctx: RouteFragmentContext = {
       params: input.params,

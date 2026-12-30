@@ -5,6 +5,11 @@
  * standalone production server (`src/server/prod.ts`), and automated E2E tests.
  */
 import {
+  LatencyOverflowError,
+  delayControl,
+  type RouteMiddleware,
+} from "@doeixd/uivm/pipeline";
+import {
   createServer,
   createUivmHandler,
   implementAction,
@@ -14,8 +19,15 @@ import {
 import { createSsrRenderer, type SsrRenderer } from "@doeixd/uivm/ssr";
 import { openPulseSqlite, type PulseSqliteRepo } from "../db/sqlite.js";
 import { setApiDelayAction, switchRoleAction } from "../shared/actions.js";
+import {
+  clampPulseDelayMs,
+  createPulseLatency,
+  isDelayAction,
+} from "../shared/latency.js";
+import { ExpiringClientMap, extractClientId, sessionClientIdOf } from "../shared/demo-session.js";
 import { pulseRouterDef } from "../shared/routes.js";
 import { comments, issues, pulseDb } from "../shared/tables.js";
+import { projectIssueDetailsView } from "../shared/views.js";
 import { createPulseApp } from "../client/App.js";
 import {
   pulseClientRouterDef,
@@ -47,12 +59,6 @@ const NOOP_CONTROLS: AppControls = {
   async setApiDelay() {},
 };
 
-const clampDelayMs = (value: unknown): number => {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.min(2000, Math.round(n));
-};
-
 const issuesRedirect = (fields: Readonly<Record<string, string | readonly string[]>>) =>
   `/projects/${encodeURIComponent(String(fields.projectId ?? "p-core").trim() || "p-core")}/issues`;
 
@@ -68,80 +74,42 @@ export function createPulseRuntime(options?: {
 }): PulseServerRuntime {
   const repo = openPulseSqlite(options?.dbPath ?? "./data/pulse.db");
   let currentRole: DemoRole = options?.initialRole ?? "admin";
-  let currentDelayMs = clampDelayMs(options?.initialDelayMs ?? 0);
-
-  interface DelayWaiter {
-    readonly startedAt: number;
-    readonly initialDelay: number;
-    timer: ReturnType<typeof setTimeout> | undefined;
-    readonly resolve: () => void;
-  }
-  const activeWaiters = new Set<DelayWaiter>();
-
-  const scheduleWaiter = (w: DelayWaiter) => {
-    if (w.timer !== undefined) {
-      clearTimeout(w.timer);
-      w.timer = undefined;
-    }
-    const effectiveDelay = Math.min(w.initialDelay, currentDelayMs);
-    const remaining = w.startedAt + effectiveDelay - Date.now();
-    if (remaining <= 0) {
-      activeWaiters.delete(w);
-      w.resolve();
-      return;
-    }
-    w.timer = setTimeout(() => {
-      w.timer = undefined;
-      activeWaiters.delete(w);
-      w.resolve();
-    }, remaining);
+  const roles = new ExpiringClientMap<DemoRole>();
+  const roleFor = (id: string) => id === "anon" ? currentRole : roles.get(id) ?? options?.initialRole ?? "admin";
+  const setRole = (id: string, role: DemoRole) => {
+    if (id === "anon") currentRole = role;
+    else roles.set(id, role);
   };
-
-  const waitWithReclamp = (startedAt: number, initialDelay: number): Promise<void> =>
-    new Promise<void>((resolve) => {
-      const w: DelayWaiter = { startedAt, initialDelay, timer: undefined, resolve };
-      activeWaiters.add(w);
-      scheduleWaiter(w);
-    });
-
-  const reclampWaiters = () => {
-    for (const w of [...activeWaiters]) scheduleWaiter(w);
-  };
-
-  const clearAllWaiters = () => {
-    for (const w of [...activeWaiters]) {
-      if (w.timer !== undefined) clearTimeout(w.timer);
-      activeWaiters.delete(w);
-      w.resolve();
-    }
-  };
-
-  const updateDelayMs = (value: unknown): number => {
-    currentDelayMs = clampDelayMs(value);
-    reclampWaiters();
-    return currentDelayMs;
-  };
+  const clientId = (req: Request) => extractClientId(req, new URL(req.url));
+  const latency = createPulseLatency({
+    defaultDelayMs: clampPulseDelayMs(options?.initialDelayMs ?? 0),
+  });
 
   const server = createServer({
-    views: pulseRouterDef.views,
+    views: [...pulseRouterDef.views, projectIssueDetailsView],
     tables: pulseDb,
-    persistence: repo.persistence,
+    persistence: { persist: (ops) => repo.persistence.persist(ops) },
     initialData: repo.persistence.loadInitial(),
+    scheduler: {
+      maxBackgroundQueries: 8,
+      maxBackgroundQueriesPerClient: 2,
+      maxBackgroundBytesPerSecond: 512 * 1024,
+    },
     actions: [
       implementAction(switchRoleAction, {
-        handler: ({ input }) => {
-          currentRole = input.role;
-          return { role: currentRole };
+        handler: ({ input, session }) => {
+          setRole(sessionClientIdOf(session), input.role);
+          return { role: input.role };
         },
       }),
       implementAction(setApiDelayAction, {
-        handler: ({ input }) => {
-          return { delayMs: updateDelayMs(input.delayMs) };
-        },
+        handler: ({ input, session }) => ({
+          delayMs: latency.set(clampPulseDelayMs(input.delayMs), sessionClientIdOf(session)),
+        }),
       }),
     ],
-    authorize: ({ op, table }) =>
-      !(currentRole === "member" && op === "delete" && (table === "issues" || table === "projects")),
+    authorize: ({ op, table, session }) =>
+      !(roleFor(sessionClientIdOf(session)) === "member" && op === "delete" && (table === "issues" || table === "projects")),
   });
 
   const ssr = createSsrRenderer<
@@ -160,10 +128,35 @@ export function createPulseRuntime(options?: {
     },
   });
 
+  const delayRouteMiddleware: RouteMiddleware = async (ctx, next) => {
+    if (ctx.kind !== "ssr" && ctx.kind !== "form") {
+      return next();
+    }
+    try {
+      return await latency.schedule(() => next(), { signal: ctx.request.signal, lane: clientId(ctx.request) });
+    } catch (err) {
+      if (err instanceof LatencyOverflowError) {
+        return Response.json(
+          { ok: false, error: err.reason === "lane" ? "Too many queued requests" : "Service unavailable" },
+          { status: err.reason === "lane" ? 429 : 503 },
+        );
+      }
+      if (ctx.request.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+        return new Response(null, { status: 499 });
+      }
+      throw err;
+    }
+  };
+
   const baseHandler = createUivmHandler({
     server,
-    sse: { heartbeatMs: 25_000 },
-    cors: true,
+    getSession: req => ({ clientId: clientId(req) }),
+    sse: {
+      heartbeatMs: 25_000,
+      control: [delayControl(latency, { lane: ctx => sessionClientIdOf(ctx.session), bypass: isDelayAction })],
+    },
+    routeMiddleware: [delayRouteMiddleware],
+    cors: { origin: "*", allowHeaders: ["x-pulse-client-id"] },
     router: pulseRouterDef,
     forms: {
       issue: {
@@ -185,12 +178,16 @@ export function createPulseRuntime(options?: {
           if (req.method === "POST") {
             try {
               const body = (await req.json()) as { role?: unknown };
-              if (body.role === "admin" || body.role === "member") currentRole = body.role;
+              if (body.role === "admin" || body.role === "member") setRole(clientId(req), body.role);
             } catch {
               return Response.json({ ok: false }, { status: 400 });
             }
           }
-          return Response.json({ role: currentRole, apiDelayMs: currentDelayMs, sqlite: repo.counts() });
+          return Response.json({
+            role: roleFor(clientId(req)),
+            apiDelayMs: latency.get(clientId(req)),
+            sqlite: repo.counts(),
+          });
         },
       },
       {
@@ -200,77 +197,21 @@ export function createPulseRuntime(options?: {
           if (req.method === "POST") {
             try {
               const body = (await req.json()) as { delayMs?: unknown };
-              updateDelayMs(body.delayMs);
+              latency.set(clampPulseDelayMs(body.delayMs), clientId(req));
             } catch {
               return Response.json({ ok: false }, { status: 400 });
             }
           }
-          return Response.json({ delayMs: currentDelayMs });
+          return Response.json({ delayMs: latency.get(clientId(req)) });
         },
       },
     ],
   });
 
-  // Wrap handler to inject configurable artificial API latency on control, SSR, and form calls
-  // (skipping `demo.setApiDelay` itself so turning latency off is always instantaneous).
-  // Delayed `/control` requests are serialized through a FIFO promise chain so newer or
-  // lower-latency requests can never overtake earlier in-flight control requests.
-  let controlChain: Promise<void> = Promise.resolve();
-  let pendingDelayedControls = 0;
-
   const handler: UivmHandler = {
     ...baseHandler,
-    async handle(req: Request): Promise<Response> {
-      if (req.method !== "OPTIONS") {
-        const url = new URL(req.url, "http://localhost");
-        const pathname = url.pathname;
-        const isControlPost = pathname.endsWith("/control") && req.method === "POST";
-        if (isControlPost && (currentDelayMs > 0 || pendingDelayedControls > 0)) {
-          let skipDelay = false;
-          try {
-            const preview = (await req.clone().json()) as {
-              readonly type?: string;
-              readonly name?: string;
-              readonly action?: string;
-            };
-            if (preview?.name === "demo.setApiDelay" || preview?.action === "demo.setApiDelay") {
-              skipDelay = true;
-            }
-          } catch {
-            /* ignore malformed body; baseHandler will validate */
-          }
-          if (!skipDelay) {
-            const enqueuedAt = Date.now();
-            const targetDelay = currentDelayMs;
-            pendingDelayedControls += 1;
-            const prev = controlChain;
-            let release!: () => void;
-            controlChain = new Promise<void>((r) => {
-              release = r;
-            });
-            try {
-              await prev;
-              const effectiveDelay = Math.min(targetDelay, currentDelayMs);
-              if (enqueuedAt + effectiveDelay - Date.now() > 0) {
-                await waitWithReclamp(enqueuedAt, targetDelay);
-              }
-              return await baseHandler.handle(req);
-            } finally {
-              pendingDelayedControls -= 1;
-              release();
-            }
-          }
-        } else if (
-          currentDelayMs > 0 &&
-          (pathname.endsWith("/ssr") || pathname.includes("/form/"))
-        ) {
-          await waitWithReclamp(Date.now(), currentDelayMs);
-        }
-      }
-      return baseHandler.handle(req);
-    },
     close() {
-      clearAllWaiters();
+      latency.close();
       baseHandler.close();
     },
   };
@@ -284,9 +225,9 @@ export function createPulseRuntime(options?: {
     setRole: (role) => {
       currentRole = role;
     },
-    getDelayMs: () => currentDelayMs,
+    getDelayMs: () => latency.get("anon"),
     setDelayMs: (ms) => {
-      updateDelayMs(ms);
+      latency.set(clampPulseDelayMs(ms), "anon");
     },
     close() {
       handler.close();

@@ -18,16 +18,16 @@ import {
   AsyncResult,
   IvmValidationError,
   createLiveValue,
-  trackLiveStream,
   type Delta,
   type Entry,
   type LiveStream,
   type LiveValue,
 } from "@doeixd/uivm-core";
 import { and, count, eq, include, isNull, type InitialQueryBuilder } from "@tanstack/db";
-import type { IvmClient, MountedView, MountStats, TxResult } from "./client.js";
+import type { IvmClient, MountedView, MountStats, PreloadHandle, WarmStatus, TxResult } from "./client.js";
 import type { DbCreateClientConfig, DbSchema, BoundDb } from "./db.js";
 import {
+  createExposedStream,
   defineDerivedView,
   isDerivedView,
   mountDerivedView,
@@ -148,6 +148,18 @@ export type AnyRelationDef = OneRelationDef<any, any, any, any> | ManyRelationDe
 
 export type RelationsMap = Readonly<Record<string, Readonly<Record<string, AnyRelationDef>>>>;
 
+const assertPositiveInt = (n: number, label: string): void => {
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    throw new RangeError(`${label} must be a finite integer >= 1 (received ${String(n)}).`);
+  }
+};
+
+const assertNonEmptyColumn = (column: string, label: string): void => {
+  if (typeof column !== "string" || column.length === 0) {
+    throw new Error(`${label}: column must be a non-empty string.`);
+  }
+};
+
 export function one<
   const TTarget extends string,
   const TLocal extends string,
@@ -254,34 +266,9 @@ type EntityRelations<TRels extends RelationsMap, TEntity extends string> =
   TEntity extends keyof TRels ? TRels[TEntity] : Readonly<Record<never, never>>;
 
 // Reserved names that derived relation helpers (`byX`, traversal methods) must never shadow
-const RESERVED_QUERY_ROOT_METHODS = new Set([
-  "all",
-  "byId",
-  "where",
-  "as",
-  "orderBy",
-  "limit",
-  "groupBy",
-  "count",
-  "paginate",
-  "window",
-  "live",
-  "static",
-  "required",
-  "optional",
-  "defer",
-  "preloadOnly",
-  "lazy",
-  "eager",
-  "retain",
-  "field",
-  "compile",
-  "toViewDef",
-  "toViewDefs",
-  "planKey",
-  "subscriptionKey",
-  "subscriptionKeyFor",
-]);
+const RESERVED_QUERY_ROOT_METHODS = new Set(
+  "all,byId,where,as,orderBy,limit,groupBy,count,paginate,window,live,static,required,optional,defer,preloadOnly,lazy,eager,retain,field,compile,toViewDef,toViewDefs,planKey,subscriptionKey,subscriptionKeyFor".split(","),
+);
 
 const RESERVED_SPEC_METHODS = new Set([
   ...RESERVED_QUERY_ROOT_METHODS,
@@ -1049,77 +1036,39 @@ export function createSchemaActions<TTables extends Record<string, AnyTableSourc
 
     const tbl = source as Table<any, any, any>;
     const meta = getTableMeta(tbl);
+    const valErr = (key: string, v: { readonly message: string; readonly issues: any }) =>
+      new IvmValidationError({ message: v.message, table: meta.name, key, issues: v.issues });
     const crud: EntityCrudActions<any, any> = {
       table: tbl,
       create(input) {
         const prepared = applyTableDefaults(tbl, (input ?? {}) as Record<string, unknown>);
         const validation = validateTableRow(tbl, prepared);
-        if (!validation.ok) {
-          const key = String(prepared[meta.keyColumn] ?? "");
-          return rejectedTxResult(
-            new IvmValidationError({
-              message: validation.message,
-              table: meta.name,
-              key,
-              issues: validation.issues,
-            }),
-          );
-        }
+        if (!validation.ok) return rejectedTxResult(valErr(String(prepared[meta.keyColumn] ?? ""), validation));
         return client.tx.insert(tbl, prepared);
       },
       patch(idOrInput: any, maybeChanges?: any) {
         const id = typeof idOrInput === "string" ? idOrInput : String(idOrInput?.id ?? "");
-        const changes =
-          typeof idOrInput === "string" ? (maybeChanges ?? {}) : (idOrInput?.changes ?? {});
+        const changes = typeof idOrInput === "string" ? (maybeChanges ?? {}) : (idOrInput?.changes ?? {});
         const ruleErr = validatePatchRules(tbl, id, changes);
-        if (ruleErr) return rejectedTxResult(ruleErr);
-        return client.tx.patch(tbl, id, changes);
+        return ruleErr ? rejectedTxResult(ruleErr) : client.tx.patch(tbl, id, changes);
       },
       update(idOrInput: any, maybeRowOrFn?: any) {
-        let id: string;
-        let rowOrFn: any;
-        if (typeof idOrInput === "string") {
-          id = idOrInput;
-          rowOrFn = maybeRowOrFn;
-        } else {
-          id = String(idOrInput?.id ?? "");
-          rowOrFn = "fn" in (idOrInput ?? {}) ? idOrInput.fn : idOrInput?.row;
-        }
+        const isStr = typeof idOrInput === "string";
+        const id = isStr ? idOrInput : String(idOrInput?.id ?? "");
+        const rowOrFn = isStr ? maybeRowOrFn : "fn" in (idOrInput ?? {}) ? idOrInput.fn : idOrInput?.row;
         if (typeof rowOrFn === "function") {
           let validationErr: IvmValidationError | undefined;
           const res = client.tx.update(tbl, id, (prev: any) => {
-            const next = rowOrFn(prev);
-            const v = validateTableRow(tbl, next);
-            if (!v.ok) {
-              validationErr = new IvmValidationError({
-                message: v.message,
-                table: meta.name,
-                key: id,
-                issues: v.issues,
-              });
-              throw validationErr;
-            }
+            const v = validateTableRow(tbl, rowOrFn(prev));
+            if (!v.ok) throw (validationErr = valErr(id, v));
             return v.value;
           });
           return validationErr ? rejectedTxResult(validationErr) : res;
         }
         const validation = validateTableRow(tbl, rowOrFn);
-        if (!validation.ok) {
-          return rejectedTxResult(
-            new IvmValidationError({
-              message: validation.message,
-              table: meta.name,
-              key: id,
-              issues: validation.issues,
-            }),
-          );
-        }
-        return client.tx.update(tbl, id, () => validation.value);
+        return validation.ok ? client.tx.update(tbl, id, () => validation.value) : rejectedTxResult(valErr(id, validation));
       },
-      delete(idOrInput: any) {
-        const id = typeof idOrInput === "string" ? idOrInput : String(idOrInput?.id ?? "");
-        return client.tx.delete(tbl, id);
-      },
+      delete: (idOrInput: any) => client.tx.delete(tbl, typeof idOrInput === "string" ? idOrInput : String(idOrInput?.id ?? "")),
     };
     out[alias] = crud;
   }
@@ -1562,30 +1511,17 @@ export function compileQuerySpec<TSpec extends AnyQuerySpec>(
 
     // Collect WHERE predicates (put `from`-table param predicates first so `$params` join stays in scope)
     const predicates: Array<(refs: any) => any> = [];
-    if (traversalRootsFrom && fromAlias) {
-      const fAlias = fromAlias;
-      for (const { col, paramName } of traversalParamCols) {
-        predicates.push((refs: any) => eq(refs[fAlias][col], p[paramName]));
-      }
-      for (const col of traversalNullCols) {
-        predicates.push((refs: any) => isNull(refs[fAlias][col]));
-      }
-    }
-    for (const { col, paramName } of rootParamCols) {
-      predicates.push((refs: any) => eq(refs[rootAlias][col], p[paramName]));
-    }
-    for (const col of rootNullCols) {
-      predicates.push((refs: any) => isNull(refs[rootAlias][col]));
-    }
-    if (!traversalRootsFrom && fromAlias) {
-      const fAlias = fromAlias;
-      for (const { col, paramName } of traversalParamCols) {
-        predicates.push((refs: any) => eq(refs[fAlias][col], p[paramName]));
-      }
-      for (const col of traversalNullCols) {
-        predicates.push((refs: any) => isNull(refs[fAlias][col]));
-      }
-    }
+    const pushPreds = (
+      alias: string,
+      pCols: readonly { readonly col: string; readonly paramName: string }[],
+      nCols: readonly string[],
+    ) => {
+      for (const { col, paramName } of pCols) predicates.push((refs: any) => eq(refs[alias][col], p[paramName]));
+      for (const col of nCols) predicates.push((refs: any) => isNull(refs[alias][col]));
+    };
+    if (traversalRootsFrom && fromAlias) pushPreds(fromAlias, traversalParamCols, traversalNullCols);
+    pushPreds(rootAlias, rootParamCols, rootNullCols);
+    if (!traversalRootsFrom && fromAlias) pushPreds(fromAlias, traversalParamCols, traversalNullCols);
 
     if (predicates.length === 1) {
       const pred = predicates[0]!;
@@ -1715,27 +1651,19 @@ export function compileQuerySpec<TSpec extends AnyQuerySpec>(
       return map;
     };
 
+    const relCountByField = new Map(relCounts.map((rc) => [rc.outputField, rc] as const));
+    const oneByField = new Map(joinedOneFields.map((j) => [j.field, j] as const));
     primaryView = defineDerivedView({
       name: `${planKey}__projected`,
       from: rootView,
       ...(Object.keys(withMap).length > 0 ? { with: withMap } : {}),
       map: (row: Record<string, unknown>, derivedCtx: Record<string, readonly any[]>) => {
         const out: Record<string, unknown> = {};
-        const relCountByField = new Map<string, RelCountLoweringEntry>();
-        for (const rc of relCounts) relCountByField.set(rc.outputField, rc);
-        const oneByField = new Map<string, (typeof joinedOneFields)[number]>();
-        for (const j of joinedOneFields) oneByField.set(j.field, j);
-
         for (const key of declaredKeys) {
           const rc = relCountByField.get(key);
           if (rc) {
-            const parentKeyVal = row[rc.localSelectKey];
-            const counts = derivedCtx[rc.withAlias] ?? [];
-            const map = getCountMap(counts);
-            out[key] =
-              parentKeyVal !== undefined && parentKeyVal !== null
-                ? (map.get(String(parentKeyVal)) ?? 0)
-                : 0;
+            const pv = row[rc.localSelectKey];
+            out[key] = pv != null ? (getCountMap(derivedCtx[rc.withAlias] ?? []).get(String(pv)) ?? 0) : 0;
             continue;
           }
           const oneJoin = oneByField.get(key);
@@ -1772,23 +1700,13 @@ export function compileQuerySpec<TSpec extends AnyQuerySpec>(
     dehydrate(server: IvmServer, options?: { readonly session?: unknown }): ConfirmedSnapshot {
       const mergedTables: Record<string, ReadonlyArray<Record<string, unknown>>> = {};
       let maxWm = 0n;
-      const rootSnap = dehydrateCut(server, rootView, canonicalParams, options);
-      maxWm = BigInt(rootSnap.watermark);
-      for (const [k, rows] of Object.entries(rootSnap.tables)) {
-        mergedTables[k] = rows;
-      }
-      for (const aux of auxViews) {
-        const auxSnap = dehydrateCut(server, aux, canonicalParams, options);
-        const wm = BigInt(auxSnap.watermark);
+      for (const v of allViews) {
+        const snap = dehydrateCut(server, v, canonicalParams, options);
+        const wm = BigInt(snap.watermark);
         if (wm > maxWm) maxWm = wm;
-        for (const [k, rows] of Object.entries(auxSnap.tables)) {
-          mergedTables[k] = rows;
-        }
+        Object.assign(mergedTables, snap.tables);
       }
-      return {
-        watermark: maxWm.toString(),
-        tables: mergedTables,
-      };
+      return { watermark: maxWm.toString(), tables: mergedTables };
     },
   };
 
@@ -1799,6 +1717,21 @@ export function compileQuerySpec<TSpec extends AnyQuerySpec>(
 // ---------------------------------------------------------------------------
 // Static-freshness wrapper (snapshots & releases remote cut once loaded)
 // ---------------------------------------------------------------------------
+
+function inactiveWarmHandle(cutId: string): PreloadHandle {
+  const noop = () => {};
+  return Object.assign(noop, {
+    id: "inactive:" + cutId,
+    pause: noop,
+    resume: noop,
+    cancel: noop,
+    status: createLiveValue<WarmStatus>(
+      () => ({ state: "cancelled", loadedRows: 0, chunks: 0, inFlight: false }),
+      () => noop,
+    ),
+    done: Promise.resolve({ state: "cancelled" as const, reason: "disposed" }),
+  });
+}
 
 function wrapStaticMountedView<Row>(inner: MountedView<Row>): MountedView<Row> {
   let snapshotted = false;
@@ -1811,6 +1744,10 @@ function wrapStaticMountedView<Row>(inner: MountedView<Row>): MountedView<Row> {
   const oneListeners = new Set<(entry: Entry<Row, unknown> | undefined) => void>();
   const countListeners = new Set<(count: number) => void>();
   const loadingListeners = new Set<(loading: boolean) => void>();
+
+  const notify = <T>(set: Set<(v: T) => void>, v: T) => { for (const l of [...set]) l(v); };
+  const lv = <T>(read: () => T, set: Set<(v: T) => void>) =>
+    createLiveValue<T>(read, (l) => (set.add(l), () => set.delete(l)));
 
   const captureAndRelease = () => {
     if (snapshotted || disposed) return;
@@ -1825,31 +1762,25 @@ function wrapStaticMountedView<Row>(inner: MountedView<Row>): MountedView<Row> {
     unsubRows();
     unsubLoading();
     inner.dispose();
-    for (const l of [...loadingListeners]) l(false);
-    for (const l of [...countListeners]) l(snapEntries.size);
-    const first = snapKeys.length > 0 ? snapEntries.get(snapKeys[0]!) : undefined;
-    for (const l of [...oneListeners]) l(first);
+    notify(loadingListeners, false);
+    notify(countListeners, snapEntries.size);
+    notify(oneListeners, snapKeys.length > 0 ? snapEntries.get(snapKeys[0]!) : undefined);
   };
 
   const unsubRows = inner.rows.subscribe((deltas) => {
     if (snapshotted || disposed) return;
-    for (const l of [...listeners]) l(deltas);
-    for (const l of [...countListeners]) l(inner.count.get());
-    for (const l of [...oneListeners]) l(inner.one.get());
+    notify(listeners, deltas);
+    notify(countListeners, inner.count.get());
+    notify(oneListeners, inner.one.get());
   });
 
   const unsubLoading = inner.loading.subscribe((isLoading) => {
     if (snapshotted || disposed) return;
-    if (!isLoading) {
-      captureAndRelease();
-    } else {
-      for (const l of [...loadingListeners]) l(isLoading);
-    }
+    if (!isLoading) captureAndRelease();
+    else notify(loadingListeners, isLoading);
   });
 
-  if (!inner.loading.get()) {
-    captureAndRelease();
-  }
+  if (!inner.loading.get()) captureAndRelease();
 
   const dispose = () => {
     if (disposed) return;
@@ -1859,92 +1790,24 @@ function wrapStaticMountedView<Row>(inner: MountedView<Row>): MountedView<Row> {
       unsubLoading();
       inner.dispose();
     }
-    listeners.clear();
-    oneListeners.clear();
-    countListeners.clear();
-    loadingListeners.clear();
-    snapEntries.clear();
+    for (const s of [listeners, oneListeners, countListeners, loadingListeners, snapEntries]) s.clear();
     snapKeys = [];
   };
 
-  const rows: LiveStream<Row> & {
-    values(): readonly Row[];
-    value(key: string): Row | undefined;
-    dispose(): void;
-  } = {
-    keys: () => {
-      trackLiveStream(rows);
-      if (disposed) return [];
-      return snapshotted ? [...snapKeys] : inner.rows.keys();
-    },
-    get: (key: string) => {
-      trackLiveStream(rows);
-      if (disposed) return undefined;
-      return snapshotted ? snapEntries.get(key) : inner.rows.get(key);
-    },
-    entries: () => {
-      trackLiveStream(rows);
-      if (disposed) return new Map();
-      if (!snapshotted) return inner.rows.entries();
-      const out = new Map<string, Entry<Row, unknown>>();
-      for (const k of snapKeys) {
-        const e = snapEntries.get(k);
-        if (e) out.set(k, e);
-      }
-      return out;
-    },
-    values: () => {
-      trackLiveStream(rows);
-      if (disposed) return [];
-      if (!snapshotted) return inner.rows.values();
-      const out: Row[] = [];
-      for (const k of snapKeys) {
-        const e = snapEntries.get(k);
-        if (e && AsyncResult.isSuccess(e)) out.push(e.value);
-      }
-      return out;
-    },
-    value: (key: string) => {
-      trackLiveStream(rows);
-      if (disposed) return undefined;
-      if (!snapshotted) return inner.rows.value(key);
-      const e = snapEntries.get(key);
-      return e && AsyncResult.isSuccess(e) ? e.value : undefined;
-    },
-    subscribe: (l) => {
-      listeners.add(l);
-      return () => listeners.delete(l);
-    },
+  const rows = createExposedStream<Row>(
+    () => (snapshotted ? snapKeys : inner.rows.keys()),
+    (k) => (snapshotted ? snapEntries.get(k) : inner.rows.get(k)),
+    () => disposed,
+    listeners,
     dispose,
-  };
-
-  const one = createLiveValue<Entry<Row, unknown> | undefined>(
-    () => {
-      if (disposed) return undefined;
-      if (!snapshotted) return inner.one.get();
-      return snapKeys.length > 0 ? snapEntries.get(snapKeys[0]!) : undefined;
-    },
-    (l) => {
-      oneListeners.add(l);
-      return () => oneListeners.delete(l);
-    },
   );
 
-  const count = createLiveValue<number>(
-    () => (disposed ? 0 : snapshotted ? snapEntries.size : inner.count.get()),
-    (l) => {
-      countListeners.add(l);
-      return () => countListeners.delete(l);
-    },
+  const one = lv(
+    () => (disposed ? undefined : snapshotted ? (snapKeys.length > 0 ? snapEntries.get(snapKeys[0]!) : undefined) : inner.one.get()),
+    oneListeners,
   );
-
-  const loading = createLiveValue<boolean>(
-    () => (disposed || snapshotted ? false : inner.loading.get()),
-    (l) => {
-      loadingListeners.add(l);
-      return () => loadingListeners.delete(l);
-    },
-  );
+  const count = lv(() => (disposed ? 0 : snapshotted ? snapEntries.size : inner.count.get()), countListeners);
+  const loading = lv(() => (disposed || snapshotted ? false : inner.loading.get()), loadingListeners);
 
   return {
     cutId: `static:${inner.cutId}`,
@@ -1967,14 +1830,15 @@ function wrapStaticMountedView<Row>(inner: MountedView<Row>): MountedView<Row> {
     },
     params: () => inner.params(),
     updateParams: (p) => {
-      if (!snapshotted) inner.updateParams(p);
+      if (!disposed && !snapshotted) inner.updateParams(p);
     },
     loadMore: (d) => {
-      if (!snapshotted) inner.loadMore(d);
+      if (!disposed && !snapshotted) inner.loadMore(d);
     },
-    prefetchMore: (d) => {
-      if (!snapshotted) inner.prefetchMore(d);
+    prefetchMore: (d, opts) => {
+      if (!disposed && !snapshotted) inner.prefetchMore(d, opts);
     },
+    warmWindow: (opts) => disposed || snapshotted ? inactiveWarmHandle(inner.cutId) : inner.warmWindow(opts),
     windowLimit: () => inner.windowLimit(),
     coverage: () => {
       if (!snapshotted) return inner.coverage();
@@ -2029,75 +1893,53 @@ export function mountQuerySpec<TSpec extends AnyQuerySpec>(
     });
   };
 
-  let mounted: MountedView<any>;
-
-  if (isDerivedView(compiled.view)) {
-    const ownedMounts: MountedView<any>[] = [];
-    const reuse = new Map<string, MountedView<any>>();
-
-    const rootMounted = client.mount(
-      compiled.rootView,
-      hasParams ? { params: compiled.mountParams } : undefined,
-    );
-    lockIsolatedParams(rootMounted);
-    ownedMounts.push(rootMounted);
-    reuse.set(compiled.rootView.name, rootMounted);
-
-    for (const aux of compiled.auxViews) {
-      const auxMounted = client.mount(aux);
-      ownedMounts.push(auxMounted);
-      reuse.set(aux.name, auxMounted);
-    }
-
-    const derived = mountDerivedView(client, compiled.view, {
-      reuse,
-      owned: false,
-    });
-
-    const origDispose = derived.dispose.bind(derived);
+  const wrapDispose = (target: MountedView<any>, onDispose: () => void): MountedView<any> => {
     let released = false;
-    mounted = Object.create(derived, {
+    // Forward to the actual runtime. Inherited methods would write pagination
+    // fields on the wrapper while frame application still reads the original.
+    return Object.create(target, {
+      ...Object.fromEntries((["windowLimit", "coverage", "values", "value", "first", "params", "stats"] as const)
+        .map(k => [k, { value: target[k].bind(target) }])),
+      updateParams: { value: (p: Params) => { if (!released) target.updateParams(p); } },
+      loadMore: { value: (delta: number) => { if (!released) target.loadMore(delta); } },
+      prefetchMore: { value: (...args: Parameters<typeof target.prefetchMore>) => { if (!released) target.prefetchMore(...args); } },
+      warmWindow: { value: (...args: Parameters<typeof target.warmWindow>) =>
+        released ? inactiveWarmHandle(target.cutId) : target.warmWindow(...args) },
       dispose: {
         value() {
           if (released) return;
           released = true;
-          origDispose();
-          for (const m of ownedMounts.splice(0)) {
-            releaseMount(m);
-          }
+          onDispose();
         },
         enumerable: true,
         configurable: true,
       },
     });
-  } else {
-    const baseMounted = client.mount(
-      compiled.rootView,
-      hasParams ? { params: compiled.mountParams } : undefined,
-    );
-    lockIsolatedParams(baseMounted);
-    if (retainMs !== undefined && retainMs > 0) {
-      let released = false;
-      mounted = Object.create(baseMounted, {
-        dispose: {
-          value() {
-            if (released) return;
-            released = true;
-            releaseMount(baseMounted);
-          },
-          enumerable: true,
-          configurable: true,
-        },
-      });
-    } else {
-      mounted = baseMounted;
+  };
+
+  let mounted: MountedView<any>;
+  const rootMounted = client.mount(compiled.rootView, hasParams ? { params: compiled.mountParams } : undefined);
+  lockIsolatedParams(rootMounted);
+
+  if (isDerivedView(compiled.view)) {
+    const ownedMounts: MountedView<any>[] = [rootMounted];
+    const reuse = new Map<string, MountedView<any>>([[compiled.rootView.name, rootMounted]]);
+    for (const aux of compiled.auxViews) {
+      const m = client.mount(aux);
+      ownedMounts.push(m);
+      reuse.set(aux.name, m);
     }
+    const derived = mountDerivedView(client, compiled.view, { reuse, owned: false });
+    const origDispose = derived.dispose.bind(derived);
+    mounted = wrapDispose(derived, () => {
+      origDispose();
+      for (const m of ownedMounts.splice(0)) releaseMount(m);
+    });
+  } else {
+    mounted = retainMs !== undefined && retainMs > 0 ? wrapDispose(rootMounted, () => releaseMount(rootMounted)) : rootMounted;
   }
 
-  if (spec.meta.freshness === "static") {
-    return wrapStaticMountedView(mounted);
-  }
-  return mounted;
+  return spec.meta.freshness === "static" ? wrapStaticMountedView(mounted) : mounted;
 }
 
 /**
@@ -2210,24 +2052,18 @@ function createQuerySpec(ctx: SchemaContext, ast: QuerySpecAst): AnyQuerySpec {
       throw new TypeError("QuerySpec.as(...) requires a projection or fragment.");
     },
     orderBy(column: string, direction: SortDirection = "asc") {
-      if (typeof column !== "string" || column.length === 0) {
-        throw new Error("orderBy(column, direction): column must be a non-empty string.");
-      }
+      assertNonEmptyColumn(column, "orderBy(column, direction)");
       if (direction !== "asc" && direction !== "desc") {
         throw new Error(`orderBy: invalid direction "${String(direction)}".`);
       }
       return next({ orderBy: [...ast.orderBy, [column, direction] as const] });
     },
     limit(n: number) {
-      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
-        throw new RangeError(`limit(n) requires a finite integer >= 1 (received ${String(n)}).`);
-      }
+      assertPositiveInt(n, "limit(n)");
       return next({ limit: n });
     },
     groupBy(column: string) {
-      if (typeof column !== "string" || column.length === 0) {
-        throw new Error("groupBy(column): column must be a non-empty string.");
-      }
+      assertNonEmptyColumn(column, "groupBy(column)");
       return {
         count: () =>
           next({
@@ -2247,15 +2083,8 @@ function createQuerySpec(ctx: SchemaContext, ast: QuerySpecAst): AnyQuerySpec {
       return nextMeta({ pagination: validated });
     },
     window(config: WindowConfig) {
-      if (
-        config.retainPages !== undefined &&
-        (!Number.isFinite(config.retainPages) ||
-          !Number.isInteger(config.retainPages) ||
-          config.retainPages < 1)
-      ) {
-        throw new RangeError(
-          `window.retainPages must be a finite integer >= 1 (received ${String(config.retainPages)}).`,
-        );
+      if (config.retainPages !== undefined) {
+        assertPositiveInt(config.retainPages, "window.retainPages");
       }
       return nextMeta({
         window: { ...(ast.meta.window ?? {}), ...config },
@@ -2358,6 +2187,7 @@ function createProjectionDef<
   options?: ProjectionOptions,
 ): ProjectionDef<TEntity, Row, TShape, TRels, TTables> {
   const tableSource = ctx.tables[entity];
+  const projErr = (msg: string) => new Error(`projection("${entity}"): ${msg}`);
   if (!tableSource) {
     throw new Error(`projection("${entity}", ...): unknown entity "${entity}".`);
   }
@@ -2367,39 +2197,21 @@ function createProjectionDef<
   for (const [field, spec] of Object.entries(shape)) {
     if (spec === true) continue;
     if (isRelCountField(spec)) {
-      const rel = entityRels[spec.relation];
-      if (!rel) {
-        throw new Error(
-          `projection("${entity}"): field "${field}" references undeclared relation "${spec.relation}" in relCount("${spec.relation}").`,
-        );
+      if (!entityRels[spec.relation]) {
+        throw projErr(`field "${field}" references undeclared relation "${spec.relation}" in relCount("${spec.relation}").`);
       }
       continue;
     }
     if (isNestedRelationProjection(spec)) {
       const rel = entityRels[field];
-      if (!rel) {
-        throw new Error(
-          `projection("${entity}"): nested field "${field}" does not match any declared relation on "${entity}".`,
-        );
-      }
+      if (!rel) throw projErr(`nested field "${field}" does not match any declared relation on "${entity}".`);
       if (spec.as.entity !== rel.target) {
-        throw new Error(
-          `projection("${entity}"): nested field "${field}" expects a projection on "${rel.target}", received "${spec.as.entity}".`,
-        );
+        throw projErr(`nested field "${field}" expects a projection on "${rel.target}", received "${spec.as.entity}".`);
       }
-      if (
-        spec.limit !== undefined &&
-        (!Number.isFinite(spec.limit) || !Number.isInteger(spec.limit) || spec.limit < 1)
-      ) {
-        throw new RangeError(
-          `projection("${entity}").${field}.limit must be a finite integer >= 1.`,
-        );
-      }
+      if (spec.limit !== undefined) assertPositiveInt(spec.limit, `projection("${entity}").${field}.limit`);
       continue;
     }
-    throw new Error(
-      `projection("${entity}"): unsupported field specification for "${field}". Expected true, relCount(relation), or { as: Projection }.`,
-    );
+    throw projErr(`unsupported field specification for "${field}".`);
   }
 
   const frozenShape = Object.freeze({ ...shape }) as TShape;
@@ -2466,51 +2278,26 @@ function validateRelationsGraph(
     const entityOut: Record<string, AnyRelationDef> = {};
 
     for (const [relName, rel] of Object.entries(relMap)) {
-      if (!isRelationDef(rel)) {
-        throw new Error(
-          `relations().${sourceEntity}.${relName}: expected one(...) or many(...) relation descriptor.`,
-        );
-      }
-      if (!(rel.target in tables)) {
-        throw new Error(
-          `relations().${sourceEntity}.${relName}: unknown target entity "${rel.target}".`,
-        );
-      }
-      if (typeof rel.local !== "string" || rel.local.length === 0) {
-        throw new Error(
-          `relations().${sourceEntity}.${relName}: "local" key column must be a non-empty string.`,
-        );
-      }
-      if (typeof rel.foreign !== "string" || rel.foreign.length === 0) {
-        throw new Error(
-          `relations().${sourceEntity}.${relName}: "foreign" key column must be a non-empty string.`,
-        );
-      }
-
-      // Collision check: traversal method vs reserved QuerySpec method names
+      const relErr = (msg: string) => new Error(`relations().${sourceEntity}.${relName}: ${msg}`);
+      if (!isRelationDef(rel)) throw relErr("expected one(...) or many(...) relation descriptor.");
+      if (!(rel.target in tables)) throw relErr(`unknown target entity "${rel.target}".`);
+      if (typeof rel.local !== "string" || !rel.local) throw relErr('"local" key column must be a non-empty string.');
+      if (typeof rel.foreign !== "string" || !rel.foreign) throw relErr('"foreign" key column must be a non-empty string.');
       if (RESERVED_SPEC_METHODS.has(relName)) {
-        throw new Error(
-          `relations().${sourceEntity}.${relName}: relation name "${relName}" collides with reserved QuerySpec method "${relName}".`,
-        );
+        throw relErr(`relation name "${relName}" collides with reserved QuerySpec method "${relName}".`);
       }
 
-      // To-one uniqueness validation: must reference target primary key (or explicit `unique: true`)
       if (rel.kind === "one") {
         const targetMeta = getSourceMeta(tables[rel.target]!, rel.target);
         if (rel.foreign !== targetMeta.keyColumn && rel.unique !== true) {
-          throw new Error(
-            `relations().${sourceEntity}.${relName}: to-one relation targets "${rel.target}.${rel.foreign}", ` +
-              `which is not "${rel.target}"'s primary key ("${targetMeta.keyColumn}"). ` +
-              `Pass { unique: true } only if "${rel.foreign}" is guaranteed unique.`,
+          throw relErr(
+            `to-one relation targets "${rel.target}.${rel.foreign}", not primary key ("${targetMeta.keyColumn}") (pass { unique: true } if unique).`,
           );
         }
 
-        // Collision check: derived `by<CapitalizedRelName>` helper
         const helperName = `by${capitalize(relName)}`;
         if (RESERVED_QUERY_ROOT_METHODS.has(helperName)) {
-          throw new Error(
-            `relations().${sourceEntity}.${relName}: derived helper "${helperName}" collides with reserved query method "${helperName}".`,
-          );
+          throw relErr(`derived helper "${helperName}" collides with reserved query method "${helperName}".`);
         }
         const prevRel = seenByHelpers.get(helperName);
         if (prevRel !== undefined) {

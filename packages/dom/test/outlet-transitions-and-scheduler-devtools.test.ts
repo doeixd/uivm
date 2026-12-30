@@ -1345,19 +1345,21 @@ describe("DevTools Scheduler panel, Navigation lane & TraceEvent v1 preload/tran
     const dt = mountDevtools(client, { target: root, initiallyOpen: true, outlet: mockOutlet });
     const schedTab = root.querySelector('[data-uivm-devtools-tab="scheduler"]') as HTMLButtonElement;
     expect(schedTab).toBeTruthy();
+    expect(schedTab.textContent).toContain("Loading");
     schedTab.click();
 
-    const table = root.querySelector('[data-uivm-devtools-scheduler-table="true"]');
-    expect(table).toBeTruthy();
+    const preloadingList = root.querySelector('[data-uivm-devtools-preloading="true"]');
+    expect(preloadingList).toBeTruthy();
+    expect(root.querySelector("table")).toBeNull();
     const text = root.textContent ?? "";
 
-    // Scheduler table content
+    // Preloading cards content
     expect(text).toContain("issueDetail");
     expect(text).toContain("nextProjectIssues");
-    expect(text).toContain("50/100");
-    expect(text).toContain("Suspended");
+    expect(text).toContain("50 of 100 rows");
+    expect(text).toContain("Paused");
     expect(text).toContain("Active");
-    expect(text).toContain("navigation, mutation");
+    expect(text).toContain("Background work paused · navigation, mutation");
     expect(text).toContain("4.0KB");
     expect(text).toContain("512B");
 
@@ -1365,13 +1367,18 @@ describe("DevTools Scheduler panel, Navigation lane & TraceEvent v1 preload/tran
     const navLane = root.querySelector('[data-uivm-devtools-nav-lane="true"]');
     expect(navLane).toBeTruthy();
     expect(navLane!.textContent).toContain("projects → issues");
-    expect(navLane!.textContent).toContain("superseded:superseded");
-    expect(navLane!.textContent).toContain("shell:150ms");
-    expect(navLane!.textContent).toContain("usable:240ms");
-    expect(navLane!.textContent).toContain("indicator");
-    expect(navLane!.textContent).toContain("skeleton");
-    expect(navLane!.textContent).toContain("req:[issueDetail]");
-    expect(navLane!.textContent).toContain("def:[comments]");
+    expect(navLane!.textContent).toContain("Replaced (superseded)");
+    expect(navLane!.textContent).toContain("Shell in 150 ms");
+    expect(navLane!.textContent).toContain("Ready in 240 ms");
+    expect(navLane!.textContent).toContain("Wait budget 150 ms");
+    expect(navLane!.textContent).toContain("Loading indicator");
+    expect(navLane!.textContent).toContain("Fallback shown");
+
+    // Expanding nav entry reveals full required/deferred dependency lists
+    (navLane!.querySelector('[data-uivm-nav-entry="2"] .uvdt-ch') as HTMLElement).click();
+    const expandedNav = root.querySelector('[data-uivm-devtools-nav-lane="true"]')!;
+    expect(expandedNav.textContent).toContain("issueDetail");
+    expect(expandedNav.textContent).toContain("comments");
 
     // Param redaction: NO raw param values or secrets ever leak into the panel!
     expect(text).toContain("[redacted]");
@@ -1383,6 +1390,66 @@ describe("DevTools Scheduler panel, Navigation lane & TraceEvent v1 preload/tran
     // Strictly passive: zero speculative queries / preloads / mounts triggered!
     expect(preloadSpy).not.toHaveBeenCalled();
     expect(mountSpy).not.toHaveBeenCalled();
+
+    dt.unmount();
+  });
+
+  it("overlays live transition countdown and pendingRequired onto matching navigation history record", () => {
+    let remainingMs = 82;
+    let pendingRequired: string[] = ["issueDetails", "projectHeader"];
+    const mockOutlet = {
+      getTransitionHistory: () => [
+        {
+          navigationId: 5,
+          from: "/projects",
+          to: "/issues/42",
+          displayedRoute: "/projects",
+          requestedRoute: "/issues/42",
+          phase: "holding",
+          outcome: "holding",
+          holdMs: 150,
+          holdRemainingMs: 150,
+          requiredKeys: ["issueDetails", "projectHeader"],
+          pendingRequired: ["issueDetails", "projectHeader"],
+          pendingDeferred: ["comments"],
+        },
+      ],
+      transition: () => ({
+        navigationId: 5,
+        from: "/projects",
+        to: "/issues/42",
+        phase: "holding",
+        indicatorVisible: true,
+        pendingRequired,
+        pendingDeferred: ["comments"],
+        holdRemainingMs: remainingMs,
+      }),
+    };
+
+    const client: DevtoolsClientLike = {
+      inspect: () => ({
+        lastWatermark: 1n,
+        activeCuts: [],
+        pendingMutations: [],
+        localTables: {},
+        preloadCount: 0,
+      }),
+    };
+
+    const dt = mountDevtools(client, { target: root, initiallyOpen: true, outlet: mockOutlet });
+    (root.querySelector('[data-uivm-devtools-tab="scheduler"]') as HTMLButtonElement).click();
+
+    const navEntry = root.querySelector('[data-uivm-nav-entry="5"]') as HTMLElement;
+    expect(navEntry.textContent).toContain("Waiting for issueDetails, projectHeader · 82 ms remaining");
+    expect(navEntry.textContent).toContain("Wait budget 150 ms");
+
+    // Live countdown ticks down & one blocker resolves -> refresh overlays updated live state!
+    remainingMs = 34;
+    pendingRequired = ["issueDetails"];
+    dt.refresh();
+    const updatedEntry = root.querySelector('[data-uivm-nav-entry="5"]') as HTMLElement;
+    expect(updatedEntry.textContent).toContain("Waiting for issueDetails · 34 ms remaining");
+    expect(updatedEntry.textContent).not.toContain("150 ms remaining");
 
     dt.unmount();
   });

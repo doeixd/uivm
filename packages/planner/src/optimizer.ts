@@ -16,6 +16,7 @@ import type {
   ApplicationNode,
   CompilerDiagnostic,
   IncludeMetadata,
+  JoinMetadata,
   SourceSpan,
   TraceEventLike,
   TraceProfileReport,
@@ -397,42 +398,434 @@ function columnWeight(col: string): number {
   return HEAVY_COLUMN_HINTS.has(col.toLowerCase()) ? 4 : 1;
 }
 
+// ============================================================================
+// Lexer-Based Expression Normalization & Column Extraction (P1-41)
+// ============================================================================
+
+type ExprTokenKind = "ident" | "number" | "string" | "template" | "regex" | "punct";
+
+interface ExprToken {
+  readonly kind: ExprTokenKind;
+  readonly value: string;
+  readonly raw: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+const EXPR_REGEX_PRECEDING = new Set([
+  "=",
+  "(",
+  "[",
+  "{",
+  ",",
+  ":",
+  ";",
+  "!",
+  "&",
+  "|",
+  "&&",
+  "||",
+  "??",
+  "?",
+  "=>",
+  "===",
+  "!==",
+  "==",
+  "!=",
+  "<",
+  ">",
+  "<=",
+  ">=",
+  "+",
+  "-",
+  "*",
+  "%",
+  "return",
+  "throw",
+  "case",
+  "typeof",
+  "new",
+  "in",
+  "of",
+  "yield",
+  "await",
+  "else",
+  "do",
+]);
+
+const EXPR_MULTI_PUNCT = [
+  "===",
+  "!==",
+  "...",
+  "&&=",
+  "||=",
+  "??=",
+  "=>",
+  "==",
+  "!=",
+  "<=",
+  ">=",
+  "&&",
+  "||",
+  "??",
+  "?.",
+  "++",
+  "--",
+  "**",
+  "<<",
+  ">>",
+];
+
+function isExprIdentStart(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+
+function isExprIdentPart(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return isExprIdentStart(ch) || (c >= 48 && c <= 57);
+}
+
+function isExprWordEdge(ch: string): boolean {
+  return isExprIdentPart(ch);
+}
+
+function decodeJsStringLiteral(rawQuoted: string): string {
+  const quote = rawQuoted[0];
+  let out = "";
+  for (let i = 1; i < rawQuoted.length - 1; i++) {
+    const ch = rawQuoted[i]!;
+    if (ch === "\\" && i + 1 < rawQuoted.length - 1) {
+      const next = rawQuoted[++i]!;
+      switch (next) {
+        case "n":
+          out += "\n";
+          break;
+        case "r":
+          out += "\r";
+          break;
+        case "t":
+          out += "\t";
+          break;
+        case "b":
+          out += "\b";
+          break;
+        case "f":
+          out += "\f";
+          break;
+        case "v":
+          out += "\v";
+          break;
+        case "0":
+          out += "\0";
+          break;
+        case "\\":
+          out += "\\";
+          break;
+        case "'":
+          out += "'";
+          break;
+        case '"':
+          out += '"';
+          break;
+        case "x": {
+          const hex = rawQuoted.slice(i + 1, i + 3);
+          if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+            out += String.fromCharCode(parseInt(hex, 16));
+            i += 2;
+          } else {
+            out += "x";
+          }
+          break;
+        }
+        case "u": {
+          if (rawQuoted[i + 1] === "{") {
+            const close = rawQuoted.indexOf("}", i + 2);
+            if (close !== -1) {
+              const hex = rawQuoted.slice(i + 2, close);
+              if (/^[0-9a-fA-F]+$/.test(hex)) {
+                out += String.fromCodePoint(parseInt(hex, 16));
+                i = close;
+                break;
+              }
+            }
+          }
+          const hex = rawQuoted.slice(i + 1, i + 5);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            out += String.fromCharCode(parseInt(hex, 16));
+            i += 4;
+          } else {
+            out += "u";
+          }
+          break;
+        }
+        default:
+          out += next;
+      }
+      continue;
+    }
+    if (ch === quote) break;
+    out += ch;
+  }
+  return out;
+}
+
+function scanTemplateLiteralEnd(input: string, start: number): number {
+  const len = input.length;
+  let i = start + 1;
+  while (i < len) {
+    const ch = input[i]!;
+    if (ch === "\\" && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") return i + 1;
+    if (ch === "$" && input[i + 1] === "{") {
+      i += 2;
+      let braceDepth = 1;
+      while (i < len && braceDepth > 0) {
+        const c = input[i]!;
+        if (c === "/" && input[i + 1] === "/") {
+          i += 2;
+          while (i < len && input[i] !== "\n") i++;
+          continue;
+        }
+        if (c === "/" && input[i + 1] === "*") {
+          i += 2;
+          while (i < len && !(input[i] === "*" && input[i + 1] === "/")) i++;
+          if (i < len) i += 2;
+          continue;
+        }
+        if (c === "'" || c === '"') {
+          const q = c;
+          i++;
+          while (i < len) {
+            if (input[i] === "\\" && i + 1 < len) {
+              i += 2;
+              continue;
+            }
+            if (input[i] === q) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          continue;
+        }
+        if (c === "`") {
+          i = scanTemplateLiteralEnd(input, i);
+          continue;
+        }
+        if (c === "{") braceDepth++;
+        else if (c === "}") braceDepth--;
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return len;
+}
+
+function tokenizeExpr(input: string): ExprToken[] {
+  const tokens: ExprToken[] = [];
+  const len = input.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = input[i]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f" || ch === "\v") {
+      i++;
+      continue;
+    }
+
+    // Line comment
+    if (ch === "/" && input[i + 1] === "/") {
+      i += 2;
+      while (i < len && input[i] !== "\n") i++;
+      continue;
+    }
+
+    // Block comment
+    if (ch === "/" && input[i + 1] === "*") {
+      i += 2;
+      while (i < len && !(input[i] === "*" && input[i + 1] === "/")) i++;
+      if (i < len) i += 2;
+      continue;
+    }
+
+    // Regex literal
+    if (ch === "/" && input[i + 1] !== "/" && input[i + 1] !== "*") {
+      const prev = tokens[tokens.length - 1];
+      if (!prev || EXPR_REGEX_PRECEDING.has(prev.value)) {
+        let j = i + 1;
+        let inClass = false;
+        let foundEnd = -1;
+        while (j < len) {
+          const rc = input[j]!;
+          if (rc === "\n" || rc === "\r") break;
+          if (rc === "\\" && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          if (rc === "[") inClass = true;
+          else if (rc === "]" && inClass) inClass = false;
+          else if (rc === "/" && !inClass) {
+            foundEnd = j;
+            break;
+          }
+          j++;
+        }
+        if (foundEnd !== -1) {
+          const start = i;
+          i = foundEnd + 1;
+          while (i < len && /[a-z]/i.test(input[i]!)) i++;
+          const raw = input.slice(start, i);
+          tokens.push({ kind: "regex", value: raw, raw, start, end: i });
+          continue;
+        }
+      }
+    }
+
+    // String literal
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      const start = i;
+      i++;
+      while (i < len) {
+        const sc = input[i]!;
+        if (sc === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (sc === quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      const raw = input.slice(start, i);
+      const value = decodeJsStringLiteral(raw);
+      tokens.push({ kind: "string", value, raw, start, end: i });
+      continue;
+    }
+
+    // Template literal
+    if (ch === "`") {
+      const start = i;
+      i = scanTemplateLiteralEnd(input, start);
+      const raw = input.slice(start, i);
+      tokens.push({ kind: "template", value: raw, raw, start, end: i });
+      continue;
+    }
+
+    // Number literal
+    if ((ch >= "0" && ch <= "9") || (ch === "." && i + 1 < len && input[i + 1]! >= "0" && input[i + 1]! <= "9")) {
+      const start = i;
+      if (ch === "0" && (input[i + 1] === "x" || input[i + 1] === "X")) {
+        i += 2;
+        while (i < len && /[0-9a-fA-F_]/.test(input[i]!)) i++;
+      } else {
+        while (i < len && /[0-9_]/.test(input[i]!)) i++;
+        if (input[i] === "." && i + 1 < len && /[0-9]/.test(input[i + 1]!)) {
+          i++;
+          while (i < len && /[0-9_]/.test(input[i]!)) i++;
+        }
+        if (input[i] === "e" || input[i] === "E") {
+          i++;
+          if (input[i] === "+" || input[i] === "-") i++;
+          while (i < len && /[0-9_]/.test(input[i]!)) i++;
+        }
+      }
+      const raw = input.slice(start, i);
+      tokens.push({ kind: "number", value: raw, raw, start, end: i });
+      continue;
+    }
+
+    // Identifier
+    if (isExprIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < len && isExprIdentPart(input[i]!)) i++;
+      const raw = input.slice(start, i);
+      tokens.push({ kind: "ident", value: raw, raw, start, end: i });
+      continue;
+    }
+
+    // Multi-char punctuation
+    let matchedMulti: string | undefined;
+    for (const mp of EXPR_MULTI_PUNCT) {
+      if (input.startsWith(mp, i)) {
+        matchedMulti = mp;
+        break;
+      }
+    }
+    if (matchedMulti) {
+      const start = i;
+      i += matchedMulti.length;
+      tokens.push({ kind: "punct", value: matchedMulti, raw: matchedMulti, start, end: i });
+      continue;
+    }
+
+    // Single-char punctuation
+    tokens.push({ kind: "punct", value: ch, raw: ch, start: i, end: i + 1 });
+    i++;
+  }
+
+  return tokens;
+}
+
+const NON_COLUMN_ROOT_ALIASES = new Set([
+  "Math",
+  "Object",
+  "Array",
+  "Number",
+  "String",
+  "Boolean",
+  "JSON",
+  "Date",
+  "param",
+  "params",
+  "$params",
+]);
+
+const NON_COLUMN_METHODS = new Set([
+  "length",
+  "includes",
+  "toLowerCase",
+  "toUpperCase",
+  "trim",
+  "startsWith",
+  "endsWith",
+  "keys",
+  "values",
+  "count",
+]);
+
 function extractColumnRefsFromExpr(expr: string): Array<{ readonly alias?: string; readonly column: string }> {
   const out: Array<{ readonly alias?: string; readonly column: string }> = [];
   const seen = new Set<string>();
-  const re = /\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\b/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(expr)) !== null) {
-    const alias = match[1]!;
-    const col = match[2]!;
-    // Skip JS method/builtin accesses like Math.max, Array.isArray, Object.keys, etc.
+  const tokens = tokenizeExpr(expr);
+  for (let i = 0; i < tokens.length - 2; i++) {
+    const obj = tokens[i]!;
+    const dot = tokens[i + 1]!;
+    const prop = tokens[i + 2]!;
+    const prev = i > 0 ? tokens[i - 1] : undefined;
     if (
-      alias === "Math" ||
-      alias === "Object" ||
-      alias === "Array" ||
-      alias === "Number" ||
-      alias === "String" ||
-      alias === "Boolean" ||
-      alias === "JSON" ||
-      alias === "Date" ||
-      alias === "param" ||
-      col === "length" ||
-      col === "includes" ||
-      col === "toLowerCase" ||
-      col === "toUpperCase" ||
-      col === "trim" ||
-      col === "startsWith" ||
-      col === "endsWith" ||
-      col === "keys" ||
-      col === "values" ||
-      col === "count"
+      obj.kind === "ident" &&
+      (dot.value === "." || dot.value === "?.") &&
+      prop.kind === "ident" &&
+      prev?.value !== "." &&
+      prev?.value !== "?."
     ) {
-      continue;
-    }
-    const key = `${alias}.${col}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push({ alias, column: col });
+      const alias = obj.value;
+      const col = prop.value;
+      if (NON_COLUMN_ROOT_ALIASES.has(alias) || NON_COLUMN_METHODS.has(col)) continue;
+      const key = `${alias}.${col}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ alias, column: col });
+      }
     }
   }
   return out;
@@ -461,33 +854,296 @@ function parseIncludeOnKeys(
   return { parentKey, foreignKey };
 }
 
-function normalizeExprAliases(expr: string): string {
-  // Replace leading parameter arrow `(alias) => ...` or `({ tbl: alias }) => ...`
-  let body = expr.trim();
-  const arrowIdx = body.indexOf("=>");
-  const aliases = new Set<string>();
-  if (arrowIdx !== -1) {
-    const header = body.slice(0, arrowIdx);
-    const idents = header.match(/[A-Za-z_$][\w$]*/g) ?? [];
-    for (const id of idents) aliases.add(id);
-    body = body.slice(arrowIdx + 2).trim();
+function findMatchingExprClose(tokens: readonly ExprToken[], openIdx: number): number {
+  const open = tokens[openIdx]?.value;
+  const close = open === "(" ? ")" : open === "[" ? "]" : open === "{" ? "}" : "";
+  if (!close) return -1;
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i++) {
+    const v = tokens[i]!.value;
+    if (v === open) depth++;
+    else if (v === close) {
+      depth--;
+      if (depth === 0) return i;
+    }
   }
-  // Normalize `alias.col` -> `$.col` for root alias comparisons
-  if (aliases.size > 0) {
-    for (const alias of aliases) {
-      if (alias === "params" || alias === "$params") continue;
-      body = body.replace(new RegExp(`\\b${alias}\\.([A-Za-z_$][\\w$]*)`, "g"), "$.$1");
+  return -1;
+}
+
+function splitExprTokensByComma(
+  tokens: readonly ExprToken[],
+  start: number,
+  end: number,
+): Array<{ readonly start: number; readonly end: number }> {
+  const out: Array<{ readonly start: number; readonly end: number }> = [];
+  let depth = 0;
+  let segStart = start;
+  for (let i = start; i < end; i++) {
+    const v = tokens[i]!.value;
+    if (v === "(" || v === "[" || v === "{") depth++;
+    else if (v === ")" || v === "]" || v === "}") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && v === ",") {
+      if (i > segStart) out.push({ start: segStart, end: i });
+      segStart = i + 1;
+    }
+  }
+  if (end > segStart) out.push({ start: segStart, end });
+  return out;
+}
+
+function normalizeTemplateLiteralWithAliases(
+  rawTemplate: string,
+  aliasMap: ReadonlyMap<string, string>,
+  fallbackRootMode: boolean,
+): string {
+  // Preserve every static quasi character verbatim while normalizing `${...}` interpolations
+  const len = rawTemplate.length;
+  let out = "`";
+  let i = 1;
+  while (i < len - 1) {
+    const ch = rawTemplate[i]!;
+    if (ch === "\\" && i + 1 < len - 1) {
+      out += ch + rawTemplate[i + 1]!;
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && rawTemplate[i + 1] === "{") {
+      const exprStart = i + 2;
+      i = exprStart;
+      let braceDepth = 1;
+      while (i < len - 1 && braceDepth > 0) {
+        const c = rawTemplate[i]!;
+        if (c === "/" && rawTemplate[i + 1] === "/") {
+          i += 2;
+          while (i < len - 1 && rawTemplate[i] !== "\n") i++;
+          continue;
+        }
+        if (c === "/" && rawTemplate[i + 1] === "*") {
+          i += 2;
+          while (i < len - 1 && !(rawTemplate[i] === "*" && rawTemplate[i + 1] === "/")) i++;
+          if (i < len - 1) i += 2;
+          continue;
+        }
+        if (c === "'" || c === '"') {
+          const q = c;
+          i++;
+          while (i < len - 1) {
+            if (rawTemplate[i] === "\\" && i + 1 < len - 1) {
+              i += 2;
+              continue;
+            }
+            if (rawTemplate[i] === q) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          continue;
+        }
+        if (c === "`") {
+          i = scanTemplateLiteralEnd(rawTemplate, i);
+          continue;
+        }
+        if (c === "{") braceDepth++;
+        else if (c === "}") braceDepth--;
+        if (braceDepth > 0) i++;
+      }
+      const innerRaw = rawTemplate.slice(exprStart, i);
+      const innerTokens = tokenizeExpr(innerRaw);
+      const normalizedInner = renderNormalizedTokens(
+        innerTokens,
+        0,
+        innerTokens.length,
+        aliasMap,
+        fallbackRootMode,
+      );
+      out += "${" + normalizedInner + "}";
+      if (rawTemplate[i] === "}") i++;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  out += "`";
+  return out;
+}
+
+function renderNormalizedTokens(
+  tokens: readonly ExprToken[],
+  start: number,
+  end: number,
+  aliasMap: ReadonlyMap<string, string>,
+  fallbackRootMode: boolean,
+): string {
+  const parts: string[] = [];
+  for (let k = start; k < end; k++) {
+    const tok = tokens[k]!;
+    let text: string;
+    if (tok.kind === "string") {
+      // Preserve literal string value verbatim (never collapsing whitespace inside strings)
+      text = JSON.stringify(tok.value);
+    } else if (tok.kind === "template") {
+      text = normalizeTemplateLiteralWithAliases(tok.raw, aliasMap, fallbackRootMode);
+    } else if (tok.kind === "regex") {
+      text = tok.raw;
+    } else if (tok.kind === "ident") {
+      const prev = k > start ? tokens[k - 1] : undefined;
+      const next = k + 1 < end ? tokens[k + 1] : undefined;
+      const isMemberProp = prev?.value === "." || prev?.value === "?.";
+      const isObjKey =
+        next?.value === ":" &&
+        (prev?.value === "{" || prev?.value === ",");
+      if (!isMemberProp && !isObjKey && aliasMap.has(tok.value)) {
+        text = aliasMap.get(tok.value)!;
+      } else if (
+        fallbackRootMode &&
+        !isMemberProp &&
+        !isObjKey &&
+        (next?.value === "." || next?.value === "?.") &&
+        k + 2 < end &&
+        tokens[k + 2]?.kind === "ident" &&
+        !NON_COLUMN_ROOT_ALIASES.has(tok.value)
+      ) {
+        text = "$";
+      } else {
+        text = tok.value;
+      }
+    } else {
+      text = tok.value;
+    }
+
+    if (parts.length > 0 && text.length > 0) {
+      const prevText = parts[parts.length - 1]!;
+      const lastChar = prevText[prevText.length - 1]!;
+      const firstChar = text[0]!;
+      if (
+        (isExprWordEdge(lastChar) && isExprWordEdge(firstChar)) ||
+        (lastChar === "+" && firstChar === "+") ||
+        (lastChar === "-" && firstChar === "-")
+      ) {
+        parts.push(" ");
+      }
+    }
+    parts.push(text);
+  }
+  return parts.join("");
+}
+
+function normalizeExprAliases(expr: string, joined = false): string {
+  const tokens = tokenizeExpr(expr);
+  if (tokens.length === 0) return "";
+
+  // Find top-level arrow `=>`
+  let arrowIdx = -1;
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const v = tokens[i]!.value;
+    if (v === "(" || v === "[" || v === "{") depth++;
+    else if (v === ")" || v === "]" || v === "}") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && v === "=>") {
+      arrowIdx = i;
+      break;
+    }
+  }
+
+  const aliasMap = new Map<string, string>();
+  let bodyStart = 0;
+  let bodyEnd = tokens.length;
+  let fallbackRootMode = false;
+
+  if (arrowIdx !== -1) {
+    let pStart = 0;
+    let pEnd = arrowIdx;
+    if (tokens[pStart]?.value === "(" && findMatchingExprClose(tokens, pStart) === pEnd - 1) {
+      pStart++;
+      pEnd--;
+    }
+    const params = splitExprTokensByComma(tokens, pStart, pEnd);
+    const firstParam = params[0];
+    if (firstParam) {
+      if (tokens[firstParam.start]?.value === "{") {
+        const objClose = findMatchingExprClose(tokens, firstParam.start);
+        if (objClose !== -1 && objClose < firstParam.end) {
+          const entries = splitExprTokensByComma(tokens, firstParam.start + 1, objClose);
+          const bindings: Array<{ readonly key: string; readonly local: string }> = [];
+          for (const ent of entries) {
+            const keyTok = tokens[ent.start];
+            if (!keyTok || keyTok.kind !== "ident") continue;
+            if (tokens[ent.start + 1]?.value === ":" && tokens[ent.start + 2]?.kind === "ident") {
+              bindings.push({ key: keyTok.value, local: tokens[ent.start + 2]!.value });
+            } else {
+              bindings.push({ key: keyTok.value, local: keyTok.value });
+            }
+          }
+          if (!joined && bindings.length === 1) {
+            const b = bindings[0]!;
+            if (b.local !== "params" && b.local !== "$params") {
+              aliasMap.set(b.local, "$");
+            }
+          } else {
+            for (const b of bindings) {
+              if (b.local !== "params" && b.local !== "$params") {
+                aliasMap.set(b.local, b.key);
+              }
+            }
+          }
+        }
+        // Optional second param (e.g. `({ issues: i }, p) => ...`)
+        const secondParam = params[1];
+        if (secondParam && tokens[secondParam.start]?.kind === "ident") {
+          aliasMap.set(tokens[secondParam.start]!.value, "$params");
+        }
+      } else if (tokens[firstParam.start]?.kind === "ident") {
+        const firstIdent = tokens[firstParam.start]!.value;
+        const secondParam = params[1];
+        const secondIdent =
+          secondParam && tokens[secondParam.start]?.kind === "ident"
+            ? tokens[secondParam.start]!.value
+            : undefined;
+        if (params.length === 1) {
+          if (firstIdent !== "params" && firstIdent !== "$params") {
+            aliasMap.set(firstIdent, "$");
+          }
+        } else if (secondIdent === "params" || secondIdent === "$params") {
+          if (firstIdent !== "params" && firstIdent !== "$params") {
+            aliasMap.set(firstIdent, "$");
+          }
+          aliasMap.set(secondIdent, "$params");
+        } else {
+          // Positional multi-param callback (e.g. `(parent, child) => ...`)
+          params.forEach((ps, idx) => {
+            const idTok = tokens[ps.start];
+            if (idTok?.kind === "ident" && idTok.value !== "params" && idTok.value !== "$params") {
+              aliasMap.set(idTok.value, `$${idx}`);
+            }
+          });
+        }
+      }
+    }
+
+    bodyStart = arrowIdx + 1;
+    // Unwrap `{ return <expr>; }` block bodies cleanly
+    if (
+      tokens[bodyStart]?.value === "{" &&
+      findMatchingExprClose(tokens, bodyStart) === bodyEnd - 1 &&
+      tokens[bodyStart + 1]?.kind === "ident" &&
+      tokens[bodyStart + 1]?.value === "return"
+    ) {
+      bodyStart += 2;
+      bodyEnd -= 1;
+      if (bodyEnd > bodyStart && tokens[bodyEnd - 1]?.value === ";") {
+        bodyEnd -= 1;
+      }
     }
   } else {
-    body = body.replace(/\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)/g, (_m, a, c) =>
-      a === "params" || a === "$params" ? `${a}.${c}` : `$.${c}`,
-    );
+    fallbackRootMode = true;
   }
-  return body.replace(/\s+/g, " ").trim();
+
+  return renderNormalizedTokens(tokens, bodyStart, bodyEnd, aliasMap, fallbackRootMode);
 }
 
 function splitTopLevelConjuncts(expr: string): string[] {
-  const s = expr.trim();
+  const s = stripOuterParens(expr.trim());
   // Unwrap `and(a, b, ...)`
   if (/^and\s*\(/.test(s) && s.endsWith(")")) {
     const innerStart = s.indexOf("(") + 1;
@@ -503,21 +1159,72 @@ function splitTopLevelConjuncts(expr: string): string[] {
 function splitTopLevelByDelim(input: string, delim: string): string[] {
   const out: string[] = [];
   let depth = 0;
-  let quote: string | null = null;
   let start = 0;
-  for (let i = 0; i < input.length; i++) {
+  const len = input.length;
+  for (let i = 0; i < len; i++) {
     const ch = input[i]!;
-    if (quote) {
-      if (ch === "\\") {
-        i++;
-        continue;
-      }
-      if (ch === quote) quote = null;
+    // Line comment
+    if (ch === "/" && input[i + 1] === "/") {
+      i += 2;
+      while (i < len && input[i] !== "\n") i++;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
+    // Block comment
+    if (ch === "/" && input[i + 1] === "*") {
+      i += 2;
+      while (i < len && !(input[i] === "*" && input[i + 1] === "/")) i++;
+      if (i < len) i++;
       continue;
+    }
+    // String literal
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < len) {
+        if (input[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (input[i] === q) break;
+        i++;
+      }
+      continue;
+    }
+    // Template literal
+    if (ch === "`") {
+      i = scanTemplateLiteralEnd(input, i) - 1;
+      continue;
+    }
+    // Regex literal
+    if (ch === "/" && input[i + 1] !== "/" && input[i + 1] !== "*") {
+      let prevIdx = i - 1;
+      while (prevIdx >= 0 && /\s/.test(input[prevIdx]!)) prevIdx--;
+      const prevCh = prevIdx >= 0 ? input[prevIdx]! : "";
+      if (prevIdx < 0 || "([,{:;!&|=?+-*%<>".includes(prevCh)) {
+        let j = i + 1;
+        let inClass = false;
+        let foundEnd = -1;
+        while (j < len) {
+          const rc = input[j]!;
+          if (rc === "\n" || rc === "\r") break;
+          if (rc === "\\" && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          if (rc === "[") inClass = true;
+          else if (rc === "]" && inClass) inClass = false;
+          else if (rc === "/" && !inClass) {
+            foundEnd = j;
+            break;
+          }
+          j++;
+        }
+        if (foundEnd !== -1) {
+          i = foundEnd;
+          while (i + 1 < len && /[a-z]/i.test(input[i + 1]!)) i++;
+          continue;
+        }
+      }
     }
     if (ch === "(" || ch === "[" || ch === "{") depth++;
     else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
@@ -679,8 +1386,7 @@ function parseJsonLiteral(expr: string): { readonly ok: true; readonly value: un
   if (s === "null") return { ok: true, value: null };
   if (/^-?(?:\d+\.?\d*|\.\d+)$/.test(s)) return { ok: true, value: Number(s) };
   if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    const inner = s.slice(1, -1).replace(/\\(['"\\])/g, "$1");
-    return { ok: true, value: inner };
+    return { ok: true, value: decodeJsStringLiteral(s) };
   }
   if (s.startsWith("[") && s.endsWith("]")) {
     const items = splitTopLevelByDelim(s.slice(1, -1), ",");
@@ -887,6 +1593,13 @@ function findRootServerTable(
   view: ApplicationNode,
   tablesByName: ReadonlyMap<string, ApplicationNode>,
 ): string | undefined {
+  // P1-47: Honor explicit `.from()` rootTable before falling back to table lists
+  const explicitRoot = view.metadata.rootTable;
+  if (typeof explicitRoot === "string" && explicitRoot.length > 0) {
+    const tbl = tablesByName.get(explicitRoot);
+    if (tbl && tbl.kind === "table") return tbl.name;
+    if (!tbl) return explicitRoot;
+  }
   const candidates: string[] = [];
   if (Array.isArray(view.metadata.from)) candidates.push(...view.metadata.from);
   if (view.metadata.tables) candidates.push(...view.metadata.tables);
@@ -977,6 +1690,11 @@ function collectMandatoryColumnsForView(
   scanExprList(view.metadata.groupBy);
   scanExprList(view.metadata.aggregates);
   scanExprList(view.metadata.joins);
+  scanExprList(
+    (view.metadata.joinDescriptors ?? [])
+      .map((j) => j.on)
+      .filter((o): o is string => typeof o === "string" && o.length > 0),
+  );
 
   const deps = view.metadata.fieldDependencies;
   if (deps) {
@@ -2155,21 +2873,93 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
       return "public";
     };
 
+    const hasJoins = (v: ApplicationNode) =>
+      Boolean(v.metadata.joinDescriptors?.length || v.metadata.joins?.length);
+
     const normalizedWhereSet = (v: ApplicationNode): string[] =>
       uniqueSorted(
         (v.metadata.where ?? []).flatMap((w) =>
-          splitTopLevelConjuncts(normalizeExprAliases(w)),
+          splitTopLevelConjuncts(normalizeExprAliases(w, hasJoins(v))),
         ),
       );
 
     const normalizedOrderBy = (v: ApplicationNode): string[] =>
-      (v.metadata.orderBy ?? []).map((o) => normalizeExprAliases(o));
+      (v.metadata.orderBy ?? []).map((o) => normalizeExprAliases(o, hasJoins(v)));
+
+    const getViewLimitState = (
+      v: ApplicationNode,
+    ):
+      | { readonly kind: "none" }
+      | { readonly kind: "static"; readonly value: number }
+      | { readonly kind: "dynamic"; readonly expr?: string } => {
+      if (
+        v.metadata.limitKind === "dynamic" ||
+        v.metadata.hasDynamicLimit === true ||
+        (v.metadata.limit as unknown) === "dynamic"
+      ) {
+        return { kind: "dynamic", expr: v.metadata.dynamicLimitExpr };
+      }
+      if (typeof v.metadata.limit === "number") {
+        return { kind: "static", value: v.metadata.limit };
+      }
+      return { kind: "none" };
+    };
+
+    const normalizedJoinDescriptors = (v: ApplicationNode): unknown[] => {
+      const descs = v.metadata.joinDescriptors as readonly JoinMetadata[] | undefined;
+      if (descs && descs.length > 0) {
+        return descs.map((j) => ({
+          kind: j.kind,
+          table: j.table,
+          alias: j.alias,
+          on: j.on ? normalizeExprAliases(j.on, true) : null,
+        }));
+      }
+      return (v.metadata.joins ?? []).map((j) => {
+        const parts = j.split(":");
+        if (parts.length >= 4) {
+          const kind = parts[0]!;
+          const table = parts[1]!;
+          const alias = parts[2]!;
+          const onRaw = parts.slice(3).join(":");
+          return {
+            kind,
+            table,
+            alias,
+            on: onRaw ? normalizeExprAliases(onRaw, true) : null,
+          };
+        }
+        return j;
+      });
+    };
+
+    const normalizedIncludes = (v: ApplicationNode): unknown[] =>
+      [...(v.metadata.includes ?? [])]
+        .map((inc) => ({
+          field: inc.field,
+          fragment: inc.fragment ?? null,
+          targetTable: inc.targetTable ?? null,
+          on: inc.on ? normalizeExprAliases(inc.on, true) : null,
+          orderBy: inc.orderBy ? normalizeExprAliases(inc.orderBy, true) : null,
+          limit: inc.limit ?? null,
+          limitKind:
+            inc.limitKind ??
+            (inc.hasDynamicLimit ? "dynamic" : inc.limit !== undefined ? "static" : "none"),
+          dynamicLimitExpr: inc.dynamicLimitExpr ?? null,
+          projectedFields: inc.projectedFields ? uniqueSorted(inc.projectedFields) : null,
+        }))
+        .sort((x, y) => (x.field < y.field ? -1 : x.field > y.field ? 1 : 0));
 
     // Check if view A can physically subsume view B
     const checkSubsumption = (
       a: ApplicationNode,
       b: ApplicationNode,
-    ): { readonly ok: boolean; readonly extraWhere?: readonly string[]; readonly filterPredicate?: PushdownPredicateIr } => {
+    ): {
+      readonly ok: boolean;
+      readonly extraWhere?: readonly string[];
+      readonly filterPredicate?: PushdownPredicateIr;
+      readonly referencedColumns?: readonly string[];
+    } => {
       const rootA = findRootServerTable(a, tablesByName);
       const rootB = findRootServerTable(b, tablesByName);
       if (!rootA || rootA !== rootB) return { ok: false };
@@ -2185,8 +2975,16 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
         return { ok: false };
       }
 
-      // Never merge views with incompatible joins or includes (for safety unless B's joins/includes are a subset)
-      if (canonicalJson(a.metadata.joins ?? []) !== canonicalJson(b.metadata.joins ?? [])) {
+      // P1-45: Compare canonical join descriptors (including alias bindings and ON conditions)
+      if (
+        canonicalJson(normalizedJoinDescriptors(a)) !==
+        canonicalJson(normalizedJoinDescriptors(b))
+      ) {
+        return { ok: false };
+      }
+
+      // P1-46: Compare includes so views requiring relation includes never merge into views omitting/altering them
+      if (canonicalJson(normalizedIncludes(a)) !== canonicalJson(normalizedIncludes(b))) {
         return { ok: false };
       }
 
@@ -2195,16 +2993,49 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
         return { ok: false };
       }
 
-      // OrderBy compatibility
+      // Closed projection compatibility: physical view A with explicit `.select(...)` must cover B's projection with identical column mappings
+      const aSelected = a.metadata.selectedFields;
+      const bSelected = b.metadata.selectedFields;
+      if (aSelected && aSelected.length > 0) {
+        if (!bSelected || bSelected.length === 0) return { ok: false };
+        const aSelectedSet = new Set(aSelected);
+        for (const f of bSelected) {
+          if (!aSelectedSet.has(f)) return { ok: false };
+          const aExpr = a.metadata.selectExpressions?.[f];
+          const bExpr = b.metadata.selectExpressions?.[f];
+          if (aExpr !== undefined && bExpr !== undefined && aExpr !== bExpr) {
+            return { ok: false };
+          }
+        }
+      } else if (
+        b.metadata.selectExpressions &&
+        Object.entries(b.metadata.selectExpressions).some(
+          ([k, expr]) => expr !== `${rootA}.${k}` && expr !== `$.${k}`,
+        )
+      ) {
+        // B remaps/computes output aliases that A's default flat projection cannot satisfy via simple column slicing
+        return { ok: false };
+      }
+
+      // P1-42: Disable subsumption/merging whenever either view has a dynamic/unknown limit
+      const limStateA = getViewLimitState(a);
+      const limStateB = getViewLimitState(b);
+      if (limStateA.kind === "dynamic" || limStateB.kind === "dynamic") {
+        return { ok: false };
+      }
+      const limA = limStateA.kind === "static" ? limStateA.value : undefined;
+      const limB = limStateB.kind === "static" ? limStateB.value : undefined;
+
+      // P1-43: OrderBy compatibility — require equivalent effective ordering whenever bounded by a limit
       const ordA = normalizedOrderBy(a);
       const ordB = normalizedOrderBy(b);
       const sameOrder = canonicalJson(ordA) === canonicalJson(ordB);
-      const compatibleOrder = sameOrder || ordA.length === 0 || ordB.length === 0;
-      if (!compatibleOrder) {
-        // Conflicting explicit orders with any limit -> never merge
-        if (a.metadata.limit !== undefined || b.metadata.limit !== undefined) {
-          return { ok: false };
-        }
+      const hasAnyLimit = limA !== undefined || limB !== undefined;
+      if (hasAnyLimit) {
+        if (!sameOrder) return { ok: false };
+      } else if (!sameOrder && ordB.length > 0) {
+        // Client refinement does not re-sort; never drop or alter B's explicit ordering
+        return { ok: false };
       }
 
       // Where predicate subsumption: every conjunct in A must appear in B
@@ -2217,8 +3048,6 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
       const extraWhere = whereB.filter((c) => !whereA.includes(c));
 
       // Limit compatibility
-      const limA = a.metadata.limit;
-      const limB = b.metadata.limit;
       if (extraWhere.length > 0) {
         // Stricter where on B requires A to have NO limit so A doesn't truncate B's matching rows!
         if (limA !== undefined) return { ok: false };
@@ -2234,11 +3063,22 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
         }
       }
 
+      // P1-48: Verify EVERY residual refinement predicate is provably client-executable over physical view A's available columns
       let filterPredicate: PushdownPredicateIr | undefined;
+      let referencedColumns: readonly string[] | undefined;
       if (extraWhere.length > 0) {
+        // Joined views without an explicit flat projection do not expose flat `row[col]` properties client-side
+        if (
+          (a.metadata.joins?.length ?? 0) > 0 &&
+          !(a.metadata.selectedFields && a.metadata.selectedFields.length > 0)
+        ) {
+          return { ok: false };
+        }
+
+        const declaredParams = new Set(Object.keys(a.metadata.params ?? {}));
         const parseCtx: PredicateParseCtx = {
           rowParam: "$",
-          allowedParams: new Set(Object.keys(b.metadata.params ?? {})),
+          allowedParams: declaredParams,
           localStateNames: new Set(),
           referencedColumns: new Set(),
           referencedParams: new Set(),
@@ -2247,15 +3087,52 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
         const parsedArgs: PushdownPredicateIr[] = [];
         for (const w of extraWhere) {
           const pred = parseIrPredicate(w, parseCtx);
-          if (pred) parsedArgs.push(pred);
+          if (!pred) return { ok: false };
+          parsedArgs.push(pred);
         }
-        if (parsedArgs.length === extraWhere.length) {
-          filterPredicate =
-            parsedArgs.length === 1 ? parsedArgs[0]! : { op: "and", args: parsedArgs };
+        if (parsedArgs.length !== extraWhere.length) {
+          return { ok: false };
         }
+        // Every referenced param must be explicitly declared on A
+        for (const refParam of parseCtx.referencedParams) {
+          if (!declaredParams.has(refParam)) return { ok: false };
+        }
+
+        // Verify every referenced column is visible (non-private), valid on rootA, and available on physical view A
+        const rootTblNode = tablesByName.get(rootA);
+        const rootPrivSet = getTablePrivateColumns(rootTblNode);
+        const rootKnownCols = new Set(getTableColumns(rootTblNode));
+        const aSelectedSet =
+          a.metadata.selectedFields && a.metadata.selectedFields.length > 0
+            ? new Set(a.metadata.selectedFields)
+            : undefined;
+        const aSelectExprs = a.metadata.selectExpressions;
+
+        for (const col of parseCtx.referencedColumns) {
+          if (rootPrivSet.has(col)) return { ok: false };
+          if (rootKnownCols.size > 0 && !rootKnownCols.has(col)) return { ok: false };
+          if (aSelectedSet) {
+            if (!aSelectedSet.has(col)) return { ok: false };
+            if (aSelectExprs && col in aSelectExprs) {
+              const mapped = aSelectExprs[col]!;
+              if (mapped !== `${rootA}.${col}` && mapped !== `$.${col}`) {
+                return { ok: false };
+              }
+            }
+          }
+        }
+
+        filterPredicate =
+          parsedArgs.length === 1 ? parsedArgs[0]! : { op: "and", args: parsedArgs };
+        referencedColumns = uniqueSorted(parseCtx.referencedColumns);
       }
 
-      return { ok: true, extraWhere: extraWhere.length > 0 ? extraWhere : undefined, filterPredicate };
+      return {
+        ok: true,
+        extraWhere: extraWhere.length > 0 ? extraWhere : undefined,
+        filterPredicate,
+        referencedColumns,
+      };
     };
 
     // Greedily build merged physical cuts
@@ -2268,7 +3145,11 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
         readonly routeIds: Set<string>;
         readonly subsumed: Map<
           string,
-          { readonly extraWhere?: readonly string[]; readonly filterPredicate?: PushdownPredicateIr }
+          {
+            readonly extraWhere?: readonly string[];
+            readonly filterPredicate?: PushdownPredicateIr;
+            readonly referencedColumns?: readonly string[];
+          }
         >;
       }
     >();
@@ -2285,7 +3166,13 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
 
       let physical: ApplicationNode | undefined;
       let subsumed: ApplicationNode | undefined;
-      let subInfo: { readonly extraWhere?: readonly string[]; readonly filterPredicate?: PushdownPredicateIr } | undefined;
+      let subInfo:
+        | {
+            readonly extraWhere?: readonly string[];
+            readonly filterPredicate?: PushdownPredicateIr;
+            readonly referencedColumns?: readonly string[];
+          }
+        | undefined;
 
       if (s12.ok && !s21.ok) {
         physical = v1;
@@ -2389,18 +3276,16 @@ export function optimizeApplication(options: OptimizeApplicationOptions): Optimi
         addSqlCols(subPlan.sqlProjectedColumns ?? subPlan.projectedColumns);
         addSqlCols(subPlan.sqlMandatoryColumns);
 
-        // Ensure extraWhere columns are present on the physical cut (never adding private cols to wire!)
-        if (subInfo.extraWhere) {
-          for (const w of subInfo.extraWhere) {
-            for (const ref of extractColumnRefsFromExpr(w)) {
-              let sqlSet = unionSqlColsByTable.get(cluster.rootTable);
-              if (!sqlSet) unionSqlColsByTable.set(cluster.rootTable, (sqlSet = new Set()));
-              sqlSet.add(ref.column);
-              if (!rootPrivSet.has(ref.column)) {
-                let set = unionColsByTable.get(cluster.rootTable);
-                if (!set) unionColsByTable.set(cluster.rootTable, (set = new Set()));
-                set.add(ref.column);
-              }
+        // Ensure verified extraWhere columns are present on the physical cut (never adding private cols to wire!)
+        if (subInfo.referencedColumns && subInfo.referencedColumns.length > 0) {
+          for (const col of subInfo.referencedColumns) {
+            let sqlSet = unionSqlColsByTable.get(cluster.rootTable);
+            if (!sqlSet) unionSqlColsByTable.set(cluster.rootTable, (sqlSet = new Set()));
+            sqlSet.add(col);
+            if (!rootPrivSet.has(col)) {
+              let set = unionColsByTable.get(cluster.rootTable);
+              if (!set) unionColsByTable.set(cluster.rootTable, (set = new Set()));
+              set.add(col);
             }
           }
         }

@@ -1,26 +1,51 @@
+import { createPulseControlFetch } from "./control-fetch.js";
+import { orderedControl, demoClientId } from "./services.js";
 import { createBrowserClient } from "@doeixd/uivm/client";
-import { hydrate } from "@doeixd/uivm/dom";
+import { hydrate, type MountHandle } from "@doeixd/uivm/dom";
 import { setApiDelayAction, switchRoleAction } from "../shared/actions.js";
 import { pulseDb } from "../shared/tables.js";
+import { projectIssueDetailsView } from "../shared/views.js";
 import { createPulseApp, type PulseAppOutlet } from "./App.js";
-import { pulseClientRouterDef, type AppControls } from "./router.js";
+import { createIssueWarmingCoordinator } from "./issue-warming.js";
+import { pulseBrowserRouterDef, warmInitialBrowserSurfaces } from "./router-browser.js";
+import type { AppControls } from "./services.js";
 
 if (import.meta.env.VITE_STATIC_DEMO === "true") {
   void import("./static-demo.js").then(({ bootstrapStaticDemo }) => bootstrapStaticDemo());
 } else {
+  const pulseClientId = demoClientId();
+  const clientQuery = `?clientId=${encodeURIComponent(pulseClientId)}`;
+
   // One-call browser bootstrap: SSE + persistent offline queue + BroadcastChannel + SSR hydration + router!
-  const { client, router, ssrExtra, setOnline } = createBrowserClient(pulseDb, {
-    router: pulseClientRouterDef,
-    offline: "pulse:offline-queue",
-    broadcast: "pulse:local",
+  const browser = createBrowserClient(pulseDb, {
+    router: pulseBrowserRouterDef,
+    views: [...pulseBrowserRouterDef.views, projectIssueDetailsView],
+    sse: {
+      fetch: createPulseControlFetch(),
+      url: `/api/uivm/events${clientQuery}`,
+      controlUrl: `/api/uivm/control${clientQuery}`,
+      headers: { "x-pulse-client-id": pulseClientId },
+    },
+    cutIdPrefix: `cut:${pulseClientId}`,
+    offline: `pulse:offline-queue:${pulseClientId}`,
+    broadcast: `pulse:local:${pulseClientId}`,
     ssrExtra: { role: "admin" as "admin" | "member", apiDelayMs: 0 },
     clientOptions: {
       scheduler: {
-        cache: { maxViews: 40 },
-        background: { concurrency: 3, resumeDelayMs: 60 },
+        cache: { maxViews: 64, maxBytes: 8 * 1024 * 1024, eviction: "lru" },
+        background: {
+          concurrency: 2,
+          chunkSize: 50,
+          resumeDelayMs: 100,
+          maxBytesPerSecond: 512 * 1024,
+          maxBufferedBytes: 12 * 1024 * 1024,
+        },
+        idle: { pauseWhenHidden: true, respectSaveData: true },
       },
     },
   });
+  const { client, router, ssrExtra, setOnline } = browser;
+  const warming = createIssueWarmingCoordinator(client, router);
 
   // Sync initial pre-paint theme attribute, SSR role, and artificial API delay
   client.db.theme.set({
@@ -28,51 +53,111 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
   });
   client.db.runtime.set({ role: ssrExtra.role, apiDelayMs: ssrExtra.apiDelayMs });
 
+  const writeRole = orderedControl();
+  const writeDelay = orderedControl();
+  let roleGen = 0;
+  let delayGen = 0;
+  let confirmedRole: "admin" | "member" = ssrExtra.role;
+  let confirmedDelayMs: number = ssrExtra.apiDelayMs;
+
   const controls: AppControls = {
     setOnline,
     async setRole(role) {
-      const prev = client.db.runtime.get().role;
+      const gen = ++roleGen;
+      client.db.runtime.set({ role });
       try {
-        const res = await client.action(switchRoleAction, { role });
-        client.db.runtime.set({ role: res.role });
+        const res = await writeRole(() => client.action(switchRoleAction, { role }));
+        confirmedRole = res.role;
+        if (gen === roleGen) {
+          client.db.runtime.set({ role: res.role });
+        }
       } catch (err) {
-        client.db.runtime.set({ role: prev });
+        if (gen === roleGen) {
+          client.db.runtime.set({ role: confirmedRole });
+        }
         throw err;
       }
     },
     async setApiDelay(delayMs) {
-      const prev = client.db.runtime.get().apiDelayMs;
+      const gen = ++delayGen;
       client.db.runtime.set({ apiDelayMs: delayMs });
       try {
-        const res = await client.action(setApiDelayAction, { delayMs });
-        client.db.runtime.set({ apiDelayMs: res.delayMs });
+        const res = await writeDelay(() => client.action(setApiDelayAction, { delayMs }));
+        confirmedDelayMs = res.delayMs;
+        if (gen === delayGen) {
+          client.db.runtime.set({ apiDelayMs: res.delayMs });
+        }
       } catch (err) {
-        client.db.runtime.set({ apiDelayMs: prev });
+        if (gen === delayGen) {
+          client.db.runtime.set({ apiDelayMs: confirmedDelayMs });
+        }
         throw err;
       }
     },
   };
 
+  let disposed = false;
+  // SSR cannot see the tab ID. Reconcile a reload with the tab's live server settings.
+  void fetch(`/api/uivm/role${clientQuery}`, { cache: "no-store" })
+    .then(response => response.ok ? response.json() : undefined)
+    .then(settings => {
+      if (disposed || !settings) return;
+      if (!roleGen && (settings.role === "admin" || settings.role === "member")) {
+        confirmedRole = settings.role;
+        client.db.runtime.set({ role: confirmedRole });
+      }
+      if (!delayGen && Number.isFinite(settings.apiDelayMs)) {
+        confirmedDelayMs = settings.apiDelayMs;
+        client.db.runtime.set({ apiDelayMs: confirmedDelayMs });
+      }
+    })
+    .catch(() => { /* Keep SSR defaults while offline. */ });
+
   let appOutlet: PulseAppOutlet | undefined;
+  let appHandle: MountHandle | undefined;
+  let dtDispose: (() => void) | undefined;
+  let dtThemeUnsub: (() => void) | undefined;
 
-  hydrate("#app", () =>
-    createPulseApp(client, router, controls, {
-      onOutlet: (outlet) => {
-        appOutlet = outlet;
-      },
-    }),
-  );
+  const mountApp = () => {
+    if (disposed) return;
+    appHandle = hydrate("#app", () =>
+      createPulseApp(client, router, controls, {
+        warming,
+        onOutlet: (outlet) => {
+          appOutlet = outlet;
+        },
+      }),
+    );
 
-  if (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEVTOOLS === "true") {
-    void import("@doeixd/uivm/devtools").then(({ mountDevtools }) => {
-      const dt = mountDevtools(client, {
-        position: "bottom-right",
-        outlet: appOutlet,
-        theme: client.db.theme.get().mode === "light" ? "light" : "dark",
+    if (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEVTOOLS === "true") {
+      void import("@doeixd/uivm/devtools").then(({ mountDevtools }) => {
+        if (disposed) return;
+        const dt = mountDevtools(client, {
+          position: "bottom-right",
+          outlet: appOutlet,
+          theme: client.db.theme.get().mode === "light" ? "light" : "dark",
+        });
+        dtDispose = () => dt.unmount();
+        dtThemeUnsub = client.db.theme.subscribe((state) => {
+          dt.setTheme(state.mode === "light" ? "light" : "dark");
+        });
       });
-      client.db.theme.subscribe((state) => {
-        dt.setTheme(state.mode === "light" ? "light" : "dark");
-      });
-    });
+    }
+  };
+
+  const warmPromise = warmInitialBrowserSurfaces(router);
+  if (warmPromise) {
+    void warmPromise.then(mountApp, mountApp);
+  } else {
+    mountApp();
   }
+
+  import.meta.hot?.dispose(() => {
+    disposed = true;
+    dtThemeUnsub?.();
+    dtDispose?.();
+    appHandle?.unmount();
+    warming.dispose();
+    browser.dispose();
+  });
 }

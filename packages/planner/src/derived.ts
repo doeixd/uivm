@@ -79,6 +79,7 @@ export interface MountedDerivedView<OutRow = any, BaseRow = any> extends Mounted
 }
 
 export interface DerivedInspectSnapshot {
+  readonly id: string;
   readonly name: string;
   readonly kind: "view" | "value";
   readonly sources: readonly string[];
@@ -87,12 +88,15 @@ export interface DerivedInspectSnapshot {
 }
 
 interface InternalDerivedEntry {
+  readonly id: string;
   readonly name: string;
   readonly kind: "view" | "value";
   readonly sources: readonly string[];
   readonly getVisible?: () => number;
   readonly getSample?: () => unknown;
 }
+
+let derivedSeq = 0;
 
 const clientDerivedRegistry = new WeakMap<object, Set<InternalDerivedEntry>>();
 
@@ -151,6 +155,16 @@ export function entriesEqual<A, E>(
   return true;
 }
 
+const unsubAny = (sub: any): void => {
+  if (typeof sub === "function") sub();
+  else sub?.unsubscribe?.();
+};
+
+const subNative = (coll: AnyCollection, fn: () => void): (() => void) => {
+  const sub = coll.subscribeChanges(fn, { includeInitialState: false });
+  return () => unsubAny(sub);
+};
+
 function registerClientDerived(client: object, entry: InternalDerivedEntry): () => void {
   let set = clientDerivedRegistry.get(client);
   if (!set) {
@@ -169,6 +183,7 @@ export function getClientDerivedSnapshots(client: object): readonly DerivedInspe
   if (!set || set.size === 0) return [];
   return [...set].map((e) => {
     const snap: DerivedInspectSnapshot = {
+      id: e.id,
       name: e.name,
       kind: e.kind,
       sources: e.sources,
@@ -212,6 +227,57 @@ export interface DerivedValueDef<
 export interface MountedDerivedValue<Out = any> extends LiveValue<Out> {
   readonly name: string;
   dispose(): void;
+}
+
+export function createExposedStream<Row>(
+  getKeys: () => readonly string[],
+  getEntry: (k: string) => Entry<Row, unknown> | undefined,
+  isDisposed: () => boolean,
+  listeners: Set<(deltas: readonly Delta<Row, unknown>[]) => void>,
+  dispose: () => void,
+  onRead?: () => void,
+  orderVersion?: () => number,
+): LiveStream<Row> & {
+  values(): readonly Row[];
+  value(key: string): Row | undefined;
+  dispose(): void;
+  orderVersion?: () => number;
+} {
+  const prep = () => {
+    onRead?.();
+    trackLiveStream(stream);
+  };
+  const stream: LiveStream<Row> & {
+    values(): readonly Row[];
+    value(key: string): Row | undefined;
+    dispose(): void;
+    orderVersion?: () => number;
+  } = {
+    keys: () => (prep(), isDisposed() ? [] : [...getKeys()]),
+    get: (k) => (prep(), isDisposed() ? undefined : getEntry(k)),
+    entries: () => {
+      prep();
+      const out = new Map<string, Entry<Row, unknown>>();
+      if (!isDisposed()) for (const k of getKeys()) { const e = getEntry(k); if (e) out.set(k, e); }
+      return out;
+    },
+    values: () => {
+      prep();
+      const out: Row[] = [];
+      if (!isDisposed()) for (const k of getKeys()) { const e = getEntry(k); if (e && AsyncResult.isSuccess(e)) out.push(e.value); }
+      return out;
+    },
+    value: (k) => {
+      prep();
+      if (isDisposed()) return undefined;
+      const e = getEntry(k);
+      return e && AsyncResult.isSuccess(e) ? e.value : undefined;
+    },
+    subscribe: (l) => (listeners.add(l), () => listeners.delete(l)),
+    dispose,
+    ...(orderVersion ? { orderVersion } : {}),
+  };
+  return stream;
 }
 
 export function isDerivedValue(value: unknown): value is DerivedValueDef<any, any, any> {
@@ -487,13 +553,11 @@ export function mountDerivedView<BaseRow, OutRow>(
 
   const unsubs: Array<() => void> = [parent.rows.subscribe((deltas) => applyParentDeltas(deltas))];
   for (const [, m] of withEntries) unsubs.push(m.rows.subscribe(() => recompute(true)));
-  for (const [, coll] of withNativeEntries) {
-    const sub = coll.subscribeChanges(() => recompute(true), { includeInitialState: false }) as any;
-    unsubs.push(() => (typeof sub === "function" ? sub() : sub?.unsubscribe?.()));
-  }
+  for (const [, coll] of withNativeEntries) unsubs.push(subNative(coll, () => recompute(true)));
   for (const [, s] of stateEntries) unsubs.push(s.subscribe(() => recompute(true)));
 
   const unregisterDerived = registerClientDerived(client, {
+    id: `derived:view:${def.name}:${++derivedSeq}`,
     name: def.name,
     kind: "view",
     sources: [
@@ -540,54 +604,14 @@ export function mountDerivedView<BaseRow, OutRow>(
     }
   };
 
-  const rows: LiveStream<OutRow> & {
-    values(): readonly OutRow[];
-    value(key: string): OutRow | undefined;
-    dispose(): void;
-    orderVersion(): number;
-  } = Object.assign(
-    {
-      keys: () => {
-        trackLiveStream(rows);
-        return disposed ? [] : [...orderedKeys];
-      },
-      get: (key: string) => {
-        trackLiveStream(rows);
-        return disposed ? undefined : exposed.get(key);
-      },
-      entries: () => {
-        trackLiveStream(rows);
-        const out = new Map<string, Entry<OutRow, unknown>>();
-        if (disposed) return out;
-        for (const k of orderedKeys) {
-          const e = exposed.get(k);
-          if (e) out.set(k, e);
-        }
-        return out;
-      },
-      values: () => {
-        trackLiveStream(rows);
-        if (disposed) return [];
-        const out: OutRow[] = [];
-        for (const k of orderedKeys) {
-          const e = exposed.get(k);
-          if (e && AsyncResult.isSuccess(e)) out.push(e.value);
-        }
-        return out;
-      },
-      value: (key: string) => {
-        trackLiveStream(rows);
-        if (disposed) return undefined;
-        const e = exposed.get(key);
-        return e && AsyncResult.isSuccess(e) ? e.value : undefined;
-      },
-      subscribe: (listener: (deltas: readonly Delta<OutRow, unknown>[]) => void) => {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-      dispose: () => disposeSelf(),
-    },
-    { orderVersion: () => orderVer },
+  const rows = createExposedStream<OutRow>(
+    () => orderedKeys,
+    (k) => exposed.get(k),
+    () => disposed,
+    listeners,
+    () => disposeSelf(),
+    undefined,
+    () => orderVer,
   );
 
   const one: LiveValue<Entry<OutRow, unknown> | undefined> = createLiveValue(
@@ -659,7 +683,8 @@ export function mountDerivedView<BaseRow, OutRow>(
     params: () => parent.params(),
     updateParams: (p) => parent.updateParams(p),
     loadMore: (d) => parent.loadMore(d),
-    prefetchMore: (d) => parent.prefetchMore(d),
+    prefetchMore: (d, opts) => parent.prefetchMore(d, opts),
+    warmWindow: (opts) => parent.warmWindow(opts),
     windowLimit: () => parent.windowLimit(),
     coverage: () => parent.coverage(),
     dispose: () => disposeSelf(),
@@ -745,13 +770,11 @@ export function mountDerivedValue<Out>(
 
   const unsubs: Array<() => void> = [];
   for (const [, m] of fromEntries) unsubs.push(m.rows.subscribe(recompute));
-  for (const [, coll] of fromNativeEntries) {
-    const sub = coll.subscribeChanges(() => recompute(), { includeInitialState: false }) as any;
-    unsubs.push(() => (typeof sub === "function" ? sub() : sub?.unsubscribe?.()));
-  }
+  for (const [, coll] of fromNativeEntries) unsubs.push(subNative(coll, recompute));
   for (const [, s] of stateEntries) unsubs.push(s.subscribe(recompute));
 
   const unregisterDerived = registerClientDerived(client, {
+    id: `derived:value:${def.name}:${++derivedSeq}`,
     name: def.name,
     kind: "value",
     sources: sourceNames,

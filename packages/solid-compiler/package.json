@@ -1,6 +1,6 @@
 {
   "name": "@doeixd/uivm-solid-compiler",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Custom Solid 2 JSX compiler frontend, UIVM static field-demand extractor, and AOT lowering passes for @doeixd/uivm",
   "license": "MIT",
   "repository": {
@@ -41,7 +41,7 @@
     }
   },
   "dependencies": {
-    "@doeixd/uivm-planner": "0.5.0",
+    "@doeixd/uivm-planner": "0.6.0",
     "typescript": "^5.9.0"
   }
 }

@@ -12,6 +12,7 @@ import {
   allProjectsView,
   issueCommentCountsView,
   issueDetailView,
+  projectIssueIndexView,
   projectIssuesView,
   projectStatsView,
 } from "./views.js";
@@ -60,8 +61,9 @@ export const pulseRoutes = [
       }),
       defineRoute({
         id: "issueDetail",
+        query: issueFilterQuery,
         path: "issues/:issueId",
-        views: [projectIssuesView, issueDetailView],
+        views: [projectIssueIndexView, issueDetailView],
         transition: {
           waitFor: [issueDetailView],
         },

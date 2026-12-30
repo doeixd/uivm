@@ -21,6 +21,8 @@ import type { ModuleDemandAnalysis } from "./field-demand.js";
 import {
   DELEGATED_EVENTS,
   DOM_PROP_MAP,
+  HTML_TAGS,
+  NATIVE_CAPTURE_EVENTS,
   NON_BUBBLING_EVENTS,
   SPECIAL_JSX_ATTR_NAMES,
   SVG_CASE_SENSITIVE_ATTRS,
@@ -108,6 +110,186 @@ interface ItemEscapeCheckResult {
  * destructuring `const { a } = item` into a non-reactive local, or returning `item` directly)
  * causes a SAFE BAILOUT so semantics are never altered!
  */
+function isAssignmentOperatorKind(kind: ts.SyntaxKind): boolean {
+  return (
+    kind >= ts.SyntaxKind.FirstAssignment &&
+    kind <= ts.SyntaxKind.LastAssignment
+  );
+}
+
+function isMutatingAccess(node: ts.Node): boolean {
+  const p = node.parent;
+  if (!p) return false;
+  if (ts.isBinaryExpression(p) && p.left === node && isAssignmentOperatorKind(p.operatorToken.kind)) {
+    return true;
+  }
+  if (
+    ts.isPrefixUnaryExpression(p) &&
+    (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)
+  ) {
+    return true;
+  }
+  if (
+    ts.isPostfixUnaryExpression(p) &&
+    (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)
+  ) {
+    return true;
+  }
+  if (ts.isDeleteExpression(p) && p.expression === node) {
+    return true;
+  }
+  if ((ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.initializer === node) {
+    return true;
+  }
+  return false;
+}
+
+function isImmediatelyInvokedFn(fn: ts.Node): boolean {
+  let cur: ts.Node = fn;
+  while (cur.parent && ts.isParenthesizedExpression(cur.parent)) {
+    cur = cur.parent;
+  }
+  return Boolean(cur.parent && ts.isCallExpression(cur.parent) && cur.parent.expression === cur);
+}
+
+function isProvenReactiveContext(
+  parsed: ParsedSource,
+  readNode: ts.Node,
+  callback: ts.ArrowFunction | ts.FunctionExpression,
+): boolean {
+  let cur: ts.Node | undefined = readNode.parent;
+  while (cur && cur !== callback) {
+    if (ts.isJsxExpression(cur)) {
+      const parent = cur.parent;
+      if (parent && ts.isJsxAttribute(parent)) {
+        const attrName = parsed.nodeText(parent.name);
+        const isRefOrEvent =
+          attrName === "ref" ||
+          attrName.startsWith("on:") ||
+          (attrName.length > 2 &&
+            attrName.startsWith("on") &&
+            attrName.charCodeAt(2) >= 65 &&
+            attrName.charCodeAt(2) <= 90);
+        if (!isRefOrEvent) {
+          return true;
+        }
+      } else {
+        // JSX child expression `{item.title}`
+        return true;
+      }
+    }
+    if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur) || ts.isFunctionDeclaration(cur)) {
+      if (!isImmediatelyInvokedFn(cur)) {
+        return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function bindingContainsIdent(pattern: ts.BindingName, name: string): boolean {
+  if (ts.isIdentifier(pattern)) return pattern.text === name;
+  if (ts.isObjectBindingPattern(pattern)) {
+    return pattern.elements.some((e) => bindingContainsIdent(e.name, name));
+  }
+  if (ts.isArrayBindingPattern(pattern)) {
+    return pattern.elements.some((e) => !ts.isOmittedExpression(e) && bindingContainsIdent(e.name, name));
+  }
+  return false;
+}
+
+function isIdentShadowedBeforeScope(
+  parsed: ParsedSource,
+  identNode: ts.Node,
+  identName: string,
+  outerScopeStart: number,
+): boolean {
+  const pos = identNode.getStart(parsed.sourceFile);
+  let cur: ts.Node | undefined = identNode.parent;
+  while (cur && cur.getStart(parsed.sourceFile) > outerScopeStart) {
+    if (
+      (ts.isArrowFunction(cur) ||
+        ts.isFunctionExpression(cur) ||
+        ts.isFunctionDeclaration(cur) ||
+        ts.isMethodDeclaration(cur)) &&
+      cur.parameters.some((p) => bindingContainsIdent(p.name, identName))
+    ) {
+      return true;
+    }
+    if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingContainsIdent(cur.variableDeclaration.name, identName)) {
+      return true;
+    }
+    if (ts.isBlock(cur)) {
+      for (const stmt of cur.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (
+              bindingContainsIdent(decl.name, identName) &&
+              decl.getStart(parsed.sourceFile) <= pos
+            ) {
+              return true;
+            }
+          }
+        } else if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === identName) {
+          return true;
+        } else if (ts.isClassDeclaration(stmt) && stmt.name?.text === identName) {
+          return true;
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function isLocallyDeclaredControlFlow(parsed: ParsedSource, node: ts.Node, tagName: string): boolean {
+  const pos = node.getStart(parsed.sourceFile);
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (
+      (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur) || ts.isFunctionDeclaration(cur)) &&
+      cur.parameters.some((p) => bindingContainsIdent(p.name, tagName))
+    ) {
+      return true;
+    }
+    if (ts.isBlock(cur) || ts.isSourceFile(cur)) {
+      for (const stmt of cur.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (bindingContainsIdent(decl.name, tagName) && decl.getStart(parsed.sourceFile) <= pos) {
+              return true;
+            }
+          }
+        } else if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === tagName) {
+          return true;
+        } else if (ts.isClassDeclaration(stmt) && stmt.name?.text === tagName) {
+          return true;
+        } else if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.importClause) {
+          const spec = stmt.moduleSpecifier.text;
+          const isSolidSource =
+            spec === "solid-js" ||
+            spec === "solid-js/web" ||
+            spec === "@doeixd/uivm" ||
+            spec === "@doeixd/uivm/solid" ||
+            spec === "@doeixd/uivm/dom" ||
+            spec === "@doeixd/uivm-dom";
+          if (!isSolidSource) {
+            if (stmt.importClause.name?.text === tagName) return true;
+            const nb = stmt.importClause.namedBindings;
+            if (nb && ts.isNamedImports(nb) && nb.elements.some((el) => el.name.text === tagName)) {
+              return true;
+            }
+            if (nb && ts.isNamespaceImport(nb) && nb.name.text === tagName) return true;
+          }
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
 function analyzeForItemSafety(
   parsed: ParsedSource,
   callback: ts.ArrowFunction | ts.FunctionExpression,
@@ -161,17 +343,20 @@ function analyzeForItemSafety(
         return;
       }
 
+      // Reject reassignment / mutation of `item` itself
+      if (isMutatingAccess(node)) {
+        unsafeReason = `Mutation/reassignment of "${itemName}" prevents keyed lowering`;
+        return;
+      }
+
       // Case 1: `item.prop` or `item?.prop`
       if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-        // Ensure it's not mutated: `item.prop = ...`
-        const gp = parent.parent;
-        if (
-          gp &&
-          ts.isBinaryExpression(gp) &&
-          gp.left === parent &&
-          gp.operatorToken.kind === ts.SyntaxKind.EqualsToken
-        ) {
+        if (isMutatingAccess(parent)) {
           unsafeReason = `Mutation of "${itemName}.${parent.name.text}" prevents keyed lowering`;
+          return;
+        }
+        if (!isProvenReactiveContext(parsed, parent, callback)) {
+          unsafeReason = `Eager read "${itemName}.${parent.name.text}" outside reactive JSX/callback context prevents keyed lowering`;
           return;
         }
         edits.push({
@@ -184,8 +369,16 @@ function analyzeForItemSafety(
 
       // Case 2: `item["prop"]` (static string literal subscript)
       if (ts.isElementAccessExpression(parent) && parent.expression === node) {
+        if (isMutatingAccess(parent)) {
+          unsafeReason = `Mutation of "${parsed.nodeText(parent)}" prevents keyed lowering`;
+          return;
+        }
         const arg = unwrapExpr(parent.argumentExpression);
         if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          if (!isProvenReactiveContext(parsed, parent, callback)) {
+            unsafeReason = `Eager read "${parsed.nodeText(parent)}" outside reactive JSX/callback context prevents keyed lowering`;
+            return;
+          }
           edits.push({
             start: parent.getStart(parsed.sourceFile),
             end: parent.getEnd(),
@@ -197,12 +390,15 @@ function analyzeForItemSafety(
         return;
       }
 
-      // Case 3: Safe nullish/truthiness check (`!item`, `item != null`, `if (item)`)
+      // Case 3: Safe nullish/truthiness check (`!item`, `item ? ... : ...`) ONLY inside proven reactive context
       if (
         (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) ||
-        (ts.isIfStatement(parent) && parent.expression === node) ||
         (ts.isConditionalExpression(parent) && parent.condition === node)
       ) {
+        if (!isProvenReactiveContext(parsed, parent, callback)) {
+          unsafeReason = `Eager control-flow read of "${itemName}" outside reactive JSX/callback context prevents keyed lowering`;
+          return;
+        }
         edits.push({
           start: node.getStart(parsed.sourceFile),
           end: node.getEnd(),
@@ -211,7 +407,7 @@ function analyzeForItemSafety(
         return;
       }
 
-      // Any other usage: spread, function argument, prop value, identity comparison, destructuring, etc.
+      // Any other usage: spread, function argument, prop value, identity comparison, destructuring, eager `if (item)`, etc.
       unsafeReason = `Row "${itemName}" escapes by reference in "${parsed.nodeText(parent)}"`;
       return;
     }
@@ -242,7 +438,7 @@ export function findIncrementalKeyedListLowerings(
   const visit = (node: ts.Node): void => {
     if (ts.isJsxElement(node)) {
       const tagName = parsed.nodeText(node.openingElement.tagName);
-      if (tagName === "For") {
+      if (tagName === "For" && !isLocallyDeclaredControlFlow(parsed, node, "For")) {
         let eachAttr: ts.JsxAttribute | undefined;
         let hasCustomKeyed = false;
         for (const attr of node.openingElement.attributes.properties) {
@@ -269,14 +465,63 @@ export function findIncrementalKeyedListLowerings(
           ) {
             const recv = unwrapExpr(eachExpr.expression.expression);
             const recvText = parsed.nodeText(recv);
-            const isKnownViewHandle =
-              (ts.isIdentifier(recv) && demandAnalysis.viewHandleNames.has(recv.text)) ||
-              (ts.isPropertyAccessExpression(recv) &&
-                demandAnalysis.bindings.some(
-                  (b) =>
+            const recvPos = recv.getStart(parsed.sourceFile);
+            let isKnownViewHandle = false;
+            if (ts.isIdentifier(recv)) {
+              // Lexical scope check: find innermost binding enclosing `recv` and ensure not shadowed!
+              let bestBinding: (typeof demandAnalysis.bindings)[number] | undefined;
+              let bestLen = Infinity;
+              for (const b of demandAnalysis.bindings) {
+                if (
+                  (b.kind === "useView" || b.kind === "mount") &&
+                  b.variableName === recv.text &&
+                  recvPos >= b.scopeNodeStart &&
+                  recvPos <= b.scopeNodeEnd
+                ) {
+                  const len = b.scopeNodeEnd - b.scopeNodeStart;
+                  if (len < bestLen) {
+                    bestBinding = b;
+                    bestLen = len;
+                  }
+                }
+              }
+              if (
+                bestBinding &&
+                !isIdentShadowedBeforeScope(parsed, recv, recv.text, bestBinding.scopeNodeStart)
+              ) {
+                isKnownViewHandle = true;
+              }
+            } else if (ts.isPropertyAccessExpression(recv)) {
+              let rootExpr: ts.Expression = recv;
+              while (ts.isPropertyAccessExpression(rootExpr)) {
+                rootExpr = unwrapExpr(rootExpr.expression);
+              }
+              if (ts.isIdentifier(rootExpr)) {
+                const rootName = rootExpr.text;
+                let bestSurface: (typeof demandAnalysis.bindings)[number] | undefined;
+                let bestLen = Infinity;
+                for (const b of demandAnalysis.bindings) {
+                  if (
                     (b.kind === "useSurface" || b.kind === "defineSurface") &&
-                    recvText.startsWith(`${b.variableName}.`),
-                ));
+                    b.variableName === rootName &&
+                    recvPos >= b.scopeNodeStart &&
+                    recvPos <= b.scopeNodeEnd
+                  ) {
+                    const len = b.scopeNodeEnd - b.scopeNodeStart;
+                    if (len < bestLen) {
+                      bestSurface = b;
+                      bestLen = len;
+                    }
+                  }
+                }
+                if (
+                  bestSurface &&
+                  !isIdentShadowedBeforeScope(parsed, rootExpr, rootName, bestSurface.scopeNodeStart)
+                ) {
+                  isKnownViewHandle = true;
+                }
+              }
+            }
 
             if (isKnownViewHandle) {
               // Find the child render callback
@@ -415,8 +660,115 @@ const H_RESERVED_HELPERS = new Set([
 function isPlainHtmlOrSvgTag(name: string): boolean {
   if (!name || H_RESERVED_HELPERS.has(name)) return false;
   if (name.includes("-")) return false; // bail out on custom elements
-  if (!/^[a-z][a-zA-Z0-9]*$/.test(name)) return false; // PascalCase descriptors like h.Class / h.OnClick are not tags
-  return true;
+  return HTML_TAGS.has(name) || SVG_TAGS.has(name);
+}
+
+const ALLOWED_UIVM_H_SOURCES = new Set([
+  "@doeixd/uivm/dom",
+  "@doeixd/uivm-dom",
+  "@doeixd/uivm",
+]);
+
+function resolveUivmHBindingNames(
+  parsed: ParsedSource,
+  runtimeImport?: string,
+): { readonly allowedNames: ReadonlySet<string>; readonly hasExplicitImportOrDeclForH: boolean } {
+  const allowedSources = new Set(ALLOWED_UIVM_H_SOURCES);
+  if (runtimeImport) allowedSources.add(runtimeImport);
+
+  const allowedNames = new Set<string>();
+  let hasExplicitImportOrDeclForH = false;
+
+  for (const stmt of parsed.sourceFile.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.importClause) {
+      const spec = stmt.moduleSpecifier.text;
+      if (stmt.importClause.name?.text === "h") {
+        hasExplicitImportOrDeclForH = true;
+      }
+      const nb = stmt.importClause.namedBindings;
+      if (nb && ts.isNamespaceImport(nb) && nb.name.text === "h") {
+        hasExplicitImportOrDeclForH = true;
+      }
+      if (nb && ts.isNamedImports(nb)) {
+        for (const el of nb.elements) {
+          const imported = el.propertyName ? el.propertyName.text : el.name.text;
+          const local = el.name.text;
+          if (local === "h") hasExplicitImportOrDeclForH = true;
+          if (imported === "h" && allowedSources.has(spec)) {
+            allowedNames.add(local);
+          }
+        }
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (bindingContainsIdent(decl.name, "h")) {
+          hasExplicitImportOrDeclForH = true;
+        }
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === "h") {
+      hasExplicitImportOrDeclForH = true;
+    } else if (ts.isClassDeclaration(stmt) && stmt.name?.text === "h") {
+      hasExplicitImportOrDeclForH = true;
+    }
+  }
+
+  // If `h` is completely unbound in the file (no import and no top-level declaration),
+  // allow ambient `h` for valid HTML/SVG tags unless locally shadowed at the call site.
+  if (!hasExplicitImportOrDeclForH) {
+    allowedNames.add("h");
+  }
+
+  return { allowedNames, hasExplicitImportOrDeclForH };
+}
+
+function isIdentShadowedAtNode(parsed: ParsedSource, node: ts.Node, name: string): boolean {
+  const pos = node.getStart(parsed.sourceFile);
+  let cur: ts.Node | undefined = node.parent;
+  while (cur && !ts.isSourceFile(cur)) {
+    if (
+      (ts.isArrowFunction(cur) ||
+        ts.isFunctionExpression(cur) ||
+        ts.isFunctionDeclaration(cur) ||
+        ts.isMethodDeclaration(cur)) &&
+      cur.parameters.some((p) => bindingContainsIdent(p.name, name))
+    ) {
+      return true;
+    }
+    if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingContainsIdent(cur.variableDeclaration.name, name)) {
+      return true;
+    }
+    if (ts.isBlock(cur)) {
+      for (const stmt of cur.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (bindingContainsIdent(decl.name, name) && decl.getStart(parsed.sourceFile) <= pos) {
+              return true;
+            }
+          }
+        } else if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === name) {
+          return true;
+        } else if (ts.isClassDeclaration(stmt) && stmt.name?.text === name) {
+          return true;
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function subtreeContainsJsx(node: ts.Node): boolean {
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
 }
 
 function getPropKey(name: ts.PropertyName): string | undefined {
@@ -474,11 +826,21 @@ export function tryLowerHCallToIR(
   parsed: ParsedSource,
   call: ts.CallExpression,
   parentNs: ElementNamespace = "html",
+  allowedHNames?: ReadonlySet<string>,
 ): TemplateElementIR | null {
   const callee = unwrapExpr(call.expression);
   if (!ts.isPropertyAccessExpression(callee)) return null;
   const obj = unwrapExpr(callee.expression);
-  if (!ts.isIdentifier(obj) || obj.text !== "h") return null;
+  if (!ts.isIdentifier(obj)) return null;
+
+  const hNames = allowedHNames ?? resolveUivmHBindingNames(parsed).allowedNames;
+  if (!hNames.has(obj.text)) return null;
+  if (isIdentShadowedAtNode(parsed, obj, obj.text)) return null;
+
+  // Bail out cleanly if any argument contains JSX (prevent overlapping h.*/JSX transforms)
+  for (const arg of call.arguments) {
+    if (subtreeContainsJsx(arg)) return null;
+  }
 
   const tag = callee.name.text;
   if (!isPlainHtmlOrSvgTag(tag)) return null;
@@ -536,14 +898,21 @@ export function tryLowerHCallToIR(
           });
         } else if (key.length > 2 && key.startsWith("on") && key.charCodeAt(2) >= 65 && key.charCodeAt(2) <= 90) {
           const evLower = key.slice(2).toLowerCase();
-          const evName = evLower === "doubleclick" ? "dblclick" : evLower;
-          const delegated = DELEGATED_EVENTS.has(evName) && !NON_BUBBLING_EVENTS.has(evName);
+          const isCapture =
+            key.endsWith("Capture") &&
+            key.length > "onCapture".length &&
+            !NATIVE_CAPTURE_EVENTS.has(evLower);
+          const rawEvLower = isCapture ? key.slice(2, -"Capture".length).toLowerCase() : evLower;
+          const evName = rawEvLower === "doubleclick" ? "dblclick" : rawEvLower;
+          const delegated =
+            !isCapture && DELEGATED_EVENTS.has(evName) && !NON_BUBBLING_EVENTS.has(evName);
           attributes.push({
             kind: "event",
             eventName: evName,
             expression: parsed.nodeText(valExpr),
             delegated,
             custom: false,
+            ...(isCapture ? { capture: true } : {}),
             span: propSpan,
           });
         } else if (key === "class" || key === "className") {
@@ -646,7 +1015,8 @@ export function tryLowerHCallToIR(
       if (
         ts.isPropertyAccessExpression(cCallee) &&
         ts.isIdentifier(unwrapExpr(cCallee.expression)) &&
-        (unwrapExpr(cCallee.expression) as ts.Identifier).text === "h"
+        hNames.has((unwrapExpr(cCallee.expression) as ts.Identifier).text) &&
+        !isIdentShadowedAtNode(parsed, unwrapExpr(cCallee.expression), (unwrapExpr(cCallee.expression) as ts.Identifier).text)
       ) {
         if (cCallee.name.text === "text" && child.arguments.length === 1) {
           const arg = child.arguments[0]!;
@@ -664,7 +1034,7 @@ export function tryLowerHCallToIR(
           });
           return true;
         }
-        const nested = tryLowerHCallToIR(parsed, child, namespace);
+        const nested = tryLowerHCallToIR(parsed, child, namespace, hNames);
         if (nested) {
           children.push(nested);
           return true;
@@ -729,12 +1099,17 @@ export interface HoistableHCall {
  * Finds all top-level (non-nested within another hoistable `h.*`) hoistable `h.*`
  * static subtrees in a parsed module.
  */
-export function findHoistableHSubtrees(parsed: ParsedSource): readonly HoistableHCall[] {
+export function findHoistableHSubtrees(
+  parsed: ParsedSource,
+  runtimeImport?: string,
+): readonly HoistableHCall[] {
   const results: HoistableHCall[] = [];
+  const { allowedNames } = resolveUivmHBindingNames(parsed, runtimeImport);
+  if (allowedNames.size === 0) return results;
 
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
-      const ir = tryLowerHCallToIR(parsed, node);
+      const ir = tryLowerHCallToIR(parsed, node, "html", allowedNames);
       if (ir) {
         results.push({ call: node, ir });
         // Do not descend into children of this hoisted root — they are already inside `ir`!
@@ -978,19 +1353,28 @@ export function collectUivmDiagnostics(
   }
 
   // UIVM403: Top-level reactive view read outside JSX / effect / memo tracking scope
-  const bindingScopeByVar = new Map<string, { start: number; end: number }>();
-  for (const b of analysis.bindings) {
-    if (b.kind === "useView" || b.kind === "mount" || b.kind === "rowCell") {
-      bindingScopeByVar.set(b.variableName, {
-        start: b.scopeNodeStart,
-        end: b.scopeNodeEnd,
-      });
-    }
-  }
+  const scopedBindings = analysis.bindings.filter(
+    (b) => b.kind === "useView" || b.kind === "mount" || b.kind === "rowCell",
+  );
 
   const seen403 = new Set<string>();
   for (const call of analysis.viewCallSites) {
-    const scope = bindingScopeByVar.get(call.variableName);
+    // Match innermost enclosing binding lexically instead of file-wide name map
+    let scope: { start: number; end: number } | undefined;
+    let bestLen = Infinity;
+    for (const b of scopedBindings) {
+      if (
+        b.variableName === call.variableName &&
+        call.span.start >= b.scopeNodeStart &&
+        call.span.end <= b.scopeNodeEnd
+      ) {
+        const len = b.scopeNodeEnd - b.scopeNodeStart;
+        if (len < bestLen) {
+          scope = { start: b.scopeNodeStart, end: b.scopeNodeEnd };
+          bestLen = len;
+        }
+      }
+    }
     if (!scope) continue;
     if (isInsideTrackedOrDeferredScope(call.node, scope.start)) continue;
 

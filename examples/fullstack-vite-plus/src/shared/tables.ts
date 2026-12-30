@@ -143,10 +143,18 @@ export interface IssuePreview {
   readonly assignee: string;
 }
 
+export interface SiblingListSnapshot {
+  readonly projectId: string;
+  readonly ids: readonly string[];
+  readonly previews: Readonly<Record<string, IssuePreview>>;
+}
+
 /** Local application UI state (keyboard focus cursor, Vim chord, overlays, mobile drawer) stored in UIVM. */
 export interface UiState {
   focusedIssueId: string;
   previewIssue: IssuePreview | null;
+  siblingList: SiblingListSnapshot | null;
+  visibleLimitByProject: Readonly<Record<string, number>>;
   chord: string;
   paletteOpen: boolean;
   paletteQuery: string;
@@ -158,6 +166,8 @@ export interface UiState {
 export const ui = localSingleton<UiState>("ui", {
   focusedIssueId: "",
   previewIssue: null,
+  siblingList: null,
+  visibleLimitByProject: {},
   chord: "",
   paletteOpen: false,
   paletteQuery: "",
@@ -198,24 +208,27 @@ export const projectModal = localSingleton<ProjectModalState>("projectModal", {
   color: "#38bdf8",
 });
 
+export interface IssueDraftEntry {
+  readonly title: string;
+  readonly priority: IssuePriority;
+}
+
 export interface IssueDraftState {
-  title: string;
-  priority: IssuePriority;
+  readonly byProject: Readonly<Record<string, IssueDraftEntry>>;
 }
 
 export const issueDraft = localSingleton<IssueDraftState>("issueDraft", {
-  title: "",
-  priority: "medium",
+  byProject: {},
 });
 
 export interface CommentDraftState {
-  body: string;
-  author: string;
+  readonly author: string;
+  readonly byIssue: Readonly<Record<string, string>>;
 }
 
 export const commentDraft = localSingleton<CommentDraftState>("commentDraft", {
-  body: "",
   author: "Ada",
+  byIssue: {},
 });
 
 export interface PinItem {

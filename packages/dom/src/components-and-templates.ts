@@ -27,12 +27,14 @@ import {
   mountTemplateForAnchor,
   normalizeAttrsInput,
   onCleanup,
+  registerUnownedDisposer,
   runDomEffect,
   serializeTemplateForSsr,
   type TemplateForAnchorOptions,
   type TemplateHydrationRange,
 } from "./index.js";
 import {
+  _$setText,
   adoptTemplateRoot,
   applyAttrValue,
   applyClassString,
@@ -47,6 +49,7 @@ import {
   desiredAttrValue,
   escapeHtmlAttr,
   escapeHtmlText,
+  findHydrateEnd,
   FORBIDDEN_PROPS,
   formatText,
   getHydrationCursor,
@@ -54,16 +57,18 @@ import {
   invalidateTemplateCache,
   isBooleanDomProp,
   isDomNode,
+  isElMatch,
   isFn,
   isOnProp,
   isSsrEnv,
+  isSvgTag,
   primText,
   PROP_PROP_NAMES,
   serializeSsrChild,
   SSR_FLAG,
   SSR_HYDRATION_MARKERS,
   SSR_STRING_MODE,
-  SVG_TAGS,
+  SVG_NS,
   VOID_ELEMENTS,
   WALK_CAPTURE,
   WALK_FIRST,
@@ -102,26 +107,13 @@ export {
   type SourceSpan,
 };
 
-const DEVTOOLS_SCOPE_SYMBOL = Symbol("uivm.dom.devtoolsScope");
-const UNSET = Symbol("uivm.dom.unset");
+const DEVTOOLS_SCOPE_SYMBOL = Symbol();
+const UNSET = Symbol();
 
 interface ActiveDevtoolsTemplateScope {
   attach(node: Node, templateName: string | undefined, tag: string): void;
 }
 let activeDevtoolsTemplateScope: ActiveDevtoolsTemplateScope | undefined;
-
-function normalizePropValue(name: string, value: unknown): unknown {
-  return isBooleanDomProp(name) ? Boolean(value) : name === "value" ? formatText(value) : value;
-}
-
-function normalizeStyleSnapshot(style: unknown): string {
-  if (!style || typeof style !== "object") return "";
-  return Object.entries(style as Record<string, unknown>)
-    .filter(([, v]) => v != null)
-    .map(([k, v]) => `${camelToKebab(k)}:${v}`)
-    .sort()
-    .join(";");
-}
 
 // ---------------------------------------------------------------------------
 // 1. Higher-order `defineComponent` + Effect-style `Component` companion
@@ -208,7 +200,7 @@ export function defineComponent<P = void, B = Html, R = Node>(
 ): DefinedComponent<P, B, R> {
   const isNamed = typeof nameOrBody === "string";
   const body = (isNamed ? maybeBody : nameOrBody) as ComponentBody<P, B, R>;
-  if (!isFn(body)) throw new TypeError("defineComponent() requires a component body function.");
+  if (!isFn(body)) throw new TypeError("defineComponent requires fn");
   const componentName = isNamed ? nameOrBody : body.name || undefined;
 
   const fn: any = (props?: P): R => body(h as unknown as B, props as P);
@@ -316,87 +308,49 @@ const descriptorBindingMap = new WeakMap<AttrDescriptor, DomBindingAttribution>(
  */
 export function createDevtoolsRecorder(options?: DevtoolsRecorderOptions): DevtoolsRecorder {
   const maxEvents = Math.max(0, options?.maxEvents ?? 500);
-  const bindingsMap = new Map<string, DomBindingAttribution>();
-  const ownerBindingsMap = new Map<string, Set<string>>();
-  const activeOwnersSet = new Set<string>();
+  const bindingsMap = new Map<string, DomBindingAttribution>(), ownerBindingsMap = new Map<string, Set<string>>(), activeOwnersSet = new Set<string>();
+  const edgeKeys = new Set<string>(), parentToChildren = new Map<string, Set<string>>(), childToParent = new Map<string, string>();
   let edgeList: StructuralEdge[] = [];
-  const edgeKeys = new Set<string>();
-  const parentToChildren = new Map<string, Set<string>>();
-  const childToParent = new Map<string, string>();
-  const eventList: DevtoolsTraceEvent[] = [];
-  const listeners = new Set<(event: DevtoolsTraceEvent) => void>();
-
-  const addSet = (m: Map<string, Set<string>>, k: string, v: string) => {
-    let s = m.get(k);
-    if (!s) m.set(k, (s = new Set()));
-    s.add(v);
-  };
-  const pushEvent = (e: DevtoolsTraceEvent): void => {
-    if (maxEvents > 0) {
-      eventList.push(e);
-      if (eventList.length > maxEvents) eventList.splice(0, eventList.length - maxEvents);
-    }
+  const eventList: DevtoolsTraceEvent[] = [], listeners = new Set<(event: DevtoolsTraceEvent) => void>();
+  const addSet = (m: Map<string, Set<string>>, k: string, v: string) => { let s = m.get(k); if (!s) m.set(k, (s = new Set())); s.add(v); };
+  const pushEv = (e: DevtoolsTraceEvent) => {
+    if (maxEvents > 0) { eventList.push(e); if (eventList.length > maxEvents) eventList.splice(0, eventList.length - maxEvents); }
     for (const l of [...listeners]) try { l(e); } catch {}
   };
-  const emitAttr = (type: DevtoolsTraceEvent["type"], a: DomBindingAttribution, extra?: Partial<DevtoolsTraceEvent>) =>
-    pushEvent({ type, bindingId: a.bindingId, ownerId: a.ownerId, componentName: a.componentName, kind: a.kind, timestamp: Date.now(), ...extra });
-
+  const emit = (type: DevtoolsTraceEvent["type"], a: DomBindingAttribution, extra?: Partial<DevtoolsTraceEvent>) =>
+    pushEv({ type, bindingId: a.bindingId, ownerId: a.ownerId, componentName: a.componentName, kind: a.kind, timestamp: Date.now(), ...extra });
   return {
-    get bindings() { return bindingsMap; },
+    bindings: bindingsMap, events: eventList, activeOwners: activeOwnersSet,
     get edges() { return edgeList; },
-    get events() { return eventList; },
-    get activeOwners() { return activeOwnersSet; },
-    recordBinding(a) {
-      bindingsMap.set(a.bindingId, a);
-      activeOwnersSet.add(a.ownerId);
-      addSet(ownerBindingsMap, a.ownerId, a.bindingId);
-      emitAttr("mount", a);
-    },
+    recordBinding(a) { bindingsMap.set(a.bindingId, a); activeOwnersSet.add(a.ownerId); addSet(ownerBindingsMap, a.ownerId, a.bindingId); emit("mount", a); },
     recordEdge(p, c) {
-      if (p === c) return;
       const k = `${p}\0${c}`;
-      if (edgeKeys.has(k)) return;
-      edgeKeys.add(k);
-      edgeList.push({ parentBindingId: p, childBindingId: c });
-      addSet(parentToChildren, p, c);
-      childToParent.set(c, p);
+      if (p === c || edgeKeys.has(k)) return;
+      edgeKeys.add(k); edgeList.push({ parentBindingId: p, childBindingId: c }); addSet(parentToChildren, p, c); childToParent.set(c, p);
       const child = bindingsMap.get(c);
       if (child && child.parentBindingId === undefined) child.parentBindingId = p;
-      pushEvent({ type: "edge", bindingId: c, ownerId: child?.ownerId ?? bindingsMap.get(p)?.ownerId ?? "unknown", parentBindingId: p, childBindingId: c, timestamp: Date.now() });
+      pushEv({ type: "edge", bindingId: c, ownerId: child?.ownerId ?? bindingsMap.get(p)?.ownerId ?? "unknown", parentBindingId: p, childBindingId: c, timestamp: Date.now() });
     },
-    recordCompute(a, changed, deps) { emitAttr("compute", a, { changed, deps }); },
-    recordDomWrite(a) { emitAttr("dom-write", a, { changed: true }); },
+    recordCompute: (a, changed, deps) => emit("compute", a, { changed, deps }),
+    recordDomWrite: (a) => emit("dom-write", a, { changed: true }),
     disposeOwner(ownerId) {
       activeOwnersSet.delete(ownerId);
       const ids = ownerBindingsMap.get(ownerId);
       if (!ids) return;
       ownerBindingsMap.delete(ownerId);
       for (const id of ids) {
-        const a = bindingsMap.get(id);
-        bindingsMap.delete(id);
-        parentToChildren.delete(id);
-        const p = childToParent.get(id);
-        if (p !== undefined) (parentToChildren.get(p)?.delete(id), childToParent.delete(id));
-        a ? emitAttr("dispose", a) : pushEvent({ type: "dispose", bindingId: id, ownerId, timestamp: Date.now() });
+        const a = bindingsMap.get(id); bindingsMap.delete(id); parentToChildren.delete(id);
+        const p = childToParent.get(id); if (p !== undefined) (parentToChildren.get(p)?.delete(id), childToParent.delete(id));
+        a ? emit("dispose", a) : pushEv({ type: "dispose", bindingId: id, ownerId, timestamp: Date.now() });
       }
-      if (edgeList.length) {
-        edgeList = edgeList.filter((e) => {
-          const drop = ids.has(e.parentBindingId) || ids.has(e.childBindingId);
-          if (drop) edgeKeys.delete(`${e.parentBindingId}\0${e.childBindingId}`);
-          return !drop;
-        });
-      }
+      if (edgeList.length) edgeList = edgeList.filter((e) => !(ids.has(e.parentBindingId) || ids.has(e.childBindingId)) || (edgeKeys.delete(`${e.parentBindingId}\0${e.childBindingId}`), false));
     },
     getBindingsByComponent: (n) => [...bindingsMap.values()].filter((b) => b.componentName === n),
     getBindingsByOwner: (o) => [...(ownerBindingsMap.get(o) ?? [])].map((id) => bindingsMap.get(id)!).filter(Boolean),
     getChildrenOf: (p) => [...(parentToChildren.get(p) ?? [])],
     getParentOf: (c) => childToParent.get(c),
     subscribe: (l) => (listeners.add(l), () => { listeners.delete(l); }),
-    reset() {
-      for (const c of [bindingsMap, ownerBindingsMap, activeOwnersSet, edgeKeys, parentToChildren, childToParent]) c.clear();
-      edgeList = [];
-      eventList.length = 0;
-    },
+    reset() { for (const c of [bindingsMap, ownerBindingsMap, activeOwnersSet, edgeKeys, parentToChildren, childToParent]) c.clear(); edgeList = []; eventList.length = 0; },
   };
 }
 
@@ -419,86 +373,48 @@ interface ComputeReadFrame {
 let activeComputeFrame: ComputeReadFrame | undefined;
 
 const isTrackableObject = (v: unknown): v is object =>
-  v !== null &&
-  typeof v === "object" &&
-  !isDomNode(v) &&
-  !(v instanceof Date || v instanceof RegExp || v instanceof Error || (typeof Promise !== "undefined" && v instanceof Promise));
+  v !== null && typeof v === "object" && !isDomNode(v) && !(v instanceof Date || v instanceof RegExp || v instanceof Error || (typeof Promise !== "undefined" && v instanceof Promise));
 
-const shadowDesc = (d: PropertyDescriptor): PropertyDescriptor => ({
-  enumerable: d.enumerable,
-  configurable: true,
-  writable: true,
-  value: "value" in d ? d.value : undefined,
-});
+const shadowDesc = (d: PropertyDescriptor): PropertyDescriptor => ({ enumerable: d.enumerable, configurable: true, writable: true, value: "value" in d ? d.value : undefined });
 
-function makeProxyTarget<T extends object>(target: T): T {
-  if (
-    Object.isExtensible(target) &&
-    !Reflect.ownKeys(target).some((k) => {
-      const d = Object.getOwnPropertyDescriptor(target, k);
-      return Boolean(d && !d.configurable && !d.writable && "value" in d);
-    })
-  ) {
-    return target;
+function makeProxyTarget<T extends object>(t: T): T {
+  if (Object.isExtensible(t) && !Reflect.ownKeys(t).some((k) => { const d = Object.getOwnPropertyDescriptor(t, k); return Boolean(d && !d.configurable && !d.writable && "value" in d); })) return t;
+  const arr = Array.isArray(t), sh: any = arr ? t.slice() : Object.create(Object.getPrototypeOf(t));
+  for (const k of Reflect.ownKeys(t)) {
+    if (arr && (k === "length" || (+(k as any) >= 0 && Number.isInteger(+(k as any)) && +(k as any) < sh.length))) continue;
+    const d = Object.getOwnPropertyDescriptor(t, k);
+    if (d) Object.defineProperty(sh, k, shadowDesc(d));
   }
-  const isArr = Array.isArray(target);
-  const shadow: any = isArr ? target.slice() : Object.create(Object.getPrototypeOf(target));
-  for (const k of Reflect.ownKeys(target)) {
-    if (isArr && (k === "length" || (typeof k === "string" && Number.isInteger(+k) && +k >= 0 && +k < shadow.length))) continue;
-    const d = Object.getOwnPropertyDescriptor(target, k);
-    if (d) Object.defineProperty(shadow, k, shadowDesc(d));
-  }
-  return shadow as T;
+  return sh as T;
 }
 
-function wrapTrackedObject<T extends object>(
-  target: T,
-  prefix: string,
-  onFieldRead: ((fieldPath: string) => void) | undefined,
-  parentBranch: PendingBranchRead | undefined,
-  frame: ComputeReadFrame | undefined,
-): T {
-  const proxyTarget = makeProxyTarget(target);
-  const usingShadow = proxyTarget !== target;
+function wrapTrackedObject<T extends object>(target: T, prefix: string, onFieldRead: ((fieldPath: string) => void) | undefined, parentBranch: PendingBranchRead | undefined, frame: ComputeReadFrame | undefined): T {
+  const proxyTarget = makeProxyTarget(target), usingShadow = proxyTarget !== target;
   const finish = (val: unknown, path: string): unknown => {
     if (frame) {
       frame.sawTrackedRead = true;
-      if (isTrackableObject(val)) {
-        const b: PendingBranchRead = { path, descended: false };
-        frame.pendingBranches.push(b);
-        return wrapTrackedObject(val, path, onFieldRead, b, frame);
-      }
-      frame.deps.add(path);
-      frame.readCount++;
-      return val;
+      if (isTrackableObject(val)) { const b: PendingBranchRead = { path, descended: false }; frame.pendingBranches.push(b); return wrapTrackedObject(val, path, onFieldRead, b, frame); }
+      return (frame.deps.add(path), frame.readCount++, val);
     }
     return isTrackableObject(val) ? wrapTrackedObject(val, path, onFieldRead, undefined, undefined) : val;
   };
   return new Proxy(proxyTarget, {
-    get(_obj, prop) {
+    get(_o, prop) {
       const raw = Reflect.get(target, prop);
-      if (typeof prop === "symbol") return typeof raw === "function" ? raw.bind(target) : raw;
-      if (typeof raw === "function") {
+      if (typeof prop === "symbol") return isFn(raw) ? raw.bind(target) : raw;
+      if (isFn(raw)) {
         if (prop === "toString" || prop === "valueOf" || prop === "toJSON" || prop === "constructor") return raw.bind(target);
-        const callPath = prefix ? `${prefix}.${prop}()` : `${prop}()`;
-        return (...args: unknown[]) => {
-          if (parentBranch) parentBranch.descended = true;
-          const res = Reflect.apply(raw, target, args);
-          onFieldRead?.(callPath);
-          return finish(res, callPath);
-        };
+        const p = prefix ? `${prefix}.${prop}()` : `${prop}()`;
+        return (...a: unknown[]) => { if (parentBranch) parentBranch.descended = true; const r = Reflect.apply(raw, target, a); onFieldRead?.(p); return finish(r, p); };
       }
-      const fieldPath = prefix ? `${prefix}.${prop}` : prop;
+      const p = prefix ? `${prefix}.${prop}` : prop;
       if (parentBranch) parentBranch.descended = true;
-      onFieldRead?.(fieldPath);
-      return finish(raw, fieldPath);
+      onFieldRead?.(p);
+      return finish(raw, p);
     },
     has: (_o, p) => Reflect.has(target, p),
     ownKeys: () => Reflect.ownKeys(target),
-    getOwnPropertyDescriptor(_o, p) {
-      const d = Reflect.getOwnPropertyDescriptor(target, p);
-      return !d || !usingShadow ? d : shadowDesc(d);
-    },
+    getOwnPropertyDescriptor: (_o, p) => { const d = Reflect.getOwnPropertyDescriptor(target, p); return !d || !usingShadow ? d : shadowDesc(d); },
   });
 }
 
@@ -511,19 +427,9 @@ function wrapTrackedObject<T extends object>(
  * automatically populate `DomBindingAttribution.deps` and `readCount` and
  * replace obsolete edges when conditional branches switch.
  */
-export function trackFieldReads<T>(
-  accessor: () => T,
-  onFieldRead?: (fieldPath: string) => void,
-): () => T {
-  if (typeof accessor !== "function") {
-    throw new TypeError("trackFieldReads() requires an accessor function.");
-  }
-  return () => {
-    const value = accessor();
-    if (!isTrackableObject(value)) return value;
-    const frame = activeComputeFrame;
-    return wrapTrackedObject(value, "", onFieldRead, undefined, frame);
-  };
+export function trackFieldReads<T>(accessor: () => T, onFieldRead?: (fieldPath: string) => void): () => T {
+  if (!isFn(accessor)) throw new TypeError("trackFieldReads requires fn");
+  return () => { const v = accessor(); return isTrackableObject(v) ? wrapTrackedObject(v, "", onFieldRead, undefined, activeComputeFrame) : v; };
 }
 
 // ---------------------------------------------------------------------------
@@ -536,14 +442,15 @@ interface OwnerTrackState {
   disposed: boolean;
 }
 
+const DEVTOOLS_LIST_HELPERS = /*@__PURE__*/ new Set("list keyedList".split(" "));
+const DEVTOOLS_BRANCH_HELPERS = /*@__PURE__*/ new Set("matchEntry matchOne when show switch matchTag for repeat portal catchError".split(" "));
+const DEVTOOLS_PASSTHROUGH_HELPERS = /*@__PURE__*/ new Set("match matchError intersect ref bindInput bindCheckbox bindSelect dialog formFor field submit filterBar search selectField resetFilters".split(" "));
+
 export function withDevtools<B extends Record<string, any> = Html>(
   baseBuilder: B,
   recorder: DevtoolsRecorderLike,
   options?: DevtoolsBuilderOptions,
 ): B {
-  const DEVTOOLS_LIST_HELPERS = new Set("list keyedList".split(" "));
-  const DEVTOOLS_BRANCH_HELPERS = new Set("matchEntry matchOne when show switch matchTag for repeat portal catchError".split(" "));
-  const DEVTOOLS_PASSTHROUGH_HELPERS = new Set("match matchError intersect ref bindInput bindCheckbox bindSelect dialog formFor field submit filterBar search selectField resetFilters".split(" "));
   const isAttrsArgLike = (v: unknown): boolean =>
     v == null || v === false || isAttrDescriptor(v) || (Array.isArray(v) && v.every(isAttrsArgLike));
   const collectDescriptorBindings = (v: unknown, out: DomBindingAttribution[]): void => {
@@ -562,391 +469,193 @@ export function withDevtools<B extends Record<string, any> = Html>(
 
   const getOwnerState = (): OwnerTrackState => {
     const owner = getOwner();
-    if (!owner) {
-      return {
-        ownerId: `${idPrefix}:unowned`,
-        weakNodes: new Set(),
-        disposed: false,
-      };
-    }
+    if (!owner) return { ownerId: `${idPrefix}:unowned`, weakNodes: new Set(), disposed: false };
     let state = ownerStates.get(owner);
     if (!state) {
-      const ownerId = `${idPrefix}:owner:${nextOwnerSeq++}`;
-      state = { ownerId, weakNodes: new Set(), disposed: false };
+      const cap: OwnerTrackState = (state = { ownerId: `${idPrefix}:owner:${nextOwnerSeq++}`, weakNodes: new Set(), disposed: false });
       ownerStates.set(owner, state);
-      const captured = state;
       solidOnCleanup(() => {
-        if (captured.disposed) return;
-        captured.disposed = true;
-        for (const ref of captured.weakNodes) {
-          const node = ref.deref();
-          if (node) nodeAttributionMap.delete(node);
-        }
-        captured.weakNodes.clear();
-        recorder.disposeOwner(captured.ownerId);
+        if (cap.disposed) return;
+        cap.disposed = true;
+        for (const r of cap.weakNodes) { const n = r.deref(); if (n) nodeAttributionMap.delete(n); }
+        cap.weakNodes.clear();
+        recorder.disposeOwner(cap.ownerId);
       });
     }
     return state;
   };
 
-  const attachNodeAttribution = (
-    node: Node,
-    attribution: DomBindingAttribution,
-    ownerState: OwnerTrackState,
-  ): void => {
-    nodeAttributionMap.set(node, attribution);
-    if (!ownerState.disposed) {
-      ownerState.weakNodes.add(new WeakRef(node));
-    }
+  const attachNodeAttribution = (node: Node, a: DomBindingAttribution, os: OwnerTrackState) => {
+    nodeAttributionMap.set(node, a);
+    if (!os.disposed) os.weakNodes.add(new WeakRef(node));
   };
 
-  const createBinding = (
-    componentName: string | undefined,
-    kind: DomBindingKind,
-    ownerState: OwnerTrackState,
-    extra?: { readonly tag?: string; readonly attrName?: string },
-  ): DomBindingAttribution => {
-    const binding: any = {
-      componentName,
-      bindingId: `${idPrefix}:${nextBindingSeq++}`,
-      kind,
-      ownerId: ownerState.ownerId,
-      readCount: 0,
-      computeCount: 0,
-      domWriteCount: 0,
-      deps: [],
-    };
-    if (extra?.tag !== undefined) binding.tag = extra.tag;
-    if (extra?.attrName !== undefined) binding.attrName = extra.attrName;
-    if (options?.definitionId !== undefined) binding.definitionId = options.definitionId;
-    if (options?.sourceSpan !== undefined) binding.sourceSpan = options.sourceSpan;
-    recorder.recordBinding(binding);
-    return binding;
+  const createBinding = (componentName: string | undefined, kind: DomBindingKind, os: OwnerTrackState, extra?: { readonly tag?: string; readonly attrName?: string }): DomBindingAttribution => {
+    const b: any = { componentName, bindingId: `${idPrefix}:${nextBindingSeq++}`, kind, ownerId: os.ownerId, readCount: 0, computeCount: 0, domWriteCount: 0, deps: [] };
+    if (extra?.tag !== undefined) b.tag = extra.tag;
+    if (extra?.attrName !== undefined) b.attrName = extra.attrName;
+    if (options?.definitionId !== undefined) b.definitionId = options.definitionId;
+    if (options?.sourceSpan !== undefined) b.sourceSpan = options.sourceSpan;
+    recorder.recordBinding(b);
+    return b;
   };
 
-  const executeTrackedCompute = <T>(
-    binding: DomBindingAttribution,
-    fn: () => T,
-    evaluateChange: (result: T) => boolean,
-  ): T => {
-    const prevFrame = activeComputeFrame;
-    const frame: ComputeReadFrame = {
-      deps: new Set<string>(),
-      pendingBranches: [],
-      readCount: 0,
-      sawTrackedRead: false,
-    };
+  const executeTrackedCompute = <T>(binding: DomBindingAttribution, fn: () => T, evaluateChange: (result: T) => boolean): T => {
+    const prev = activeComputeFrame;
+    const frame: ComputeReadFrame = { deps: new Set(), pendingBranches: [], readCount: 0, sawTrackedRead: false };
     activeComputeFrame = frame;
-    let result!: T;
-    let succeeded = false;
-    try {
-      result = fn();
-      succeeded = true;
-    } finally {
-      activeComputeFrame = prevFrame;
-    }
-    if (succeeded) {
-      for (const b of frame.pendingBranches) if (!b.descended) (frame.deps.add(b.path), frame.readCount++);
-      binding.computeCount++;
-      if (frame.sawTrackedRead) {
-        binding.readCount += frame.readCount;
-        binding.deps = [...frame.deps];
-      } else if (binding.deps.length > 0) binding.deps = [];
-      const changed = evaluateChange(result);
-      if (changed) {
-        binding.domWriteCount++;
-        recorder.recordDomWrite?.(binding);
-      }
-      recorder.recordCompute?.(binding, changed, binding.deps, frame.readCount);
-    }
-    return result;
+    let res!: T;
+    try { res = fn(); } finally { activeComputeFrame = prev; }
+    for (const b of frame.pendingBranches) if (!b.descended) (frame.deps.add(b.path), frame.readCount++);
+    binding.computeCount++;
+    if (frame.sawTrackedRead) ((binding.readCount += frame.readCount), (binding.deps = [...frame.deps]));
+    else if (binding.deps.length) binding.deps = [];
+    const changed = evaluateChange(res);
+    if (changed) (binding.domWriteCount++, recorder.recordDomWrite?.(binding));
+    recorder.recordCompute?.(binding, changed, binding.deps, frame.readCount);
+    return res;
   };
 
-  const wrapReactiveChildArg = (
-    child: unknown,
-    componentName: string | undefined,
-    ownerState: OwnerTrackState,
-    createdBindings: DomBindingAttribution[],
-  ): unknown => {
+  const wrapReactiveChildArg = (child: unknown, componentName: string | undefined, os: OwnerTrackState, out: DomBindingAttribution[]): unknown => {
     if (Array.isArray(child)) {
-      let changed = false;
-      const mapped = child.map((item) => {
-        const next = wrapReactiveChildArg(item, componentName, ownerState, createdBindings);
-        if (next !== item) changed = true;
-        return next;
-      });
-      return changed ? mapped : child;
+      let ch = false;
+      const m = child.map((i) => { const n = wrapReactiveChildArg(i, componentName, os, out); if (n !== i) ch = true; return n; });
+      return ch ? m : child;
     }
-    if (typeof child === "function") {
-      const fn = child as () => DomChild;
-      const binding = createBinding(componentName, "child", ownerState);
-      createdBindings.push(binding);
-      let prevKind: 0 | 1 | 2 = 0; // 0=unset, 1=primitive, 2=node
-      let prevValue: unknown = "";
-      return () =>
-        executeTrackedCompute(binding, fn, (r) => {
-          const p = primText(r);
-          const isPrim = p !== undefined;
-          const next = isPrim ? p : r;
-          const didChange = (isPrim ? prevKind === 2 : prevKind !== 2) || !Object.is(prevValue, next);
-          prevKind = isPrim ? 1 : 2;
-          prevValue = next;
-          return didChange;
-        });
-    }
-    return child;
+    if (!isFn(child)) return child;
+    const binding = createBinding(componentName, "child", os);
+    out.push(binding);
+    let pk = 0, pv: unknown = "";
+    return () => executeTrackedCompute(binding, child as () => DomChild, (r) => {
+      const p = primText(r), isP = p !== undefined, next = isP ? p : r;
+      const d = (isP ? pk === 2 : pk !== 2) || !Object.is(pv, next);
+      pk = isP ? 1 : 2; pv = next;
+      return d;
+    });
   };
 
-  const wrapTrackedPropFn = (
-    kind: "class" | "style" | "prop" | "attr",
-    name: string,
-    fn: () => unknown,
-    componentName: string | undefined,
-    ownerState: OwnerTrackState,
-  ): { readonly binding: DomBindingAttribution; readonly wrapped: () => unknown } => {
-    const binding = createBinding(componentName, kind, ownerState, { attrName: name });
-    let prev: unknown =
-      kind === "prop"
-        ? isBooleanDomProp(name) ? false : name === "value" ? "" : UNSET
-        : kind === "attr"
-          ? null
-          : "";
-    const wrapped = () =>
-      executeTrackedCompute(binding, fn, (raw) => {
-        const next =
-          kind === "class"
-            ? raw
-            : kind === "style"
-              ? normalizeStyleSnapshot(raw)
-              : kind === "prop"
-                ? normalizePropValue(name, raw)
-                : desiredAttrValue(name, raw);
-        const changed = !Object.is(prev, next);
-        prev = next;
-        return changed;
-      });
-    return { binding, wrapped };
+  const wrapTrackedPropFn = (kind: "class" | "style" | "prop" | "attr", name: string, fn: () => unknown, componentName: string | undefined, os: OwnerTrackState) => {
+    const binding = createBinding(componentName, kind, os, { attrName: name });
+    let prev: unknown = kind === "prop" ? (isBooleanDomProp(name) ? false : name === "value" ? "" : UNSET) : kind === "attr" ? null : "";
+    return {
+      binding,
+      wrapped: () => executeTrackedCompute(binding, fn, (raw) => {
+        const next = kind === "class" ? raw
+          : kind === "style" ? (raw && typeof raw === "object" ? Object.entries(raw as Record<string, unknown>).filter(([, v]) => v != null).map(([k, v]) => `${camelToKebab(k)}:${v}`).sort().join(";") : "")
+          : kind === "prop" ? (isBooleanDomProp(name) ? Boolean(raw) : name === "value" ? formatText(raw) : raw)
+          : desiredAttrValue(name, raw);
+        const ch = !Object.is(prev, next); prev = next; return ch;
+      }),
+    };
   };
 
-  const wrapDescriptorValue = (
-    desc: AttrDescriptor,
-    componentName: string | undefined,
-    ownerState: OwnerTrackState,
-  ): AttrDescriptor => {
+  const wrapDescriptorValue = (desc: AttrDescriptor, componentName: string | undefined, os: OwnerTrackState): AttrDescriptor => {
     const k = desc.kind;
     if (k === "event" || k === "ref" || k === "key") return desc;
     const isCls = k === "class";
-    if (isCls ? !hasAccessor(desc.value) : typeof desc.value !== "function") return desc;
+    if (isCls ? !hasAccessor(desc.value) : !isFn(desc.value)) return desc;
     const name = isCls || k === "style" ? k : (desc.name ?? "");
-    const raw = desc.value;
-    const { binding, wrapped } = wrapTrackedPropFn(k, name, isCls ? () => classValueToString(raw) : (raw as () => unknown), componentName, ownerState);
-    const out: any = { [ATTR_BRAND]: true, kind: k, value: wrapped };
-    if (!isCls && k !== "style") out.name = name;
+    const { binding, wrapped } = wrapTrackedPropFn(k, name, isCls ? () => classValueToString(desc.value) : (desc.value as () => unknown), componentName, os);
+    const out: any = { [ATTR_BRAND]: true, kind: k, value: wrapped, ...(!isCls && k !== "style" ? { name } : {}) };
     descriptorBindingMap.set(out, binding);
     return out;
   };
 
-  const wrapPlainPropsObject = (
-    propsObj: Record<string, unknown>,
-    componentName: string | undefined,
-    ownerState: OwnerTrackState,
-    createdBindings: DomBindingAttribution[],
-  ): Record<string, unknown> => {
+  const wrapPlainPropsObject = (propsObj: Record<string, unknown>, componentName: string | undefined, os: OwnerTrackState, out: DomBindingAttribution[]): Record<string, unknown> => {
     let cloned: Record<string, unknown> | undefined;
-    const setCloned = (k: string, v: unknown) => {
-      if (!cloned) cloned = { ...propsObj };
-      cloned[k] = v;
-    };
-    if (propsObj.attrs !== undefined) collectDescriptorBindings(propsObj.attrs, createdBindings);
-
+    if (propsObj.attrs !== undefined) collectDescriptorBindings(propsObj.attrs, out);
     for (const [key, value] of Object.entries(propsObj)) {
       if (key === "attrs" || key === "bind" || key === "ref" || key === "key" || value === undefined || isOnProp(key)) continue;
       if (key === "class") {
         if (hasAccessor(value)) {
-          const { binding, wrapped } = wrapTrackedPropFn("class", "class", () => classValueToString(value), componentName, ownerState);
-          createdBindings.push(binding);
-          setCloned(key, wrapped);
+          const { binding, wrapped } = wrapTrackedPropFn("class", "class", () => classValueToString(value), componentName, os);
+          out.push(binding);
+          (cloned ??= { ...propsObj })[key] = wrapped;
         }
         continue;
       }
-      if (typeof value !== "function") continue;
+      if (!isFn(value)) continue;
       const kind = key === "style" ? "style" : key in PROP_PROP_NAMES ? "prop" : "attr";
-      const name = kind === "prop" ? PROP_PROP_NAMES[key]! : key;
-      const { binding, wrapped } = wrapTrackedPropFn(kind, name, value as () => unknown, componentName, ownerState);
-      createdBindings.push(binding);
-      setCloned(key, wrapped);
+      const { binding, wrapped } = wrapTrackedPropFn(kind, kind === "prop" ? PROP_PROP_NAMES[key]! : key, value as () => unknown, componentName, os);
+      out.push(binding);
+      (cloned ??= { ...propsObj })[key] = wrapped;
     }
     return cloned ?? propsObj;
   };
 
   const makeScopedBuilder = (componentName: string | undefined): B => {
-    const cacheKey = componentName ?? "\0__default__";
-    const existing = scopedProxies.get(cacheKey);
-    if (existing) return existing;
-
-    // Cache wrapped tag & helper functions per scoped proxy (never per DOM node!)
-    const memberCache = new Map<string, unknown>();
-
-    const makeTemplateScope = (name: string | undefined): ActiveDevtoolsTemplateScope => ({
-      attach(node, tplName, tag) {
-        const ownerState = getOwnerState();
-        const binding = createBinding(tplName ?? name, "component", ownerState, { tag });
-        attachNodeAttribution(node, binding, ownerState);
-      },
+    const ck = componentName ?? "\0";
+    if (scopedProxies.has(ck)) return scopedProxies.get(ck)!;
+    const mc = new Map<string, unknown>();
+    const mkScope = (name: string | undefined): ActiveDevtoolsTemplateScope => ({
+      attach: (node, tplName, tag) => { const os = getOwnerState(); attachNodeAttribution(node, createBinding(tplName ?? name, "component", os, { tag }), os); },
     });
-
-    const scopedProxy = new Proxy(baseBuilder, {
+    const proxy = new Proxy(baseBuilder, {
       get(target, prop, receiver) {
         if (prop === DEVTOOLS_SCOPE_SYMBOL) {
-          return <N>(
-            childComponentName: string | undefined,
-            fn: (scoped: B) => N,
-          ): N => {
-            const effectiveName = childComponentName ?? componentName;
-            const prevScope = activeDevtoolsTemplateScope;
-            activeDevtoolsTemplateScope = makeTemplateScope(effectiveName);
-            try {
-              return fn(makeScopedBuilder(effectiveName));
-            } finally {
-              activeDevtoolsTemplateScope = prevScope;
-            }
+          return <N>(cn: string | undefined, fn: (scoped: B) => N): N => {
+            const eff = cn ?? componentName, prev = activeDevtoolsTemplateScope;
+            activeDevtoolsTemplateScope = mkScope(eff);
+            try { return fn(makeScopedBuilder(eff)); } finally { activeDevtoolsTemplateScope = prev; }
           };
         }
-
-        if (typeof prop !== "string") {
-          return Reflect.get(target, prop, receiver);
-        }
-
-        if (memberCache.has(prop)) {
-          return memberCache.get(prop);
-        }
-
-        const original = Reflect.get(target, prop, receiver);
-        if (typeof original !== "function") {
-          return original;
-        }
-
-        const cache = (fn: unknown) => (memberCache.set(prop, fn), fn);
-
-        if (prop === "template") {
-          return cache((...args: unknown[]) => {
-            const compiled = original.apply(target, args) as CompiledTemplate<any, any>;
-            const scope = makeTemplateScope(componentName);
-            return Object.assign((props: any) => {
-              const prev = activeDevtoolsTemplateScope;
-              activeDevtoolsTemplateScope = scope;
-              try { return compiled(props); } finally { activeDevtoolsTemplateScope = prev; }
-            }, compiled);
-          });
-        }
-
-        if (prop === "text") {
-          return cache((value: unknown): Node => {
-            const ownerState = getOwnerState();
-            const binding = createBinding(componentName, "text", ownerState);
-            let node: Node;
-            if (typeof value === "function") {
-              let prev = "";
-              node = original.call(target, () =>
-                executeTrackedCompute(binding, value as () => unknown, (raw) => {
-                  const next = formatText(raw);
-                  const ch = !Object.is(prev, next);
-                  prev = next;
-                  return ch;
-                }),
-              ) as Node;
-            } else {
-              binding.computeCount = 1;
-              if (formatText(value) !== "") binding.domWriteCount = 1;
-              node = original.call(target, value) as Node;
+        if (typeof prop !== "string") return Reflect.get(target, prop, receiver);
+        if (mc.has(prop)) return mc.get(prop);
+        const orig = Reflect.get(target, prop, receiver);
+        if (!isFn(orig)) return orig;
+        const c = (fn: unknown) => (mc.set(prop, fn), fn);
+        if (prop === "template") return c((...a: unknown[]) => {
+          const comp = orig.apply(target, a) as CompiledTemplate<any, any>, sc = mkScope(componentName);
+          return Object.assign((p: any) => { const prev = activeDevtoolsTemplateScope; activeDevtoolsTemplateScope = sc; try { return comp(p); } finally { activeDevtoolsTemplateScope = prev; } }, comp);
+        });
+        if (prop === "text") return c((v: unknown): Node => {
+          const os = getOwnerState(), b = createBinding(componentName, "text", os);
+          let prev = "";
+          const node = orig.call(target, isFn(v) ? () => executeTrackedCompute(b, v as () => unknown, (r) => { const n = formatText(r), ch = !Object.is(prev, n); prev = n; return ch; }) : ((b.computeCount = 1), formatText(v) && (b.domWriteCount = 1), v)) as Node;
+          if (isDomNode(node)) attachNodeAttribution(node, b, os);
+          return node;
+        });
+        if (/^[A-Z]/.test(prop)) return c((...a: unknown[]) => { const r = orig.apply(target, a); return isAttrDescriptor(r) ? wrapDescriptorValue(r, componentName, getOwnerState()) : r; });
+        if (DEVTOOLS_PASSTHROUGH_HELPERS.has(prop)) return c((...a: unknown[]) => orig.apply(target, a));
+        if (DEVTOOLS_LIST_HELPERS.has(prop) || DEVTOOLS_BRANCH_HELPERS.has(prop)) {
+          const isList = DEVTOOLS_LIST_HELPERS.has(prop);
+          return c((...a: unknown[]) => {
+            const os = getOwnerState(), r = orig.apply(target, a);
+            if (isDomNode(r)) {
+              const b = createBinding(componentName, isList ? "list" : "branch", os, { tag: isList ? ((r as Element).localName ?? prop) : prop });
+              attachNodeAttribution(r, b, os);
+              if (isList && (a[1] as any)?.attrs !== undefined) { const bs: DomBindingAttribution[] = []; collectDescriptorBindings((a[1] as any).attrs, bs); for (const x of bs) recorder.recordEdge(b.bindingId, x.bindingId); }
             }
-            if (isDomNode(node)) attachNodeAttribution(node, binding, ownerState);
-            return node;
+            return r;
           });
         }
-
-        if (/^[A-Z]/.test(prop)) {
-          return cache((...args: unknown[]) => {
-            const r = original.apply(target, args);
-            return isAttrDescriptor(r) ? wrapDescriptorValue(r, componentName, getOwnerState()) : r;
-          });
-        }
-
-        if (DEVTOOLS_LIST_HELPERS.has(prop)) {
-          return cache((...args: unknown[]) => {
-            const ownerState = getOwnerState();
-            const result = original.apply(target, args);
-            if (isDomNode(result)) {
-              const binding = createBinding(componentName, "list", ownerState, { tag: (result as Element).localName ?? prop });
-              attachNodeAttribution(result, binding, ownerState);
-              const attrs = (args[1] as { readonly attrs?: unknown } | undefined)?.attrs;
-              if (attrs !== undefined) {
-                const bs: DomBindingAttribution[] = [];
-                collectDescriptorBindings(attrs, bs);
-                for (const b of bs) recorder.recordEdge(binding.bindingId, b.bindingId);
-              }
-            }
-            return result;
-          });
-        }
-
-        if (DEVTOOLS_BRANCH_HELPERS.has(prop)) {
-          return cache((...args: unknown[]) => {
-            const ownerState = getOwnerState();
-            const result = original.apply(target, args);
-            if (isDomNode(result)) attachNodeAttribution(result, createBinding(componentName, "branch", ownerState, { tag: prop }), ownerState);
-            return result;
-          });
-        }
-
-        if (DEVTOOLS_PASSTHROUGH_HELPERS.has(prop)) {
-          return cache((...args: unknown[]) => original.apply(target, args));
-        }
-
-        return cache((...args: unknown[]) => {
-          const ownerState = getOwnerState();
-          const attrB: DomBindingAttribution[] = [];
-          const childB: DomBindingAttribution[] = [];
-          const explicit: Node[] = [];
-          const wrapRest = (list: unknown[]) =>
-            list.map((c) => (collectChildNodes(c, explicit), wrapReactiveChildArg(c, componentName, ownerState, childB)));
-          let callArgs = args;
+        return c((...args: unknown[]) => {
+          const os = getOwnerState(), attrB: DomBindingAttribution[] = [], childB: DomBindingAttribution[] = [], explicit: Node[] = [];
+          const wr = (l: unknown[]) => l.map((x) => (collectChildNodes(x, explicit), wrapReactiveChildArg(x, componentName, os, childB)));
+          let ca = args;
           if (args.length) {
-            const first = args[0];
-            if (isAttrsArgLike(first)) {
-              collectDescriptorBindings(first, attrB);
-              if (args.length > 1) callArgs = [first, ...wrapRest(args.slice(1))];
-            } else if (isPropsObject(first)) {
-              const wp = wrapPlainPropsObject(first, componentName, ownerState, attrB);
-              callArgs = args.length > 1 ? [wp, ...wrapRest(args.slice(1))] : [wp];
-            } else {
-              callArgs = wrapRest(args);
-            }
+            const f = args[0];
+            if (isAttrsArgLike(f)) (collectDescriptorBindings(f, attrB), args.length > 1 && (ca = [f, ...wr(args.slice(1))]));
+            else if (isPropsObject(f)) { const wp = wrapPlainPropsObject(f, componentName, os, attrB); ca = args.length > 1 ? [wp, ...wr(args.slice(1))] : [wp]; }
+            else ca = wr(args);
           }
-          const node = original.apply(target, callArgs);
+          const node = orig.apply(target, ca);
           if (isDomNode(node)) {
-            const elB = createBinding(componentName, "element", ownerState, { tag: prop });
-            attachNodeAttribution(node, elB, ownerState);
-            for (const b of attrB) recorder.recordEdge(elB.bindingId, b.bindingId);
-            for (const b of childB) recorder.recordEdge(elB.bindingId, b.bindingId);
+            const elB = createBinding(componentName, "element", os, { tag: prop });
+            attachNodeAttribution(node, elB, os);
+            for (const b of [...attrB, ...childB]) recorder.recordEdge(elB.bindingId, b.bindingId);
             const linked = new Set<string>();
-            const linkNode = (cn: Node) => {
-              const ca = nodeAttributionMap.get(cn);
-              if (ca && ca.bindingId !== elB.bindingId && ca.parentBindingId === undefined && !linked.has(ca.bindingId)) {
-                linked.add(ca.bindingId);
-                recorder.recordEdge(elB.bindingId, ca.bindingId);
-              }
-            };
-            for (const cn of explicit) linkNode(cn);
-            if (node.childNodes) for (let i = 0; i < node.childNodes.length; i++) linkNode(node.childNodes[i]!);
+            for (const cn of [...explicit, ...(node.childNodes ? Array.from(node.childNodes) : [])]) {
+              const ca2 = nodeAttributionMap.get(cn);
+              if (ca2 && ca2.bindingId !== elB.bindingId && ca2.parentBindingId === undefined && !linked.has(ca2.bindingId)) (linked.add(ca2.bindingId), recorder.recordEdge(elB.bindingId, ca2.bindingId));
+            }
           }
           return node;
         });
       },
     });
-
-    scopedProxies.set(cacheKey, scopedProxy);
-    return scopedProxy;
+    scopedProxies.set(ck, proxy);
+    return proxy;
   };
 
   return makeScopedBuilder(options?.componentName);
@@ -956,9 +665,9 @@ export function withDevtools<B extends Record<string, any> = Html>(
 // 3. Template Engine v2 (`createTemplate` / `h.template`)
 // ---------------------------------------------------------------------------
 
-const TEMPLATE_NODE_BRAND = Symbol("uivm.template.node");
-const TEMPLATE_TEXT_BRAND = Symbol("uivm.template.text");
-const TEMPLATE_SLOT_BRAND = Symbol("uivm.template.slot");
+const TEMPLATE_NODE_BRAND = Symbol();
+const TEMPLATE_TEXT_BRAND = Symbol();
+const TEMPLATE_SLOT_BRAND = Symbol();
 
 export interface TemplateTextSlot<P> {
   readonly [TEMPLATE_SLOT_BRAND]: "text";
@@ -1112,13 +821,11 @@ interface BlueprintTextNode {
   readonly k: 1;
   readonly t: string;
   readonly s?: TemplateTextSlot<any>;
-  i?: number;
 }
 
 interface BlueprintAnchorNode {
   readonly k: 2;
   readonly s: TemplateStructuralSlot<any>;
-  i?: number;
 }
 
 interface BlueprintElementNode {
@@ -1130,10 +837,10 @@ interface BlueprintElementNode {
   readonly sc: readonly string[];
   readonly as: readonly TemplateAttrSlot<any>[];
   readonly ch: readonly BlueprintChildNode[];
-  i?: number;
 }
 
 type BlueprintChildNode = BlueprintElementNode | BlueprintTextNode | BlueprintAnchorNode;
+type HydratePlan = readonly [BlueprintChildNode, number | undefined, (readonly HydratePlan[])?];
 
 export interface TemplateElementNode<P = any> {
   readonly [TEMPLATE_NODE_BRAND]: true;
@@ -1339,44 +1046,42 @@ const slotKind = (v: unknown): string | undefined =>
   v && typeof v === "object" ? (v as Record<PropertyKey, any>)[TEMPLATE_SLOT_BRAND] : undefined;
 const isBp = (v: unknown, k: 0 | 1): boolean =>
   Boolean(v && typeof v === "object" && (v as any).k === k && (k === 0 ? (v as any)[TEMPLATE_NODE_BRAND] : (v as any)[TEMPLATE_TEXT_BRAND]));
-const isBlueprintElement = (v: unknown): v is BlueprintElementNode => isBp(v, 0);
 const isStructSlot = (v: unknown): v is TemplateStructuralSlot<any> => {
   const k = slotKind(v);
   return k === "child" || k === "show" || k === "for";
 };
 const isAttrSlot = (v: unknown): v is TemplateAttrSlot<any> => {
   const k = slotKind(v);
-  return Boolean(k && k !== "text" && k !== "child" && k !== "show" && k !== "for");
+  return Boolean(k && k !== "text" && !isStructSlot(v));
 };
 const isStaticProps = (v: unknown): v is Record<string, unknown> =>
   isPropsObject(v) && !isBp(v, 0) && !isBp(v, 1) && !slotKind(v);
-const isTemplateAttrsArg = (v: unknown): boolean =>
-  v == null || v === false || isAttrSlot(v) || isAttrDescriptor(v) || isStaticProps(v) ||
-  (Array.isArray(v) && v.every(isTemplateAttrsArg));
+  const isTemplateAttrsArg = (v: unknown): boolean =>
+    v == null || v === false || isAttrSlot(v) || isAttrDescriptor(v) || isStaticProps(v) || (Array.isArray(v) && v.every(isTemplateAttrsArg));
 const containsAnyTemplateAttr = (v: unknown): boolean =>
   isAttrSlot(v) || isAttrDescriptor(v) || isStaticProps(v) || (Array.isArray(v) && v.some(containsAnyTemplateAttr));
 
-const assertFn = (v: unknown, name: string) => { if (typeof v !== "function") throw new TypeError(`${name} requires fn`); };
-const assertName = (n: unknown, label: string, chk = false) => {
-  if (typeof n !== "string" || !n) throw new TypeError(`${label} requires name`);
-  if (chk && FORBIDDEN_PROPS.has(n)) throw new Error(`Forbidden "${n}"`);
+const assertFn = (v: unknown, n: string) => { if (!isFn(v)) throw new TypeError(`${n} requires fn`); };
+const assertName = (n: unknown, l: string, c = false) => {
+  if (typeof n !== "string" || !n) throw new TypeError(`${l} requires name`);
+  if (c && FORBIDDEN_PROPS.has(n)) throw new Error(`Forbidden "${n}"`);
 };
-
 const mkSlot = <T extends string>(k: T, extra: Record<string, unknown>) => ({ [TEMPLATE_SLOT_BRAND]: k, ...extra }) as any;
 
 function createTemplateSlots<P>(): TemplateSlots<P> {
-  const fn = (k: string, key: string, a: unknown, extra?: Record<string, unknown>) => (assertFn(a, `slot.${k}`), mkSlot(k, { [key]: a, ...extra }));
+  const fn = (k: string, f: unknown, e?: Record<string, unknown>) => (assertFn(f, `slot.${k}`), mkSlot(k, e ?? { accessor: f }));
+  const acc = (k: string) => (a: any) => fn(k, a);
   return {
-    text: (a) => fn("text", "accessor", a),
-    attr: (n, a) => (assertName(n, "slot.attr", true), fn("attr", "accessor", a, { name: n })),
-    class: (a) => fn("class", "accessor", a),
-    style: (a) => fn("style", "accessor", a),
-    prop: (n, a) => (assertName(n, "slot.prop", true), fn("prop", "accessor", a, { name: PROP_PROP_NAMES[n] ?? n })),
-    on: (ev: string, h: any) => (assertName(ev, "slot.on"), fn("event", "handler", h, { name: ev.toLowerCase() })),
-    ref: (cb) => fn("ref", "refCallback", cb),
-    child: (a) => fn("child", "accessor", a),
-    show: (w, r, f) => (assertFn(w, "slot.show"), assertFn(r, "slot.show"), mkSlot("show", { when: w, render: r, fallback: f })),
-    for: (s: any, o: any) => (assertFn(s, "slot.for"), assertFn(o?.render, "slot.for"), mkSlot("for", { source: s, options: o })),
+    text: acc("text"),
+    attr: (n, a) => (assertName(n, "slot.attr", true), fn("attr", a, { name: n, accessor: a })),
+    class: acc("class"),
+    style: acc("style"),
+    prop: (n, a) => (assertName(n, "slot.prop", true), fn("prop", a, { name: PROP_PROP_NAMES[n] ?? n, accessor: a })),
+    on: (ev: string, h: any) => (assertName(ev, "slot.on"), fn("event", h, { name: ev, handler: h })),
+    ref: (cb) => fn("ref", cb, { refCallback: cb }),
+    child: acc("child"),
+    show: (w, r, f) => (assertFn(w, "slot.show"), fn("show", r, { when: w, render: r, fallback: f })),
+    for: (s: any, o: any) => (assertFn(s, "slot.for"), fn("for", o?.render, { source: s, options: o })),
   };
 }
 
@@ -1387,94 +1092,67 @@ function validateStaticAttrDescriptor(d: AttrDescriptor): void {
 }
 
 function parseTemplateAttrs<P>(tag: string, input: unknown): [AttrDescriptor[], string[], TemplateAttrSlot<P>[]] {
-  const sd: AttrDescriptor[] = [];
-  const sc: string[] = [];
-  const as: TemplateAttrSlot<P>[] = [];
-  const pushDesc = (d: AttrDescriptor) => {
+  const sd: AttrDescriptor[] = [], sc: string[] = [], as: TemplateAttrSlot<P>[] = [];
+  const pushD = (d: AttrDescriptor) => {
     validateStaticAttrDescriptor(d);
-    if (d.kind === "class") { const c = classValueToString(d.value); if (c) sc.push(c); }
-    else sd.push(d);
+    if (d.kind === "class") { const c = classValueToString(d.value); if (c) sc.push(c); } else sd.push(d);
   };
-  const visit = (item: unknown): void => {
-    if (item == null || item === false) return;
-    if (Array.isArray(item)) { for (const e of item) visit(e); return; }
-    const sk = slotKind(item);
-    if (sk === "text" || isStructSlot(item)) throw new Error(`slot.${sk}() must be passed as a child`);
-    if (sk) { as.push(item as TemplateAttrSlot<P>); return; }
-    if (isAttrDescriptor(item)) { pushDesc(item); return; }
-    if (isStaticProps(item)) {
-      const staticOnly: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(item)) {
-        if (v === undefined) continue;
-        if (k === "bind" || k === "ref") throw new Error(`"${k}": use defineComponent()`);
-        if (isOnProp(k)) throw new Error("Use slot.on()");
-        if (k === "attrs") { visit(v); continue; }
-        if (slotKind(v)) throw new Error("Pass slot in attrs array");
-        if (k === "class" ? hasAccessor(v) : typeof v === "function") throw new Error(`Use slot.${k === "class" ? "class" : "attr"}()`);
-        staticOnly[k] = v;
-      }
-      for (const d of normalizeAttrsInput(tag, staticOnly)) pushDesc(d);
-      return;
+  const visit = (x: unknown): void => {
+    if (x == null || x === false) return;
+    if (Array.isArray(x)) { for (const e of x) visit(e); return; }
+    const sk = slotKind(x);
+    if (sk === "text" || isStructSlot(x)) throw new Error(`slot.${sk}() must be passed as a child`);
+    if (sk) { as.push(x as TemplateAttrSlot<P>); return; }
+    if (isAttrDescriptor(x)) return pushD(x);
+    if (!isStaticProps(x)) throw new Error("Unsupported attr");
+    const st: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(x)) {
+      if (v === undefined) continue;
+      if (k === "bind" || k === "ref") throw new Error("Use defineComponent()");
+      if (isOnProp(k)) throw new Error("Use slot.on()");
+      if (k === "attrs") { visit(v); continue; }
+      if (slotKind(v)) throw new Error("Pass slot in attrs");
+      if (k === "class" ? hasAccessor(v) : isFn(v)) throw new Error(`Use slot.${k === "class" ? "class" : "attr"}()`);
+      st[k] = v;
     }
-    throw new Error("Unsupported attr");
+    for (const d of normalizeAttrsInput(tag, st)) pushD(d);
   };
   visit(input);
-  if (sd.length > 1) sd.sort((a, b) => (a.kind === "attr" && a.name === "type" ? 0 : 1) - (b.kind === "attr" && b.name === "type" ? 0 : 1));
+  if (sd.length > 1) sd.sort((a, b) => +(b.kind === "attr" && b.name === "type") - +(a.kind === "attr" && a.name === "type"));
   return [sd, sc, as];
 }
 
-function parseTemplateChildren(input: unknown, out: BlueprintChildNode[]): void {
-  if (input == null || typeof input === "boolean") return;
-  if (Array.isArray(input)) { for (const c of input) parseTemplateChildren(c, out); return; }
-  if (typeof input === "string" || typeof input === "number" || typeof input === "bigint") {
-    out.push({ [TEMPLATE_TEXT_BRAND]: true, k: 1, t: String(input) });
-  } else if (slotKind(input) === "text") {
-    out.push({ [TEMPLATE_TEXT_BRAND]: true, k: 1, t: "", s: input as TemplateTextSlot<any> });
-  } else if (isStructSlot(input)) {
-    out.push({ k: 2, s: input });
-  } else if (isBp(input, 1) || isBp(input, 0)) {
-    out.push(input as BlueprintChildNode);
-  } else if (isAttrSlot(input) || isAttrDescriptor(input)) {
-    throw new Error("Must be in the first (attributes) argument");
-  } else if (typeof input === "function") {
-    throw new Error("Use slot.text() or slot.child()");
-  } else if (isDomNode(input)) {
-    throw new Error("Live DOM Node: use defineComponent()");
-  } else throw new Error("Unsupported child");
+function pushStaticText(t: string, out: BlueprintChildNode[]): void {
+  if (!t) return;
+  const p = out[out.length - 1];
+  if (p && p.k === 1 && !p.s) out[out.length - 1] = { [TEMPLATE_TEXT_BRAND]: true, k: 1, t: p.t + t };
+  else out.push({ [TEMPLATE_TEXT_BRAND]: true, k: 1, t });
+}
+
+function parseTemplateChildren(x: unknown, out: BlueprintChildNode[]): void {
+  const p = primText(x);
+  if (p !== undefined) return pushStaticText(p, out);
+  if (Array.isArray(x)) { for (const c of x) parseTemplateChildren(c, out); return; }
+  if (slotKind(x) === "text") out.push({ [TEMPLATE_TEXT_BRAND]: true, k: 1, t: "", s: x as TemplateTextSlot<any> });
+  else if (isStructSlot(x)) out.push({ k: 2, s: x });
+  else if (isBp(x, 1)) { const tb = x as BlueprintTextNode; !tb.s ? pushStaticText(tb.t, out) : out.push(tb); }
+  else if (isBp(x, 0)) out.push(x as BlueprintElementNode);
+  else if (isAttrSlot(x) || isAttrDescriptor(x)) throw new Error("first (attributes) argument");
+  else if (isFn(x)) throw new Error("Use slot.text() or slot.child()");
+  else if (isDomNode(x)) throw new Error("live DOM Node: use defineComponent()");
+  else throw new Error("Unsupported child");
 }
 
 function createTemplateStructureBuilder<P>(): TemplateBuilder<P> {
-  const tagCache = new Map<string, (...args: unknown[]) => BlueprintElementNode>();
-  const makeTag = (tag: string) => {
-    if (tag.includes("-")) throw new Error("Custom element: use defineComponent()");
-    let fn = tagCache.get(tag);
-    if (!fn) {
-      fn = (...args: unknown[]): BlueprintElementNode => {
-        const first = args[0];
-        const hasAttrs =
-          args.length > 0 &&
-          !(args.length === 1 && Array.isArray(first) && !first.length) &&
-          (isTemplateAttrsArg(first) || (Array.isArray(first) && containsAnyTemplateAttr(first)) || isStaticProps(first));
-        const [sd, sc, as] = parseTemplateAttrs<P>(tag, hasAttrs ? first : undefined);
-        const ch: BlueprintChildNode[] = [];
-        for (let i = hasAttrs ? 1 : 0; i < args.length; i++) parseTemplateChildren(args[i], ch);
-        return { [TEMPLATE_NODE_BRAND]: true, k: 0, tag, ...(SVG_TAGS.has(tag) ? { ns: 1 as const } : {}), sd, sc, as, ch };
-      };
-      tagCache.set(tag, fn);
-    }
-    return fn;
-  };
   return new Proxy({} as Record<string, unknown>, {
     get(_t, prop) {
       if (typeof prop !== "string") return undefined;
-      if (prop === "text") {
-        return (v: unknown): BlueprintTextNode => {
-          if (typeof v === "function") throw new Error("Use slot.text()");
-          if (slotKind(v) === "text") return { [TEMPLATE_TEXT_BRAND]: true, k: 1, t: "", s: v as TemplateTextSlot<any> };
-          if (isDomNode(v)) throw new Error("Live DOM Node");
-          return { [TEMPLATE_TEXT_BRAND]: true, k: 1, t: formatText(v) };
-        };
-      }
+      if (prop === "text") return (v: unknown): BlueprintTextNode => {
+        if (isFn(v)) throw new Error("Use slot.text()");
+        if (slotKind(v) === "text") return { [TEMPLATE_TEXT_BRAND]: true, k: 1, t: "", s: v as TemplateTextSlot<any> };
+        if (isDomNode(v)) throw new Error("live DOM Node");
+        return { [TEMPLATE_TEXT_BRAND]: true, k: 1, t: formatText(v) };
+      };
       if (hasHMethod(prop) || prop === "Ref") throw new Error("Use defineComponent()");
       if (/^[A-Z]/.test(prop)) {
         if (prop.startsWith("On") && prop.length > 2) throw new Error("Use slot.on()");
@@ -1484,7 +1162,15 @@ function createTemplateStructureBuilder<P>(): TemplateBuilder<P> {
           return d;
         };
       }
-      return makeTag(prop);
+      if (prop.includes("-")) throw new Error("Custom element: use defineComponent()");
+      return (...args: unknown[]): BlueprintElementNode => {
+        const f = args[0];
+        const hasA = args.length > 0 && !(args.length === 1 && Array.isArray(f) && !f.length) && (isTemplateAttrsArg(f) || (Array.isArray(f) && containsAnyTemplateAttr(f)));
+        const [sd, sc, as] = parseTemplateAttrs<P>(prop, hasA ? f : undefined);
+        const ch: BlueprintChildNode[] = [];
+        for (let i = hasA ? 1 : 0; i < args.length; i++) parseTemplateChildren(args[i], ch);
+        return { [TEMPLATE_NODE_BRAND]: true, k: 0, tag: prop, ...(isSvgTag(prop) ? { ns: 1 as const } : {}), sd, sc, as, ch };
+      };
     },
   }) as unknown as TemplateBuilder<P>;
 }
@@ -1495,276 +1181,190 @@ function createTemplateStructureBuilder<P>(): TemplateBuilder<P> {
 
 function formatAttrHtml(name: string, val: unknown): string {
   const d = desiredAttrValue(name, val);
-  return d === null ? "" : BOOLEAN_ATTRS.has(name.toLowerCase()) && d === "" ? ` ${name}` : ` ${name}="${escapeHtmlAttr(d)}"`;
+  return d === null ? "" : !d && BOOLEAN_ATTRS.has(name.toLowerCase()) ? ` ${name}` : ` ${name}="${escapeHtmlAttr(d)}"`;
 }
 
-function formatPropAttrHtml(tag: string, name: string, val: unknown): string {
-  if (name === "indeterminate") return "";
-  if (isBooleanDomProp(name)) return val ? ` ${name === "readOnly" ? "readonly" : name}` : "";
-  return name === "value" && (tag === "input" || tag === "option") ? ` value="${escapeHtmlAttr(formatText(val))}"` : "";
-}
+const formatPropAttrHtml = (tag: string, name: string, val: unknown): string =>
+  name === "indeterminate" ? ""
+    : isBooleanDomProp(name) ? (val ? ` ${name === "readOnly" ? "readonly" : name}` : "")
+    : name === "value" && (tag === "input" || tag === "option") ? ` value="${escapeHtmlAttr(formatText(val))}"` : "";
 
-function extractStaticStyleEntries(descriptors: readonly AttrDescriptor[]): Array<readonly [string, string]> {
-  const out: Array<readonly [string, string]> = [];
-  for (const d of descriptors) {
-    if (d.kind === "style" && d.value && typeof d.value === "object") {
-      for (const [k, v] of Object.entries(d.value as Record<string, unknown>)) if (v != null) out.push([camelToKebab(k), String(v)]);
-    }
-  }
-  return out;
-}
-
-function collectStyleObj<P>(
-  staticEntries: readonly (readonly [string, string])[],
-  accessors: readonly ((props: P) => StyleObject | null | undefined)[],
-  props: P,
-  useUntrack: boolean,
-): Record<string, string> {
+function collectStyleObj<P>(staticEntries: readonly (readonly [string, string])[], accessors: readonly ((props: P) => StyleObject | null | undefined)[], props: P, un: boolean): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of staticEntries) out[k] = v;
   for (const a of accessors) {
-    const obj = useUntrack ? untrack(() => a(props)) : a(props);
-    if (obj && typeof obj === "object") {
-      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) if (v != null) out[camelToKebab(k)] = String(v);
-    }
+    const o = un ? untrack(() => a(props)) : a(props);
+    if (o && typeof o === "object") for (const [k, v] of Object.entries(o as Record<string, unknown>)) if (v != null) out[camelToKebab(k)] = String(v);
   }
   return out;
 }
-
-const fmtStyle = (entries: readonly (readonly [string, string])[]): string =>
-  entries.map(([k, v]) => `${k}:${v}`).join(";");
+const fmtStyle = (e: readonly (readonly [string, string])[]): string => e.map(([k, v]) => `${k}:${v}`).join(";");
 
 function compileBlueprint<P>(root: BlueprintElementNode) {
-  const walkOps: number[] = [];
-  const txtIdx: number[] = [];
-  const instrs: any[] = [];
-  const chunks: string[] = [""];
-  const ssrOps: any[] = [];
-  let nextT = 0;
-  let hasStruct = false;
-  let lastCap = 0;
-
+  const walkOps: number[] = [], txtIdx: number[] = [], instrs: any[] = [], chunks: string[] = [""], ssrOps: any[] = [];
+  const workCache = new WeakMap<BlueprintChildNode, boolean>();
+  let nextT = 0, hasStruct = false, lastCap = 0;
   const pushS = (s: string) => { chunks[chunks.length - 1] += s; };
   const pushOp = (op: any) => (ssrOps.push(op), chunks.push(""));
   const cap = (idx: number) => (walkOps.push(WALK_CAPTURE, idx), (lastCap = walkOps.length));
-
-  const hasWork = (n: BlueprintChildNode): boolean =>
-    n.k === 2 ? true : n.k === 1 ? Boolean(n.s) || !n.t : n.as.length > 0 || n.sd.some((d) => d.kind === "prop" && d.name === "indeterminate") || n.ch.some(hasWork);
-
-  const visit = (node: BlueprintChildNode, inWalk: boolean): void => {
+  const hasWork = (n: BlueprintChildNode): boolean => {
+    let r = workCache.get(n);
+    if (r !== undefined) return r;
+    r = n.k === 2 || (n.k === 1 ? Boolean(n.s) || !n.t : n.as.length > 0 || n.sd.some((d) => (d.kind === "prop" && d.name === "indeterminate") || (n.tag === "select" && d.name === "value")) || n.ch.some(hasWork));
+    workCache.set(n, r);
+    return r;
+  };
+  const optValOf = (n: BlueprintElementNode): string | undefined => {
+    const d = n.sd.find((x) => x.name === "value");
+    return d ? formatText(d.value) : n.as.some((s) => s.name === "value") || !n.ch.every((c) => c.k === 1 && !c.s) ? undefined : n.ch.length ? (n.ch[0] as BlueprintTextNode).t : "";
+  };
+  const visit = (node: BlueprintChildNode, inWalk: boolean, sel?: string | ((p: P) => unknown)): HydratePlan => {
     if (node.k === 2) {
-      const idx = nextT++;
-      node.i = idx;
-      hasStruct = true;
-      if (inWalk) cap(idx);
-      const instr = { ...node.s, k: node.s[TEMPLATE_SLOT_BRAND], i: idx };
-      instrs.push(instr);
-      pushOp(instr);
-      return;
+      const i = nextT++, ins = { ...node.s, k: node.s[TEMPLATE_SLOT_BRAND], i };
+      hasStruct = true; if (inWalk) cap(i); instrs.push(ins); pushOp(ins);
+      return [node, i];
     }
-
     if (node.k === 1) {
       if (node.s || !node.t) {
-        const idx = nextT++;
-        node.i = idx;
-        txtIdx.push(idx);
-        if (inWalk) cap(idx);
-        if (node.s) {
-          const instr = { k: "text", i: idx, accessor: node.s.accessor };
-          instrs.push(instr);
-          pushOp(instr);
-        } else pushOp({ k: "et" });
-      } else pushS(escapeHtmlText(node.t));
-      return;
+        const i = nextT++; txtIdx.push(i); if (inWalk) cap(i);
+        if (node.s) { const ins = { k: "text", i, accessor: node.s.accessor }; instrs.push(ins); pushOp(ins); } else pushOp({ k: "et" });
+        return [node, i];
+      }
+      pushS(escapeHtmlText(node.t));
+      return [node, undefined];
     }
-
-    const classAcc = node.as.filter((s) => s[TEMPLATE_SLOT_BRAND] === "class").map((s) => s.accessor as (p: P) => ClassValue);
-    const styleAcc = node.as.filter((s) => s[TEMPLATE_SLOT_BRAND] === "style").map((s) => s.accessor as (p: P) => StyleObject | null | undefined);
-    const staticStyle = extractStaticStyleEntries(node.sd);
-
-    let attrsHtml = "";
-    let staticTa: string | undefined;
-    let hasIndet = false;
+    const ss: Array<readonly [string, string]> = [], classAcc: any[] = [], styleAcc: any[] = [], sp: AttrDescriptor[] = [];
+    const isSel = node.tag === "select";
+    const selDyn = isSel ? node.as.find((s) => s[TEMPLATE_SLOT_BRAND] === "prop" && s.name === "value") : undefined;
+    for (const s of node.as) { const sk = s[TEMPLATE_SLOT_BRAND]; if (sk === "class") classAcc.push(s.accessor); else if (sk === "style") styleAcc.push(s.accessor); }
+    let ah = "", staticTa: string | undefined, selVal: string | undefined;
     for (const d of node.sd) {
-      if (d.kind === "attr") attrsHtml += formatAttrHtml(d.name!, d.value);
+      if (d.kind === "style" && d.value && typeof d.value === "object") { for (const [k, v] of Object.entries(d.value as Record<string, unknown>)) if (v != null) ss.push([camelToKebab(k), String(v)]); }
+      else if (d.kind === "attr") ah += formatAttrHtml(d.name!, d.value);
       else if (d.kind === "prop") {
-        if (d.name === "indeterminate") hasIndet = true;
+        if (d.name === "indeterminate" || (isSel && d.name === "value")) { sp.push(d); if (isSel && d.name === "value") selVal = formatText(d.value); }
         else if (d.name === "value" && node.tag === "textarea") staticTa = formatText(d.value);
-        else attrsHtml += formatPropAttrHtml(node.tag, d.name!, d.value);
+        else ah += formatPropAttrHtml(node.tag, d.name!, d.value);
       }
     }
-    if (staticStyle.length && !styleAcc.length) attrsHtml += ` style="${escapeHtmlAttr(fmtStyle(staticStyle))}"`;
-    const staticClass = node.sc.length ? classValueToString(node.sc) : "";
-    if (staticClass && !classAcc.length) attrsHtml += ` class="${escapeHtmlAttr(staticClass)}"`;
-    pushS(`<${node.tag}${attrsHtml}`);
-
-    let taDyn: ((p: P) => unknown) | undefined;
-    if (node.as.length || hasIndet) {
-      const idx = nextT++;
-      node.i = idx;
-      if (inWalk) cap(idx);
-      let didC = false;
-      let didS = false;
+    if (ss.length && !styleAcc.length) ah += ` style="${escapeHtmlAttr(fmtStyle(ss))}"`;
+    const sc = node.sc.length ? classValueToString(node.sc) : "";
+    if (sc && !classAcc.length) ah += ` class="${escapeHtmlAttr(sc)}"`;
+    pushS(`<${node.tag}${ah}`);
+    let taDyn: any, elIdx: number | undefined;
+    if (node.as.length || sp.length) {
+      elIdx = nextT++; if (inWalk) cap(elIdx);
+      let dc = false, ds = false;
       for (const s of node.as) {
+        if (s === selDyn) continue;
         const sk = s[TEMPLATE_SLOT_BRAND];
-        if (sk === "class") {
-          if (didC) continue;
-          didC = true;
-          const instr = { k: sk, i: idx, sc: staticClass, as: classAcc };
-          instrs.push(instr);
-          pushOp(instr);
-        } else if (sk === "style") {
-          if (didS) continue;
-          didS = true;
-          const instr = { k: sk, i: idx, ss: staticStyle, as: styleAcc };
-          instrs.push(instr);
-          pushOp(instr);
-        } else {
-          const instr = { ...s, k: sk, i: idx };
-          instrs.push(instr);
-          if (sk === "attr") pushOp(instr);
-          else if (sk === "prop") {
-            if (node.tag === "textarea" && s.name === "value") taDyn = s.accessor!;
-            else pushOp({ k: "sp", tag: node.tag, name: s.name!, accessor: s.accessor! });
-          }
+        if (sk === "class") !dc && ((dc = true), pushOp(instrs[instrs.push({ k: sk, i: elIdx, sc, as: classAcc }) - 1]));
+        else if (sk === "style") !ds && ((ds = true), pushOp(instrs[instrs.push({ k: sk, i: elIdx, ss, as: styleAcc }) - 1]));
+        else {
+          const ins = { ...s, k: sk, i: elIdx, tag: node.tag }; instrs.push(ins);
+          if (sk === "attr") pushOp(ins);
+          else if (sk === "prop") node.tag === "textarea" && s.name === "value" ? (taDyn = s.accessor) : pushOp(ins);
         }
       }
-      if (hasIndet) {
-        for (const d of node.sd) {
-          if (d.kind === "prop" && d.name === "indeterminate") instrs.push({ k: "st", i: idx, name: d.name, v: d.value });
-        }
-      }
+      if (!isSel) for (const d of sp) instrs.push({ k: "st", i: elIdx, name: d.name, v: d.value });
     }
-
+    if (node.tag === "option" && sel !== undefined && ![...node.sd, ...node.as].some((x) => x.name === "selected")) {
+      const ov = optValOf(node);
+      if (ov !== undefined) isFn(sel) ? pushOp({ k: "os", ov, accessor: sel }) : sel === ov && pushS(" selected");
+    }
     pushS(">");
-    if (!node.ns && VOID_ELEMENTS.has(node.tag)) return;
-
-    if (node.tag === "textarea" && !node.ch.length) {
-      if (taDyn) pushOp({ k: "ta", accessor: taDyn });
-      else if (staticTa !== undefined) pushS(escapeHtmlText(staticTa));
-    } else {
-      let lastWork = -1;
-      if (inWalk) for (let i = node.ch.length - 1; i >= 0; i--) if (hasWork(node.ch[i]!)) { lastWork = i; break; }
-      if (lastWork >= 0) walkOps.push(WALK_FIRST);
+    if (!node.ns && VOID_ELEMENTS.has(node.tag)) return [node, elIdx, []];
+    const childSel = isSel ? (selDyn?.accessor ?? selVal) : node.tag === "optgroup" ? sel : undefined;
+    const planCh: HydratePlan[] = [];
+    if (node.tag === "textarea" && !node.ch.length) taDyn ? pushOp({ k: "text", accessor: taDyn, ta: 1 }) : staticTa !== undefined && pushS(escapeHtmlText(staticTa));
+    else {
+      let lw = -1;
+      if (inWalk) for (let i = node.ch.length - 1; i >= 0; i--) if (hasWork(node.ch[i]!)) { lw = i; break; }
+      if (lw >= 0) walkOps.push(WALK_FIRST);
       for (let i = 0; i < node.ch.length; i++) {
         const ch = node.ch[i]!;
         if (i > 0 && ch.k === 1 && node.ch[i - 1]!.k === 1 && (ch.s || (node.ch[i - 1] as BlueprintTextNode).s)) pushOp({ k: "ts" });
-        const walkCh = lastWork >= 0 && i <= lastWork;
-        if (walkCh && i > 0) walkOps.push(WALK_NEXT);
-        visit(ch, walkCh && hasWork(ch));
+        const wc = lw >= 0 && i <= lw;
+        if (wc && i > 0) walkOps.push(WALK_NEXT);
+        planCh.push(visit(ch, wc && hasWork(ch), childSel));
       }
-      if (lastWork >= 0) walkOps.push(WALK_PARENT);
+      if (lw >= 0) walkOps.push(WALK_PARENT);
     }
+    if (selDyn) instrs.push({ ...selDyn, k: "prop", i: elIdx });
+    if (isSel) for (const d of sp) instrs.push({ k: "st", i: elIdx, name: d.name, v: d.value });
     pushS(`</${node.tag}>`);
+    return [node, elIdx, planCh];
   };
-
-  visit(root, true);
+  const hydratePlan = visit(root, true);
   walkOps.length = lastCap;
   let html = chunks[0]!;
   for (let i = 0; i < ssrOps.length; i++) {
-    const k = ssrOps[i]!.k;
-    html += (k === "text" || k === "et" || k === "child" || k === "show" || k === "for" ? "<!---->" : "") + chunks[i + 1]!;
+    const o = ssrOps[i]!, k = o.k;
+    html += ((k === "text" && !o.ta) || k === "et" || k === "child" || k === "show" || k === "for" ? "<!---->" : "") + chunks[i + 1]!;
   }
-  return [html, walkOps, nextT, txtIdx, instrs, hasStruct, chunks, ssrOps] as const;
+  return [html, walkOps, nextT, txtIdx, instrs, hasStruct, chunks, ssrOps, hydratePlan] as const;
 }
 
 function renderSsrTemplateString<P>(chunks: readonly string[], ops: readonly any[], props: P): string {
   const emitM = Boolean((globalThis as Record<PropertyKey, unknown>)[SSR_HYDRATION_MARKERS]);
   let out = chunks[0] ?? "";
   for (let i = 0; i < ops.length; i++) {
-    const op = ops[i]!;
-    const k = op.k;
-    if (k === "text" || k === "ta") out += escapeHtmlText(formatText(untrack(() => op.accessor(props))));
+    const o = ops[i]!, k = o.k, r = () => untrack(() => o.accessor(props));
+    if (k === "text") out += escapeHtmlText(formatText(r()));
     else if (k === "ts") { if (emitM) out += "<!---->"; }
-    else if (k === "attr") out += formatAttrHtml(op.name, untrack(() => op.accessor(props)));
-    else if (k === "class") {
-      const cls = classValueToString([op.sc, ...op.as.map((a: any) => untrack(() => a(props)))]);
-      if (cls) out += ` class="${escapeHtmlAttr(cls)}"`;
-    } else if (k === "style") {
-      const entries = Object.entries(collectStyleObj(op.ss, op.as, props, true));
-      if (entries.length) out += ` style="${escapeHtmlAttr(fmtStyle(entries))}"`;
-    } else if (k === "sp") out += formatPropAttrHtml(op.tag, op.name, untrack(() => op.accessor(props)));
+    else if (k === "os") { if (formatText(r()) === o.ov) out += " selected"; }
+    else if (k === "attr") out += formatAttrHtml(o.name, r());
+    else if (k === "class") { const c = classValueToString([o.sc, ...o.as.map((a: any) => untrack(() => a(props)))]); if (c) out += ` class="${escapeHtmlAttr(c)}"`; }
+    else if (k === "style") { const e = Object.entries(collectStyleObj(o.ss, o.as, props, true)); if (e.length) out += ` style="${escapeHtmlAttr(fmtStyle(e))}"`; }
+    else if (k === "prop") out += formatPropAttrHtml(o.tag, o.name, r());
     else if (k === "child" || k === "show" || k === "for") {
-      const body =
-        k === "child"
-          ? serializeSsrChild(untrack(() => op.accessor(props)))
-          : k === "for"
-            ? serializeTemplateForSsr(untrack(() => op.source(props)), op.options, props)
-            : (() => {
-                const v = untrack(() => op.when(props));
-                return isShowTruthy(v) ? serializeSsrChild(untrack(() => op.render(() => v, props))) : op.fallback ? serializeSsrChild(untrack(() => op.fallback(props))) : "";
-              })();
-      out += `<!--$-->${body}<!--/-->`;
+      out += `<!--$-->${k === "child" ? serializeSsrChild(r()) : k === "for" ? serializeTemplateForSsr(untrack(() => o.source(props)), o.options, props) : ((v) => (isShowTruthy(v) ? serializeSsrChild(untrack(() => o.render(() => v, props))) : o.fallback ? serializeSsrChild(untrack(() => o.fallback(props))) : ""))(untrack(() => o.when(props)))}<!--/-->`;
     }
     out += chunks[i + 1] ?? "";
   }
   return out;
 }
 
-function hydrateWalkElement<P>(
-  el: Element,
-  bp: BlueprintElementNode,
-  props: P,
-  targets: Node[],
-  ranges: Map<number, TemplateHydrationRange>,
-  doc: Document,
-): boolean {
-  if (el.nodeType !== 1 || (el.localName || el.tagName).toLowerCase() !== bp.tag.toLowerCase()) return false;
-  if (bp.i !== undefined) targets[bp.i] = el;
+function hydrateWalkElement<P>(el: Element, plan: HydratePlan, props: P, targets: Node[], ranges: Map<number, TemplateHydrationRange>, doc: Document): boolean {
+  const bp = plan[0] as BlueprintElementNode;
+  if (!isElMatch(el, bp.tag, Boolean(bp.ns))) return false;
+  if (plan[1] !== undefined) targets[plan[1]] = el;
   let dom: Node | null = el.firstChild;
-  const ch = bp.ch;
+  const ch = plan[2]!;
   for (let i = 0; i < ch.length; ) {
-    const c = ch[i]!;
-    if (c.k === 0) {
-      if (!dom || !hydrateWalkElement(dom as Element, c, props, targets, ranges, doc)) return false;
-      dom = dom.nextSibling;
-      i++;
-    } else if (c.k === 2) {
+    const cp = ch[i]!, c = cp[0];
+    if (c.k === 0) { if (!dom || !hydrateWalkElement(dom as Element, cp, props, targets, ranges, doc)) return false; dom = dom.nextSibling; i++; }
+    else if (c.k === 2) {
       if (dom?.nodeType !== 8) return false;
-      const start = dom as Comment;
-      targets[c.i!] = start;
-      let end: Comment | null = null;
-      if (start.data === "$") {
-        let d = 1;
-        for (let s = start.nextSibling; s; s = s.nextSibling) {
-          if (s.nodeType === 8 && ((s as Comment).data === "$" ? ++d : (s as Comment).data === "/" && --d === 0)) { end = s as Comment; break; }
-        }
-        if (!end) return false;
-      }
-      ranges.set(c.i!, { start, end });
-      dom = (end ?? start).nextSibling;
-      i++;
+      const start = dom as Comment, end = start.data === "$" ? findHydrateEnd(start) : null;
+      if (start.data === "$" && !end) return false;
+      targets[cp[1]!] = start; ranges.set(cp[1]!, { start, end }); dom = (end ?? start).nextSibling; i++;
     } else {
-      let j = i + 1;
-      while (j < ch.length && ch[j]!.k === 1) j++;
+      let j = i + 1; while (j < ch.length && ch[j]![0].k === 1) j++;
       const multi = j > i + 1;
       for (let k = i; k < j; k++) {
-        const tb = ch[k] as BlueprintTextNode;
-        if (multi && dom?.nodeType === 8 && !(dom as Comment).data) dom = dom.nextSibling;
-        if (!multi && !tb.s && tb.t) {
-          if (dom?.nodeType !== 3) return false;
-          dom = dom.nextSibling;
-          continue;
-        }
-        const exp = multi ? (tb.s ? formatText(untrack(() => tb.s!.accessor(props))) : tb.t) : "";
+        const tp = ch[k]!, tb = tp[0] as BlueprintTextNode;
+        const sep = multi && dom?.nodeType === 8 && !(dom as Comment).data;
+        if (sep) dom = dom!.nextSibling;
+        const isSt = !tb.s, exp = isSt ? tb.t : multi ? formatText(untrack(() => tb.s!.accessor(props))) : "";
+        if (isSt && dom?.nodeType !== 3) return false;
         let tn: Text;
         if (dom?.nodeType === 3) {
           tn = dom as Text;
-          if (multi && k < j - 1 && !exp) el.insertBefore((tn = doc.createTextNode("")), dom);
-          else if (multi && k < j - 1 && tn.data.length > exp.length && tn.data.startsWith(exp)) dom = tn.splitText(exp.length);
-          else dom = tn.nextSibling;
+          if (isSt && (!multi || k === j - 1)) { if (tn.data !== exp) return false; dom = tn.nextSibling; }
+          else if (multi && k < j - 1) {
+            if (!exp) sep && !tn.data ? (dom = tn.nextSibling) : el.insertBefore((tn = doc.createTextNode("")), dom);
+            else if (tn.data === exp) dom = tn.nextSibling;
+            else if (tn.data.length > exp.length && tn.data.startsWith(exp)) dom = tn.splitText(exp.length);
+            else return false;
+          } else dom = tn.nextSibling;
         } else el.insertBefore((tn = doc.createTextNode("")), dom);
-        if (tb.i !== undefined) targets[tb.i] = tn;
+        if (tp[1] !== undefined) targets[tp[1]] = tn;
       }
       i = j;
     }
   }
-  return true;
-}
-
-function bindTemplateEffect<T>(compute: () => T, apply: (next: T) => void): void {
-  if (getOwner()) runDomEffect(compute, apply);
-  else createRoot(() => runDomEffect(compute, apply));
+  return !dom || (bp.tag === "textarea" && !ch.length && dom.nodeType === 3 && !dom.nextSibling);
 }
 
 export function createTemplate<P, R extends Node = HTMLElement>(
@@ -1780,96 +1380,76 @@ export function createTemplate<P, R extends Node = HTMLElement>(
 ): CompiledTemplate<P, R> {
   const isNamed = typeof nameOrDefinition === "string";
   const definition = (isNamed ? maybeDefinition : nameOrDefinition) as TemplateDefinition<P>;
-  if (typeof definition !== "function") throw new TypeError("createTemplate() requires a definition function.");
+  if (!isFn(definition)) throw new TypeError("createTemplate requires fn");
   const templateName = isNamed ? nameOrDefinition : definition.name || undefined;
   const rootBlueprint = definition(createTemplateStructureBuilder<P>(), createTemplateSlots<P>()) as unknown;
-  if (!isBlueprintElement(rootBlueprint)) throw new Error("createTemplate() must return a static element.");
+  if (!isBp(rootBlueprint, 0)) throw new Error("createTemplate() must return a static element.");
+  const rb = rootBlueprint as BlueprintElementNode;
 
-  const [html, walkOps, targetCount, textTargetIndices, instructions, hasStructuralSlots, staticChunks, ssrOps] =
-    compileBlueprint<P>(rootBlueprint);
+  const [html, walkOps, targetCount, textTargetIndices, instructions, hasStructuralSlots, staticChunks, ssrOps, hydratePlan] =
+    compileBlueprint<P>(rb);
   const cloneSkeleton = createHtmlTemplate(
     html,
-    rootBlueprint.ns ? { svg: true } : undefined,
+    rb.ns ? { svg: true } : undefined,
     textTargetIndices.length
-      ? (s, doc) => {
-          const init = walkTemplateNodes(s, walkOps, targetCount);
-          for (const idx of textTargetIndices) {
-            const m = init[idx]!;
-            if (m.nodeType === 8 && m.parentNode) m.parentNode.replaceChild(doc.createTextNode(""), m);
-          }
-        }
+      ? (s, doc) => { const init = walkTemplateNodes(s, walkOps, targetCount); for (const i of textTargetIndices) { const m = init[i]!; if (m.nodeType === 8) m.parentNode?.replaceChild(doc.createTextNode(""), m); } }
       : undefined,
   );
+
+  const bindInstructions = (props: P, targets: Node[], hydrationRanges: Map<number, TemplateHydrationRange> | undefined, isSsr: boolean) => {
+    for (const ins of instructions) {
+      const t = targets[ins.i]!, k = ins.k, hr = hydrationRanges?.get(ins.i);
+      if (k === "text") runDomEffect(() => ins.accessor(props), (v) => _$setText(t as Text, v));
+      else if (k === "attr") runDomEffect(() => ins.accessor(props), (v) => applyAttrValue(t as Element, ins.name, v));
+      else if (k === "class") runDomEffect(() => classValueToString([ins.sc, ...ins.as.map((a: any) => a(props))]), (s) => applyClassString(t as Element, s));
+      else if (k === "style") { let prev = new Set<string>(); runDomEffect(() => collectStyleObj(ins.ss, ins.as, props, false), (n) => { prev = applyStyleObject(t as Element, prev, n); }); }
+      else if (k === "st") applyPropValue(t as Element, ins.name, ins.v);
+      else if (k === "prop") runDomEffect(() => ins.accessor(props), (v) => applyPropValue(t as Element, ins.name, v));
+      else if (k === "event") !isSsr && delegateEvent(t as Element, ins.name, (ev) => ins.handler(props, ev));
+      else if (k === "ref") { if (!isSsr) { const c = ins.refCallback(t as Element, props); if (isFn(c)) onCleanup(c); } }
+      else if (k === "child") mountChildAtAnchor(t as Comment, () => ins.accessor(props), hr);
+      else if (k === "show") mountShowAtAnchor(t as Comment, () => ins.when(props), (v) => ins.render(v, props), ins.fallback ? () => ins.fallback!(props) : undefined, false, hr);
+      else if (k === "for") mountTemplateForAnchor(t as Comment, () => ins.source(props), ins.options, props, hr);
+    }
+  };
 
   const instantiate = (props: P): R => {
     const isSsr = isSsrEnv();
     if (isSsr && (globalThis as Record<PropertyKey, unknown>)[SSR_STRING_MODE]) return createSsrHtmlChunk(renderSsrTemplateString(staticChunks, ssrOps, props)) as unknown as R;
 
     const doc = document;
-    let rootNode: Node;
-    let targets: Node[];
-    let hydrationRanges: Map<number, TemplateHydrationRange> | undefined;
-
+    let rootNode: Node, targets: Node[], hydrationRanges: Map<number, TemplateHydrationRange> | undefined;
+    const cloneAndWalk = () => { const r = cloneSkeleton(doc); return [r, targetCount > 0 ? walkTemplateNodes(r, walkOps, targetCount) : []] as const; };
     const cursor = isSsr ? undefined : getHydrationCursor();
-    const adopted = cursor ? adoptTemplateRoot(rootBlueprint.tag, templateName) : null;
+    const adopted = cursor ? adoptTemplateRoot(rb.tag, templateName, Boolean(rb.ns)) : null;
     if (adopted) {
-      const hydTargets: Node[] = targetCount > 0 ? new Array(targetCount) : [];
-      const ranges = hasStructuralSlots ? new Map<number, TemplateHydrationRange>() : undefined;
-      if (hydrateWalkElement(adopted, rootBlueprint, props, hydTargets, ranges ?? new Map(), doc)) {
-        rootNode = adopted;
-        targets = hydTargets;
-        hydrationRanges = ranges;
-      } else {
+      const ht: Node[] = targetCount > 0 ? new Array(targetCount) : [], ranges = new Map<number, TemplateHydrationRange>();
+      if (hydrateWalkElement(adopted, hydratePlan, props, ht, ranges, doc)) ((rootNode = adopted), (targets = ht), (hydrationRanges = ranges));
+      else {
         warnHydrationMismatch(templateName, "child mismatch");
         if (cursor) cursor.mismatched = true;
-        rootNode = cloneSkeleton(doc);
-        targets = targetCount > 0 ? walkTemplateNodes(rootNode, walkOps, targetCount) : [];
+        [rootNode, targets] = cloneAndWalk();
         adopted.parentNode?.replaceChild(rootNode, adopted);
       }
-    } else {
-      rootNode = cloneSkeleton(doc);
-      targets = targetCount > 0 ? walkTemplateNodes(rootNode, walkOps, targetCount) : [];
-    }
+    } else [rootNode, targets] = cloneAndWalk();
 
-    for (let i = 0; i < instructions.length; i++) {
-      const instr = instructions[i]!;
-      const target = targets[instr.i]!;
-      const k = instr.k;
-      const bind = <T>(c: () => T, a: (v: T) => void) => bindTemplateEffect(c, a);
-      if (k === "text") {
-        const tn = target as Text;
-        bind(() => instr.accessor(props), (v) => { const s = formatText(v); if (tn.data !== s) tn.data = s; });
-      } else if (k === "attr") bind(() => instr.accessor(props), (v) => applyAttrValue(target as Element, instr.name, v));
-      else if (k === "class") bind(() => classValueToString([instr.sc, ...instr.as.map((a: any) => a(props))]), (s) => applyClassString(target as Element, s));
-      else if (k === "style") {
-        let prev = new Set<string>();
-        bind(() => collectStyleObj(instr.ss, instr.as, props, false), (n) => { prev = applyStyleObject(target as Element, prev, n); });
-      } else if (k === "st") applyPropValue(target as Element, instr.name, instr.v);
-      else if (k === "prop") bind(() => instr.accessor(props), (v) => applyPropValue(target as Element, instr.name, v));
-      else if (k === "event") { if (!isSsr) delegateEvent(target as Element, instr.name, (ev) => instr.handler(props, ev)); }
-      else if (k === "ref") { if (!isSsr) { const c = instr.refCallback(target as Element, props); if (typeof c === "function") onCleanup(c); } }
-      else if (k === "child") mountChildAtAnchor(target as Comment, () => instr.accessor(props), hydrationRanges?.get(instr.i));
-      else if (k === "show") mountShowAtAnchor(target as Comment, () => instr.when(props), (v) => instr.render(v, props), instr.fallback ? () => instr.fallback!(props) : undefined, false, hydrationRanges?.get(instr.i));
-      else if (k === "for") mountTemplateForAnchor(target as Comment, () => instr.source(props), instr.options, props, hydrationRanges?.get(instr.i));
-    }
+    if (!getOwner() && instructions.length) {
+      const d = createRoot((dr) => (bindInstructions(props, targets, hydrationRanges, isSsr), dr));
+      if (!isSsr) registerUnownedDisposer(rootNode, d);
+    } else bindInstructions(props, targets, hydrationRanges, isSsr);
 
-    if (activeDevtoolsTemplateScope !== undefined && !isSsr) {
-      activeDevtoolsTemplateScope.attach(rootNode, templateName, rootBlueprint.tag);
-    }
-
+    if (activeDevtoolsTemplateScope && !isSsr) activeDevtoolsTemplateScope.attach(rootNode, templateName, rb.tag);
     return rootNode as R;
   };
 
-  const userSlotCount = instructions.reduce((acc, instr) => acc + (instr.k === "st" ? 0 : 1), 0);
-
-  const compiled: any = instantiate;
-  compiled.isTemplate = true;
-  compiled.slotCount = userSlotCount;
-  compiled.html = html;
-  compiled.walkOps = walkOps;
-  compiled.hasStructuralSlots = hasStructuralSlots;
-  if (templateName !== undefined) compiled.templateName = templateName;
-  return compiled as CompiledTemplate<P, R>;
+  return Object.assign(instantiate, {
+    isTemplate: true as const,
+    slotCount: instructions.filter((x) => x.k !== "st").length,
+    html,
+    walkOps,
+    hasStructuralSlots,
+    ...(templateName !== undefined ? { templateName } : {}),
+  }) as CompiledTemplate<P, R>;
 }
 
 /**

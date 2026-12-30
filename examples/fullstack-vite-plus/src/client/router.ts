@@ -16,8 +16,10 @@ export {
   ClientService,
   FeedbackService,
   RouterService,
+  WarmingService,
   type AppControls,
   type FeedbackHandle,
+  type IssueWarmingCoordinator,
   type PulseRouter,
 } from "./services.js";
 
@@ -33,9 +35,9 @@ export const pulseClientRouterDef = pulseRouterDef.withSurfaces(
   {
     queryTables: [filtersUrl],
     cache: {
-      parkMs: 60_000,
-      maxParked: 40,
-      prefetchTtlMs: 60_000,
+      parkMs: 120_000,
+      maxParked: 64,
+      prefetchTtlMs: 120_000,
       restoreScroll: true,
     },
   },

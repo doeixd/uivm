@@ -332,8 +332,10 @@ describe("Pulse full-stack edge-case & integration suite", () => {
     await waitFor(
       () =>
         tabA.rootEl.querySelectorAll("[data-issue-row]").length === 25 &&
+        tabA.rootEl.querySelector('[data-issue-row="solid-5796"] [data-comment-count]')?.textContent ===
+          "0" &&
         tabB.rootEl.querySelectorAll("[data-comment-id]").length === 2,
-      "initial tabA issues & tabB comments",
+      "initial tabA issues & commentCounts & tabB comments",
     );
 
     const countOf = (issueId: string) =>

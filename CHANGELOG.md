@@ -2,6 +2,20 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [0.6.0] - 2026-12-30
+
+### Added
+- Added transport pipelines, protocol helpers, binary codecs, and client and server transport entry points.
+- Added Effect socket, worker, and RPC integrations, plus Cloudflare D1 and Durable Object support.
+- Added prefetchMore(delta) for incremental loading and a mobile layout for DevTools.
+- Added progressive issue warming, lazy route loading, and batched control requests to the Pulse demo.
+
+### Performance and fixes
+- Released obsolete router attempts after navigation and reduced allocations when rendering reactive lists.
+- Combined queued priority updates for the same subscription and skipped redundant preload work.
+- Improved pagination, query optimization, reconnect handling, and compiler and hydration behavior.
+- Reduced DevTools history size by omitting query plans from mount events. Active plans remain available in the Queries tab.
+
 ## [0.5.0] - 2026-12-29
 
 Major compiler, template engine, query optimization, and navigation-scheduling release adding the new **`@doeixd/uivm-solid-compiler`** workspace (`@doeixd/uivm/solid-compiler` subpath — **17 tree-shakeable ESM subpaths**), **Template Engine v2**, **Automatic Whole-App Query Optimizer**, **RFC Issue #4 Priority Preload Scheduler & Progressive Transitions**, **Effect-style companion namespaces & class-tag aliases**, **`h.*` TypeScript inference overhaul**, and **4 new `tla-ts` formal models** (540 passing workspace tests + 19 Pulse full-stack E2E tests).

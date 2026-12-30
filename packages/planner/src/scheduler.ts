@@ -47,10 +47,7 @@ export interface WarmStatus {
 export class WarmError extends Error {
   readonly code: WarmReason | "aborted" | "deadline" | "disposed" | "unknown";
 
-  constructor(
-    code: WarmError["code"],
-    message: string,
-  ) {
+  constructor(code: WarmError["code"], message: string) {
     super(message);
     this.name = "WarmError";
     this.code = code;
@@ -202,17 +199,10 @@ export interface SchedulerInspectSnapshot {
 
 export const SCHEDULED_WINDOWS_CAPABILITY = "scheduledWindowsV1" as const;
 
+const PRIO_RANK: Record<Priority, number> = { critical: 3, "user-visible": 2, background: 1, idle: 0 };
+
 export function priorityRank(priority: Priority): number {
-  switch (priority) {
-    case "critical":
-      return 3;
-    case "user-visible":
-      return 2;
-    case "background":
-      return 1;
-    case "idle":
-      return 0;
-  }
+  return PRIO_RANK[priority];
 }
 
 export function maxPriority(a: Priority, b: Priority): Priority {
@@ -223,16 +213,16 @@ export function isForegroundPriority(priority: Priority): boolean {
   return priority === "critical" || priority === "user-visible";
 }
 
-export function isScheduledPreloadOptions(options: PreloadOptions | undefined): boolean {
-  if (!options) return false;
-  return (
-    options.priority !== undefined ||
-    options.strategy !== undefined ||
-    options.chunkSize !== undefined ||
-    options.maxRows !== undefined ||
-    options.signal !== undefined ||
-    options.deadlineMs !== undefined ||
-    options.fallback !== undefined
+export function isScheduledPreloadOptions(o: PreloadOptions | undefined): boolean {
+  return Boolean(
+    o &&
+      (o.priority !== undefined ||
+        o.strategy !== undefined ||
+        o.chunkSize !== undefined ||
+        o.maxRows !== undefined ||
+        o.signal !== undefined ||
+        o.deadlineMs !== undefined ||
+        o.fallback !== undefined),
   );
 }
 
@@ -255,15 +245,42 @@ function estBytes(v: unknown, d = 0): number {
   return n;
 }
 
+function deltaBytes(d: DeltaFrame["deltas"][number]): number {
+  let n = 42 + estBytes(d.value);
+  for (const s of d.path) n += s.length + 3;
+  return n;
+}
+
 export function estimateFrameBytes(frame: DeltaFrame): number {
   let n = 48 + frame.cutId.length + (frame.windowReady ? 64 : 0);
-  for (const d of frame.deltas) {
-    n += 42 + estBytes(d.value);
-    for (const s of d.path) n += s.length + 3;
-  }
+  for (const d of frame.deltas) n += deltaBytes(d);
   if (frame.capabilities) for (const c of frame.capabilities) n += c.length + 3;
   return n;
 }
+
+function retainedDeltaBytes(frame: DeltaFrame): number {
+  let n = 0;
+  for (const d of frame.deltas) {
+    const b = deltaBytes(d);
+    n += d.weight < 0 ? -b : b;
+  }
+  return n > 0 ? n + 48 + frame.cutId.length + (frame.windowReady ? 64 : 0) : n;
+}
+
+const normPosInt = (n: number): number => Math.max(1, Math.floor(n));
+const delIf = <K, V>(m: Map<K, V>, k: K, v: V): void => {
+  if (m.get(k) === v) m.delete(k);
+};
+
+export function compactObj<T extends Record<string, unknown>>(o: T): T {
+  for (const k in o) if (o[k] === undefined) delete o[k];
+  return o;
+}
+
+const gIdle = globalThis as unknown as {
+  requestIdleCallback?: (cb: (d: { didTimeout: boolean; timeRemaining(): number }) => void) => unknown;
+  cancelIdleCallback?: (h: unknown) => void;
+};
 
 export const defaultSchedulerClock: SchedulerClock = {
   now: () => Date.now(),
@@ -272,23 +289,11 @@ export const defaultSchedulerClock: SchedulerClock = {
     (t as { unref?: () => void }).unref?.();
     return t;
   },
-  clearTimeout(handle) {
-    clearTimeout(handle as ReturnType<typeof setTimeout>);
-  },
-  ...(typeof (globalThis as { requestIdleCallback?: unknown }).requestIdleCallback === "function"
+  clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  ...(typeof gIdle.requestIdleCallback === "function"
     ? {
-        requestIdleCallback(fn) {
-          return (globalThis as unknown as {
-            requestIdleCallback: (
-              cb: (d: { didTimeout: boolean; timeRemaining(): number }) => void,
-            ) => unknown;
-          }).requestIdleCallback(fn);
-        },
-        cancelIdleCallback(handle) {
-          (globalThis as unknown as {
-            cancelIdleCallback?: (h: unknown) => void;
-          }).cancelIdleCallback?.(handle);
-        },
+        requestIdleCallback: (fn) => gIdle.requestIdleCallback!(fn),
+        cancelIdleCallback: (h) => gIdle.cancelIdleCallback?.(h),
       }
     : {}),
 };
@@ -303,7 +308,17 @@ export interface SchedulerCutRuntime {
   getParamEpoch(): number;
   confirmedRowCount(): number;
   windowLimit(): number | undefined;
+  confirmedWindowState?(): {
+    readonly confirmedLimit?: number;
+    readonly hasMore: boolean;
+    readonly hasConfirmedFrame: boolean;
+    readonly exhausted: boolean;
+  };
+  pendingWindow?(): { readonly requestId: number; readonly requestedLimit: number; readonly priority: Priority } | undefined;
+  promotePendingWindow?(priority: Priority): void;
+  nextWindowRequestId(): number;
   requestWindowLimit(limit: number, requestId: number, priority: Priority): void;
+  requestHiddenWindowLimit?(limit: number, requestId: number, priority: Priority): void;
   sendPriority(priority: Priority): void;
   dispose(): void;
 }
@@ -333,1520 +348,118 @@ export type AdoptionOutcome =
       readonly hasMore?: boolean;
       readonly exhausted: boolean;
       readonly inFlightRequestId?: number;
+      readonly hadInFlightBackgroundWindow?: boolean;
       readonly wasParked: boolean;
     };
 
-interface InFlightGrant {
-  readonly requestId: number;
-  readonly requestedLimit?: number;
-  readonly paramEpoch: number;
-  readonly isInitial: boolean;
-  readonly usedWindow: boolean;
-  readonly countedInBgConcurrency: boolean;
+interface Grant {
+  readonly id: number;
+  readonly reqId: number;
+  readonly rLim?: number;
+  readonly prevLim?: number;
+  readonly epoch: number;
+  readonly init: boolean;
+  readonly win: boolean;
 }
 
-interface WarmCutRecord {
-  readonly key: string;
-  readonly view: ViewDef<any, any>;
-  readonly params: Params;
-  readonly sessionGeneration: number;
-  runtime?: SchedulerCutRuntime;
-  readonly jobs: Set<WarmJobRecord>;
-  inFlight?: InFlightGrant;
-  confirmedLimit?: number;
-  requestedLimit?: number;
-  confirmedRows: number;
-  hasMore?: boolean;
-  exhausted: boolean;
-  chunks: number;
-  bytes: number;
-  effectivePriority: Priority;
-  promoted: boolean;
-  parked: boolean;
-  parkedTimer?: unknown;
-  parkedExpiresAt?: number;
-  completedMaxTtlMs: number;
-  disposed: boolean;
-  idlePendingHandle?: { readonly handle: unknown; readonly isIdleApi: boolean };
+interface CutRec {
+  readonly k: string;
+  readonly v: ViewDef<any, any>;
+  readonly p: Params;
+  readonly gen: number;
+  readonly brw?: boolean;
+  rt?: SchedulerCutRuntime;
+  readonly jobs: Set<JobRec>;
+  fl?: Grant;
+  cLim?: number;
+  confirmedAtPark?: number;
+  rLim?: number;
+  cRows: number;
+  more?: boolean;
+  exh: boolean;
+  ch: number;
+  b: number;
+  tb?: number;
+  prio: Priority;
+  sPrio?: Priority;
+  prom: boolean;
+  pk: boolean;
+  pkT?: unknown;
+  pkExp?: number;
+  maxTtl: number;
+  disp: boolean;
+  idleH?: { readonly h: unknown; readonly api: boolean };
 }
 
-interface WarmJobRecord {
+interface JobRec {
   readonly id: string;
-  readonly cut: WarmCutRecord;
-  readonly view: ViewDef<any, any>;
-  readonly requestedPriority: Priority;
-  effectivePriority: Priority;
-  strategy: "eager" | "expand";
-  readonly chunkSize?: number;
-  readonly targetRows?: number;
-  readonly ttlMs: number;
-  readonly fallback: "eager" | "error";
-  manualPaused: boolean;
-  settled: boolean;
-  readonly queuedAt: number;
-  lastTransitionAt: number;
-  promotionReason?: string;
-  deadlineTimer?: unknown;
-  abortCleanup?: () => void;
-  statusValue: WarmStatus;
-  readonly statusListeners: Set<(status: WarmStatus) => void>;
-  resolveDone: (result: WarmResult) => void;
-  handle?: PreloadHandle;
+  readonly cut: CutRec;
+  readonly v: ViewDef<any, any>;
+  readonly rPrio: Priority;
+  ePrio: Priority;
+  strat: "eager" | "expand";
+  readonly chunk?: number;
+  readonly tgt?: number;
+  readonly ttl: number;
+  readonly fb: "eager" | "error";
+  paused: boolean;
+  done: boolean;
+  readonly qAt: number;
+  lAt: number;
+  pRsn?: string;
+  dlT?: unknown;
+  abOff?: () => void;
+  st: WarmStatus;
+  readonly stL: Set<(s: WarmStatus) => void>;
+  res: (r: WarmResult) => void;
 }
 
-interface HoldEntry {
-  readonly id: string;
-  readonly reason: string;
-  readonly priority: Priority;
-  readonly isWithPriority: boolean;
+interface HoldRec {
+  readonly rsn: string;
+  readonly prio: Priority;
+  readonly wp: boolean;
 }
 
-const MAX_TRACE_ENTRIES = 128;
+const MAX_TRACE = 128;
+const NO_WIN = `Server does not support "${SCHEDULED_WINDOWS_CAPABILITY}".`;
+const REASONS = new Set<string>(["manual", "foreground", "offline", "hidden", "budget", "backpressure", "capability"]);
 
-export class PreloadScheduler {
-  private readonly clock: SchedulerClock;
-  private readonly bgConcurrency: number;
-  private readonly defaultChunkSize: number;
-  private readonly resumeDelayMs: number;
-  private readonly maxBytesPerSecond: number;
-  private readonly maxBufferedBytes: number;
-  private readonly pauseWhenHidden: boolean;
-  private readonly respectSaveData: boolean;
-  private readonly cacheMaxViews: number;
-  private readonly cacheMaxBytes: number;
-
-  private sessionGeneration = 0;
-  private jobSeq = 0;
-  private requestSeq = 0;
-  private holdSeq = 0;
-  private disposed = false;
-
-  private readonly activeCutsByKey = new Map<string, WarmCutRecord>();
-  private readonly cutsByCutId = new Map<string, WarmCutRecord>();
-  private readonly parkedCuts = new Map<string, WarmCutRecord>();
-  private readonly queue: WarmCutRecord[] = [];
-  private readonly activeJobs = new Map<string, WarmJobRecord>();
-
-  private readonly activeHolds = new Map<string, HoldEntry>();
-  private resumeTimer?: unknown;
-  private refillTimer?: unknown;
-  private pumpScheduled = false;
-  private inFlightBgCount = 0;
-
-  private byteTokens: number;
-  private lastRefillAt: number;
-
-  private knownCapabilities?: Set<string>;
-  private scheduledWindowsUnsupported = false;
-
-  private prefetchedBytesUsed = 0;
-  private prefetchedBytesWasted = 0;
-  private totalBytesMeasured = 0;
-  private promotions = 0;
-  private evictions = 0;
-  private totalQueueDelayMs = 0;
-  private completedJobs = 0;
-  private readonly trace: SchedulerTraceEntry[] = [];
-
-  private visibilityCleanup?: () => void;
-
-  constructor(
-    private readonly host: SchedulerHost,
-    config: ClientSchedulerConfig = {},
-  ) {
-    this.clock = config.clock ?? defaultSchedulerClock;
-    this.bgConcurrency = Math.max(1, config.background?.concurrency ?? 1);
-    this.defaultChunkSize = Math.max(1, config.background?.chunkSize ?? 25);
-    this.resumeDelayMs = Math.max(0, config.background?.resumeDelayMs ?? 150);
-    this.maxBytesPerSecond =
-      config.background?.maxBytesPerSecond !== undefined && config.background.maxBytesPerSecond > 0
-        ? config.background.maxBytesPerSecond
-        : Number.POSITIVE_INFINITY;
-    this.maxBufferedBytes =
-      config.background?.maxBufferedBytes !== undefined && config.background.maxBufferedBytes > 0
-        ? config.background.maxBufferedBytes
-        : Number.POSITIVE_INFINITY;
-    this.pauseWhenHidden = config.idle?.pauseWhenHidden ?? true;
-    this.respectSaveData = config.idle?.respectSaveData ?? true;
-    this.cacheMaxViews = Math.max(1, config.cache?.maxViews ?? 12);
-    this.cacheMaxBytes =
-      config.cache?.maxBytes !== undefined && config.cache.maxBytes > 0
-        ? config.cache.maxBytes
-        : 32_000_000;
-
-    this.lastRefillAt = this.clock.now();
-    this.byteTokens = Number.isFinite(this.maxBytesPerSecond)
-      ? Math.max(this.maxBytesPerSecond, 64_000)
-      : Number.POSITIVE_INFINITY;
-
-    if (
-      this.pauseWhenHidden &&
-      typeof document !== "undefined" &&
-      typeof document.addEventListener === "function"
-    ) {
-      const onVis = () => {
-        if (this.disposed) return;
-        this.refreshSuspendedStatuses();
-        if (!this.isDocumentHidden()) this.schedulePump();
-      };
-      document.addEventListener("visibilitychange", onVis);
-      this.visibilityCleanup = () => document.removeEventListener("visibilitychange", onVis);
-    }
-  }
-
-  get generation(): number {
-    return this.sessionGeneration;
-  }
-
-  get parkedCount(): number {
-    return this.parkedCuts.size;
-  }
-
-  isUnadoptedWarmCut(cutId: string): boolean {
-    const cut = this.cutsByCutId.get(cutId);
-    return Boolean(cut && !cut.promoted && !cut.disposed);
-  }
-
-  // ---- Capabilities -------------------------------------------------------
-
-  recordServerCapabilities(capabilities: readonly string[] | undefined): void {
-    if (!capabilities) return;
-    this.knownCapabilities = new Set(capabilities);
-    this.scheduledWindowsUnsupported = !this.knownCapabilities.has(SCHEDULED_WINDOWS_CAPABILITY);
-  }
-
-  noteScheduledWindowsSupported(): void {
-    if (!this.knownCapabilities) this.knownCapabilities = new Set();
-    this.knownCapabilities.add(SCHEDULED_WINDOWS_CAPABILITY);
-    this.scheduledWindowsUnsupported = false;
-  }
-
-  private isScheduledWindowsKnownUnsupported(): boolean {
-    return (
-      this.scheduledWindowsUnsupported ||
-      (this.knownCapabilities !== undefined &&
-        !this.knownCapabilities.has(SCHEDULED_WINDOWS_CAPABILITY))
-    );
-  }
-
-  isScheduledWindowsUnsupported(): boolean {
-    return this.isScheduledWindowsKnownUnsupported();
-  }
-
-  // ---- Environment checks -------------------------------------------------
-
-  private isDocumentHidden(): boolean {
-    if (!this.pauseWhenHidden) return false;
-    return typeof document !== "undefined" && document.visibilityState === "hidden";
-  }
-
-  private isSaveDataEnabled(): boolean {
-    if (!this.respectSaveData) return false;
-    const nav = globalThis.navigator as
-      | { readonly connection?: { readonly saveData?: boolean } }
-      | undefined;
-    return nav?.connection?.saveData === true;
-  }
-
-  // ---- Foreground holds & priority scopes ---------------------------------
-
-  acquireHold(
-    reason: string,
-    priority: Priority = "user-visible",
-    isWithPriority = false,
-  ): () => void {
-    if (this.disposed) return () => {};
-    const id = `hold:${++this.holdSeq}`;
-    this.activeHolds.set(id, { id, reason, priority, isWithPriority });
-    this.cancelResumeTimer();
-    this.cancelPendingIdleCallbacks();
-    this.refreshSuspendedStatuses();
-
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      if (!this.activeHolds.delete(id)) return;
-      if (this.disposed) return;
-      if (this.activeHolds.size === 0) {
-        this.scheduleResumeAfterQuiet();
-      } else {
-        this.refreshSuspendedStatuses();
-      }
-    };
-  }
-
-  enterPriorityScope(priority: Priority): PriorityScopeHandle {
-    const id = `scope:${++this.holdSeq}`;
-    let active = true;
-    const releaseHold = isForegroundPriority(priority)
-      ? this.acquireHold("with-priority", priority, true)
-      : () => {};
-    return {
-      id,
-      priority,
-      get active() {
-        return active;
-      },
-      release: () => {
-        if (!active) return;
-        active = false;
-        releaseHold();
-      },
-    };
-  }
-
-  withPriority<T>(priority: Priority, fn: () => T): T {
-    const scope = this.enterPriorityScope(priority);
-    try {
-      const result = fn();
-      if (
-        result !== null &&
-        (typeof result === "object" || typeof result === "function") &&
-        typeof (result as unknown as PromiseLike<unknown>).then === "function"
-      ) {
-        return Promise.resolve(result).finally(() => scope.release()) as unknown as T;
-      }
-      scope.release();
-      return result;
-    } catch (error) {
-      scope.release();
-      throw error;
-    }
-  }
-
-  private activeWithPriorityHold(): HoldEntry | undefined {
-    let highest: HoldEntry | undefined;
-    for (const h of this.activeHolds.values()) {
-      if (!h.isWithPriority) continue;
-      if (!highest || priorityRank(h.priority) > priorityRank(highest.priority)) {
-        highest = h;
-      }
-    }
-    return highest;
-  }
-
-  onOnlineChange(online: boolean): void {
-    if (this.disposed) return;
-    this.refreshSuspendedStatuses();
-    if (online) {
-      this.schedulePump();
-    }
-  }
-
-  private cancelResumeTimer(): void {
-    if (this.resumeTimer !== undefined) {
-      this.clock.clearTimeout(this.resumeTimer);
-      this.resumeTimer = undefined;
-    }
-  }
-
-  private scheduleResumeAfterQuiet(): void {
-    this.cancelResumeTimer();
-    if (this.disposed) return;
-    if (this.resumeDelayMs <= 0) {
-      this.refreshSuspendedStatuses();
-      this.schedulePump();
-      return;
-    }
-    this.resumeTimer = this.clock.setTimeout(() => {
-      this.resumeTimer = undefined;
-      if (this.disposed) return;
-      if (this.activeHolds.size > 0) return;
-      this.refreshSuspendedStatuses();
-      this.pump();
-    }, this.resumeDelayMs);
-  }
-
-  private cancelPendingIdleCallbacks(): void {
-    for (const cut of this.activeCutsByKey.values()) {
-      this.cancelCutIdleCallback(cut);
-    }
-  }
-
-  private cancelCutIdleCallback(cut: WarmCutRecord): void {
-    const pending = cut.idlePendingHandle;
-    if (!pending) return;
-    cut.idlePendingHandle = undefined;
-    if (pending.isIdleApi && this.clock.cancelIdleCallback) {
-      this.clock.cancelIdleCallback(pending.handle);
-    } else {
-      this.clock.clearTimeout(pending.handle);
-    }
-    if (
-      !cut.disposed &&
-      !cut.promoted &&
-      !cut.inFlight &&
-      cut.jobs.size > 0 &&
-      cut.sessionGeneration === this.sessionGeneration &&
-      this.activeCutsByKey.get(cut.key) === cut &&
-      !this.queue.includes(cut)
-    ) {
-      this.queue.push(cut);
-    }
-  }
-
-  // ---- Byte budget token bucket -------------------------------------------
-
-  private refillTokens(): void {
-    if (!Number.isFinite(this.maxBytesPerSecond)) return;
-    const now = this.clock.now();
-    const elapsedMs = Math.max(0, now - this.lastRefillAt);
-    this.lastRefillAt = now;
-    const burst = Math.max(this.maxBytesPerSecond, 64_000);
-    this.byteTokens = Math.min(burst, this.byteTokens + (elapsedMs / 1000) * this.maxBytesPerSecond);
-  }
-
-  private chargeBytes(bytes: number): void {
-    if (!Number.isFinite(this.maxBytesPerSecond)) return;
-    this.refillTokens();
-    this.byteTokens -= bytes;
-  }
-
-  private scheduleRefillWakeup(): void {
-    if (this.refillTimer !== undefined || !Number.isFinite(this.maxBytesPerSecond) || this.disposed) {
-      return;
-    }
-    this.refillTokens();
-    if (this.byteTokens > 0) return;
-    const waitMs = Math.max(1, Math.ceil((-this.byteTokens / this.maxBytesPerSecond) * 1000));
-    this.refillTimer = this.clock.setTimeout(() => {
-      this.refillTimer = undefined;
-      if (this.disposed) return;
-      this.refillTokens();
-      this.refreshSuspendedStatuses();
-      this.pump();
-    }, waitMs);
-  }
-
-  private totalRetainedWarmBytes(): number {
-    let total = 0;
-    for (const cut of this.activeCutsByKey.values()) {
-      if (!cut.promoted && !cut.disposed) total += cut.bytes;
-    }
-    for (const cut of this.parkedCuts.values()) {
-      if (!cut.promoted && !cut.disposed && !this.activeCutsByKey.has(cut.key)) {
-        total += cut.bytes;
-      }
-    }
-    return total;
-  }
-
-  // ---- Trace helper -------------------------------------------------------
-
-  private recordTrace(entry: Omit<SchedulerTraceEntry, "timestamp">): void {
-    if (this.trace.length >= MAX_TRACE_ENTRIES) this.trace.shift();
-    this.trace.push({ timestamp: this.clock.now(), ...entry });
-  }
-
-  // ---- Public scheduled preload entry -------------------------------------
-
-  schedulePreload(
+export interface PreloadScheduler {
+  readonly generation: number;
+  readonly parkedCount: number;
+  isUnadoptedWarmCut(cutId: string): boolean;
+  isParkedCut(cutId: string): boolean;
+  recordServerCapabilities(capabilities: readonly string[] | undefined): void;
+  noteScheduledWindowsSupported(): void;
+  isScheduledWindowsUnsupported(): boolean;
+  acquireHold(reason: string, priority?: Priority, isWithPriority?: boolean): () => void;
+  enterPriorityScope(priority: Priority): PriorityScopeHandle;
+  withPriority<T>(priority: Priority, fn: () => T): T;
+  onOnlineChange(online: boolean): void;
+  createSettledHandle(
     view: ViewDef<any, any>,
-    params: Params,
-    options: PreloadOptions = {},
-  ): PreloadHandle {
-    const id = `warm:${++this.jobSeq}`;
-    const now = this.clock.now();
-    const key = this.host.canonicalKey(view.name, params);
-    const requestedPriority: Priority = options.priority ?? "background";
-    const strategy: "eager" | "expand" =
-      options.strategy ??
-      (options.chunkSize !== undefined || options.maxRows !== undefined ? "expand" : "eager");
-    const declaredLimit = view.plan.server.limit?.count;
-    const rawTarget = options.maxRows ?? declaredLimit;
-    const targetRows =
-      rawTarget !== undefined && declaredLimit !== undefined
-        ? Math.min(rawTarget, declaredLimit)
-        : rawTarget;
-    const chunkSize =
-      strategy === "expand"
-        ? Math.max(1, Math.floor(options.chunkSize ?? this.defaultChunkSize))
-        : undefined;
-    const ttlMs = options.ttlMs ?? 30_000;
-    const fallback = options.fallback ?? "error";
-
-    // Check immediate failure/abort conditions BEFORE touching any cuts
-    if (options.signal?.aborted) {
-      return this.createImmediateSettledHandle(
-        id,
-        view,
-        { state: "cancelled", loadedRows: 0, ...(targetRows !== undefined ? { targetRows } : {}), chunks: 0, inFlight: false },
-        { state: "cancelled", reason: "aborted" },
-      );
-    }
-
-    if (strategy === "expand") {
-      if (view.plan.serverAggregate || (view as { opaque?: boolean }).opaque === true) {
-        const err = new WarmError(
-          "capability",
-          `View "${view.name}" does not support strategy "expand" (aggregate or opaque view).`,
-        );
-        return this.createImmediateSettledHandle(
-          id,
-          view,
-          {
-            state: "failed",
-            reason: "capability",
-            loadedRows: 0,
-            ...(targetRows !== undefined ? { targetRows } : {}),
-            chunks: 0,
-            inFlight: false,
-          },
-          { state: "failed", error: err },
-        );
-      }
-      if (this.isScheduledWindowsKnownUnsupported() && fallback !== "eager") {
-        const err = new WarmError(
-          "capability",
-          `Server does not advertise "${SCHEDULED_WINDOWS_CAPABILITY}" capability for chunked expansion.`,
-        );
-        return this.createImmediateSettledHandle(
-          id,
-          view,
-          {
-            state: "failed",
-            reason: "capability",
-            loadedRows: 0,
-            ...(targetRows !== undefined ? { targetRows } : {}),
-            chunks: 0,
-            inFlight: false,
-          },
-          { state: "failed", error: err },
-        );
-      }
-    }
-
-    // Check if an already-parked warm cut satisfies this request!
-    const existingParked = this.parkedCuts.get(key);
-    let cut = this.activeCutsByKey.get(key);
-    let remainingParkedTtlMs = 0;
-    if (!cut && existingParked && !existingParked.disposed && existingParked.sessionGeneration === this.sessionGeneration) {
-      // Refresh LRU position & preserve remaining parked TTL
-      remainingParkedTtlMs =
-        existingParked.parkedExpiresAt !== undefined
-          ? Math.max(0, existingParked.parkedExpiresAt - now)
-          : 0;
-      this.parkedCuts.delete(key);
-      if (existingParked.parkedTimer !== undefined) {
-        this.clock.clearTimeout(existingParked.parkedTimer);
-        existingParked.parkedTimer = undefined;
-      }
-      existingParked.parked = false;
-      existingParked.completedMaxTtlMs = Math.max(existingParked.completedMaxTtlMs, remainingParkedTtlMs);
-      cut = existingParked;
-      this.activeCutsByKey.set(key, cut);
-    }
-
-    if (!cut) {
-      cut = {
-        key,
-        view,
-        params,
-        sessionGeneration: this.sessionGeneration,
-        jobs: new Set(),
-        confirmedRows: 0,
-        exhausted: false,
-        chunks: 0,
-        bytes: 0,
-        effectivePriority: requestedPriority,
-        promoted: false,
-        parked: false,
-        completedMaxTtlMs: 0,
-        disposed: false,
-      };
-      this.activeCutsByKey.set(key, cut);
-    }
-
-    let resolveDone!: (result: WarmResult) => void;
-    const rawDone = new Promise<WarmResult>((resolve) => {
-      resolveDone = resolve;
-    });
-
-    const effectiveStrategy: "eager" | "expand" =
-      strategy === "expand" && this.isScheduledWindowsKnownUnsupported() && fallback === "eager"
-        ? "eager"
-        : strategy;
-
-    const job: WarmJobRecord = {
-      id,
-      cut,
-      view,
-      requestedPriority,
-      effectivePriority: requestedPriority,
-      strategy: effectiveStrategy,
-      ...(chunkSize !== undefined ? { chunkSize } : {}),
-      ...(targetRows !== undefined ? { targetRows } : {}),
-      ttlMs,
-      fallback,
-      manualPaused: false,
-      settled: false,
-      queuedAt: now,
-      lastTransitionAt: now,
-      statusValue: {
-        state: "queued",
-        loadedRows: cut.confirmedRows,
-        ...(targetRows !== undefined ? { targetRows } : {}),
-        chunks: cut.chunks,
-        ...(cut.bytes > 0 ? { bytes: cut.bytes } : {}),
-        inFlight: Boolean(cut.inFlight),
-        ...(cut.hasMore !== undefined ? { hasMore: cut.hasMore } : {}),
-      },
-      statusListeners: new Set(),
-      resolveDone,
-    };
-
-    const statusLive = createLiveValue<WarmStatus>(
-      () => job.statusValue,
-      (listener) => {
-        job.statusListeners.add(listener);
-        return () => job.statusListeners.delete(listener);
-      },
-    );
-
-    const checkSelfDeadlock = () => {
-      if (job.settled || job.manualPaused) return;
-      const withPrio = this.activeWithPriorityHold();
-      if (!withPrio) return;
-      if (!isForegroundPriority(job.effectivePriority)) {
-        job.effectivePriority = withPrio.priority;
-        job.promotionReason = "with-priority-dependency";
-        this.recomputeCutPriority(job.cut);
-        this.traceJob(job, "promoted", "with-priority-dependency");
-        this.schedulePump();
-      }
-    };
-
-    // Wrap `done` so awaiting `job.done` inside `client.withPriority(...)` detects and resolves self-deadlock!
-    const doneWrapper: Promise<WarmResult> = {
-      [Symbol.toStringTag]: "Promise",
-      then(onfulfilled, onrejected) {
-        checkSelfDeadlock();
-        return rawDone.then(onfulfilled, onrejected);
-      },
-      catch(onrejected) {
-        checkSelfDeadlock();
-        return rawDone.catch(onrejected);
-      },
-      finally(onfinally) {
-        checkSelfDeadlock();
-        return rawDone.finally(onfinally);
-      },
-    };
-
-    const cancelFn = (reason = "manual") => {
-      this.cancelJob(job, reason);
-    };
-
-    const handle: PreloadHandle = Object.assign(
-      () => cancelFn("manual"),
-      {
-        id,
-        status: statusLive,
-        pause: () => this.pauseJob(job),
-        resume: () => this.resumeJob(job),
-        cancel: cancelFn,
-        get done(): Promise<WarmResult> {
-          checkSelfDeadlock();
-          return doneWrapper;
-        },
-      },
-    );
-    job.handle = handle;
-
-    cut.jobs.add(job);
-    this.activeJobs.set(id, job);
-    this.recomputeCutPriority(cut);
-    this.recordTrace({ jobId: id, view: view.name, event: "queued" });
-
-    // Wire AbortSignal
-    if (options.signal) {
-      const onAbort = () => this.cancelJob(job, "aborted");
-      options.signal.addEventListener("abort", onAbort, { once: true });
-      job.abortCleanup = () => options.signal!.removeEventListener("abort", onAbort);
-    }
-
-    // Wire deadlineMs
-    if (options.deadlineMs !== undefined && Number.isFinite(options.deadlineMs) && options.deadlineMs >= 0) {
-      job.deadlineTimer = this.clock.setTimeout(() => {
-        job.deadlineTimer = undefined;
-        if (!job.settled) this.cancelJob(job, "deadline");
-      }, options.deadlineMs);
-    }
-
-    // If the cut already satisfies this job, settle immediately!
-    if (cut.runtime && !cut.inFlight) {
-      const alreadyDone =
-        cut.exhausted ||
-        (targetRows !== undefined &&
-          cut.confirmedLimit !== undefined &&
-          cut.confirmedLimit >= targetRows);
-      if (alreadyDone) {
-        const reason: "target" | "exhausted" = cut.exhausted ? "exhausted" : "target";
-        this.settleJob(job, { state: "completed", reason }, this.makeStatus(job, "completed", false));
-        const effectiveTtlMs = Math.max(remainingParkedTtlMs, ttlMs);
-        if (cut.jobs.size === 0) {
-          this.maybeParkOrReleaseCut(cut, effectiveTtlMs);
-        } else {
-          cut.completedMaxTtlMs = Math.max(cut.completedMaxTtlMs, effectiveTtlMs);
-        }
-        return handle;
-      }
-    }
-
-    // Update initial status if currently blocked (e.g. foreground hold / offline / hidden)
-    const initialBlock = this.blockerReasonForJob(job);
-    if (initialBlock) {
-      this.updateJobStatus(job, {
-        ...job.statusValue,
-        state: "suspended",
-        reason: initialBlock,
-      });
-    }
-
-    if (!this.queue.includes(cut)) {
-      this.queue.push(cut);
-    }
-    this.schedulePump();
-    return handle;
-  }
-
-  private createImmediateSettledHandle(
-    id: string,
-    view: ViewDef<any, any>,
-    status: WarmStatus,
+    state: "completed" | "cancelled" | "failed",
     result: WarmResult,
-  ): PreloadHandle {
-    const done = Promise.resolve(result);
-    const statusLive = createLiveValue<WarmStatus>(
-      () => status,
-      () => () => {},
-    );
-    this.recordTrace({
-      jobId: id,
-      view: view.name,
-      event: result.state === "failed" ? "failed" : "cancelled",
-      ...(status.reason ? { reason: status.reason } : {}),
-    });
-    return Object.assign(() => {}, {
-      id,
-      status: statusLive,
-      pause() {},
-      resume() {},
-      cancel() {},
-      done,
-    });
-  }
-
-  // ---- Job controls -------------------------------------------------------
-
-  private pauseJob(job: WarmJobRecord): void {
-    if (job.settled || job.manualPaused) return;
-    job.manualPaused = true;
-    this.recomputeCutPriority(job.cut);
-    this.updateJobStatus(job, {
-      ...job.statusValue,
-      state: "suspended",
-      reason: "manual",
-      inFlight: Boolean(job.cut.inFlight),
-    });
-    this.traceJob(job, "suspended", "manual");
-  }
-
-  private resumeJob(job: WarmJobRecord): void {
-    if (job.settled || !job.manualPaused) return;
-    job.manualPaused = false;
-    this.recomputeCutPriority(job.cut);
-    const block = this.blockerReasonForJob(job);
-    if (block) {
-      this.updateJobStatus(job, {
-        ...job.statusValue,
-        state: "suspended",
-        reason: block,
-        inFlight: Boolean(job.cut.inFlight),
-      });
-    } else {
-      this.updateJobStatus(job, {
-        ...job.statusValue,
-        state: job.cut.inFlight ? "running" : "queued",
-        inFlight: Boolean(job.cut.inFlight),
-      });
-      this.traceJob(job, "resumed");
-      if (!this.queue.includes(job.cut)) this.queue.push(job.cut);
-      this.schedulePump();
-    }
-  }
-
-  private cancelJob(job: WarmJobRecord, reason: string): void {
-    if (job.settled) return;
-    const cut = job.cut;
-    this.settleJob(job, { state: "cancelled", reason }, this.makeStatus(job, "cancelled", false));
-    this.traceJob(job, "cancelled", reason);
-
-    // If cut was already promoted to a visible foreground view, NEVER touch or dispose it!
-    if (cut.promoted || (cut.runtime && this.host.hasForegroundLease(cut.runtime.cutId))) {
-      return;
-    }
-
-    // Only dispose the physical cut if NO remaining active jobs hold a lease on it
-    if (cut.jobs.size === 0 && !cut.parked) {
-      if (cut.completedMaxTtlMs > 0 && cut.runtime) {
-        this.maybeParkOrReleaseCut(cut, cut.completedMaxTtlMs);
-      } else {
-        this.disposeCut(cut, true);
-      }
-      this.schedulePump();
-    } else {
-      this.recomputeCutPriority(cut);
-    }
-  }
-
-  private settleJob(job: WarmJobRecord, result: WarmResult, finalStatus: WarmStatus): void {
-    if (job.settled) return;
-    job.settled = true;
-    if (job.deadlineTimer !== undefined) {
-      this.clock.clearTimeout(job.deadlineTimer);
-      job.deadlineTimer = undefined;
-    }
-    if (job.abortCleanup) {
-      job.abortCleanup();
-      job.abortCleanup = undefined;
-    }
-    job.cut.jobs.delete(job);
-    this.activeJobs.delete(job.id);
-    if (result.state === "completed") this.completedJobs += 1;
-    this.updateJobStatus(job, finalStatus);
-    job.statusListeners.clear();
-    job.resolveDone(result);
-  }
-
-  private updateJobStatus(job: WarmJobRecord, next: WarmStatus): void {
-    const prev = job.statusValue;
-    if (
-      prev.state === next.state &&
-      prev.reason === next.reason &&
-      prev.loadedRows === next.loadedRows &&
-      prev.targetRows === next.targetRows &&
-      prev.chunks === next.chunks &&
-      prev.bytes === next.bytes &&
-      prev.inFlight === next.inFlight &&
-      prev.hasMore === next.hasMore
-    ) {
-      return;
-    }
-    job.statusValue = next;
-    job.lastTransitionAt = this.clock.now();
-    for (const listener of [...job.statusListeners]) {
-      try {
-        listener(next);
-      } catch {
-        /* ignore subscriber errors */
-      }
-    }
-  }
-
-  private recomputeCutPriority(cut: WarmCutRecord): void {
-    let best: Priority | undefined;
-    for (const j of cut.jobs) {
-      if (j.settled || j.manualPaused) continue;
-      best = best ? maxPriority(best, j.effectivePriority) : j.effectivePriority;
-    }
-    if (!best) return;
-    const prev = cut.effectivePriority;
-    cut.effectivePriority = best;
-    if (cut.idlePendingHandle && priorityRank(best) > priorityRank("idle")) {
-      this.cancelCutIdleCallback(cut);
-    }
-    if (cut.runtime && !cut.promoted && priorityRank(best) > priorityRank(prev)) {
-      cut.runtime.sendPriority(best);
-    }
-  }
-
-  // ---- Blocker evaluation -------------------------------------------------
-
-  private traceJob(
-    job: WarmJobRecord,
-    event: SchedulerTraceEntry["event"],
-    reason?: string,
-    requestId?: number,
-  ): void {
-    this.recordTrace({
-      jobId: job.id,
-      view: job.view.name,
-      event,
-      ...(reason ? { reason } : {}),
-      ...(job.cut.runtime ? { cutId: job.cut.runtime.cutId } : {}),
-      ...(requestId !== undefined ? { requestId } : {}),
-    });
-  }
-
-  private makeStatus(
-    job: WarmJobRecord,
-    state: WarmState,
-    inFlight: boolean,
     reason?: WarmReason,
-    opts?: { readonly chunks?: number; readonly bytes?: number; readonly hasMore?: boolean },
-  ): WarmStatus {
-    const cut = job.cut;
-    const bytes = opts?.bytes ?? cut.bytes;
-    const hasMore = opts && "hasMore" in opts ? opts.hasMore : cut.hasMore;
-    return {
-      state,
-      ...(reason ? { reason } : {}),
-      loadedRows: cut.confirmedRows,
-      ...(job.targetRows !== undefined ? { targetRows: job.targetRows } : {}),
-      chunks: opts?.chunks ?? cut.chunks,
-      ...(bytes > 0 || opts?.bytes !== undefined ? { bytes } : {}),
-      inFlight,
-      ...(hasMore !== undefined ? { hasMore } : {}),
-    };
-  }
-
-  private retainedBytesIfBounded(): number {
-    return Number.isFinite(this.maxBufferedBytes) ? this.totalRetainedWarmBytes() : 0;
-  }
-
-  private blockerReasonForJob(job: WarmJobRecord, retainedBytes?: number): WarmReason | undefined {
-    if (job.manualPaused) return "manual";
-    if (!this.host.isOnline()) return "offline";
-    if (isForegroundPriority(job.effectivePriority)) return undefined;
-    if (this.activeHolds.size > 0 || this.resumeTimer !== undefined) return "foreground";
-    if (job.effectivePriority === "idle") {
-      if (this.isDocumentHidden()) return "hidden";
-      if (this.isSaveDataEnabled()) return "budget";
-    }
-    if (Number.isFinite(this.maxBytesPerSecond)) {
-      this.refillTokens();
-      if (this.byteTokens <= 0) return "budget";
-    }
-    if (Number.isFinite(this.maxBufferedBytes) && (retainedBytes ?? this.totalRetainedWarmBytes()) >= this.maxBufferedBytes) {
-      return "budget";
-    }
-    return undefined;
-  }
-
-  private refreshSuspendedStatuses(retainedBytes = this.retainedBytesIfBounded()): void {
-    for (const job of this.activeJobs.values()) {
-      if (job.settled) continue;
-      if (job.cut.inFlight) continue;
-      const reason = this.blockerReasonForJob(job, retainedBytes);
-      if (reason) {
-        if (job.statusValue.state !== "suspended" || job.statusValue.reason !== reason) {
-          this.updateJobStatus(job, {
-            ...job.statusValue,
-            state: "suspended",
-            reason,
-            inFlight: false,
-          });
-          this.traceJob(job, "suspended", reason);
-        }
-      } else if (job.statusValue.state === "suspended") {
-        this.updateJobStatus(job, this.makeStatus(job, "queued", false));
-        this.traceJob(job, "resumed");
-      }
-    }
-  }
-
-  // ---- Scheduling pump (round-robin + aging + idle callback) --------------
-
-  private schedulePump(): void {
-    if (this.disposed || this.pumpScheduled) return;
-    this.pumpScheduled = true;
-    queueMicrotask(() => {
-      this.pumpScheduled = false;
-      if (!this.disposed) this.pump();
-    });
-  }
-
-  private pump(): void {
-    if (this.disposed) return;
-    this.refillTokens();
-
-    let retainedBytes = this.retainedBytesIfBounded();
-    if (Number.isFinite(this.maxBufferedBytes)) {
-      while (retainedBytes >= this.maxBufferedBytes && this.parkedCuts.size > 0) {
-        const oldest = this.parkedCuts.entries().next().value;
-        if (!oldest) break;
-        const cut = oldest[1];
-        const b = !cut.promoted && !cut.disposed ? cut.bytes : 0;
-        this.evictParkedEntry(oldest[0], cut, true);
-        if (cut.disposed || this.activeCutsByKey.get(cut.key) !== cut) retainedBytes = Math.max(0, retainedBytes - b);
-      }
-    }
-
-    this.refreshSuspendedStatuses(retainedBytes);
-
-    while (!this.disposed) {
-      const next = this.selectNextDispatchableCut(retainedBytes);
-      if (!next) break;
-      const { cut, priority } = next;
-
-      if (priority === "idle") {
-        if (cut.idlePendingHandle) break;
-        const gen = this.sessionGeneration;
-        const runIdle = () => {
-          cut.idlePendingHandle = undefined;
-          if (this.disposed || gen !== this.sessionGeneration) return;
-          if (cut.disposed || cut.promoted || cut.inFlight) return;
-          const idleRetained = this.retainedBytesIfBounded();
-          const eligiblePriority = this.isCutEligibleNow(cut, idleRetained);
-          if (!eligiblePriority) {
-            if (
-              cut.jobs.size > 0 &&
-              this.activeCutsByKey.get(cut.key) === cut &&
-              !this.queue.includes(cut)
-            ) {
-              this.queue.push(cut);
-            }
-            this.refreshSuspendedStatuses(idleRetained);
-            return;
-          }
-          this.dispatchCut(cut, eligiblePriority);
-          this.schedulePump();
-        };
-        if (this.clock.requestIdleCallback) {
-          const handle = this.clock.requestIdleCallback(() => runIdle());
-          cut.idlePendingHandle = { handle, isIdleApi: true };
-        } else {
-          const handle = this.clock.setTimeout(runIdle, 0);
-          cut.idlePendingHandle = { handle, isIdleApi: false };
-        }
-        // Only schedule one idle callback per pump tick when concurrency is tight
-        break;
-      }
-
-      const bytesBefore = cut.bytes;
-      this.dispatchCut(cut, priority);
-      if (cut.disposed && bytesBefore > 0) {
-        retainedBytes = Math.max(0, retainedBytes - bytesBefore);
-      }
-    }
-
-    // If blocked on byte tokens, schedule automatic refill wakeup
-    if (Number.isFinite(this.maxBytesPerSecond) && this.byteTokens <= 0 && this.queue.length > 0) {
-      this.scheduleRefillWakeup();
-    }
-  }
-
-  private eligibleJobsOf(cut: WarmCutRecord): WarmJobRecord[] {
-    const out: WarmJobRecord[] = [];
-    for (const j of cut.jobs) {
-      if (!j.settled && !j.manualPaused) out.push(j);
-    }
-    return out;
-  }
-
-  private isCutEligibleNow(cut: WarmCutRecord, retainedBytes?: number): Priority | undefined {
-    if (cut.disposed || cut.promoted || cut.inFlight) return undefined;
-    if (cut.sessionGeneration !== this.sessionGeneration) return undefined;
-    const eligible = this.eligibleJobsOf(cut);
-    if (eligible.length === 0) return undefined;
-    let best: Priority = eligible[0]!.effectivePriority;
-    for (let i = 1; i < eligible.length; i++) {
-      best = maxPriority(best, eligible[i]!.effectivePriority);
-    }
-    if (!this.host.isOnline()) return undefined;
-    if (isForegroundPriority(best)) return best;
-    if (this.activeHolds.size > 0 || this.resumeTimer !== undefined) return undefined;
-    if (this.inFlightBgCount >= this.bgConcurrency) return undefined;
-    if (best === "idle" && (this.isDocumentHidden() || this.isSaveDataEnabled())) return undefined;
-    if (Number.isFinite(this.maxBytesPerSecond) && this.byteTokens <= 0) return undefined;
-    if (Number.isFinite(this.maxBufferedBytes)) {
-      const retained = retainedBytes ?? this.totalRetainedWarmBytes();
-      if (retained >= this.maxBufferedBytes) return undefined;
-    }
-    return best;
-  }
-
-  private selectNextDispatchableCut(
-    retainedBytes: number,
-  ):
-    | { readonly cut: WarmCutRecord; readonly priority: Priority }
-    | undefined {
-    const now = this.clock.now();
-    let bestIdx = -1;
-    let bestScore = -Infinity;
-    let bestPriority: Priority = "idle";
-
-    // Clean out dead entries while scanning
-    for (let i = this.queue.length - 1; i >= 0; i--) {
-      const c = this.queue[i]!;
-      if (c.disposed || c.promoted || c.jobs.size === 0) {
-        this.queue.splice(i, 1);
-      }
-    }
-
-    for (let i = 0; i < this.queue.length; i++) {
-      const cut = this.queue[i]!;
-      if (cut.idlePendingHandle) continue;
-      const prio = this.isCutEligibleNow(cut, retainedBytes);
-      if (!prio) continue;
-
-      // Priority class dominates; within same class, FIFO round-robin + aging
-      let oldestQueuedAt = now;
-      for (const j of cut.jobs) {
-        if (!j.settled && !j.manualPaused && j.queuedAt < oldestQueuedAt) {
-          oldestQueuedAt = j.queuedAt;
-        }
-      }
-      const ageMs = Math.max(0, now - oldestQueuedAt);
-      const agingBoost = Math.min(500, ageMs / 10);
-      const score = priorityRank(prio) * 100_000 + agingBoost - i;
-      if (score > bestScore) {
-        bestScore = score;
-        bestIdx = i;
-        bestPriority = prio;
-      }
-    }
-
-    if (bestIdx < 0) return undefined;
-    const [cut] = this.queue.splice(bestIdx, 1);
-    return { cut: cut!, priority: bestPriority };
-  }
-
-  private dispatchCut(cut: WarmCutRecord, priority: Priority): void {
-    const eligible = this.eligibleJobsOf(cut);
-    if (eligible.length === 0) return;
-
-    const now = this.clock.now();
-    const expandJobs = eligible.filter((j) => j.strategy === "expand");
-    const wantExpand = expandJobs.length > 0;
-
-    // Re-check capability right before first dispatch
-    if (wantExpand && !cut.runtime && this.isScheduledWindowsKnownUnsupported()) {
-      for (const j of expandJobs) {
-        if (j.fallback === "eager") {
-          j.strategy = "eager";
-        } else {
-          this.failJob(
-            j,
-            "capability",
-            `Server does not advertise "${SCHEDULED_WINDOWS_CAPABILITY}" capability.`,
-          );
-        }
-      }
-      if (this.eligibleJobsOf(cut).length === 0) {
-        if (cut.jobs.size === 0 && !cut.promoted) this.disposeCut(cut, false);
-        return;
-      }
-    }
-
-    const activeEligible = this.eligibleJobsOf(cut);
-    const activeExpand = activeEligible.filter((j) => j.strategy === "expand");
-    const useExpand = activeExpand.length > 0;
-
-    let desiredTarget: number | undefined;
-    let effectiveChunk = this.defaultChunkSize;
-    if (useExpand) {
-      effectiveChunk = Number.POSITIVE_INFINITY;
-      for (const j of activeExpand) {
-        if (j.chunkSize !== undefined && j.chunkSize < effectiveChunk) {
-          effectiveChunk = j.chunkSize;
-        }
-        if (j.targetRows !== undefined) {
-          desiredTarget = desiredTarget === undefined ? j.targetRows : Math.max(desiredTarget, j.targetRows);
-        }
-      }
-      if (!Number.isFinite(effectiveChunk)) effectiveChunk = this.defaultChunkSize;
-    }
-
-    const countedInBg = !isForegroundPriority(priority);
-    const reqId = ++this.requestSeq;
-
-    if (!cut.runtime) {
-      const firstLimit = useExpand
-        ? desiredTarget !== undefined
-          ? Math.min(effectiveChunk, desiredTarget)
-          : effectiveChunk
-        : cut.view.plan.server.limit?.count;
-      const usedWindow = useExpand && firstLimit !== undefined;
-
-      cut.inFlight = {
-        requestId: reqId,
-        ...(firstLimit !== undefined ? { requestedLimit: firstLimit } : {}),
-        paramEpoch: 0,
-        isInitial: true,
-        usedWindow,
-        countedInBgConcurrency: countedInBg,
-      };
-      if (countedInBg) this.inFlightBgCount += 1;
-
-      const runtime = this.host.createWarmRuntime(cut.view, cut.params, {
-        priority,
-        ...(usedWindow ? { window: { requestId: reqId, limit: firstLimit } } : {}),
-      });
-      cut.runtime = runtime;
-      this.cutsByCutId.set(runtime.cutId, cut);
-
-      for (const j of activeEligible) {
-        this.totalQueueDelayMs += Math.max(0, now - j.queuedAt);
-        this.updateJobStatus(j, this.makeStatus(j, "running", true));
-        this.traceJob(j, "dispatched", undefined, reqId);
-      }
-
-      // Local-only views have no remote round-trip: settle immediately!
-      if (!runtime.remote) {
-        this.completeLocalWarmCut(cut);
-      }
-    } else {
-      const baseConfirmed = cut.confirmedLimit ?? cut.confirmedRows;
-      const nextLimit = useExpand
-        ? desiredTarget !== undefined
-          ? Math.min(baseConfirmed + effectiveChunk, desiredTarget)
-          : baseConfirmed + effectiveChunk
-        : (cut.view.plan.server.limit?.count ?? 0);
-      const paramEpoch = cut.runtime.getParamEpoch();
-
-      cut.inFlight = {
-        requestId: reqId,
-        ...(nextLimit > 0 ? { requestedLimit: nextLimit } : {}),
-        paramEpoch,
-        isInitial: false,
-        usedWindow: true,
-        countedInBgConcurrency: countedInBg,
-      };
-      if (countedInBg) this.inFlightBgCount += 1;
-
-      cut.runtime.requestWindowLimit(nextLimit, reqId, priority);
-
-      for (const j of activeEligible) {
-        this.updateJobStatus(j, this.makeStatus(j, "running", true));
-        this.traceJob(j, "dispatched", undefined, reqId);
-      }
-    }
-  }
-
-  private completeLocalWarmCut(cut: WarmCutRecord): void {
-    const grant = cut.inFlight;
-    cut.inFlight = undefined;
-    if (grant?.countedInBgConcurrency) {
-      this.inFlightBgCount = Math.max(0, this.inFlightBgCount - 1);
-    }
-    cut.confirmedRows = cut.runtime?.confirmedRowCount() ?? 0;
-    cut.chunks += 1;
-    cut.hasMore = false;
-    cut.exhausted = true;
-    let maxTtl = 0;
-    for (const j of [...cut.jobs]) {
-      maxTtl = Math.max(maxTtl, j.ttlMs);
-      this.settleJob(j, { state: "completed", reason: "exhausted" }, this.makeStatus(j, "completed", false));
-    }
-    this.maybeParkOrReleaseCut(cut, maxTtl);
-    this.schedulePump();
-  }
-
-  private failJob(job: WarmJobRecord, code: WarmReason, message: string): void {
-    const err = new WarmError(code, message);
-    this.settleJob(job, { state: "failed", error: err }, this.makeStatus(job, "failed", false, code));
-    this.traceJob(job, "failed", code);
-  }
-
-  // ---- Frame confirmation hook (called by ClientRuntime after applying deltas) ----
-
-  onFrameApplied(cutId: string, frame: DeltaFrame): void {
-    if (frame.capabilities !== undefined) {
-      this.recordServerCapabilities(frame.capabilities);
-    } else if (frame.windowReady !== undefined) {
-      this.noteScheduledWindowsSupported();
-    }
-
-    const cut = this.cutsByCutId.get(cutId);
-    if (!cut || cut.disposed || cut.promoted) return;
-    if (cut.sessionGeneration !== this.sessionGeneration) return;
-
-    const bytes = estimateFrameBytes(frame);
-    cut.bytes += bytes;
-    this.totalBytesMeasured += bytes;
-    this.chargeBytes(bytes);
-
-    if (cut.runtime) {
-      cut.confirmedRows = cut.runtime.confirmedRowCount();
-    }
-
-    const grant = cut.inFlight;
-    if (!grant) {
-      if (frame.windowReady) {
-        cut.confirmedLimit = frame.windowReady.appliedLimit;
-        cut.hasMore = frame.windowReady.hasMore;
-        cut.exhausted = frame.windowReady.exhausted === true || frame.windowReady.hasMore === false;
-      } else if (frame.hasMore !== undefined) {
-        cut.hasMore = frame.hasMore;
-        cut.exhausted = !frame.hasMore;
-      }
-      // Unrelated live delta or heartbeat on a paused/parked warm cut: update loadedRows/bytes ONLY!
-      for (const j of cut.jobs) {
-        if (j.settled) continue;
-        this.updateJobStatus(j, {
-          ...j.statusValue,
-          loadedRows: cut.confirmedRows,
-          bytes: cut.bytes,
-          ...(cut.hasMore !== undefined ? { hasMore: cut.hasMore } : {}),
-        });
-      }
-      return;
-    }
-
-    const frameEpoch = frame.paramEpoch ?? 0;
-
-    if (grant.usedWindow) {
-      if (!frame.windowReady) {
-        if (
-          (grant.isInitial && !this.knownCapabilities?.has(SCHEDULED_WINDOWS_CAPABILITY)) ||
-          this.isScheduledWindowsKnownUnsupported()
-        ) {
-          // Server responded to a windowed request with NO windowReady and NO capability!
-          this.scheduledWindowsUnsupported = true;
-          cut.inFlight = undefined;
-          if (grant.countedInBgConcurrency) {
-            this.inFlightBgCount = Math.max(0, this.inFlightBgCount - 1);
-          }
-          cut.confirmedLimit = cut.view.plan.server.limit?.count;
-          cut.hasMore = frame.hasMore ?? false;
-          cut.exhausted = !cut.hasMore;
-          let maxTtl = cut.completedMaxTtlMs;
-          let anyCompleted = false;
-          for (const j of [...cut.jobs]) {
-            if (j.settled) continue;
-            if (j.strategy === "eager" || j.fallback === "eager") {
-              maxTtl = Math.max(maxTtl, j.ttlMs);
-              anyCompleted = true;
-              const reason: "target" | "exhausted" = cut.exhausted ? "exhausted" : "target";
-              this.settleJob(j, { state: "completed", reason }, this.makeStatus(j, "completed", false, undefined, { chunks: cut.chunks + 1, bytes: cut.bytes, hasMore: frame.hasMore }));
-            } else {
-              this.failJob(
-                j,
-                "capability",
-                `Server does not support "${SCHEDULED_WINDOWS_CAPABILITY}" (missing windowReady fence).`,
-              );
-            }
-          }
-          if (anyCompleted) {
-            cut.chunks += 1;
-            if (cut.jobs.size === 0) this.maybeParkOrReleaseCut(cut, maxTtl);
-          } else if (cut.jobs.size === 0 && !cut.promoted) {
-            this.disposeCut(cut, false);
-          }
-          this.schedulePump();
-          return;
-        }
-        // Otherwise: unrelated live delta / heartbeat before windowReady arrives -> DO NOT ADVANCE!
-        return;
-      }
-
-      // Verify exact fence match: (paramEpoch, requestId)
-      if (frameEpoch !== grant.paramEpoch || frame.windowReady.requestId !== grant.requestId) {
-        return;
-      }
-
-      // Fence confirmed!
-      cut.inFlight = undefined;
-      if (grant.countedInBgConcurrency) {
-        this.inFlightBgCount = Math.max(0, this.inFlightBgCount - 1);
-      }
-
-      const wr = frame.windowReady;
-      cut.confirmedLimit = wr.appliedLimit;
-      cut.hasMore = wr.hasMore;
-      cut.exhausted = wr.exhausted === true || wr.hasMore === false;
-      cut.chunks += 1;
-
-      if (wr.rejected) {
-        for (const j of [...cut.jobs]) {
-          if (!j.settled) {
-            this.failJob(j, "backpressure", "Server rejected scheduled window request.");
-          }
-        }
-        if (cut.jobs.size === 0 && !cut.promoted) this.disposeCut(cut, false);
-        this.schedulePump();
-        return;
-      }
-
-      let maxCompletedTtl = cut.completedMaxTtlMs;
-      let anyCompleted = cut.completedMaxTtlMs > 0;
-      const retainedBytes = this.retainedBytesIfBounded();
-
-      for (const j of [...cut.jobs]) {
-        if (j.settled) continue;
-        this.traceJob(j, "confirmed", undefined, wr.requestId);
-
-        const reachedTarget =
-          j.targetRows !== undefined && cut.confirmedLimit >= j.targetRows;
-
-        if (cut.exhausted || reachedTarget) {
-          const reason: "target" | "exhausted" = cut.exhausted ? "exhausted" : "target";
-          maxCompletedTtl = Math.max(maxCompletedTtl, j.ttlMs);
-          cut.completedMaxTtlMs = Math.max(cut.completedMaxTtlMs, j.ttlMs);
-          anyCompleted = true;
-          this.settleJob(j, { state: "completed", reason }, this.makeStatus(j, "completed", false, undefined, { bytes: cut.bytes }));
-          this.traceJob(j, "completed", reason);
-        } else {
-          // Job still needs more chunks; check if paused or blocked right now!
-          const block = this.blockerReasonForJob(j, retainedBytes);
-          this.updateJobStatus(j, this.makeStatus(j, block ? "suspended" : "queued", false, block, { bytes: cut.bytes }));
-          if (block) this.traceJob(j, "suspended", block);
-        }
-      }
-
-      if (cut.jobs.size === 0) {
-        if (anyCompleted) {
-          this.maybeParkOrReleaseCut(cut, maxCompletedTtl);
-        } else {
-          this.disposeCut(cut, false);
-        }
-      } else {
-        // Round-robin: push cut to the back of the queue for its next chunk
-        if (!this.queue.includes(cut)) this.queue.push(cut);
-      }
-
-      this.schedulePump();
-      return;
-    }
-
-    // Eager scheduled job completion on matching epoch frame
-    if (frameEpoch !== grant.paramEpoch) return;
-    cut.inFlight = undefined;
-    if (grant.countedInBgConcurrency) {
-      this.inFlightBgCount = Math.max(0, this.inFlightBgCount - 1);
-    }
-    cut.chunks += 1;
-    cut.confirmedLimit = frame.windowReady?.appliedLimit ?? cut.view.plan.server.limit?.count;
-    cut.hasMore = frame.windowReady?.hasMore ?? frame.hasMore ?? false;
-    cut.exhausted = frame.windowReady
-      ? frame.windowReady.exhausted === true || frame.windowReady.hasMore === false
-      : !cut.hasMore;
-
-    let maxTtl = cut.completedMaxTtlMs;
-    let anyCompleted = cut.completedMaxTtlMs > 0;
-    const eagerRetainedBytes = this.retainedBytesIfBounded();
-    for (const j of [...cut.jobs]) {
-      if (j.settled) continue;
-      const reachedTarget =
-        cut.exhausted ||
-        (j.targetRows !== undefined &&
-          cut.confirmedLimit !== undefined &&
-          cut.confirmedLimit >= j.targetRows);
-      if (reachedTarget) {
-        maxTtl = Math.max(maxTtl, j.ttlMs);
-        cut.completedMaxTtlMs = Math.max(cut.completedMaxTtlMs, j.ttlMs);
-        anyCompleted = true;
-        const reason: "target" | "exhausted" = cut.exhausted ? "exhausted" : "target";
-        this.settleJob(j, { state: "completed", reason }, this.makeStatus(j, "completed", false, undefined, { bytes: cut.bytes }));
-        this.traceJob(j, "completed", reason);
-      } else {
-        const block = this.blockerReasonForJob(j, eagerRetainedBytes);
-        this.updateJobStatus(j, this.makeStatus(j, block ? "suspended" : "queued", false, block, { bytes: cut.bytes }));
-      }
-    }
-    if (cut.jobs.size === 0) {
-      if (anyCompleted) {
-        this.maybeParkOrReleaseCut(cut, maxTtl);
-      } else {
-        this.disposeCut(cut, false);
-      }
-    } else if (!this.queue.includes(cut)) {
-      this.queue.push(cut);
-    }
-    this.schedulePump();
-  }
-
-  // ---- Foreground promotion & adoption ------------------------------------
-
+    targetRows?: number,
+  ): PreloadHandle;
+  schedulePreload(view: ViewDef<any, any>, params: Params, options?: PreloadOptions): PreloadHandle;
+  scheduleMountedWarm(
+    runtime: SchedulerCutRuntime,
+    options: {
+      readonly maxRows: number;
+      readonly chunkSize?: number;
+      readonly priority?: Priority;
+      readonly signal?: AbortSignal;
+    },
+  ): PreloadHandle;
+  onControlError(cutId: string, message: string): void;
+  onFrameApplied(cutId: string, frame: DeltaFrame): void;
   adoptForMount(
     view: ViewDef<any, any>,
     params: Params,
     options?: { readonly requirePrivateParamsMirror?: boolean },
-  ): AdoptionOutcome {
-    const key = this.host.canonicalKey(view.name, params);
-    const declaredLimit = view.plan.server.limit?.count;
-
-    // 1. Check active warming cuts first, then parked cuts
-    let cut = this.activeCutsByKey.get(key);
-    let wasParked = false;
-    if (!cut) {
-      cut = this.parkedCuts.get(key);
-      wasParked = Boolean(cut);
-    }
-    if (!cut || cut.disposed || cut.promoted) return { kind: "none" };
-    if (cut.sessionGeneration !== this.sessionGeneration) return { kind: "none" };
-
-    // Params isolation check: never adopt a runtime lacking a private params mirror when explicit params are bound
-    if (
-      options?.requirePrivateParamsMirror &&
-      cut.runtime &&
-      !cut.runtime.hasPrivateParamsMirror
-    ) {
-      return { kind: "none" };
-    }
-
-    // Window compatibility check: never admit a superset wider than the route's declared window
-    if (declaredLimit !== undefined) {
-      if (cut.confirmedLimit !== undefined && cut.confirmedLimit > declaredLimit) {
-        return { kind: "none" };
-      }
-      const effectiveRequested = cut.inFlight?.requestedLimit ?? cut.requestedLimit;
-      if (effectiveRequested !== undefined && effectiveRequested > declaredLimit) {
-        return { kind: "none" };
-      }
-      const runtimeLimit = cut.runtime?.windowLimit();
-      if (runtimeLimit !== undefined && runtimeLimit > declaredLimit) {
-        return { kind: "none" };
-      }
-    }
-
-    // Remove from scheduler ownership atomically
-    this.cancelCutIdleCallback(cut);
-    if (cut.parkedTimer !== undefined) {
-      this.clock.clearTimeout(cut.parkedTimer);
-      cut.parkedTimer = undefined;
-    }
-    cut.parked = false;
-    cut.promoted = true;
-    this.activeCutsByKey.delete(key);
-    this.parkedCuts.delete(key);
-    const qIdx = this.queue.indexOf(cut);
-    if (qIdx >= 0) this.queue.splice(qIdx, 1);
-
-    const grant = cut.inFlight;
-    cut.inFlight = undefined;
-    if (grant?.countedInBgConcurrency) {
-      this.inFlightBgCount = Math.max(0, this.inFlightBgCount - 1);
-    }
-
-    if (cut.runtime) {
-      this.cutsByCutId.delete(cut.runtime.cutId);
-    }
-
-    this.prefetchedBytesUsed += cut.bytes;
-    this.promotions += 1;
-
-    // Settle every job pointing at this cut with `{ state: "promoted" }`
-    for (const j of [...cut.jobs]) {
-      j.promotionReason = "foreground-mount";
-      this.settleJob(j, { state: "promoted" }, this.makeStatus(j, "promoted", false));
-      this.traceJob(j, "promoted", cut.runtime ? "mid-flight-adoption" : "queued-promotion");
-    }
-
-    this.schedulePump();
-
-    if (!cut.runtime) {
-      return { kind: "promoted-queued" };
-    }
-
-    const effectiveRequestedLimit = grant?.requestedLimit ?? cut.requestedLimit;
-    return {
-      kind: "adopted-runtime",
-      runtime: cut.runtime,
-      ...(cut.confirmedLimit !== undefined ? { confirmedLimit: cut.confirmedLimit } : {}),
-      ...(effectiveRequestedLimit !== undefined ? { requestedLimit: effectiveRequestedLimit } : {}),
-      ...(cut.hasMore !== undefined ? { hasMore: cut.hasMore } : {}),
-      exhausted: cut.exhausted,
-      ...(grant?.requestId !== undefined ? { inFlightRequestId: grant.requestId } : {}),
-      wasParked,
-    };
-  }
-
-  // ---- Parked LRU warm cache (used by completed preloads & `client.park`) ----
-
+  ): AdoptionOutcome;
   parkRuntime(
     runtime: SchedulerCutRuntime,
     ttlMs: number,
@@ -1858,279 +471,1205 @@ export class PreloadScheduler {
       readonly exhausted?: boolean;
       readonly bytes?: number;
     },
-  ): void {
-    if (this.disposed || ttlMs <= 0) {
-      if (!this.host.hasForegroundLease(runtime.cutId)) runtime.dispose();
+  ): void;
+  cancelBorrowedCut(cutId: string, reason: string): void;
+  unregisterCut(cutId: string): void;
+  resetSession(reason?: "session-reset" | "resync" | "disposed"): void;
+  dispose(): void;
+  inspect(): SchedulerInspectSnapshot;
+}
+
+function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {}): PreloadScheduler {
+  const clk = cfg.clock ?? defaultSchedulerClock;
+  const integer = (n: number | undefined, fallback: number, min = 1) =>
+    n !== undefined && Number.isFinite(n) ? Math.max(min, Math.floor(n)) : fallback;
+  const bgConc = integer(cfg.background?.concurrency, 1);
+  const defChunk = integer(cfg.background?.chunkSize, 25);
+  const resDelay = integer(cfg.background?.resumeDelayMs, 150, 0);
+  const maxBps = cfg.background?.maxBytesPerSecond && cfg.background.maxBytesPerSecond > 0 ? cfg.background.maxBytesPerSecond : Infinity;
+  const maxBuf = cfg.background?.maxBufferedBytes && cfg.background.maxBufferedBytes > 0 ? cfg.background.maxBufferedBytes : Infinity;
+  const pauseHidden = cfg.idle?.pauseWhenHidden ?? true;
+  const respectSave = cfg.idle?.respectSaveData ?? true;
+  const maxViews = integer(cfg.cache?.maxViews, 12);
+  const maxCacheB = cfg.cache?.maxBytes && cfg.cache.maxBytes > 0 ? cfg.cache.maxBytes : 32_000_000;
+
+  let gen = 0, jobSeq = 0, holdSeq = 0, grantSeq = 0, disposed = false, pumpSched = false;
+  let resT: unknown, refT: unknown, visOff: (() => void) | undefined;
+  let lastRef = clk.now();
+  let tokens = Number.isFinite(maxBps) ? Math.max(maxBps, 64_000) : Infinity;
+  let caps: Set<string> | undefined;
+  let winUnsup = false;
+  let bUsed = 0, bWaste = 0, bTotal = 0, promos = 0, evicts = 0, qDelay = 0, doneJobs = 0;
+
+  const active = new Map<string, CutRec>();
+  const byId = new Map<string, CutRec>();
+  const borrowed = new Map<string, CutRec>();
+  const parked = new Map<string, CutRec>();
+  const queue: CutRec[] = [];
+  const jobs = new Map<string, JobRec>();
+  const holds = new Map<string, HoldRec>();
+  const bgGrants = new Map<number, Grant>();
+  const trace: SchedulerTraceEntry[] = [];
+
+  const isHidden = () => pauseHidden && typeof document !== "undefined" && document.visibilityState === "hidden";
+  const isSaveData = () =>
+    respectSave &&
+    (globalThis.navigator as { readonly connection?: { readonly saveData?: boolean } } | undefined)?.connection?.saveData === true;
+  const isWinUnsup = () => winUnsup || (caps !== undefined && !caps.has(SCHEDULED_WINDOWS_CAPABILITY));
+  const expandCapErr = (v: ViewDef<any, any>, allowEager: boolean) =>
+    v.plan.serverAggregate || (v as { opaque?: boolean }).opaque === true
+      ? `View "${v.name}" does not support "expand".`
+      : isWinUnsup() && !allowEager
+        ? NO_WIN
+        : undefined;
+
+  const pushTrace = (e: Omit<SchedulerTraceEntry, "timestamp">) => {
+    if (trace.length >= MAX_TRACE) trace.shift();
+    trace.push({ timestamp: clk.now(), ...e });
+  };
+  const traceJob = (j: JobRec, event: SchedulerTraceEntry["event"], reason?: string, requestId?: number) =>
+    pushTrace(compactObj({ jobId: j.id, view: j.v.name, event, reason, cutId: j.cut.rt?.cutId, requestId }) as Omit<SchedulerTraceEntry, "timestamp">);
+
+  const mkStatus = (
+    j: JobRec,
+    state: WarmState,
+    inFlight: boolean,
+    reason?: WarmReason,
+    o?: { readonly chunks?: number; readonly bytes?: number; readonly hasMore?: boolean },
+  ): WarmStatus => {
+    const c = j.cut;
+    const b = o?.bytes ?? c.b;
+    return compactObj({
+      state,
+      reason,
+      loadedRows: c.cRows,
+      targetRows: j.tgt,
+      chunks: o?.chunks ?? c.ch,
+      bytes: b > 0 || o?.bytes !== undefined ? b : undefined,
+      inFlight,
+      hasMore: o && "hasMore" in o ? o.hasMore : c.more,
+    }) as WarmStatus;
+  };
+
+  const setSt = (j: JobRec, next: WarmStatus) => {
+    const p = j.st;
+    if (
+      p.state === next.state && p.reason === next.reason && p.loadedRows === next.loadedRows &&
+      p.targetRows === next.targetRows && p.chunks === next.chunks && p.bytes === next.bytes &&
+      p.inFlight === next.inFlight && p.hasMore === next.hasMore
+    ) return;
+    j.st = next;
+    j.lAt = clk.now();
+    for (const l of [...j.stL]) try { l(next); } catch { /* ignore */ }
+  };
+
+  const clrPkT = (c: CutRec) => {
+    if (c.pkT !== undefined) {
+      clk.clearTimeout(c.pkT);
+      c.pkT = undefined;
+    }
+  };
+  const deq = (c: CutRec) => {
+    const i = queue.indexOf(c);
+    if (i >= 0) queue.splice(i, 1);
+  };
+  const relGrant = (c: CutRec): Grant | undefined => {
+    const g = c.fl;
+    c.fl = undefined;
+    if (g) bgGrants.delete(g.id);
+    return g;
+  };
+  const isOwned = (c: CutRec) => (c.brw ? Boolean(c.rt && borrowed.get(c.rt.cutId) === c) : active.get(c.k) === c);
+
+  const clrIdle = (c: CutRec) => {
+    const p = c.idleH;
+    if (!p) return;
+    c.idleH = undefined;
+    if (p.api && clk.cancelIdleCallback) clk.cancelIdleCallback(p.h);
+    else clk.clearTimeout(p.h);
+    if (!c.disp && !c.prom && !c.fl && c.jobs.size > 0 && c.gen === gen && isOwned(c) && !queue.includes(c)) {
+      queue.push(c);
+    }
+  };
+  const clrAllIdle = () => {
+    for (const c of active.values()) clrIdle(c);
+    for (const c of borrowed.values()) clrIdle(c);
+  };
+  const clrResT = () => {
+    if (resT !== undefined) {
+      clk.clearTimeout(resT);
+      resT = undefined;
+    }
+  };
+
+  const refill = () => {
+    if (!Number.isFinite(maxBps)) return;
+    const now = clk.now();
+    tokens = Math.min(Math.max(maxBps, 64_000), tokens + (Math.max(0, now - lastRef) / 1000) * maxBps);
+    lastRef = now;
+  };
+  const charge = (b: number) => {
+    if (!Number.isFinite(maxBps)) return;
+    refill();
+    tokens -= b;
+  };
+  const totalRetained = () => {
+    let t = 0;
+    for (const c of active.values()) if (!c.prom && !c.disp) t += c.b;
+    for (const c of parked.values()) if (!c.prom && !c.disp && active.get(c.k) !== c) t += c.b;
+    for (const c of borrowed.values()) if (!c.disp) t += c.b;
+    return t;
+  };
+  const retIfB = () => (Number.isFinite(maxBuf) ? totalRetained() : 0);
+
+  const blockPrio = (prio: Priority, ret?: number): WarmReason | undefined => {
+    if (!host.isOnline()) return "offline";
+    if (isForegroundPriority(prio)) return undefined;
+    if (holds.size > 0 || resT !== undefined) return "foreground";
+    if (isHidden()) return "hidden";
+    if (isSaveData()) return "budget";
+    if (Number.isFinite(maxBps)) {
+      refill();
+      if (tokens <= 0) return "budget";
+    }
+    if (Number.isFinite(maxBuf) && (ret ?? totalRetained()) >= maxBuf) return "budget";
+    return undefined;
+  };
+  const blockJob = (j: JobRec, ret?: number) => (j.paused ? "manual" : blockPrio(j.ePrio, ret));
+
+  const refreshSusp = (ret = retIfB()) => {
+    for (const j of jobs.values()) {
+      if (j.done || j.cut.fl) continue;
+      const r = blockJob(j, ret);
+      if (r) {
+        if (j.st.state !== "suspended" || j.st.reason !== r) {
+          setSt(j, { ...j.st, state: "suspended", reason: r, inFlight: false });
+          traceJob(j, "suspended", r);
+        }
+      } else if (j.st.state === "suspended") {
+        setSt(j, mkStatus(j, "queued", false));
+        traceJob(j, "resumed");
+      }
+    }
+  };
+
+  const schedPump = () => {
+    if (disposed || pumpSched) return;
+    pumpSched = true;
+    queueMicrotask(() => {
+      pumpSched = false;
+      if (!disposed) pump();
+    });
+  };
+  const schedRefill = () => {
+    if (refT !== undefined || !Number.isFinite(maxBps) || disposed) return;
+    refill();
+    if (tokens > 0) return;
+    refT = clk.setTimeout(() => {
+      refT = undefined;
+      if (disposed) return;
+      refill();
+      refreshSusp();
+      pump();
+    }, Math.max(1, Math.ceil((-tokens / maxBps) * 1000)));
+  };
+  const schedResume = () => {
+    clrResT();
+    if (disposed) return;
+    if (resDelay <= 0) {
+      refreshSusp();
+      schedPump();
       return;
     }
-    const key = this.host.canonicalKey(runtime.view.name, runtime.params());
-    const existing = this.parkedCuts.get(key);
-    if (existing && existing.runtime !== runtime) {
-      this.evictParkedEntry(key, existing, false);
+    resT = clk.setTimeout(() => {
+      resT = undefined;
+      if (disposed || holds.size > 0) return;
+      refreshSusp();
+      pump();
+    }, resDelay);
+  };
+
+  const settle = (j: JobRec, r: WarmResult, st: WarmStatus) => {
+    if (j.done) return;
+    j.done = true;
+    if (j.dlT !== undefined) {
+      clk.clearTimeout(j.dlT);
+      j.dlT = undefined;
     }
-    const confirmedLimit = confirmedMeta ? confirmedMeta.confirmedLimit : runtime.windowLimit();
-    const requestedLimit = confirmedMeta?.requestedLimit ?? runtime.windowLimit();
-    const cut: WarmCutRecord = {
-      key,
-      view: runtime.view,
-      params: runtime.params(),
-      sessionGeneration: this.sessionGeneration,
-      runtime,
-      jobs: new Set(),
-      ...(confirmedLimit !== undefined ? { confirmedLimit } : {}),
-      ...(requestedLimit !== undefined ? { requestedLimit } : {}),
-      confirmedRows: runtime.confirmedRowCount(),
-      ...(confirmedMeta?.hasMore !== undefined ? { hasMore: confirmedMeta.hasMore } : {}),
-      exhausted: confirmedMeta?.exhausted ?? false,
-      chunks: 1,
-      bytes: confirmedMeta?.bytes ?? Math.max(256, runtime.confirmedRowCount() * 256),
-      effectivePriority: "background",
-      promoted: false,
-      parked: true,
-      completedMaxTtlMs: ttlMs,
-      disposed: false,
+    j.abOff?.();
+    j.abOff = undefined;
+    j.cut.jobs.delete(j);
+    jobs.delete(j.id);
+    if (r.state === "completed") doneJobs += 1;
+    setSt(j, st);
+    j.stL.clear();
+    j.res(r);
+  };
+  const failJob = (j: JobRec, code: WarmError["code"], msg: string) => {
+    settle(j, { state: "failed", error: new WarmError(code, msg) }, mkStatus(j, "failed", false, REASONS.has(code) ? (code as WarmReason) : undefined));
+    traceJob(j, "failed", code);
+  };
+
+  const recompPrio = (c: CutRec) => {
+    let best: Priority | undefined;
+    for (const j of c.jobs) if (!j.done && !j.paused) best = best ? maxPriority(best, j.ePrio) : j.ePrio;
+    if (!best) return;
+    const prev = c.prio;
+    c.prio = best;
+    if (c.idleH && priorityRank(best) > 0) clrIdle(c);
+    if (c.brw && c.fl) c.rt?.promotePendingWindow?.(best);
+    if (c.rt && !c.prom && !c.brw && best !== c.sPrio && (!c.fl || priorityRank(best) > priorityRank(c.sPrio ?? prev))) {
+      c.rt.sendPriority(best);
+      c.sPrio = best;
+    }
+  };
+
+  const detachCut = (c: CutRec) => {
+    clrIdle(c);
+    clrPkT(c);
+    delIf(active, c.k, c);
+    delIf(parked, c.k, c);
+    deq(c);
+    return relGrant(c);
+  };
+  const disposeCut = (c: CutRec, wasted: boolean) => {
+    if (c.disp) return;
+    c.disp = true;
+    detachCut(c);
+    if (wasted && !c.prom) bWaste += c.b;
+    if (c.rt) {
+      delIf(byId, c.rt.cutId, c);
+      if (!host.hasForegroundLease(c.rt.cutId)) c.rt.dispose();
+    }
+  };
+  const detachBrw = (c: CutRec) => {
+    clrIdle(c);
+    deq(c);
+    relGrant(c);
+    // setLimit priority is scoped to the expansion. The resident cut keeps its priority.
+    if (c.rt) delIf(borrowed, c.rt.cutId, c);
+    c.disp = true;
+  };
+  const finishEmptyCut = (c: CutRec) => {
+    if (c.jobs.size === 0 && !c.prom) {
+      if (c.brw) detachBrw(c);
+      else disposeCut(c, false);
+    }
+  };
+
+  const evictPk = (k: string, c: CutRec, count: boolean) => {
+    delIf(parked, k, c);
+    clrPkT(c);
+    c.pk = false;
+    if (c.rt && host.hasForegroundLease(c.rt.cutId)) return;
+    if (count) {
+      evicts += 1;
+      bWaste += c.b;
+      pushTrace(compactObj({ jobId: "cache", view: c.v.name, event: "evicted", reason: "lru-or-ttl", cutId: c.rt?.cutId }) as Omit<SchedulerTraceEntry, "timestamp">);
+    }
+    disposeCut(c, false);
+  };
+  const evictToFit = (lim: number) => {
+    if (!Number.isFinite(lim)) return;
+    let t = 0;
+    for (const c of parked.values()) t += c.b;
+    while (t > lim && parked.size > 0) {
+      const old = parked.entries().next().value;
+      if (!old) break;
+      t -= old[1].b;
+      evictPk(old[0], old[1], true);
+    }
+  };
+  const insertPk = (c: CutRec, ttl: number, maxOv?: number) => {
+    const cap = Math.min(integer(maxOv, maxViews), maxViews);
+    const prev = parked.get(c.k);
+    if (prev && prev !== c) evictPk(c.k, prev, false);
+    else delIf(parked, c.k, c);
+    clrPkT(c);
+    while (parked.size >= cap) {
+      const old = parked.entries().next().value;
+      if (!old) break;
+      evictPk(old[0], old[1], true);
+    }
+    if (c.rt) {
+      byId.set(c.rt.cutId, c);
+      if (c.sPrio && isForegroundPriority(c.sPrio)) {
+        try { c.rt.sendPriority("background"); } catch { /* ignore */ }
+        c.sPrio = "background";
+      }
+    }
+    c.pk = true;
+    c.pkExp = clk.now() + ttl;
+    c.pkT = clk.setTimeout(() => {
+      c.pkT = undefined;
+      if (parked.get(c.k) === c) evictPk(c.k, c, true);
+    }, ttl);
+    parked.set(c.k, c);
+    evictToFit(maxCacheB);
+  };
+  const parkOrDrop = (c: CutRec, ttl: number) => {
+    delIf(active, c.k, c);
+    deq(c);
+    if (c.disp || c.prom || !c.rt) return;
+    if (ttl <= 0) disposeCut(c, true);
+    else insertPk(c, ttl);
+  };
+
+  const eligJobs = (c: CutRec) => {
+    const out: JobRec[] = [];
+    for (const j of c.jobs) if (!j.done && !j.paused) out.push(j);
+    return out;
+  };
+  const cutPrioNow = (c: CutRec, ret?: number): Priority | undefined => {
+    if (c.disp || c.prom || c.fl || c.gen !== gen) return undefined;
+    if (c.brw && c.rt?.confirmedWindowState?.().hasConfirmedFrame === false) return undefined;
+    const el = eligJobs(c);
+    if (!el.length) return undefined;
+    let best = el[0]!.ePrio;
+    for (let i = 1; i < el.length; i++) best = maxPriority(best, el[i]!.ePrio);
+    if (!isForegroundPriority(best) && bgGrants.size >= bgConc) return undefined;
+    return blockPrio(best, ret) ? undefined : best;
+  };
+
+  const settleAfter = (c: CutRec, reqId?: number) => {
+    let maxTtl = c.maxTtl, anyDone = c.maxTtl > 0;
+    const ret = retIfB();
+    for (const j of [...c.jobs]) {
+      if (j.done) continue;
+      if (reqId !== undefined) traceJob(j, "confirmed", undefined, reqId);
+      if (c.exh || (j.tgt !== undefined && c.cLim !== undefined && c.cLim >= j.tgt)) {
+        const rsn: "target" | "exhausted" = c.exh ? "exhausted" : "target";
+        maxTtl = Math.max(maxTtl, j.ttl);
+        c.maxTtl = Math.max(c.maxTtl, j.ttl);
+        anyDone = true;
+        settle(j, { state: "completed", reason: rsn }, mkStatus(j, "completed", false, undefined, { bytes: c.b }));
+        traceJob(j, "completed", rsn);
+      } else {
+        const blk = blockJob(j, ret);
+        setSt(j, mkStatus(j, blk ? "suspended" : "queued", false, blk, { bytes: c.b }));
+        if (reqId !== undefined && blk) traceJob(j, "suspended", blk);
+      }
+    }
+    if (c.jobs.size === 0) {
+      if (c.brw) detachBrw(c);
+      else if (anyDone) parkOrDrop(c, maxTtl);
+      else disposeCut(c, false);
+    } else if (!queue.includes(c)) {
+      queue.push(c);
+    }
+    schedPump();
+  };
+
+  const dispatch = (c: CutRec, prio: Priority) => {
+    const el = eligJobs(c);
+    if (!el.length) return;
+    const now = clk.now();
+    const exp = el.filter((j) => j.strat === "expand");
+    if (exp.length > 0 && (!c.rt || c.brw) && isWinUnsup()) {
+      for (const j of exp) {
+        if (!c.brw && j.fb === "eager") j.strat = "eager";
+        else failJob(j, "capability", NO_WIN);
+      }
+      if (!eligJobs(c).length) return finishEmptyCut(c);
+    }
+
+    const act = eligJobs(c);
+    const actExp = act.filter((j) => j.strat === "expand");
+    const useExp = actExp.length > 0;
+    let tgt: number | undefined;
+    let ch = defChunk;
+    if (useExp) {
+      ch = Infinity;
+      for (const j of actExp) {
+        if (j.chunk !== undefined && j.chunk < ch) ch = j.chunk;
+        if (j.tgt !== undefined) tgt = tgt === undefined ? j.tgt : Math.max(tgt, j.tgt);
+      }
+      if (!Number.isFinite(ch)) ch = defChunk;
+    }
+
+    if (c.brw && c.rt) {
+      const ws = c.rt.confirmedWindowState?.();
+      if (ws?.confirmedLimit !== undefined) c.cLim = Math.max(c.cLim ?? 0, ws.confirmedLimit);
+      c.cRows = c.rt.confirmedRowCount();
+      if (ws?.exhausted) {
+        c.exh = true;
+        c.more = false;
+        return settleAfter(c);
+      }
+      const base = c.cLim ?? c.rt.windowLimit() ?? c.cRows;
+      if (tgt !== undefined && base >= tgt) return settleAfter(c);
+    }
+
+    const isBg = !isForegroundPriority(prio);
+    const init = !c.rt;
+    const baseLim = c.cLim ?? (c.brw ? c.rt?.windowLimit() : undefined) ?? c.cRows;
+    const lim = init
+      ? useExp
+        ? tgt !== undefined ? Math.min(ch, tgt) : ch
+        : c.v.plan.server.limit?.count
+      : useExp
+        ? tgt !== undefined ? Math.min(baseLim + ch, tgt) : baseLim + ch
+        : (c.v.plan.server.limit?.count ?? 0);
+    const win = !init || (useExp && lim !== undefined);
+    const pending = c.brw ? c.rt?.pendingWindow?.() : undefined;
+    // Join an already covering foreground or cancelled warm request by its real wire id.
+    const reqId = init ? 1 : pending && pending.requestedLimit >= lim!
+      ? pending.requestId : c.rt!.nextWindowRequestId();
+
+    const g: Grant = compactObj({
+      id: ++grantSeq,
+      reqId,
+      rLim: lim !== undefined && (init || lim > 0) ? lim : undefined,
+      prevLim: c.cLim,
+      epoch: init ? 0 : c.rt!.getParamEpoch(),
+      init,
+      win,
+    }) as Grant;
+    c.fl = g;
+    if (isBg) bgGrants.set(g.id, g);
+
+    try {
+      if (init) {
+        const rt = host.createWarmRuntime(c.v, c.p, win ? { priority: prio, window: { requestId: reqId, limit: lim! } } : { priority: prio });
+        c.rt = rt;
+        c.sPrio = prio;
+        byId.set(rt.cutId, c);
+      } else if (c.brw) {
+        c.sPrio = prio;
+        c.rt!.requestHiddenWindowLimit!(lim!, reqId, prio);
+      } else {
+        if (c.sPrio !== prio) {
+          c.rt!.sendPriority(prio);
+          c.sPrio = prio;
+        }
+        c.rt!.requestWindowLimit(lim!, reqId, prio);
+      }
+    } catch (err) {
+      relGrant(c);
+      const msg = err instanceof Error ? err.message : String(err);
+      for (const j of act) if (!j.done) failJob(j, "unknown", msg);
+      finishEmptyCut(c);
+      schedPump();
+      return;
+    }
+
+    for (const j of act) {
+      if (init) qDelay += Math.max(0, now - j.qAt);
+      setSt(j, mkStatus(j, "running", true));
+      traceJob(j, "dispatched", undefined, reqId);
+    }
+
+    if (init && !c.rt!.remote) {
+      relGrant(c);
+      c.cRows = c.rt?.confirmedRowCount() ?? 0;
+      c.ch += 1;
+      c.more = false;
+      c.exh = true;
+      let maxTtl = 0;
+      for (const j of [...c.jobs]) {
+        maxTtl = Math.max(maxTtl, j.ttl);
+        settle(j, { state: "completed", reason: "exhausted" }, mkStatus(j, "completed", false));
+      }
+      parkOrDrop(c, maxTtl);
+      schedPump();
+    }
+  };
+
+  const pump = () => {
+    if (disposed) return;
+    refill();
+    let ret = retIfB();
+    if (Number.isFinite(maxBuf)) {
+      while (ret >= maxBuf && parked.size > 0) {
+        const old = parked.entries().next().value;
+        if (!old) break;
+        const c = old[1];
+        const b = !c.prom && !c.disp ? c.b : 0;
+        evictPk(old[0], c, true);
+        if (c.disp || active.get(c.k) !== c) ret = Math.max(0, ret - b);
+      }
+      if (ret >= maxBuf && parked.size === 0) {
+        const victims: CutRec[] = [];
+        for (const c of active.values()) if (!c.disp && !c.prom && !c.fl && c.b > 0) victims.push(c);
+        for (const c of borrowed.values()) if (!c.disp && !c.fl && c.b > 0) victims.push(c);
+        victims.sort((a, b) => b.b - a.b);
+        for (const c of victims) {
+          if (ret < maxBuf) break;
+          if (eligJobs(c).some((j) => isForegroundPriority(j.ePrio))) continue;
+          const b = c.b;
+          for (const j of [...c.jobs]) {
+            if (j.done) continue;
+            settle(j, { state: "completed", reason: "budget" }, mkStatus(j, "completed", false, "budget", { bytes: c.b }));
+            traceJob(j, "completed", "budget");
+          }
+          if (c.brw) detachBrw(c);
+          else disposeCut(c, false);
+          ret = Math.max(0, ret - b);
+        }
+      }
+    }
+
+    refreshSusp(ret);
+
+    while (!disposed) {
+      let bestI = -1, bestR = -1, bestP: Priority = "idle";
+      for (let i = queue.length - 1; i >= 0; i--) {
+        const c = queue[i]!;
+        if (c.disp || c.prom || c.jobs.size === 0) queue.splice(i, 1);
+      }
+      for (let i = 0; i < queue.length; i++) {
+        const c = queue[i]!;
+        if (c.idleH) continue;
+        const p = cutPrioNow(c, ret);
+        if (!p) continue;
+        const r = priorityRank(p);
+        if (r > bestR) {
+          bestR = r;
+          bestI = i;
+          bestP = p;
+        }
+      }
+      if (bestI < 0) break;
+      const c = queue.splice(bestI, 1)[0]!;
+      if (bestP === "idle") {
+        if (c.idleH) break;
+        const g = gen;
+        const runIdle = () => {
+          c.idleH = undefined;
+          if (disposed || g !== gen || c.disp || c.prom || c.fl) return;
+          const ir = retIfB();
+          const ep = cutPrioNow(c, ir);
+          if (!ep) {
+            if (c.jobs.size > 0 && isOwned(c) && !queue.includes(c)) queue.push(c);
+            refreshSusp(ir);
+            return;
+          }
+          dispatch(c, ep);
+          schedPump();
+        };
+        c.idleH = clk.requestIdleCallback
+          ? { h: clk.requestIdleCallback(() => runIdle()), api: true }
+          : { h: clk.setTimeout(runIdle, 0), api: false };
+        break;
+      }
+      const bBefore = c.b;
+      dispatch(c, bestP);
+      if (c.disp && bBefore > 0) ret = Math.max(0, ret - bBefore);
+    }
+
+    if (Number.isFinite(maxBps) && tokens <= 0 && queue.length > 0) schedRefill();
+  };
+
+  const activeWpHold = () => {
+    let hi: HoldRec | undefined;
+    for (const h of holds.values()) if (h.wp && (!hi || priorityRank(h.prio) > priorityRank(hi.prio))) hi = h;
+    return hi;
+  };
+
+  const createSettledHandle = (
+    v: ViewDef<any, any>,
+    state: "completed" | "cancelled" | "failed",
+    res: WarmResult,
+    reason?: WarmReason,
+    targetRows?: number,
+    id = `warm:${++jobSeq}`,
+  ): PreloadHandle => {
+    const st = compactObj({ state, reason, loadedRows: 0, targetRows, chunks: 0, inFlight: false }) as WarmStatus;
+    pushTrace(compactObj({ jobId: id, view: v.name, event: state, reason }) as Omit<SchedulerTraceEntry, "timestamp">);
+    return Object.assign(() => {}, {
+      id,
+      status: createLiveValue<WarmStatus>(() => st, () => () => {}),
+      pause() {},
+      resume() {},
+      cancel() {},
+      done: Promise.resolve(res),
+    });
+  };
+  const cancelJob = (j: JobRec, rsn: string) => {
+    if (j.done) return;
+    const c = j.cut;
+    settle(j, { state: "cancelled", reason: rsn }, mkStatus(j, "cancelled", false));
+    traceJob(j, "cancelled", rsn);
+    if (c.brw) {
+      if (c.jobs.size === 0) {
+        detachBrw(c);
+        schedPump();
+      } else recompPrio(c);
+      return;
+    }
+    if (c.prom || (c.rt && host.hasForegroundLease(c.rt.cutId))) return;
+    if (c.jobs.size === 0 && !c.pk) {
+      if (c.maxTtl > 0 && c.rt) parkOrDrop(c, c.maxTtl);
+      else disposeCut(c, true);
+      schedPump();
+    } else recompPrio(c);
+  };
+
+  const attachJob = (
+    c: CutRec,
+    id: string,
+    now: number,
+    rPrio: Priority,
+    strat: "eager" | "expand",
+    chunk: number | undefined,
+    tgt: number | undefined,
+    ttl: number,
+    remTtl: number,
+    fb: "eager" | "error",
+    signal?: AbortSignal,
+    dlMs?: number,
+  ): PreloadHandle => {
+    let resFn!: (r: WarmResult) => void;
+    const rawDone = new Promise<WarmResult>((r) => { resFn = r; });
+    const j: JobRec = compactObj({
+      id,
+      cut: c,
+      v: c.v,
+      rPrio,
+      ePrio: rPrio,
+      strat,
+      chunk,
+      tgt,
+      ttl,
+      fb,
+      paused: false,
+      done: false,
+      qAt: now,
+      lAt: now,
+      st: compactObj({ state: "queued", loadedRows: c.cRows, targetRows: tgt, chunks: c.ch, bytes: c.b > 0 ? c.b : undefined, inFlight: Boolean(c.fl), hasMore: c.more }),
+      stL: new Set(),
+      res: resFn,
+    }) as unknown as JobRec;
+
+    const statusLive = createLiveValue<WarmStatus>(() => j.st, (l) => (j.stL.add(l), () => j.stL.delete(l)));
+    const checkDl = () => {
+      if (j.done || j.paused) return;
+      const wp = activeWpHold();
+      if (!wp || isForegroundPriority(j.ePrio)) return;
+      j.ePrio = wp.prio;
+      j.pRsn = "with-priority-dependency";
+      recompPrio(c);
+      traceJob(j, "promoted", "with-priority-dependency");
+      schedPump();
     };
-    this.insertParkedCut(cut, ttlMs, maxParkedOverride);
-  }
+    const doneWrap = warmCompletion(() => {
+      checkDl();
+      return rawDone;
+    });
+    const cancelFn = (rsn = "manual") => cancelJob(j, rsn);
+    const handle: PreloadHandle = Object.assign(() => cancelFn("manual"), {
+      id,
+      status: statusLive,
+      pause: () => {
+        if (j.done || j.paused) return;
+        j.paused = true;
+        recompPrio(c);
+        setSt(j, { ...j.st, state: "suspended", reason: "manual", inFlight: Boolean(c.fl) });
+        traceJob(j, "suspended", "manual");
+      },
+      resume: () => {
+        if (j.done || !j.paused) return;
+        j.paused = false;
+        recompPrio(c);
+        const b = blockJob(j);
+        if (b) setSt(j, { ...j.st, state: "suspended", reason: b, inFlight: Boolean(c.fl) });
+        else {
+          setSt(j, { ...j.st, state: c.fl ? "running" : "queued", inFlight: Boolean(c.fl) });
+          traceJob(j, "resumed");
+          if (!queue.includes(c)) queue.push(c);
+          schedPump();
+        }
+      },
+      cancel: cancelFn,
+      done: doneWrap,
+    });
 
-  private maybeParkOrReleaseCut(cut: WarmCutRecord, ttlMs: number): void {
-    this.activeCutsByKey.delete(cut.key);
-    const qIdx = this.queue.indexOf(cut);
-    if (qIdx >= 0) this.queue.splice(qIdx, 1);
-    if (cut.disposed || cut.promoted || !cut.runtime) return;
-    if (ttlMs <= 0) {
-      this.disposeCut(cut, true);
-      return;
-    }
-    cut.parked = true;
-    this.insertParkedCut(cut, ttlMs);
-  }
+    c.jobs.add(j);
+    jobs.set(id, j);
+    pushTrace({ jobId: id, view: c.v.name, event: "queued" });
 
-  private insertParkedCut(cut: WarmCutRecord, ttlMs: number, maxParkedOverride?: number): void {
-    const maxViews = Math.max(1, maxParkedOverride ?? this.cacheMaxViews);
-    this.parkedCuts.delete(cut.key);
-    if (cut.parkedTimer !== undefined) {
-      this.clock.clearTimeout(cut.parkedTimer);
-      cut.parkedTimer = undefined;
+    if (signal) {
+      const onAb = () => cancelJob(j, "aborted");
+      signal.addEventListener("abort", onAb, { once: true });
+      j.abOff = () => signal.removeEventListener("abort", onAb);
     }
-
-    // Evict LRU parked entries (never active foreground views!)
-    while (this.parkedCuts.size >= maxViews) {
-      const oldest = this.parkedCuts.entries().next().value;
-      if (!oldest) break;
-      this.evictParkedEntry(oldest[0], oldest[1], true);
-    }
-
-    if (cut.runtime) {
-      this.cutsByCutId.set(cut.runtime.cutId, cut);
-    }
-    cut.parked = true;
-    cut.parkedExpiresAt = this.clock.now() + ttlMs;
-    cut.parkedTimer = this.clock.setTimeout(() => {
-      cut.parkedTimer = undefined;
-      if (this.parkedCuts.get(cut.key) === cut) {
-        this.evictParkedEntry(cut.key, cut, true);
-      }
-    }, ttlMs);
-    this.parkedCuts.set(cut.key, cut);
-
-    // Enforce maxBytes across parked entries
-    this.evictParkedToFit(this.cacheMaxBytes);
-  }
-
-  private evictParkedToFit(maxBytes: number): void {
-    if (!Number.isFinite(maxBytes)) return;
-    let total = 0;
-    for (const c of this.parkedCuts.values()) total += c.bytes;
-    while (total > maxBytes && this.parkedCuts.size > 0) {
-      const oldest = this.parkedCuts.entries().next().value;
-      if (!oldest) break;
-      total -= oldest[1].bytes;
-      this.evictParkedEntry(oldest[0], oldest[1], true);
-    }
-  }
-
-  private evictParkedEntry(key: string, cut: WarmCutRecord, countAsEviction: boolean): void {
-    this.parkedCuts.delete(key);
-    if (cut.parkedTimer !== undefined) {
-      this.clock.clearTimeout(cut.parkedTimer);
-      cut.parkedTimer = undefined;
-    }
-    cut.parked = false;
-    if (cut.runtime && this.host.hasForegroundLease(cut.runtime.cutId)) {
-      // Never evict an active foreground view!
-      return;
-    }
-    if (countAsEviction) {
-      this.evictions += 1;
-      this.prefetchedBytesWasted += cut.bytes;
-      this.recordTrace({
-        jobId: "cache",
-        view: cut.view.name,
-        event: "evicted",
-        reason: "lru-or-ttl",
-        ...(cut.runtime ? { cutId: cut.runtime.cutId } : {}),
-      });
-    }
-    this.disposeCut(cut, false);
-  }
-
-  private disposeCut(cut: WarmCutRecord, countWasted: boolean): void {
-    if (cut.disposed) return;
-    cut.disposed = true;
-    this.cancelCutIdleCallback(cut);
-    if (cut.parkedTimer !== undefined) {
-      this.clock.clearTimeout(cut.parkedTimer);
-      cut.parkedTimer = undefined;
-    }
-    this.activeCutsByKey.delete(cut.key);
-    this.parkedCuts.delete(cut.key);
-    const qIdx = this.queue.indexOf(cut);
-    if (qIdx >= 0) this.queue.splice(qIdx, 1);
-
-    const grant = cut.inFlight;
-    cut.inFlight = undefined;
-    if (grant?.countedInBgConcurrency) {
-      this.inFlightBgCount = Math.max(0, this.inFlightBgCount - 1);
-    }
-    if (countWasted && !cut.promoted) {
-      this.prefetchedBytesWasted += cut.bytes;
-    }
-    if (cut.runtime) {
-      const rt = cut.runtime;
-      this.cutsByCutId.delete(rt.cutId);
-      if (!this.host.hasForegroundLease(rt.cutId)) {
-        rt.dispose();
-      }
-    }
-  }
-
-  unregisterCut(cutId: string): void {
-    const cut = this.cutsByCutId.get(cutId);
-    if (!cut) return;
-    this.cutsByCutId.delete(cutId);
-    this.activeCutsByKey.delete(cut.key);
-    this.parkedCuts.delete(cut.key);
-    if (cut.parkedTimer !== undefined) {
-      this.clock.clearTimeout(cut.parkedTimer);
-      cut.parkedTimer = undefined;
-    }
-    this.cancelCutIdleCallback(cut);
-    const grant = cut.inFlight;
-    cut.inFlight = undefined;
-    if (grant?.countedInBgConcurrency) {
-      this.inFlightBgCount = Math.max(0, this.inFlightBgCount - 1);
-    }
-  }
-
-  // ---- Session reset & disposal -------------------------------------------
-
-  resetSession(reason: "session-reset" | "resync" | "disposed" = "session-reset"): void {
-    // 1. Invalidate generation FIRST so late responses can NEVER repopulate caches!
-    this.sessionGeneration += 1;
-    this.cancelResumeTimer();
-    if (this.refillTimer !== undefined) {
-      this.clock.clearTimeout(this.refillTimer);
-      this.refillTimer = undefined;
-    }
-    this.cancelPendingIdleCallbacks();
-
-    // 2. Cancel and settle every active job cleanly
-    for (const job of [...this.activeJobs.values()]) {
-      this.settleJob(job, { state: "cancelled", reason }, {
-        state: "cancelled",
-        loadedRows: job.cut.confirmedRows,
-        ...(job.targetRows !== undefined ? { targetRows: job.targetRows } : {}),
-        chunks: job.cut.chunks,
-        ...(job.cut.bytes > 0 ? { bytes: job.cut.bytes } : {}),
-        inFlight: false,
-        ...(job.cut.hasMore !== undefined ? { hasMore: job.cut.hasMore } : {}),
-      });
-    }
-    this.activeJobs.clear();
-
-    // 3. Dispose all warm & parked cuts
-    const allCuts = new Set<WarmCutRecord>([
-      ...this.activeCutsByKey.values(),
-      ...this.parkedCuts.values(),
-      ...this.cutsByCutId.values(),
-    ]);
-    this.activeCutsByKey.clear();
-    this.parkedCuts.clear();
-    this.cutsByCutId.clear();
-    this.queue.length = 0;
-    this.inFlightBgCount = 0;
-
-    for (const cut of allCuts) {
-      this.disposeCut(cut, false);
+    if (dlMs !== undefined && Number.isFinite(dlMs) && dlMs >= 0) {
+      j.dlT = clk.setTimeout(() => {
+        j.dlT = undefined;
+        if (!j.done) cancelJob(j, "deadline");
+      }, dlMs);
     }
 
-    // 4. Reset capability cache on session reset / resync (new connection may differ)
-    if (reason !== "disposed") {
-      this.knownCapabilities = undefined;
-      this.scheduledWindowsUnsupported = false;
+    if (c.rt && !c.fl && !c.brw && (c.exh || (tgt !== undefined && c.cLim !== undefined && c.cLim >= tgt))) {
+      settle(j, { state: "completed", reason: c.exh ? "exhausted" : "target" }, mkStatus(j, "completed", false));
+      const effTtl = Math.max(remTtl, ttl);
+      if (c.jobs.size === 0) parkOrDrop(c, effTtl);
+      else c.maxTtl = Math.max(c.maxTtl, effTtl);
+      return handle;
     }
-  }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.visibilityCleanup?.();
-    this.visibilityCleanup = undefined;
-    this.activeHolds.clear();
-    this.resetSession("disposed");
-  }
+    // A covered request settles above. Promoting it and immediately parking
+    // it would send two priority controls without doing any work.
+    recompPrio(c);
+    const blk = blockJob(j);
+    if (blk) setSt(j, { ...j.st, state: "suspended", reason: blk });
+    if (!queue.includes(c)) queue.push(c);
+    schedPump();
+    return handle;
+  };
 
-  // ---- Passive DevTools inspection (NEVER starts or keeps queries alive!) --
+  const acquireHold = (rsn: string, prio: Priority = "user-visible", wp = false) => {
+    if (disposed) return () => {};
+    const id = `hold:${++holdSeq}`;
+    holds.set(id, { rsn, prio, wp });
+    clrResT();
+    clrAllIdle();
+    refreshSusp();
+    let rel = false;
+    return () => {
+      if (rel) return;
+      rel = true;
+      if (!holds.delete(id) || disposed) return;
+      if (holds.size === 0) schedResume();
+      else refreshSusp();
+    };
+  };
 
-  inspect(): SchedulerInspectSnapshot {
-    const holdReasons = new Set<string>();
-    for (const h of this.activeHolds.values()) holdReasons.add(h.reason);
-    if (this.resumeTimer !== undefined) holdReasons.add("quiet-resume-delay");
-
-    let parkedEstimatedBytes = 0;
-    for (const cut of this.parkedCuts.values()) parkedEstimatedBytes += cut.bytes;
-
-    const jobs: SchedulerJobSnapshot[] = [...this.activeJobs.values()].map((j) => ({
-      id: j.id,
-      view: j.view.name,
-      paramsRedacted: true as const,
-      requestedPriority: j.requestedPriority,
-      effectivePriority: j.effectivePriority,
-      strategy: j.strategy,
-      status: j.statusValue,
-      ...(j.cut.inFlight?.requestedLimit !== undefined
-        ? { requestedLimit: j.cut.inFlight.requestedLimit }
-        : {}),
-      ...(j.cut.confirmedLimit !== undefined ? { confirmedLimit: j.cut.confirmedLimit } : {}),
-      ...(j.cut.runtime ? { cutId: j.cut.runtime.cutId } : {}),
-      ...(j.promotionReason ? { promotionReason: j.promotionReason } : {}),
-      queuedAt: j.queuedAt,
-      lastTransitionAt: j.lastTransitionAt,
-    }));
-
+  const enterPriorityScope = (priority: Priority): PriorityScopeHandle => {
+    const id = `scope:${++holdSeq}`;
+    let on = true;
+    const rel = isForegroundPriority(priority) ? acquireHold("with-priority", priority, true) : () => {};
     return {
-      activeHoldReasons: [...holdReasons],
-      holdCount: this.activeHolds.size,
-      inFlightCount: this.inFlightBgCount,
-      capabilities: this.knownCapabilities ? [...this.knownCapabilities] : [],
-      jobs,
-      metrics: {
-        prefetchedBytesUsed: this.prefetchedBytesUsed,
-        prefetchedBytesWasted: this.prefetchedBytesWasted,
-        totalBytesMeasured: this.totalBytesMeasured,
-        promotions: this.promotions,
-        evictions: this.evictions,
-        totalQueueDelayMs: this.totalQueueDelayMs,
-        completedJobs: this.completedJobs,
-      },
-      cache: {
-        parkedViews: this.parkedCuts.size,
-        maxViews: this.cacheMaxViews,
-        estimatedBytes: parkedEstimatedBytes,
-        maxBytes: this.cacheMaxBytes,
-      },
-      trace: [...this.trace],
+      id,
+      priority,
+      get active() { return on; },
+      release: () => { if (on) { on = false; rel(); } },
     };
+  };
+
+  const cancelBorrowedCut = (cutId: string, reason: string) => {
+    const c = borrowed.get(cutId);
+    if (!c) return;
+    for (const j of [...c.jobs]) {
+      settle(j, { state: "cancelled", reason }, mkStatus(j, "cancelled", false));
+      traceJob(j, "cancelled", reason);
+    }
+    detachBrw(c);
+    schedPump();
+  };
+
+  const resetSession = (reason: "session-reset" | "resync" | "disposed" = "session-reset") => {
+    gen += 1;
+    clrResT();
+    if (refT !== undefined) {
+      clk.clearTimeout(refT);
+      refT = undefined;
+    }
+    clrAllIdle();
+    for (const j of [...jobs.values()]) settle(j, { state: "cancelled", reason }, mkStatus(j, "cancelled", false));
+    jobs.clear();
+    for (const c of [...borrowed.values()]) detachBrw(c);
+    borrowed.clear();
+    const all = new Set<CutRec>([...active.values(), ...parked.values(), ...byId.values()]);
+    active.clear();
+    parked.clear();
+    byId.clear();
+    queue.length = 0;
+    bgGrants.clear();
+    for (const c of all) disposeCut(c, false);
+    if (reason !== "disposed") {
+      caps = undefined;
+      winUnsup = false;
+    }
+  };
+
+  const connection = respectSave ? (globalThis.navigator as { connection?: EventTarget } | undefined)?.connection : undefined;
+  const onDataChange = () => {
+    if (disposed) return;
+    refreshSusp();
+    schedPump();
+  };
+  connection?.addEventListener?.("change", onDataChange);
+
+  if (pauseHidden && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    const onVis = () => {
+      if (disposed) return;
+      refreshSusp();
+      if (!isHidden()) schedPump();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    visOff = () => document.removeEventListener("visibilitychange", onVis);
   }
+
+  return {
+    get generation() { return gen; },
+    get parkedCount() { return parked.size; },
+    isUnadoptedWarmCut(cutId) {
+      const c = byId.get(cutId);
+      return Boolean(c && !c.prom && !c.disp);
+    },
+    isParkedCut(cutId) {
+      const c = byId.get(cutId);
+      return Boolean(c && c.pk && !c.disp);
+    },
+    recordServerCapabilities(list) {
+      if (!list) return;
+      caps = new Set(list);
+      winUnsup = !caps.has(SCHEDULED_WINDOWS_CAPABILITY);
+    },
+    noteScheduledWindowsSupported() {
+      (caps ??= new Set()).add(SCHEDULED_WINDOWS_CAPABILITY);
+      winUnsup = false;
+    },
+    isScheduledWindowsUnsupported: isWinUnsup,
+    acquireHold,
+    enterPriorityScope,
+    withPriority<T>(priority: Priority, fn: () => T): T {
+      const s = enterPriorityScope(priority);
+      try {
+        const r = fn();
+        if (r && (typeof r === "object" || typeof r === "function") && typeof (r as unknown as PromiseLike<unknown>).then === "function") {
+          return Promise.resolve(r).finally(() => s.release()) as unknown as T;
+        }
+        s.release();
+        return r;
+      } catch (e) {
+        s.release();
+        throw e;
+      }
+    },
+    onOnlineChange(online) {
+      if (disposed) return;
+      refreshSusp();
+      if (online) schedPump();
+    },
+    createSettledHandle,
+    schedulePreload(view, params, opts = {}) {
+      const id = `warm:${++jobSeq}`, now = clk.now(), k = host.canonicalKey(view.name, params);
+      const rPrio: Priority = opts.priority ?? "background";
+      const strat: "eager" | "expand" = opts.strategy ?? (opts.chunkSize !== undefined || opts.maxRows !== undefined ? "expand" : "eager");
+      const decl = view.plan.server.limit?.count;
+      const rawTgt = (opts.maxRows !== undefined && Number.isFinite(opts.maxRows) ? normPosInt(opts.maxRows) : undefined) ?? decl;
+      const tgt = rawTgt !== undefined && decl !== undefined ? Math.min(rawTgt, decl) : rawTgt;
+      const chunk = strat === "expand" ? normPosInt(opts.chunkSize !== undefined && Number.isFinite(opts.chunkSize) ? opts.chunkSize : defChunk) : undefined;
+      const ttl = opts.ttlMs ?? 30_000, fb = opts.fallback ?? "error";
+
+      const imm = (st: "cancelled" | "failed", r: WarmResult, rsn?: WarmReason) =>
+        createSettledHandle(view, st, r, rsn, tgt, id);
+
+      if (disposed) return imm("cancelled", { state: "cancelled", reason: "disposed" });
+      if (opts.signal?.aborted) return imm("cancelled", { state: "cancelled", reason: "aborted" });
+      if (strat === "expand") {
+        const msg = expandCapErr(view, fb === "eager");
+        if (msg) return imm("failed", { state: "failed", error: new WarmError("capability", msg) }, "capability");
+      }
+
+      const exPk = parked.get(k);
+      let c = active.get(k), remTtl = 0;
+      if (!c && exPk && !exPk.disp && exPk.gen === gen) {
+        remTtl = exPk.pkExp !== undefined ? Math.max(0, exPk.pkExp - now) : 0;
+        delIf(parked, k, exPk);
+        clrPkT(exPk);
+        exPk.pk = false;
+        exPk.maxTtl = Math.max(exPk.maxTtl, remTtl);
+        active.set(k, (c = exPk));
+      }
+      if (!c) {
+        c = { k, v: view, p: params, gen, jobs: new Set(), cRows: 0, exh: false, ch: 0, b: 0, prio: rPrio, prom: false, pk: false, maxTtl: 0, disp: false };
+        active.set(k, c);
+      }
+      return attachJob(c, id, now, rPrio, strat === "expand" && isWinUnsup() && fb === "eager" ? "eager" : strat, chunk, tgt, ttl, remTtl, fb, opts.signal, opts.deadlineMs);
+    },
+    scheduleMountedWarm(rt, opts) {
+      const v = rt.view;
+      if (disposed) return createSettledHandle(v, "cancelled", { state: "cancelled", reason: "disposed" });
+      if (opts.signal?.aborted) return createSettledHandle(v, "cancelled", { state: "cancelled", reason: "aborted" });
+      if (!Number.isFinite(opts.maxRows) || opts.maxRows <= 0) return createSettledHandle(v, "completed", { state: "completed", reason: "target" });
+      const tgt = normPosInt(opts.maxRows);
+      const chunk = normPosInt(opts.chunkSize !== undefined && Number.isFinite(opts.chunkSize) ? opts.chunkSize : 50);
+      const prio: Priority = opts.priority ?? "background";
+      if (!host.hasForegroundLease(rt.cutId)) return createSettledHandle(v, "cancelled", { state: "cancelled", reason: "parked" });
+      if (!rt.remote) return createSettledHandle(v, "completed", { state: "completed", reason: "exhausted" }, undefined, tgt);
+      const msg = expandCapErr(v, false);
+      if (msg) return createSettledHandle(v, "failed", { state: "failed", error: new WarmError("capability", msg) }, "capability", tgt);
+
+      const ws = rt.confirmedWindowState?.();
+      const curLim = ws?.hasConfirmedFrame === false ? undefined : ws?.confirmedLimit ?? rt.windowLimit();
+      if (ws?.exhausted) return createSettledHandle(v, "completed", { state: "completed", reason: "exhausted" }, undefined, tgt);
+      if (ws?.hasConfirmedFrame && curLim !== undefined && curLim >= tgt) return createSettledHandle(v, "completed", { state: "completed", reason: "target" }, undefined, tgt);
+
+      let c = borrowed.get(rt.cutId);
+      if (!c || c.disp || c.gen !== gen) {
+        c = compactObj({ k: `borrowed:${rt.cutId}`, v, p: rt.params(), gen, brw: true, rt, jobs: new Set(), cLim: curLim, cRows: rt.confirmedRowCount(), more: ws?.hasMore, exh: ws?.exhausted ?? false, ch: 0, b: 0, prio, prom: false, pk: false, maxTtl: 0, disp: false }) as unknown as CutRec;
+        borrowed.set(rt.cutId, c);
+      } else {
+        if (curLim !== undefined) c.cLim = Math.max(c.cLim ?? 0, curLim);
+        c.cRows = rt.confirmedRowCount();
+      }
+      return attachJob(c, `warm:${++jobSeq}`, clk.now(), prio, "expand", chunk, tgt, 0, 0, "error", opts.signal);
+    },
+    onControlError(cutId, msg) {
+      const c = byId.get(cutId) ?? borrowed.get(cutId);
+      if (!c || c.disp || c.prom) return;
+      relGrant(c);
+      for (const j of [...c.jobs]) if (!j.done) failJob(j, "unknown", msg);
+      finishEmptyCut(c);
+      schedPump();
+    },
+    onFrameApplied(cutId, frame) {
+      if (frame.capabilities !== undefined) {
+        caps = new Set(frame.capabilities);
+        winUnsup = !caps.has(SCHEDULED_WINDOWS_CAPABILITY);
+      } else if (frame.windowReady !== undefined) {
+        (caps ??= new Set()).add(SCHEDULED_WINDOWS_CAPABILITY);
+        winUnsup = false;
+      }
+      const c = byId.get(cutId) ?? borrowed.get(cutId);
+      if (!c || c.disp || c.prom || c.gen !== gen) return;
+
+      const xfer = estimateFrameBytes(frame);
+      c.tb = (c.tb ?? 0) + xfer;
+      c.b = Math.max(0, c.b + retainedDeltaBytes(frame));
+      bTotal += xfer;
+      charge(xfer);
+      if (c.rt) c.cRows = c.rt.confirmedRowCount();
+
+      const g = c.fl;
+      if (!g) {
+        if (!c.brw) c.sPrio = undefined;
+        if (frame.windowReady) {
+          c.cLim = frame.windowReady.appliedLimit;
+          c.more = frame.windowReady.hasMore;
+          c.exh = frame.windowReady.exhausted === true || frame.windowReady.hasMore === false;
+        } else if (frame.hasMore !== undefined) {
+          c.more = frame.hasMore;
+          c.exh = !frame.hasMore;
+        }
+        for (const j of c.jobs) {
+          if (!j.done) setSt(j, compactObj({ ...j.st, loadedRows: c.cRows, bytes: c.b, hasMore: c.more }) as WarmStatus);
+        }
+        if (c.pk) evictToFit(maxCacheB);
+        if (c.brw) schedPump();
+        return;
+      }
+
+      const fEp = frame.paramEpoch ?? 0;
+      if (g.win) {
+        if (!frame.windowReady) {
+          if ((g.init && !caps?.has(SCHEDULED_WINDOWS_CAPABILITY)) || isWinUnsup()) {
+            winUnsup = true;
+            relGrant(c);
+            c.cLim = c.v.plan.server.limit?.count;
+            c.more = frame.hasMore ?? false;
+            c.exh = !c.more;
+            let maxTtl = c.maxTtl, anyDone = false;
+            for (const j of [...c.jobs]) {
+              if (j.done) continue;
+              if (!c.brw && (j.strat === "eager" || j.fb === "eager")) {
+                maxTtl = Math.max(maxTtl, j.ttl);
+                anyDone = true;
+                settle(j, { state: "completed", reason: c.exh ? "exhausted" : "target" }, mkStatus(j, "completed", false, undefined, { chunks: c.ch + 1, bytes: c.b, hasMore: frame.hasMore }));
+              } else failJob(j, "capability", NO_WIN);
+            }
+            if (c.brw) finishEmptyCut(c);
+            else if (anyDone) {
+              c.ch += 1;
+              if (c.jobs.size === 0) parkOrDrop(c, maxTtl);
+            } else finishEmptyCut(c);
+            schedPump();
+          }
+          return;
+        }
+        const wr = frame.windowReady;
+        const okReq = c.brw
+          ? wr.requestId === g.reqId || (wr.requestId > g.reqId && (wr.exhausted === true || wr.hasMore === false || wr.appliedLimit >= (g.rLim ?? 0)))
+          : wr.requestId === g.reqId;
+        if (fEp !== g.epoch || !okReq) return;
+
+        relGrant(c);
+        c.cLim = wr.appliedLimit;
+        c.more = wr.hasMore;
+        c.exh = wr.exhausted === true || wr.hasMore === false;
+        c.ch += 1;
+
+        if (!wr.rejected && !c.exh && !g.init && g.rLim !== undefined && g.prevLim !== undefined && wr.appliedLimit <= g.prevLim && wr.appliedLimit < g.rLim) {
+          c.exh = true;
+          c.more = false;
+        }
+        if (wr.rejected) {
+          for (const j of [...c.jobs]) if (!j.done) failJob(j, "backpressure", "Server rejected scheduled window request.");
+          finishEmptyCut(c);
+          return schedPump();
+        }
+        return settleAfter(c, wr.requestId);
+      }
+
+      if (fEp !== g.epoch) return;
+      relGrant(c);
+      c.ch += 1;
+      c.cLim = frame.windowReady?.appliedLimit ?? c.v.plan.server.limit?.count;
+      c.more = frame.windowReady?.hasMore ?? frame.hasMore ?? false;
+      c.exh = frame.windowReady ? frame.windowReady.exhausted === true || frame.windowReady.hasMore === false : !c.more;
+      settleAfter(c);
+    },
+    adoptForMount(view, params, opts) {
+      const k = host.canonicalKey(view.name, params), decl = view.plan.server.limit?.count;
+      let c = active.get(k), wasPk = false;
+      if (!c) {
+        c = parked.get(k);
+        wasPk = Boolean(c);
+      }
+      if (!c || c.disp || c.prom || c.gen !== gen) return { kind: "none" };
+      if (opts?.requirePrivateParamsMirror && c.rt && !c.rt.hasPrivateParamsMirror) return { kind: "none" };
+      if (decl !== undefined) {
+        const rl = c.rt?.windowLimit();
+        // A confirmed parked window can be capped by promoteToForeground
+        // and revealed again by loadMore without a second subscription.
+        if (rl !== undefined && rl > decl && !(wasPk && (c.confirmedAtPark ?? 0) >= rl && (c.cLim ?? 0) >= rl)) {
+          return { kind: "none" };
+        }
+      }
+      c.pk = false;
+      c.prom = true;
+      const g = detachCut(c);
+      if (c.rt) delIf(byId, c.rt.cutId, c);
+      bUsed += c.b;
+      promos += 1;
+      for (const j of [...c.jobs]) {
+        j.pRsn = "foreground-mount";
+        settle(j, { state: "promoted" }, mkStatus(j, "promoted", false));
+        traceJob(j, "promoted", c.rt ? "mid-flight-adoption" : "queued-promotion");
+      }
+      schedPump();
+      if (!c.rt) return { kind: "promoted-queued" };
+      return compactObj({
+        kind: "adopted-runtime",
+        runtime: c.rt,
+        confirmedLimit: c.cLim,
+        requestedLimit: g?.rLim ?? c.rLim,
+        hasMore: c.more,
+        exhausted: c.exh,
+        inFlightRequestId: g?.reqId,
+        hadInFlightBackgroundWindow: g && !g.init ? true : undefined,
+        wasParked: wasPk,
+      }) as AdoptionOutcome;
+    },
+    parkRuntime(rt, ttl, maxOv, meta) {
+      if (disposed || ttl <= 0) {
+        if (!host.hasForegroundLease(rt.cutId)) rt.dispose();
+        return;
+      }
+      const k = host.canonicalKey(rt.view.name, rt.params());
+      const ex = parked.get(k);
+      if (ex?.rt === rt) {
+        insertPk(ex, ttl, maxOv);
+        return;
+      }
+      if (ex) evictPk(k, ex, false);
+      const c: CutRec = compactObj({
+        k,
+        v: rt.view,
+        p: rt.params(),
+        gen,
+        rt,
+        jobs: new Set(),
+        confirmedAtPark: meta?.confirmedLimit,
+        cLim: meta ? meta.confirmedLimit : rt.windowLimit(),
+        rLim: meta?.requestedLimit ?? rt.windowLimit(),
+        cRows: rt.confirmedRowCount(),
+        more: meta?.hasMore,
+        exh: meta?.exhausted ?? false,
+        ch: 1,
+        b: meta?.bytes ?? Math.max(256, rt.confirmedRowCount() * 256),
+        prio: "background",
+        sPrio: "user-visible",
+        prom: false,
+        pk: true,
+        maxTtl: ttl,
+        disp: false,
+      }) as unknown as CutRec;
+      insertPk(c, ttl, maxOv);
+    },
+    cancelBorrowedCut,
+    unregisterCut(cutId) {
+      cancelBorrowedCut(cutId, "disposed");
+      const c = byId.get(cutId);
+      if (!c) return;
+      delIf(byId, cutId, c);
+      detachCut(c);
+    },
+    resetSession,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      connection?.removeEventListener?.("change", onDataChange);
+      visOff?.();
+      visOff = undefined;
+      holds.clear();
+      resetSession("disposed");
+    },
+    inspect() {
+      const reasons = new Set<string>();
+      for (const h of holds.values()) reasons.add(h.rsn);
+      if (resT !== undefined) reasons.add("quiet-resume-delay");
+      let pkBytes = 0;
+      for (const c of parked.values()) pkBytes += c.b;
+      return {
+        activeHoldReasons: [...reasons],
+        holdCount: holds.size,
+        inFlightCount: bgGrants.size,
+        capabilities: caps ? [...caps] : [],
+        jobs: [...jobs.values()].map(
+          (j) =>
+            compactObj({
+              id: j.id,
+              view: j.v.name,
+              paramsRedacted: true as const,
+              requestedPriority: j.rPrio,
+              effectivePriority: j.ePrio,
+              strategy: j.strat,
+              status: j.st,
+              requestedLimit: j.cut.fl?.rLim,
+              confirmedLimit: j.cut.cLim,
+              cutId: j.cut.rt?.cutId,
+              promotionReason: j.pRsn,
+              queuedAt: j.qAt,
+              lastTransitionAt: j.lAt,
+            }) as SchedulerJobSnapshot,
+        ),
+        metrics: {
+          prefetchedBytesUsed: bUsed,
+          prefetchedBytesWasted: bWaste,
+          totalBytesMeasured: bTotal,
+          promotions: promos,
+          evictions: evicts,
+          totalQueueDelayMs: qDelay,
+          completedJobs: doneJobs,
+        },
+        cache: {
+          parkedViews: parked.size,
+          maxViews,
+          estimatedBytes: pkBytes,
+          maxBytes: maxCacheB,
+        },
+        trace: [...trace],
+      };
+    },
+  };
+}
+
+export class PreloadScheduler {
+  constructor(host: SchedulerHost, config: ClientSchedulerConfig = {}) {
+    Object.defineProperties(this, Object.getOwnPropertyDescriptors(createSchedulerImpl(host, config)));
+  }
+}
+
+// Resolve on observation so awaiting a preload can promote its dependencies.
+export function warmCompletion(wait: () => Promise<WarmResult>): Promise<WarmResult> {
+  return {
+    [Symbol.toStringTag]: "Promise",
+    then: (f, r) => wait().then(f, r),
+    catch: (r) => wait().catch(r),
+    finally: (f) => wait().finally(f),
+  };
 }

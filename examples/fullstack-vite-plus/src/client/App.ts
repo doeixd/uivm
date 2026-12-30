@@ -3,9 +3,11 @@ import { bindHotkeys, effect, h, onCleanup, row } from "@doeixd/uivm/dom";
 import { routerLink, routerOutlet } from "@doeixd/uivm/router";
 import { runtime, theme, toasts, ui } from "../shared/tables.js";
 import { allProjectsView } from "../shared/views.js";
+import { createIssueWarmingCoordinator } from "./issue-warming.js";
 import {
   type AppControls,
   type FeedbackHandle,
+  type IssueWarmingCoordinator,
   type PulseRouter,
 } from "./services.js";
 import {
@@ -65,6 +67,8 @@ export type PulseAppOutlet = ReturnType<typeof routerOutlet>;
 export interface PulseAppOptions {
   /** Optional hook to receive the root `routerOutlet` handle (e.g. for dev-only DevTools Navigation lane). */
   readonly onOutlet?: (outlet: PulseAppOutlet) => void;
+  /** Optional app-level warming coordinator (created & disposed automatically when omitted). */
+  readonly warming?: IssueWarmingCoordinator;
 }
 
 /**
@@ -85,6 +89,8 @@ export function createPulseApp(
   const themeState = client.singleton(theme);
   const runtimeState = client.singleton(runtime);
   const uiState = client.singleton(ui);
+  const ownsWarming = !options?.warming;
+  const warming = options?.warming ?? createIssueWarmingCoordinator(client, router);
 
   const initialTheme: "dark" | "light" =
     themeState.get().mode === "light" ||
@@ -206,21 +212,57 @@ export function createPulseApp(
 
   const formatErr = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-  const setDelay = (delayMs: number, announce = false) => {
-    const prev = runtimeState.get().apiDelayMs;
-    runtimeState.set({ apiDelayMs: delayMs });
-    if (!controls.setApiDelay) {
-      if (announce) {
-        notify(
-          "info",
-          delayMs > 0 ? `API delay enabled (+${delayMs}ms)` : "API delay disabled (0ms)",
-        );
+  let roleGen = 0;
+  let delayGen = 0;
+  let appliedRole = 0, appliedDelay = 0;
+  let confirmedRole: "admin" | "member" = runtimeState.get().role;
+  let confirmedDelayMs: number = runtimeState.get().apiDelayMs;
+
+  const guardedControls: AppControls = {
+    setOnline: (online) => controls.setOnline(online),
+    async setRole(role) {
+      const gen = ++roleGen;
+      runtimeState.set({ role });
+      try {
+        await controls.setRole(role);
+        if (gen > appliedRole) {
+          appliedRole = gen;
+          confirmedRole = role;
+        }
+      } catch (err) {
+        if (gen === roleGen) {
+          runtimeState.set({ role: confirmedRole });
+        }
+        throw err;
       }
-      return;
-    }
-    void controls.setApiDelay(delayMs).then(
+    },
+    async setApiDelay(delayMs) {
+      const gen = ++delayGen;
+      runtimeState.set({ apiDelayMs: delayMs });
+      if (!controls.setApiDelay) {
+        if (gen === delayGen) confirmedDelayMs = delayMs;
+        return;
+      }
+      try {
+        await controls.setApiDelay(delayMs);
+        if (gen > appliedDelay) {
+          appliedDelay = gen;
+          confirmedDelayMs = delayMs;
+        }
+      } catch (err) {
+        if (gen === delayGen) {
+          runtimeState.set({ apiDelayMs: confirmedDelayMs });
+        }
+        throw err;
+      }
+    },
+  };
+
+  const setDelay = (delayMs: number, announce = false) => {
+    const gen = delayGen + 1;
+    void guardedControls.setApiDelay!(delayMs).then(
       () => {
-        if (announce) {
+        if (announce && gen === delayGen) {
           const applied = runtimeState.get().apiDelayMs;
           notify(
             "info",
@@ -229,27 +271,44 @@ export function createPulseApp(
         }
       },
       (err) => {
-        runtimeState.set({ apiDelayMs: prev });
-        notify("error", `Failed to update API delay: ${formatErr(err)}`);
+        if (gen === delayGen) {
+          notify("error", `Failed to update API delay: ${formatErr(err)}`);
+        }
       },
     );
   };
 
   const setRole = (role: "admin" | "member", announce = false) => {
-    const prev = runtimeState.get().role;
-    void controls.setRole(role).then(
+    const gen = roleGen + 1;
+    void guardedControls.setRole(role).then(
       () => {
-        if (announce) notify("info", `RBAC role set to ${runtimeState.get().role}`);
+        if (announce && gen === roleGen) {
+          notify("info", `RBAC role set to ${runtimeState.get().role}`);
+        }
       },
       (err) => {
-        runtimeState.set({ role: prev });
-        notify("error", `Failed to switch RBAC role: ${formatErr(err)}`);
+        if (gen === roleGen) {
+          notify("error", `Failed to switch RBAC role: ${formatErr(err)}`);
+        }
       },
     );
   };
 
+  const hasPendingWrites = () =>
+    client.status().pendingMutations > 0 || client.status().queuedMutations > 0;
+
   const clearCache = () => {
-    uiState.set({ previewIssue: null });
+    if (hasPendingWrites()) {
+      notify("info", "Wait for pending writes to finish before clearing cache");
+      return;
+    }
+    warming.onClearCache(750);
+    uiState.set({
+      previewIssue: null,
+      siblingList: null,
+      visibleLimitByProject: {},
+      focusedIssueId: "",
+    });
     client.resetSession();
     void router.invalidateLoader();
     notify("info", "Cache cleared — preloads & mirrors evicted");
@@ -432,7 +491,7 @@ export function createPulseApp(
 
   // Declarative zero-flicker nested router outlet with progressive hold/indicator policy & route-level fault isolation!
   const outlet = routerOutlet(router, {
-    services: { client, router, controls, feedback },
+    services: { client, router, controls: guardedControls, feedback, warming },
     transition: {
       holdMs: 150,
       indicatorDelayMs: 50,
@@ -452,6 +511,7 @@ export function createPulseApp(
   options?.onOutlet?.(outlet);
 
   onCleanup(() => {
+    if (ownsWarming) warming.dispose();
     sidebarProjects.dispose();
     toastsStream.dispose?.();
     if (typeof document !== "undefined") {
@@ -723,7 +783,12 @@ export function createPulseApp(
               type: "button",
               class: "theme-toggle-btn",
               "data-clear-cache": "true",
-              title: "Evict parked preloads, hydration cache & mirror cuts",
+              disabled: () => hasPendingWrites(),
+              "aria-disabled": () => (hasPendingWrites() ? "true" : "false"),
+              title: () =>
+                hasPendingWrites()
+                  ? "Disabled while writes or actions are pending"
+                  : "Evict parked preloads, hydration cache & mirror cuts",
               onClick: clearCache,
             },
             RotateCcwIcon(12),

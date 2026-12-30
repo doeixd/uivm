@@ -507,11 +507,16 @@ describe("@doeixd/uivm/router — nested layouts, intent prefetch, live BFCache 
     // Test prefetchUrl live hasForegroundCut + omitUnmatchedForeign with a lazy route
     let fgLive = false;
     const preloadedArgs: Array<{ view: any; params: any }> = [];
-    const fakeClient = Object.assign(Object.create(Object.getPrototypeOf(harness.client)), harness.client, {
-      hasForegroundCut: () => fgLive,
-      preload(view: any, params: any, opts: any) {
-        preloadedArgs.push({ view, params });
-        return harness.client.preload(view, params, opts);
+    // Delegate to the real runtime so private state stays on its original receiver.
+    const fakeClient = new Proxy(harness.client, {
+      get(target, key) {
+        if (key === "hasForegroundCut") return () => fgLive;
+        if (key === "preload") return (view: any, params: any, opts: any) => {
+          preloadedArgs.push({ view, params });
+          return target.preload(view, params, opts);
+        };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
       },
     });
     let resolveLazy2!: (s: typeof ItemsSurface) => void;
