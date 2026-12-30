@@ -1,76 +1,144 @@
-# Pulse — Full-Stack `@doeixd/uivm` + Vite+ + Drizzle + SQLite + SolidJS 2.0 Template
+# Pulse
 
-A complete, nested-route Project & Issue Tracker template demonstrating a real full-stack `@doeixd/uivm` application backed by **Drizzle ORM**, **SQLite (`node:sqlite`)**, **Vite+ (`vp`)**, and **SolidJS 2.0**.
+Pulse is an issue tracker built with [UIVM](../../README.md), Solid 2, Vite+, Drizzle, and SQLite. Open the same project in two tabs, edit an issue, and watch the other tab update. The example shows how a live query drives a list, an editable detail page, and project counts.
 
-## Stack & Features Demonstrated
+[Open the live demo](https://uivm-pulse-demo.pages.dev) · [Browse issues](https://uivm-pulse-demo.pages.dev/projects/p-core/issues) · [Run locally](#run-locally) · [Find the code](#find-the-code)
 
-- **First-party Vite Plugin (`@doeixd/uivm/vite`)**: `uivmVitePlugin({ devServer: { entry: "/src/server/dev-entry.ts" } })` configures SolidJS 2.0 browser conditions, reactive graph dedupe, live SSE/SQLite API middleware, and live SSR `transformIndexHtml` in ~15 lines.
-- **Zero-boilerplate Drizzle + SQLite (`@doeixd/uivm/drizzle`)**: real `sqliteTable` schema (`projects`, `issues`, `comments`) wired into `createSqlitePersistence(db, ..., { autoMigrate: true, wal: true })` with `seedIfEmpty(...)`, plus `tableFromDrizzle(..., { defaultId, defaults, rules })` for shared client + server defaults and validation.
-- **Single-definition nested routing (`@doeixd/uivm/router`)**: declared once in `src/shared/routes.ts` and enriched with client surfaces via `pulseRouterDef.withSurfaces(...)`, driving unified `view(..., { params })` (`p.<name>`) cuts automatically:
-  - `/` — **Workspace Overview** (live `groupBy` + `count` aggregates, Project cards with hover prefetch, Create Project modal via `h.dialog`).
-  - `/projects/:projectId/issues` — **Project Issues** (nested inside persistent `ProjectLayout` with `Issues | Settings` tabs, URL-synced `filters`, inline create, atomic multi-table **`tx.batch`** creating an issue + welcome comment under 1 LSN, progressive HTML forms, and interactive RBAC `IvmAuthError` rollback via `h.matchError`).
-  - `/projects/:projectId/issues/:issueId` — **Nested Issue Detail** (`h.matchOne` single-row view + co-located `IssueDetailFragment` + live editable fields + nested live Comments thread).
-  - `/projects/:projectId/settings` — **Nested Project Settings** (live project editor + interactive **Offline Mode** toggle demonstrating `createOfflineTransport` FIFO replay + **Role** switcher).
-- **Unified HTTP, Node Server & SSR (`@doeixd/uivm/server`, `@doeixd/uivm/node`, `@doeixd/uivm/ssr`)**: `createUivmHandler`, `startNodeServer`, `createSsrRenderer`, and one-call `createBrowserClient` (auto-wiring SSE, persistent offline queue, BroadcastChannel, SSR hydration, and router).
-- **Local table lifecycle, native collections & DOM ergonomics**: bounded auto-expiring `toasts` (`maxRows: 3, ttlMs`), native TanStack DB `collectionOptions` (`pins`) joined with server `issues`, narrowed conditional `h.show`, co-located fragments (`fragment`, `includeFragment`, `.extend()`), dedicated compiler entry (`src/uivm.app.ts`), and `@doeixd/uivm/devtools` (`mountDevtools`).
+## Try it in the browser
 
----
+1. **Compare a cold and a cached visit.** Set **API Delay** to **2s**, choose **Clear Cache**, and open an issue. Watch which fields appear first. Press **j** or **k** to move between issues, then **u** to return to the list.
+2. **Search the loaded rows.** Press **/** and type part of a title. The filter runs locally. If the issue is outside the loaded window, choose **Load all** to search the entire project.
+3. **Inspect the connection.** Open the UIVM DevTools panel in the bottom corner to inspect live queries and scheduled work. In your browser’s Network tab, look for the `events` stream and `control` requests. Try the same navigation with **API Delay** set to **Off**.
 
-## Quick Start
+The hosted demo uses a shared database. Use a local copy for the write experiments below.
 
-```bash
+## Run locally
+
+Use Node.js 24 or later and npm. Run the first four commands from the directory where you want to clone the repository. Pulse links to `../../packages/uivm`, so build the workspace before installing the example.
+
+```sh
+git clone --depth 1 https://github.com/doeixd/uivm.git
+cd uivm
+npm ci
+npm run build
+
 cd examples/fullstack-vite-plus
 npm install
-vp dev
+npm run dev
 ```
 
-Open **http://localhost:5179** — both the SolidJS 2.0 frontend and the live SQLite + SSE backend run together under `vp dev`.
+Open the address printed by Vite+, normally [localhost:5179](http://localhost:5179). The development server serves the browser app, server-rendered HTML, and the live API. No separate database service or global `vp` install is required.
 
-### Scripts
+On first run, [the SQLite adapter](src/db/sqlite.ts) creates `data/pulse.db` and seeds an empty database with projects, issues, and comments. Edits persist across restarts. To experiment without changing that file, set `PULSE_DB_PATH` to `:memory:` before starting the server.
 
-```bash
-vp dev          # Start full-stack dev server (frontend + live SQLite/SSE API + SSR hydration)
-vp test run     # Run full-stack E2E & HTTP/SSE integration suites
-vp check        # Run Vite+ unified lint + format + type checks
-vp build        # Build production browser bundle to dist/
-npm start       # Serve production dist/ + streaming SSR + live SQLite/SSE API on http://localhost:4173
+### Try writes and recovery
+
+| Experiment | Steps | What to observe |
+| --- | --- | --- |
+| Live updates | Open the same project in two tabs. Create a task in one and change its status. | The other tab receives the changes without a reload. |
+| Atomic writes | Enter a new issue title and choose **Batch w/ Note**. Open the issue. | The issue and its first comment are created together. |
+| Rejected writes | Switch to **Member** and try to delete the issue you just created. | The server rejects the delete. The UI rolls back the optimistic change and shows the error. |
+| Offline replay | In **Settings**, choose **Go Offline**. Edit an issue, then return to Settings and reconnect. | Pending writes queue locally and replay in order when the connection returns. |
+
+The role switcher is a demonstration control. Anyone using the demo can select **Admin**. Replace it with application-specific identity and authorization before using real data.
+
+## Keyboard shortcuts
+
+Press **?** for the in-app reference. Leave text fields before using navigation shortcuts.
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl K` or `⌘ K` | Open the command palette |
+| `g o` / `g i` / `g s` | Go to overview, issues, or settings |
+| `1` / `2` / `3` | Switch projects |
+| `j` / `k` | Move to the next or previous issue. Hold to keep stepping. |
+| `o` or `Enter` | Open the focused issue |
+| `u` or `Esc` | Return from issue detail |
+| `c` / `/` | Focus the new issue field or search |
+| `x` / `s` | Toggle completion or cycle status |
+| `t` | Switch theme |
+
+## How it works
+
+```mermaid
+flowchart LR
+  UI[Solid 2 UI] <--> Client[UIVM client]
+  Local[Filters, drafts and pins] --> Client
+  Client -->|HTTP POST /api/uivm/control| Server[UIVM server]
+  Server -->|SSE /api/uivm/events| Client
+  Server <--> DB[(SQLite or D1)]
 ```
 
----
+The server sends an initial result and subsequent changes over Server-Sent Events (SSE). Browser-owned filters and drafts stay local. In development, the Node runtime also renders the first page and the browser hydrates it. The hosted demo serves the browser bundle from Cloudflare Pages and forwards API traffic to a Worker.
 
-## Project Layout
+### What keeps navigation responsive?
 
-```text
-├── vite.config.ts                  # uivmVitePlugin + Vite+ lint, fmt, and Vitest config
-├── drizzle.config.ts               # Drizzle Kit SQLite config
-├── index.html                      # HTML shell with <!--uivm-ssr-head-->, <!--uivm-ssr-->, <!--uivm-ssr-html-->
-├── src/
-│   ├── uivm.app.ts                 # Side-effect-free declaration entry for @doeixd/uivm/compiler & CLI
-│   ├── db/
-│   │   ├── schema.ts               # Drizzle sqliteTable definitions (projects, issues, comments)
-│   │   └── sqlite.ts               # node:sqlite + createSqlitePersistence + seedIfEmpty
-│   ├── shared/
-│   │   ├── tables.ts               # tableFromDrizzle (defaults, rules) + localTable (maxRows, ttlMs) + native collectionOptions (`pins`) + createDb
-│   │   ├── fragments.ts            # Co-located Fate-style fragments & includeFragment
-│   │   ├── views.ts                # Shared unified `view()` ({ params }, derived views), `defineDerivedValue`, & `pinnedIssuesView`
-│   │   ├── routes.ts               # Single-definition nested route tree + filtersUrl
-│   │   └── actions.ts              # Typed RPC actions (demo.switchRole)
-│   ├── server/
-│   │   ├── runtime.ts              # createServer + createSsrRenderer + createUivmHandler
-│   │   ├── dev-entry.ts            # Vite dev-server entry for uivmVitePlugin
-│   │   └── prod.ts                 # Standalone Node HTTP server via startNodeServer (@doeixd/uivm/node)
-│   └── client/
-│       ├── router.ts               # pulseRouterDef.withSurfaces(...)
-│       ├── services.ts             # IvmRouter<typeof pulseRoutes> + DI services
-│       ├── EmptyState.ts           # Shared empty-state component
-│       ├── icons.ts                # Inline SVG icon helpers
-│       ├── surfaces/               # OverviewPage, ProjectLayout, IssuesPage, IssueDetailPage, SettingsPage
-│       ├── App.ts                  # Persistent sidebar + routerOutlet + palette + toasts
-│       ├── styles.css              # Dark/light Linear-inspired styling
-│       └── main.ts                 # createBrowserClient + hydrate + dev-only mountDevtools
-└── test/
-    ├── fullstack.test.ts           # Full-stack end-to-end Vitest suite
-    ├── integration.test.ts         # Live TCP HTTP + SSE + multi-tab BroadcastChannel suite
-    ├── edge-cases-integration.test.ts # Edge-case full-stack regression suite
-    └── issue2-integration.test.ts  # Compiler, Solid adapter, DevTools trace & HMR integration suite
+- **Load the next screen early.** The [browser router](src/client/router-browser.ts) loads route code on demand and starts loading the detail module when the issue list opens, unless the browser requests reduced data usage.
+- **Prepare data separately from code.** The [warming coordinator](src/client/issue-warming.ts) uses hover, focus, and navigation direction to prioritize likely destinations. The [issue list](src/client/surfaces/IssuesPage.ts) can prefetch more rows before expanding the visible window.
+- **Reuse known values.** [Issue detail](src/client/surfaces/IssueDetailPage.ts) can show a cached title and properties while the thread loads. The skeleton, preview, and editable panel share five rows. The controls become editable when live data arrives.
+- **Avoid work outside the viewport.** Loaded issue titles remain searchable while heavier row controls mount near the viewport. [Control batching](src/client/control-fetch.ts) combines compatible subscriptions and priority updates into fewer requests.
+
+## Find the code
+
+| Start here | Follow the implementation |
+| --- | --- |
+| [Overview](src/client/surfaces/OverviewPage.ts) | Project cards, aggregate counts, and project creation |
+| [Project layout](src/client/surfaces/ProjectLayout.ts) | Persistent header and nested Issues and Settings tabs |
+| [Issue list](src/client/surfaces/IssuesPage.ts) | Pagination, search, progressive forms, and batched writes |
+| [Issue detail](src/client/surfaces/IssueDetailPage.ts) | Editable fields, sibling navigation, and nested comments |
+| [Settings](src/client/surfaces/SettingsPage.ts) | Project editing, offline controls, and roles |
+| [App shell](src/client/App.ts) | Sidebar, mobile navigation, shortcuts, palette, and route transitions |
+| [Schema](src/db/schema.ts) and [tables](src/shared/tables.ts) | Drizzle definitions, validation, defaults, pins, and drafts |
+| [Views](src/shared/views.ts), [fragments](src/shared/fragments.ts), and [routes](src/shared/routes.ts) | Shared queries, nested data, URL parameters, and filters |
+| [Browser entry](src/client/main.ts) and [server runtime](src/server/runtime.ts) | Client setup, hydration, API handlers, and persistence |
+| [Actions](src/shared/actions.ts), [sessions](src/shared/demo-session.ts), and [latency](src/shared/latency.ts) | Per-client role and delay controls |
+| [Compiler entry](src/uivm.app.ts) | Shared declarations for analysis without starting the app |
+
+## Build and deployment
+
+Run the following commands from `examples/fullstack-vite-plus`.
+
+### Node with SQLite
+
+Build the browser assets, then serve them with the [Node entry point](src/server/prod.ts).
+
+```sh
+npm run build
+npx tsx@4 --conditions=browser src/server/prod.ts
 ```
+
+Open [localhost:4173](http://localhost:4173). The `tsx` runner resolves the source tree’s `.js` imports to TypeScript files. The current `npm start` script runs plain Node and can fail with `ERR_MODULE_NOT_FOUND` for `src/server/runtime.js`. The browser build alone does not compile that server module.
+
+### Cloudflare Pages, Workers, and D1
+
+[Pages Functions](functions/api/%5B%5Bpath%5D%5D.ts) proxy `/api/*` to a [Worker](cloudflare/worker.ts). A Durable Object called `PulseRoom` coordinates live connections. D1 stores the shared records.
+
+To deploy your own instance, configure the following before using Wrangler.
+
+1. In [`cloudflare/wrangler.jsonc`](cloudflare/wrangler.jsonc), choose your own Worker name and D1 database name and ID. Keep the `DB` and `PULSE_ROOM` binding names expected by the Worker.
+2. Deploy the Worker with `wrangler deploy --config cloudflare/wrangler.jsonc`. Set `API_ORIGIN` in the Pages function to your deployed Worker URL. The checked-in URL points to the public demo.
+3. Leave `VITE_STATIC_DEMO` unset, run `npm run build`, and deploy from this directory with `wrangler pages deploy dist --project-name YOUR_PAGES_PROJECT`. This includes the adjacent `functions/` directory.
+4. Open an issue and check that the event stream stays connected and control requests succeed.
+
+### Browser-only demo
+
+Set `VITE_STATIC_DEMO=true` before `npm run build` to use the [in-memory runtime](src/client/static-demo.ts). Serve `dist/` with `npm run preview` or a static host that falls back to `index.html` for nested routes. This mode runs the query server inside the browser and requires no API Worker or database.
+
+### Configuration
+
+| Variable | When to set it | Effect |
+| --- | --- | --- |
+| `PULSE_DB_PATH` | Before starting Node or the dev server | Overrides the default `data/pulse.db` path. Use `:memory:` for a disposable database. |
+| `PORT` | Before starting the standalone Node server | Overrides port `4173`. The development port is set in [Vite config](vite.config.ts). |
+| `VITE_ENABLE_DEVTOOLS=true` | Before building the connected browser app | Includes the DevTools panel in the production build. Development enables it automatically. |
+| `VITE_STATIC_DEMO=true` | Before building | Selects the browser-only demo instead of the connected client. |
+
+## Tests and checks
+
+```sh
+npm test           # Run the demo test suites
+npx tsc --noEmit   # Type-check the example
+npm run check      # Run Vite+ checks
+```
+
+Start with the [full-stack tests](test/fullstack.test.ts) for user flows and [HTTP and SSE tests](test/integration.test.ts) for transport behavior. The [warming](test/background-warming.test.ts), [pagination](test/issues-pagination-ux.test.ts), and [navigation](test/issue4-acceptance.test.ts) suites cover loading states, cached navigation, and delayed responses. See [all demo tests](test/) for additional regression cases.
