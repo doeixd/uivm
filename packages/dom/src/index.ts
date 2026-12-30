@@ -80,11 +80,12 @@ import {
   primText,
   PROP_PROP_NAMES,
   serializeSsrChild,
-  SSR_FLAG,
+  SVG_NS,
   SVG_TAGS,
   withDetachedDelegationRoot,
   withHydrationCursor,
   withSuspendedHydrationCursor,
+  type HydrationCursor,
 } from "./template-runtime.js";
 
 export * from "./types.js";
@@ -162,16 +163,14 @@ export const isAttrDescriptor = (value: unknown): value is AttrDescriptor =>
   value !== null &&
   (value as { [ATTR_BRAND]?: unknown })[ATTR_BRAND] === true;
 
-const EVENT_NAMES: Record<string, string> = { DoubleClick: "dblclick", Dblclick: "dblclick" };
+const hasOwn = Object.prototype.hasOwnProperty;
+const evName = (r: string) => (r === "DoubleClick" || r === "Dblclick" ? "dblclick" : r.toLowerCase());
 
 function helperDescriptor(name: string, args: ReadonlyArray<unknown>): AttrDescriptor {
   if (name === "Class") return descriptor("class", args.length <= 1 ? args[0] : args);
   if (name === "Style" || name === "Key" || name === "Ref") return descriptor(name.toLowerCase() as any, args[0]);
   if (name === "Attr") return descriptor("attr", args[1], String(args[0] ?? ""));
-  if (name.startsWith("On") && name.length > 2) {
-    const rest = name.slice(2);
-    return descriptor("event", args[0], EVENT_NAMES[rest] ?? rest.toLowerCase());
-  }
+  if (name.startsWith("On") && name.length > 2) return descriptor("event", args[0], evName(name.slice(2)));
   if (name.startsWith("Aria") && name.length > 4) return descriptor("attr", args[0], `aria-${name.slice(4).toLowerCase()}`);
   if (name.startsWith("Data") && name.length > 4) return descriptor("attr", args[0], `data-${camelToKebab(name.slice(4))}`);
   const pn = PROP_PROP_NAMES[name.toLowerCase()];
@@ -266,8 +265,7 @@ export function normalizeAttrsInput(
       raw.push(descriptor("ref", value));
     } else if (isOnProp(key)) {
       if (!isFn(value)) throw new TypeError(`Invalid handler "${key}" on <${tag}>.`);
-      const rest = key.slice(2);
-      const ev = EVENT_NAMES[rest] ?? rest.toLowerCase();
+      const ev = evName(key.slice(2));
       reg(descriptor("event", value, ev), `prop "${key}"`, `${ev} (${key})`);
     } else if (key in PROP_PROP_NAMES) {
       const pn = PROP_PROP_NAMES[key]!;
@@ -289,11 +287,9 @@ export function normalizeAttrsInput(
     else if (tag === "textarea") bd = bindInput(bindVal as WritableField<string>);
     else if (tag === "input") {
       const t = input.type !== undefined ? input.type : bundleType;
-      if (typeof t === "function") throw new Error('Cannot use "bind" on <input> with dynamic "type".');
+      if (isFn(t)) throw new Error('Cannot use "bind" on <input> with dynamic "type".');
       if (t === "radio") throw new Error('Cannot use "bind" on <input type="radio">.');
-      bd = t === "checkbox"
-        ? [descriptor("prop", () => (bindVal as WritableField<boolean>).get(), "checked"), descriptor("event", (v: unknown) => (bindVal as WritableField<boolean>).set(Boolean(v)), "change")]
-        : bindInput(bindVal as WritableField<string>);
+      bd = t === "checkbox" ? bindCheckbox(bindVal as WritableField<boolean>).slice(1) : bindInput(bindVal as WritableField<string>);
     } else throw new Error(`"bind" not supported on <${tag}>.`);
     for (const d of bd) reg(d, "bind");
   }
@@ -307,11 +303,11 @@ export function normalizeAttrsInput(
 
 const unownedDisposers = new WeakMap<Node, Array<() => void>>();
 
-function registerUnownedDisposer(node: Node, dispose: () => void): void {
+const registerUnownedDisposer = (node: Node, dispose: () => void): void => {
   const existing = unownedDisposers.get(node);
   if (existing) existing.push(dispose);
   else unownedDisposers.set(node, [dispose]);
-}
+};
 
 const CAUGHT_ERROR_SENTINEL = Symbol("uivm.caughtError");
 let activeErrorHandler: ((err: unknown) => void) | undefined;
@@ -331,33 +327,14 @@ export function runDomEffect<T>(
   compute: () => T,
   apply: (next: T) => void | (() => void),
 ): void {
-  const handler = activeErrorHandler;
-  const wrappedCompute = handler
-    ? () => {
-        try {
-          return withErrorHandler(handler, compute);
-        } catch (err) {
-          handler(err);
-          return CAUGHT_ERROR_SENTINEL as unknown as T;
-        }
-      }
+  const h = activeErrorHandler;
+  const c = h
+    ? () => { try { return withErrorHandler(h, compute); } catch (e) { h(e); return CAUGHT_ERROR_SENTINEL as any; } }
     : compute;
-  const wrappedApply = handler
-    ? (next: T) => {
-        if ((next as unknown) === CAUGHT_ERROR_SENTINEL) return;
-        try {
-          return withErrorHandler(handler, () => apply(next));
-        } catch (err) {
-          handler(err);
-          return;
-        }
-      }
+  const a = h
+    ? (n: T) => { if ((n as any) !== CAUGHT_ERROR_SENTINEL) try { return withErrorHandler(h, () => apply(n)); } catch (e) { h(e); } }
     : apply;
-  if (isSsrEnv()) {
-    createRenderEffect(wrappedCompute as any, wrappedApply as any);
-  } else {
-    createEffect(wrappedCompute as any, wrappedApply as any);
-  }
+  (isSsrEnv() ? createRenderEffect : createEffect)(c as any, a as any);
 }
 
 /**
@@ -422,15 +399,8 @@ function createManagedEffect(
   registerUnownedDisposer(target, dispose);
 }
 
-function bindReactive<T>(
-  target: Node,
-  compute: () => T,
-  apply: (next: T) => void,
-): void {
-  createManagedEffect(target, compute, (next: unknown) => {
-    apply(next as T);
-  });
-}
+const bindReactive = <T>(target: Node, compute: () => T, apply: (next: T) => void): void =>
+  createManagedEffect(target, compute, apply);
 
 export const hasAccessor = (value: unknown): boolean =>
   isFn(value)
@@ -447,8 +417,8 @@ const regCleanup = (node: Node, fn: () => void) => (getOwner() ? solidOnCleanup(
 
 function teardownNodes(dispose: () => void, nodes: readonly Node[]): void {
   const expanded = collectExpandedNodes(nodes);
-  try { dispose(); } catch {}
-  for (const n of expanded) try { n.parentNode?.removeChild(n); } catch {}
+  tryCall(dispose);
+  for (const n of expanded) tryCall(() => n.parentNode?.removeChild(n));
 }
 
 function applyEvent(el: Element, eventName: string, handler: unknown): void {
@@ -460,7 +430,7 @@ function applyEvent(el: Element, eventName: string, handler: unknown): void {
     } else handler(event);
   };
   el.addEventListener(eventName, wrapped);
-  regCleanup(el, () => { try { el.removeEventListener(eventName, wrapped); } catch {} });
+  regCleanup(el, () => tryCall(() => el.removeEventListener(eventName, wrapped)));
 }
 
 function applyAttrs(
@@ -541,24 +511,18 @@ function mountBranch(
   const parentEl = hydrationRange && anchor.parentNode?.nodeType === 1 ? (anchor.parentNode as Element) : null;
   const disposeBranch = runWithOwner(owner, () =>
     createRoot((disposeRoot) => {
+      const run = () => withErrorHandler(handler, build);
       if (hydrationRange && parentEl) {
         withHydrationCursor(
           parentEl,
           (c) => {
-            const built = withErrorHandler(handler, build);
-            if (isDomNode(built) && built.parentNode === parentEl && !c.mismatched) {
-              nodes = [built];
-              adopted = true;
-            } else {
-              nodes = materializeNodes(built);
-            }
+            const built = run();
+            nodes = isDomNode(built) && built.parentNode === parentEl && !c.mismatched ? ((adopted = true), [built]) : materializeNodes(built);
           },
           hydrationRange.start.nextSibling,
           hydrationRange.end,
         );
-      } else {
-        nodes = materializeNodes(withErrorHandler(handler, build));
-      }
+      } else nodes = materializeNodes(run());
       return disposeRoot;
     }),
   );
@@ -576,8 +540,9 @@ function mountBranch(
 
 function appendDomChild(parent: Node, child: DomChild): void {
   if (child == null || typeof child === "boolean") return;
-  if (typeof child === "string" || typeof child === "number" || typeof child === "bigint") {
-    parent.appendChild(document.createTextNode(String(child)));
+  const p = primText(child);
+  if (p !== undefined) {
+    parent.appendChild(document.createTextNode(p));
   } else if (isDomNode(child)) {
     parent.appendChild(child);
     const owned = anchorOwnedNodes.get(child);
@@ -625,10 +590,7 @@ function materializeNodes(child: DomChild): Node[] {
 // ---------------------------------------------------------------------------
 
 function createElementForTag(tag: string): Element {
-  if (SVG_TAGS.has(tag)) {
-    return document.createElementNS("http://www.w3.org/2000/svg", tag);
-  }
-  return document.createElement(tag);
+  return SVG_TAGS.has(tag) ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
 }
 
 function buildElement(
@@ -644,42 +606,28 @@ function buildElement(
   });
 }
 
-const isAttrsArg = (value: unknown): boolean => {
-  if (value === null || value === undefined || value === false) return true;
-  if (isAttrDescriptor(value)) return true;
-  if (Array.isArray(value)) {
-    return value.every((item) => isAttrsArg(item));
-  }
-  return false;
-};
+const isAttrsArg = (v: unknown): boolean =>
+  v == null || v === false || isAttrDescriptor(v) || (Array.isArray(v) && v.every(isAttrsArg));
 
 const tagCache = new Map<string, TagBuilder<Element>>();
 
 function makeTagBuilder(tag: string): TagBuilder<Element> {
-  let builder = tagCache.get(tag);
-  if (!builder) {
-    builder = function (this: unknown, ...args: unknown[]): Element {
-      const len = args.length;
-      if (len === 0) return buildElement(tag, undefined, undefined);
-      const first = args[0];
-      // 1. Existing descriptor & descriptor-array paths FIRST (before props object check).
-      // Passing `args.slice(1)` ensures leading `null` / `false` / `[]` never swallows later siblings.
-      if (isAttrsArg(first)) {
-        const children = len === 1 ? undefined : len === 2 ? args[1] : args.slice(1);
-        return buildElement(tag, first as AttrsInput, children as DomChild);
-      }
-      // 2. Plain props object ONLY in first position.
-      if (isPropsObject(first)) {
-        const children = len === 1 ? undefined : len === 2 ? args[1] : args.slice(1);
-        return buildElement(tag, first, children as DomChild);
-      }
-      // 3. Otherwise treat all arguments as children (single child, array child, or variadic siblings).
-      const children = len === 1 ? first : args;
-      return buildElement(tag, undefined, children as DomChild);
-    } as TagBuilder<Element>;
-    tagCache.set(tag, builder);
+  let b = tagCache.get(tag);
+  if (!b) {
+    tagCache.set(
+      tag,
+      (b = ((...args: unknown[]): Element => {
+        const len = args.length;
+        if (!len) return buildElement(tag, undefined, undefined);
+        const first = args[0];
+        if (isAttrsArg(first) || isPropsObject(first)) {
+          return buildElement(tag, first as any, (len === 1 ? undefined : len === 2 ? args[1] : args.slice(1)) as DomChild);
+        }
+        return buildElement(tag, undefined, (len === 1 ? first : args) as DomChild);
+      }) as TagBuilder<Element>),
+    );
   }
-  return builder;
+  return b;
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +673,7 @@ function mountKeyedList<A, E>(
   options: KeyedListOptions<A, E, any>,
   loadingSource?: LiveValueLike<boolean>,
   anchor?: Comment,
+  cleanStale?: () => void,
 ): KeyedListHandle {
   const slots = new Map<string, Slot<A, E>>();
   const owner = getOwner();
@@ -862,7 +811,8 @@ function mountKeyedList<A, E>(
       }
       lastVer = (stream as { orderVersion?: () => number }).orderVersion?.();
       syncOrder(desiredKeys());
-      syncEmpty();
+      cleanStale?.();
+      withSuspendedHydrationCursor(syncEmpty);
     });
   } catch (err) {
     dispose();
@@ -888,20 +838,13 @@ const cleanCollRow = <T>(r: T): T => {
 const isCollOpts = (v: unknown): boolean => v !== null && typeof v === "object" && COLL_OPTS_BRAND in (v as object);
 const isCollLike = (v: unknown): v is CollectionLike<any, any> =>
   Boolean(v && typeof v === "object" && isFn((v as any).subscribeChanges) && isFn((v as any).entries) && isFn((v as any).keys) && isFn((v as any).get));
-const unsubSub = (s: unknown) => {
-  try {
-    if (isFn(s)) s();
-    else (s as { unsubscribe?: () => void } | undefined)?.unsubscribe?.();
-  } catch { /* ignore */ }
-};
+const unsubSub = (s: unknown) => tryCall(() => (isFn(s) ? s() : (s as { unsubscribe?: () => void } | undefined)?.unsubscribe?.()));
 const collLoading = (c: CollectionLike<any, any>): boolean =>
   c.status === "loading" || c.status === "initialCommit"
     ? true
     : c.status === "ready" || c.status === "error" || c.status === "cleaned-up"
       ? false
-      : typeof c.isReady === "function"
-        ? !c.isReady()
-        : false;
+      : isFn(c.isReady) && !c.isReady();
 
 interface CollAdapter<A = unknown> {
   readonly sL: Set<(d: readonly Delta<A, unknown>[]) => void>;
@@ -920,7 +863,7 @@ const ZERO_CLK = { serverLsn: 0n, clientSeq: 0 } as const;
 function getCollAdapter<A>(c: CollectionLike<A, any>): CollAdapter<A> {
   let a = collAdapters.get(c as object) as CollAdapter<A> | undefined;
   if (a) return a;
-  const ordered = typeof (c as any).compare === "function" || typeof c.config?.compare === "function";
+  const ordered = isFn((c as any).compare) || isFn(c.config?.compare);
   const fireLoading = () => {
     const next = collLoading(c);
     if (next === a!.loading) return;
@@ -954,7 +897,7 @@ function getCollAdapter<A>(c: CollectionLike<A, any>): CollAdapter<A> {
         if (deltas.length && this.sL.size) for (const l of [...this.sL]) l(deltas);
         if (this.rL.size) for (const k of keys) { const ls = this.rL.get(k); if (ls) for (const l of [...ls]) l(); }
       }, { includeInitialState: false });
-      if (typeof c.on === "function") this.subS = c.on("status:change", fireLoading);
+      if (isFn(c.on)) this.subS = c.on("status:change", fireLoading);
     },
     off() {
       if (!this.sL.size && !this.lL.size && !this.rL.size) {
@@ -982,33 +925,18 @@ function adaptCollStream<A>(c: CollectionLike<A, any>): LiveStream<A, unknown> {
 }
 
 function resolveStream<A, E>(source: StreamOrView<A, E>): LiveStream<A, E> {
-  const u = isFn(source) ? untrack(source) : source;
+  const u: any = isFn(source) ? untrack(source) : source;
   if (isCollOpts(u)) throw new Error("Pass a resolved Collection, not a CollectionOptions descriptor.");
-  if ("rows" in u && isFn(u.rows?.subscribe)) return u.rows;
-  if ("stream" in u && isFn(u.stream?.subscribe)) return u.stream;
-  if (isCollLike(u)) return adaptCollStream(u) as LiveStream<A, E>;
-  return u as LiveStream<A, E>;
+  return (isFn(u.rows?.subscribe) ? u.rows : isFn(u.stream?.subscribe) ? u.stream : isCollLike(u) ? adaptCollStream(u) : u) as LiveStream<A, E>;
 }
 
 function resolveLoadingSource<A, E>(source: StreamOrView<A, E>): LiveValueLike<boolean> | undefined {
-  const u = isFn(source) ? untrack(source) : source;
-  const c = (u as { loading?: unknown } | undefined)?.loading as any;
-  if (c && isFn(c.get) && isFn(c.subscribe)) return c as LiveValueLike<boolean>;
-  if (isCollLike(u)) {
-    const a = getCollAdapter(u);
-    return {
-      get: () => collLoading(u),
-      subscribe(l) {
-        a.lL.add(l);
-        a.on();
-        return () => {
-          a.lL.delete(l);
-          a.off();
-        };
-      },
-    };
-  }
-  return undefined;
+  const u: any = isFn(source) ? untrack(source) : source;
+  const c = u?.loading;
+  if (c && isFn(c.get) && isFn(c.subscribe)) return c;
+  if (!isCollLike(u)) return undefined;
+  const a = getCollAdapter(u);
+  return { get: () => collLoading(u), subscribe: (l) => (a.lL.add(l), a.on(), () => (a.lL.delete(l), a.off())) };
 }
 
 /**
@@ -1017,6 +945,14 @@ function resolveLoadingSource<A, E>(source: StreamOrView<A, E>): LiveValueLike<b
  * Preserves numeric key `0`, detaches the old key's listener on key change or
  * `undefined`, and cleans up automatically inside a Solid owner.
  */
+interface StreamRowDemux {
+  readonly rL: Map<string, Set<() => void>>;
+  readonly lL: Set<() => void>;
+  unsub?: () => void;
+  lUnsub?: () => void;
+}
+const streamRowDemux = /*@__PURE__*/ new WeakMap<object, StreamRowDemux>();
+
 export function row<A, TKey extends string | number = string | number>(
   collection: CollectionLike<A, TKey>,
   keyOrAccessor: TKey | undefined | Accessor<TKey | undefined>,
@@ -1037,10 +973,14 @@ export function row<A, TKey extends string | number = string | number>(
   let activeKey: string | undefined;
   let detachKey: (() => void) | undefined;
 
-  const bump = () => {
+  const bumpNoFlush = () => {
     if (disposed) return;
     if (unmountDepth > 0) scheduleBridgeWrite(() => !disposed && setRev((n) => n + 1));
-    else (runWithOwner(null, () => setRev((n) => n + 1)), flush());
+    else runWithOwner(null, () => setRev((n) => n + 1));
+  };
+  const bump = () => {
+    bumpNoFlush();
+    if (!disposed && unmountDepth === 0) flush();
   };
 
   const isColl = isCollLike(source);
@@ -1067,11 +1007,51 @@ export function row<A, TKey extends string | number = string | number>(
         collAdapter.off();
       };
     } else {
-      const u1 = stream!.subscribe((deltas) => {
-        for (const d of deltas) if (d.path[d.path.length - 1] === nextKey) return bump();
-      });
-      const u2 = loadingSource?.subscribe(bump);
-      detachKey = () => (u1(), u2?.());
+      let dm = streamRowDemux.get(stream! as object);
+      if (!dm) streamRowDemux.set(stream! as object, (dm = { rL: new Map(), lL: new Set() }));
+      let ls = dm.rL.get(nextKey);
+      if (!ls) dm.rL.set(nextKey, (ls = new Set()));
+      ls.add(bumpNoFlush);
+      if (!dm.unsub) {
+        dm.unsub = stream!.subscribe((deltas) => {
+          let hit = false;
+          for (const d of deltas) {
+            const set = dm!.rL.get(String(d.path[d.path.length - 1]));
+            if (set) {
+              hit = true;
+              for (const fn of [...set]) fn();
+            }
+          }
+          if (hit && unmountDepth === 0 && getOwner() === null) flush();
+        });
+      }
+      if (loadingSource) {
+        dm.lL.add(bumpNoFlush);
+        if (!dm.lUnsub) {
+          dm.lUnsub = loadingSource.subscribe(() => {
+            if (!dm!.lL.size) return;
+            for (const fn of [...dm!.lL]) fn();
+            if (unmountDepth === 0 && getOwner() === null) flush();
+          });
+        }
+      }
+      detachKey = () => {
+        ls!.delete(bumpNoFlush);
+        if (!ls!.size) dm!.rL.delete(nextKey);
+        if (!dm!.rL.size && dm!.unsub) {
+          const u = dm!.unsub;
+          dm!.unsub = undefined;
+          u();
+        }
+        if (loadingSource) {
+          dm!.lL.delete(bumpNoFlush);
+          if (!dm!.lL.size && dm!.lUnsub) {
+            const u = dm!.lUnsub;
+            dm!.lUnsub = undefined;
+            u();
+          }
+        }
+      };
     }
   };
 
@@ -1106,8 +1086,8 @@ export function row<A, TKey extends string | number = string | number>(
       if (r !== undefined) return AsyncResult.success(cleanCollRow(r), { waiting: false }) as Entry<A, any>;
       return collLoading(source) ? (AsyncResult.initial(true) as Entry<A, any>) : undefined;
     }
-    const found = stream!.get(String(k));
-    return found !== undefined ? found : loadingSource?.get() ? (AsyncResult.initial(true) as Entry<A, any>) : undefined;
+    const found = untrack(() => stream!.get(String(k)));
+    return found !== undefined ? found : untrack(() => loadingSource?.get()) ? (AsyncResult.initial(true) as Entry<A, any>) : undefined;
   };
   const readVal = (): A | undefined => {
     const e = readEntry();
@@ -1122,6 +1102,15 @@ export function row<A, TKey extends string | number = string | number>(
   }) as RowLens<A, any>;
 }
 
+function sweepStale(el: Node, c: HydrationCursor, skipLists?: boolean): void {
+  for (let rem = c.next; rem && rem !== c.endBoundary; ) {
+    const nx = rem.nextSibling;
+    if ((!skipLists || !mountedLists.has(rem as Element)) && rem.parentNode === el) el.removeChild(rem);
+    rem = nx;
+  }
+  c.next = c.endBoundary;
+}
+
 function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">(
   stream: StreamOrView<A, E>,
   options: KeyedListOptions<A, E, TTag>,
@@ -1130,19 +1119,12 @@ function createKeyedList<A, E, TTag extends keyof HTMLElementTagNameMap = "div">
   const c = getHydrationCursor();
   const n = c?.next;
   const adopted = Boolean(n && n !== c!.endBoundary && n.nodeType === 1 && ((n as Element).localName || (n as Element).tagName).toLowerCase() === tag.toLowerCase());
+  if (c && !adopted) c.mismatched = true;
   const el = (adopted ? ((c!.next = n!.nextSibling), (c!.adoptedAny = true), n) : document.createElement(tag)) as HTMLElementTagNameMap[TTag] & HTMLElement;
   withSuspendedHydrationCursor(() => applyAttrs(el, options.attrs, tag));
-  const mountList = () => mountKeyedList(el, resolveStream(stream), options as KeyedListOptions<A, E, any>, resolveLoadingSource(stream));
-  if (adopted) {
-    withHydrationCursor(el, (cc) => {
-      mountList();
-      for (let rem = cc.next; rem && rem !== cc.endBoundary; ) {
-        const next = rem.nextSibling;
-        if (!mountedLists.has(rem as Element) && rem.parentNode === el) el.removeChild(rem);
-        rem = next;
-      }
-    });
-  } else withSuspendedHydrationCursor(mountList);
+  const mountList = (cleanStale?: () => void) => mountKeyedList(el, resolveStream(stream), options as KeyedListOptions<A, E, any>, resolveLoadingSource(stream), undefined, cleanStale);
+  if (adopted) withHydrationCursor(el, (cc) => mountList(() => sweepStale(el, cc, true)));
+  else withSuspendedHydrationCursor(mountList);
   return el;
 }
 
@@ -1156,14 +1138,7 @@ function createBranchEffect(
   apply: (next: any) => DomChild | undefined,
 ): void {
   const owner = getOwner();
-  createManagedEffect(
-    anchor,
-    compute,
-    (next: unknown) => {
-      const cleanup = mountBranch(anchor, owner, () => apply(next));
-      return cleanup;
-    },
-  );
+  createManagedEffect(anchor, compute, (next: unknown) => mountBranch(anchor, owner, () => apply(next)));
 }
 
 const isLiveStreamLike = (v: unknown): boolean =>
@@ -1175,25 +1150,15 @@ const isPlainRecord = (v: unknown): v is Record<string, unknown> => {
   return (proto === Object.prototype || proto === null) && !isLiveStreamLike(v);
 };
 
-function sanitizeRowField(v: unknown): unknown {
-  if (isLiveStreamLike(v) && Object.isExtensible(v)) {
-    return markRaw(v as object);
-  }
-  return v;
-}
-
-function shallowSeedRecord(obj: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    out[k] = sanitizeRowField(v);
-  }
-  return out;
-}
+const sanitizeRowField = (v: unknown): unknown =>
+  isLiveStreamLike(v) && Object.isExtensible(v) ? markRaw(v as object) : v;
 
 function makeRecordProjection<T>(
   initial: Record<string, unknown>,
   readNext: () => unknown,
 ): Accessor<T> {
+  const seed: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(initial)) seed[k] = sanitizeRowField(v);
   const store = createProjection<Record<string, unknown>>((draft) => {
     const next = readNext();
     if (!isPlainRecord(next)) return;
@@ -1202,42 +1167,37 @@ function makeRecordProjection<T>(
       const s = sanitizeRowField(v);
       if (!Object.is(draft[k], s)) draft[k] = s;
     }
-  }, shallowSeedRecord(initial));
+  }, seed);
   return () => store as unknown as T;
 }
 
 function createSuccessAccessor<A, E>(entry: Accessor<Entry<A, E>>): Accessor<A> {
-  const initial = untrack(() => (entry() as { value: A }).value);
+  const initial = untrack(() => (entry() as { value?: A } | undefined)?.value);
   if (isPlainRecord(initial)) {
     return makeRecordProjection<A>(initial, () => {
       const c = entry();
-      return c._tag === "Success" ? (c as { value: unknown }).value : undefined;
+      return c?._tag === "Success" ? (c as { value: unknown }).value : undefined;
     });
   }
   return createMemo<A>((prev) => {
     const current = entry();
-    return current._tag === "Success" ? (current as { value: A }).value : (prev as A);
+    return current?._tag === "Success" ? (current as { value: A }).value : (prev as A);
   });
 }
 
+const renderEntry = <A, E>(t: string | undefined, e: Accessor<Entry<A, E>>, o: MatchEntryOptions<A, E>, ssr?: boolean): DomChild =>
+  t === "Success"
+    ? o.onSuccess(ssr ? () => (e() as { value: A }).value : createSuccessAccessor(e), e)
+    : t === "Initial"
+      ? o.onInitial?.(e)
+      : t ? o.onFailure?.(() => (e() as { cause?: unknown } | undefined)?.cause as any, e) : undefined;
+
 function matchEntry<A, E>(entry: Accessor<Entry<A, E>>, options: MatchEntryOptions<A, E>): Node {
   const anchor = document.createComment("");
-  const tag = createMemo(() => entry()?._tag);
-  createBranchEffect(
-    anchor,
-    () => tag(),
-    (nextTag) => {
-      if (!nextTag) return undefined;
-      if (nextTag === "Success") {
-        return options.onSuccess(createSuccessAccessor(entry), entry);
-      }
-      if (nextTag === "Initial") {
-        return options.onInitial ? options.onInitial(entry) : undefined;
-      }
-      const cause: Accessor<any> = () => (entry() as { cause: unknown }).cause;
-      return options.onFailure ? options.onFailure(cause, entry) : undefined;
-    },
-  );
+  attachOwned(anchor, () => {
+    const tag = createMemo(() => entry()?._tag);
+    createBranchEffect(anchor, tag, (t) => renderEntry(t, entry, options));
+  });
   return anchor;
 }
 
@@ -1247,18 +1207,12 @@ function when<T>(
   fallback?: () => DomChild,
 ): Node {
   const anchor = document.createComment("");
-  const truthy = createMemo(() => Boolean(condition()));
-  createBranchEffect(
-    anchor,
-    () => truthy(),
-    (isTruthy: boolean) => {
-      if (isTruthy) {
-        const value = () => condition() as T;
-        return render(value);
-      }
-      return fallback ? fallback() : undefined;
-    },
-  );
+  attachOwned(anchor, () => {
+    const truthy = createMemo(() => Boolean(condition()));
+    createBranchEffect(anchor, truthy, (isTruthy: boolean) =>
+      isTruthy ? render(() => condition() as T) : fallback?.(),
+    );
+  });
   return anchor;
 }
 
@@ -1297,8 +1251,8 @@ export function mountChildAtAnchor(
   });
 }
 
-function mountSsrBranch(anchor: Comment, build: () => DomChild): Comment {
-  regCleanup(anchor, mountBranch(anchor, getOwner(), build));
+function mountSsrBranch(anchor: Comment, build?: () => DomChild): Comment {
+  if (build) regCleanup(anchor, mountBranch(anchor, getOwner(), build));
   return anchor;
 }
 
@@ -1362,16 +1316,15 @@ function show<T>(
   maybeRender?: (value: Accessor<NonNullable<T>>) => DomChild,
   maybeFallback?: () => DomChild,
 ): Comment {
-  const isObj = typeof conditionOrOpts === "object" && conditionOrOpts !== null && "when" in conditionOrOpts;
-  const condition = isObj ? conditionOrOpts.when : (conditionOrOpts as Accessor<T | null | undefined | false | "">);
-  const keyed = isObj && conditionOrOpts.keyed === true;
-  const render = (isObj ? conditionOrOpts.render : maybeRender!) as (v: any) => DomChild;
-  const fallback = isObj ? conditionOrOpts.fallback : maybeFallback;
+  const o = typeof conditionOrOpts === "object" && conditionOrOpts !== null && "when" in conditionOrOpts ? conditionOrOpts : undefined;
+  const condition = o ? o.when : (conditionOrOpts as Accessor<T | null | undefined | false | "">);
+  const keyed = o?.keyed === true;
+  const render = (o ? o.render : maybeRender!) as (v: any) => DomChild;
+  const fallback = o ? o.fallback : maybeFallback;
   const anchor = document.createComment("");
   if (isSsrEnv()) {
     const init = untrack(condition);
-    if (isShowTruthy(init)) return mountSsrBranch(anchor, () => render(keyed ? init : () => init));
-    return fallback ? mountSsrBranch(anchor, fallback) : anchor;
+    return mountSsrBranch(anchor, isShowTruthy(init) ? () => render(keyed ? init : () => init) : fallback);
   }
   mountShowAtAnchor(anchor, condition, render, fallback, keyed);
   return anchor;
@@ -1387,10 +1340,6 @@ interface RangeSlot {
   dispose: () => void;
   setItem?: Setter<any>;
   setIndex?: Setter<number>;
-}
-
-function disposeRangeSlot(slot: RangeSlot): void {
-  teardownNodes(slot.dispose, slot.nodes);
 }
 
 function attachOwned(anchor: Comment, fn: () => void): void {
@@ -1410,22 +1359,13 @@ function syncRangeOrder(anchor: Comment, slots: readonly RangeSlot[]): void {
     if (prev.nextSibling !== node) parent.insertBefore(node, prev.nextSibling);
     prev = node;
   }
-  if (focused && typeof (focused as HTMLElement).focus === "function" && focused !== document.activeElement && parent.contains(focused)) {
-    try { (focused as HTMLElement).focus(); } catch {}
+  if (focused && isFn((focused as HTMLElement).focus) && focused !== document.activeElement && parent.contains(focused)) {
+    tryCall(() => (focused as HTMLElement).focus());
   }
 }
 
-function isLiveSourceFor(source: unknown): boolean {
-  if (!source || typeof source !== "object") return false;
-  if (Array.isArray(source)) return false;
-  return (
-    isCollOpts(source) ||
-    isCollLike(source) ||
-    isLiveStreamLike(source) ||
-    ("rows" in source && isLiveStreamLike((source as any).rows)) ||
-    ("stream" in source && isLiveStreamLike((source as any).stream))
-  );
-}
+const isLiveSourceFor = (s: unknown): boolean =>
+  Boolean(s && typeof s === "object" && !Array.isArray(s) && (isCollOpts(s) || isCollLike(s) || isLiveStreamLike(s) || isLiveStreamLike((s as any).rows) || isLiveStreamLike((s as any).stream)));
 
 const isCompiledTemplateFn = (v: unknown): v is ((props: any) => Node) & { readonly isTemplate: true } =>
   isFn(v) && (v as { isTemplate?: unknown }).isTemplate === true;
@@ -1447,12 +1387,10 @@ const invokeEntryRender = (
     : matchEntry(entry, { onInitial, onFailure, onSuccess });
 
 function createFor(source: any, second: any): any {
-  const unSrc = typeof source === "function" ? untrack(source) : source;
+  const unSrc = isFn(source) ? untrack(source) : source;
   const isLive =
-    isLiveSourceFor(source) ||
-    (typeof source === "function" &&
-      (isLiveSourceFor(unSrc) ||
-        (second && typeof second === "object" && ("itemTag" in second || "itemAttrs" in second || "onFailure" in second || "onInitial" in second || "empty" in second || "loading" in second))));
+    isLiveSourceFor(unSrc) ||
+    (isFn(source) && Boolean(second && typeof second === "object" && ["itemTag", "itemAttrs", "onFailure", "onInitial", "empty", "loading"].some((k) => k in second)));
 
   if (isLive) {
     const o = second as any;
@@ -1477,22 +1415,25 @@ function createFor(source: any, second: any): any {
   }
 
   const readItems: Accessor<readonly any[]> =
-    typeof source === "function" ? () => { const v = source(); return Array.isArray(v) ? v : []; } : () => (Array.isArray(source) ? source : []);
-  const isFn = typeof second === "function";
-  const mode = isFn ? "value" : resolveArrayMode(second.keyed);
-  const keyFn = !isFn && typeof second.keyed === "function" ? second.keyed : undefined;
+    isFn(source) ? () => { const v = source(); return Array.isArray(v) ? v : []; } : () => (Array.isArray(source) ? source : []);
+  const secFn = isFn(second);
+  const mode = secFn ? "value" : resolveArrayMode(second.keyed);
+  const keyFn = !secFn && isFn(second.keyed) ? second.keyed : undefined;
   const tpl = resolveTpl(second);
   const renderFn: (...args: any[]) => DomChild = tpl
-    ? (it: any, i: any) => tpl(!isFn && second.mapProps ? second.mapProps(it, i) : it)
-    : isFn ? second : second.render;
-  const fallback: (() => DomChild) | undefined = isFn ? undefined : second.fallback;
+    ? (it: any, i: any) => tpl(!secFn && second.mapProps ? second.mapProps(it, i) : it)
+    : secFn ? second : second.render;
+  const fallback: (() => DomChild) | undefined = secFn ? undefined : second.fallback;
 
   const anchor = document.createComment("");
   if (isSsrEnv()) {
     const items = untrack(readItems);
-    return !items.length
-      ? fallback ? mountSsrBranch(anchor, fallback) : anchor
-      : mountSsrBranch(anchor, () => items.map((it, i) => renderFn(mode === "value" ? it : () => it, mode === "index" ? i : () => i)));
+    return mountSsrBranch(
+      anchor,
+      !items.length
+        ? fallback
+        : () => items.map((it, i) => renderFn(mode === "value" ? it : () => it, mode === "index" ? i : () => i)),
+    );
   }
   attachArrayForAtAnchor(anchor, readItems, mode, keyFn, renderFn, fallback);
   return anchor;
@@ -1515,7 +1456,7 @@ function attachArrayForAtAnchor(
     let pendingRange = hydrationRange;
     const clearFb = () => (fbClean?.(), (fbClean = undefined));
     const clearSlots = () => {
-      for (const s of activeSlots) disposeRangeSlot(s);
+      for (const s of activeSlots) teardownNodes(s.dispose, s.nodes);
       activeSlots = [];
       anchorOwnedNodes.delete(anchor);
     };
@@ -1579,27 +1520,24 @@ function attachArrayForAtAnchor(
         clearHydrationRange(range, adopted);
       } else buildAll();
 
-      for (const b of oldByKey.values()) for (const s of b) disposeRangeSlot(s);
+      for (const b of oldByKey.values()) for (const s of b) teardownNodes(s.dispose, s.nodes);
       syncRangeOrder(anchor, (activeSlots = nextSlots));
     });
   });
 }
 
-function createRepeat(countOrOpts: number | Accessor<number> | RepeatOptions, maybeRender?: (i: number) => DomChild): Comment {
-  const isObj = typeof countOrOpts === "object" && countOrOpts !== null && "count" in countOrOpts;
-  const rawC = isObj ? countOrOpts.count : countOrOpts;
-  const rawF = isObj ? countOrOpts.from : 0;
-  const renderFn = isObj ? countOrOpts.render : maybeRender!;
-  const fb = isObj ? countOrOpts.fallback : undefined;
+function createRepeat(cOrO: number | Accessor<number> | RepeatOptions, maybeRender?: (i: number) => DomChild): Comment {
+  const o = typeof cOrO === "object" && cOrO !== null && "count" in cOrO ? cOrO : undefined;
+  const rawC = o ? o.count : cOrO;
+  const rawF = o ? o.from : 0;
+  const rf = o ? o.render : maybeRender!;
+  const num = (v: any) => { const n = isFn(v) ? v() : v; return Number.isFinite(n) ? Math.floor(n) : 0; };
   return createFor(
     () => {
-      const n = typeof rawC === "function" ? rawC() : rawC;
-      const c = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-      const f = typeof rawF === "function" ? rawF() : (rawF ?? 0);
-      const start = Number.isFinite(f) ? Math.floor(f) : 0;
+      const c = Math.max(0, num(rawC)), start = num(rawF);
       return Array.from({ length: c }, (_, i) => start + i);
     },
-    { render: (idx: number) => renderFn(idx), ...(fb ? { fallback: fb } : {}) },
+    { render: (idx: number) => rf(idx), ...(o?.fallback ? { fallback: o.fallback } : {}) },
   );
 }
 
@@ -1638,8 +1576,7 @@ function createSwitch(first: any, second?: any, third?: any): Comment {
     };
     if (isSsrEnv()) {
       const [idx, val] = untrack(find);
-      const fn = idx >= 0 ? () => branches[idx]!.render(() => val as any) : fb;
-      return fn ? mountSsrBranch(anchor, fn) : anchor;
+      return mountSsrBranch(anchor, idx >= 0 ? () => branches[idx]!.render(() => val as any) : fb);
     }
     mountReactiveKeyedBranch(anchor, find, (k, cur) => ((k as number) >= 0 ? () => branches[k as number]!.render(cur) : fb));
     return anchor;
@@ -1647,11 +1584,8 @@ function createSwitch(first: any, second?: any, third?: any): Comment {
   const disc = first as Accessor<string | number>;
   const cases = second as Record<string | number, (() => DomChild) | undefined>;
   const fb = third as (() => DomChild) | undefined;
-  const pick = (k: string | number) => (Object.prototype.hasOwnProperty.call(cases, k) ? cases[k] : fb);
-  if (isSsrEnv()) {
-    const fn = pick(untrack(disc));
-    return fn ? mountSsrBranch(anchor, fn) : anchor;
-  }
+  const pick = (k: string | number) => (hasOwn.call(cases, k) ? cases[k] : fb);
+  if (isSsrEnv()) return mountSsrBranch(anchor, pick(untrack(disc)));
   createBranchEffect(anchor, disc, (k: string | number) => pick(k)?.());
   return anchor;
 }
@@ -1663,11 +1597,11 @@ function createMatchTag<U extends { readonly _tag: string }>(
 ): Comment {
   const anchor = document.createComment("");
   const fb = fallback ?? handlers._;
-  const pick = (t: string | undefined) => (t && t !== "_" && Object.prototype.hasOwnProperty.call(handlers, t) ? handlers[t] : fb);
+  const pick = (t: string | undefined) => (t && t !== "_" && hasOwn.call(handlers, t) ? handlers[t] : fb);
   if (isSsrEnv()) {
     const init = untrack(valueAccessor);
     const fn = pick(init?._tag);
-    return fn ? mountSsrBranch(anchor, () => fn(() => init)) : anchor;
+    return mountSsrBranch(anchor, fn && (() => fn(() => init)));
   }
   mountReactiveKeyedBranch(
     anchor,
@@ -1770,49 +1704,50 @@ export function mountTemplateForAnchor(
     anchor,
     () => { const v = sourceFn(); return Array.isArray(v) ? v : []; },
     resolveArrayMode(opts.keyed),
-    typeof opts.keyed === "function" ? opts.keyed : undefined,
+    isFn(opts.keyed) ? opts.keyed : undefined,
     (it: any, idx: any) => invokeForAnchorRender(opts, it, idx, props),
     opts.empty ? () => opts.empty!(props) : undefined,
     hydrationRange,
   );
 }
 
-function createText(value: unknown): Text {
-  if (isFn(value)) {
-    const node = document.createTextNode("");
-    bindReactive(node, value as () => unknown, (next) => {
-      const text = formatText(next);
-      if (node.data !== text) node.data = text;
-    });
-    return node;
-  }
-  return document.createTextNode(formatText(value));
-}
+const createText = (v: unknown): Text => {
+  if (!isFn(v)) return document.createTextNode(formatText(v));
+  const n = document.createTextNode("");
+  createManagedEffect(n, v, (x: unknown) => { const t = formatText(x); if (n.data !== t) n.data = t; });
+  return n;
+};
 
 // ---------------------------------------------------------------------------
 // h proxy
 // ---------------------------------------------------------------------------
 
 function matchOne<A, E = unknown>(source: StreamOrView<A, E>, options: MatchOneOptions<A, E>): Node {
-  const stream = resolveStream(source);
-  const loadingSource = resolveLoadingSource(source);
-  const explicitKey = options.key !== undefined ? encKey(options.key) : undefined;
+  const u = isFn(source) ? untrack(source) : source;
+  const stream = resolveStream(u);
+  const loadingSource = resolveLoadingSource(u);
+  const explicitKey = options.key !== undefined ? (isCollLike(u) ? encKey(options.key) : String(options.key)) : undefined;
   const readFirst = (): Entry<A, E> | undefined => {
     const k = explicitKey ?? stream.keys()[0];
     const found = k !== undefined ? stream.get(k) : undefined;
     return found !== undefined ? found : loadingSource?.get() ? (AsyncResult.initial(true) as Entry<A, E>) : undefined;
   };
   const anchor = document.createComment("");
+  if (isSsrEnv()) {
+    const init = untrack(readFirst);
+    return mountSsrBranch(anchor, () => (init ? renderEntry(init._tag, () => init, options, true) : options.onEmpty?.()));
+  }
   attachOwned(anchor, () => {
+    let disposed = false;
     const [cur, setCur] = createSignal<Entry<A, E> | undefined>(readFirst(), { equals: false });
     const sync = () => {
+      if (disposed) return;
       const next = readFirst();
-      runWithOwner(null, () => setCur(() => next));
-      flush();
+      scheduleBridgeWrite(() => !disposed && setCur(() => next));
     };
     const u1 = stream.subscribe(sync);
     const u2 = loadingSource?.subscribe(sync);
-    onCleanup(() => (u1(), u2?.()));
+    solidOnCleanup(() => ((disposed = true), u1(), u2?.()));
     const has = createMemo(() => cur() !== undefined);
     createBranchEffect(anchor, has, (p: boolean) =>
       p ? matchEntry(() => cur() as Entry<A, E>, options) : options.onEmpty?.(),
@@ -1821,30 +1756,17 @@ function matchOne<A, E = unknown>(source: StreamOrView<A, E>, options: MatchOneO
   return anchor;
 }
 
-function dispatchMatchError(causeValue: Cause.Cause<any> | undefined, handlers: MatchErrorHandlers): DomChild {
-  if (causeValue == null) return undefined;
-  const opt = Cause.findErrorOption(causeValue);
-  const err = Option.isSome(opt) ? opt.value : causeValue;
-  if (err && typeof err === "object" && "_tag" in err) {
-    const tag = (err as { _tag?: unknown })._tag;
-    if (typeof tag === "string" && tag in handlers) {
-      const fn = (handlers as Record<string, ((e: any) => DomChild) | undefined>)[tag];
-      if (fn) return fn(err);
-    }
-  }
-  if (handlers._) return handlers._(err);
-  return err instanceof Error ? err.message : String(err);
+function dispatchMatchError(c: Cause.Cause<any> | undefined, h: MatchErrorHandlers): DomChild {
+  if (c == null) return undefined;
+  const o = Cause.findErrorOption(c);
+  const e = Option.isSome(o) ? o.value : c;
+  const t = e && typeof e === "object" ? (e as { _tag?: unknown })._tag : undefined;
+  const fn = typeof t === "string" && t in h ? (h as Record<string, ((x: any) => DomChild) | undefined>)[t] : undefined;
+  return fn ? fn(e) : h._ ? h._(e) : e instanceof Error ? e.message : String(e);
 }
 
-function matchError<E = unknown>(
-  cause: Cause.Cause<E> | Accessor<Cause.Cause<E>>,
-  handlers: MatchErrorHandlers,
-): DomChild {
-  if (typeof cause === "function") {
-    return () => dispatchMatchError((cause as Accessor<Cause.Cause<E>>)(), handlers);
-  }
-  return dispatchMatchError(cause, handlers);
-}
+const matchError = <E = unknown>(c: Cause.Cause<E> | Accessor<Cause.Cause<E>>, h: MatchErrorHandlers): DomChild =>
+  isFn(c) ? () => dispatchMatchError(c(), h) : dispatchMatchError(c, h);
 
 function createPortal(target: Element | string, child: () => DomChild): Node {
   const anchor = document.createComment("");
@@ -1878,50 +1800,35 @@ function createCatchError(
     const [retry, setRetry] = createSignal(0, OWNED);
     let clean: (() => void) | undefined;
     let disposed = false;
+    let first = true;
     const clear = () => (clean?.(), (clean = undefined));
     const onErr = (error: unknown) => !disposed && scheduleBridgeWrite(() => !disposed && setCaught({ error }));
     const reset = () => !disposed && scheduleBridgeWrite(() => !disposed && (setCaught(undefined), setRetry((n) => n + 1)));
-    const mountFallback = (error: unknown) =>
-      mountBranch(anchor, owner, () => withErrorHandler(outerHandler, () => fallback({ error, reset })));
-
-    const mountActive = (err: { readonly error: unknown } | undefined) => {
+    const mountFb = (error: unknown) => mountBranch(anchor, owner, () => withErrorHandler(outerHandler, () => fallback({ error, reset })));
+    const mountAct = (err: { readonly error: unknown } | undefined) => {
       clear();
       if (disposed) return;
-      if (err !== undefined) { clean = mountFallback(err.error); return; }
+      if (err) return void (clean = mountFb(err.error));
       let syncErr: { readonly error: unknown } | undefined;
-      clean = mountBranch(anchor, owner, () =>
-        untrack(() => withErrorHandler(onErr, () => { try { return children(); } catch (e) { syncErr = { error: e }; return null; } })),
-      );
-      if (syncErr !== undefined) (clear(), (clean = mountFallback(syncErr.error)));
+      clean = mountBranch(anchor, owner, () => untrack(() => withErrorHandler(onErr, () => { try { return children(); } catch (e) { syncErr = { error: e }; return null; } })));
+      if (syncErr) (clear(), (clean = mountFb(syncErr.error)));
     };
-
-    mountActive(undefined);
+    mountAct(undefined);
     solidOnCleanup(() => ((disposed = true), clear()));
-    let first = true;
-    createManagedEffect(anchor, () => ({ err: caught(), attempt: retry() }), ({ err }) => {
-      if (first) { first = false; if (err === undefined) return; }
-      mountActive(err);
+    runDomEffect(() => ({ err: caught(), attempt: retry() }), ({ err }) => {
+      if (first) { first = false; if (!err) return; }
+      mountAct(err);
     });
   });
   return anchor;
 }
 
-function createIntersect(
-  onVisible: () => void,
-  options?: IntersectionObserverInit,
-): AttrDescriptor {
+function createIntersect(onVisible: () => void, options?: IntersectionObserverInit): AttrDescriptor {
   return descriptor("ref", (el: Element) => {
     if (isSsrEnv() || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) {
-          onVisible();
-          break;
-        }
-      }
-    }, options);
-    observer.observe(el);
-    return () => observer.disconnect();
+    const o = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) onVisible(); }, options);
+    o.observe(el);
+    return () => o.disconnect();
   });
 }
 
@@ -1943,13 +1850,7 @@ function bindInput(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: readonly [string, Event] | undefined;
   const cancel = () => (clearTimeout(timer), (timer = undefined), (pending = undefined));
-  const flushP = () => {
-    clearTimeout(timer);
-    timer = undefined;
-    const p = pending;
-    pending = undefined;
-    if (p) onInput(p[0], p[1]);
-  };
+  const flushP = () => { const p = pending; cancel(); if (p) onInput(p[0], p[1]); };
   if (getOwner()) solidOnCleanup(cancel);
   const attrs: AttrDescriptor[] = [
     descriptor("prop", val, "value"),
@@ -1958,6 +1859,7 @@ function bindInput(
       clearTimeout(timer);
       timer = setTimeout(flushP, ms);
     }, "input"),
+    descriptor("ref", () => cancel),
   ];
   if (opts?.flushOnBlur !== false) attrs.push(descriptor("event", flushP, "blur"));
   return attrs;
@@ -2064,21 +1966,12 @@ export interface MountHandle {
 function adoptUnownedSubtree(root: Node): void {
   const owner = getOwner();
   if (!owner) return;
-  const visit = (node: Node): void => {
-    const disposers = unownedDisposers.get(node);
-    if (disposers) {
-      unownedDisposers.delete(node);
-      runWithOwner(owner, () => {
-        for (const dispose of disposers) {
-          onCleanup(dispose);
-        }
-      });
-    }
-    if (node.nodeType === 1) {
-      const list = mountedLists.get(node as Element);
-      if (list) runWithOwner(owner, () => list.attachOwner());
-    }
-    for (const child of Array.from(node.childNodes)) visit(child);
+  const visit = (n: Node): void => {
+    const ds = unownedDisposers.get(n);
+    if (ds) (unownedDisposers.delete(n), runWithOwner(owner, () => ds.forEach(solidOnCleanup)));
+    const l = n.nodeType === 1 ? mountedLists.get(n as Element) : undefined;
+    if (l) runWithOwner(owner, () => l.attachOwner());
+    for (const c of Array.from(n.childNodes)) visit(c);
   };
   visit(root);
 }
@@ -2099,17 +1992,8 @@ function scheduleBridgeWrite(write: () => void): void {
       bridgeWriteScheduled = true;
       queueMicrotask(() => {
         bridgeWriteScheduled = false;
-        const batch = pendingBridgeWrites;
-        pendingBridgeWrites = [];
-        runWithOwner(null, () => {
-          for (const fn of batch) {
-            try {
-              fn();
-            } catch {
-              /* ignore */
-            }
-          }
-        });
+        const batch = pendingBridgeWrites.splice(0);
+        runWithOwner(null, () => { for (const fn of batch) tryCall(fn); });
         if (unmountDepth === 0 && getOwner() === null) flush();
       });
     }
@@ -2145,6 +2029,7 @@ export function mount(
         withHydrationCursor(el, (c) => {
           build();
           adopted = c.adoptedAny && !c.mismatched && rootNode.parentNode === el;
+          if (adopted) sweepStale(el, c);
         });
       } else {
         build();
@@ -2156,10 +2041,7 @@ export function mount(
   if (!hasOuter) flush();
   if (tryAdopt || replace) {
     el.removeAttribute?.("data-uivm-ssr");
-    if (!adopted) {
-      while (el.firstChild) el.removeChild(el.firstChild);
-      appendDomChild(el, rootNode);
-    }
+    if (!adopted) ((el.textContent = ""), appendDomChild(el, rootNode));
   }
   return {
     container: el,
@@ -2169,10 +2051,10 @@ export function mount(
       unmounted = true;
       unmountDepth++;
       try {
-        try { disposeRoot(); } catch {}
+        tryCall(disposeRoot);
         cleanupDetachedDelegationRoot(el);
         if (rootNode.nodeType === 1) mountedLists.get(rootNode as Element)?.dispose();
-        try { rootNode.parentNode?.removeChild(rootNode); } catch {}
+        tryCall(() => rootNode.parentNode?.removeChild(rootNode));
       } finally { unmountDepth--; }
     },
     stats(): MountStats {
@@ -2280,31 +2162,25 @@ createRoot(() => {
 });
 
 function retainBridgeEntry(
-  entry: TrackedBridgeEntry,
+  e: TrackedBridgeEntry,
   attach: () => { readonly read: () => unknown; readonly dispose: () => void },
 ): () => unknown {
-  entry.refs++;
-  if (!entry.read) {
-    const mounted = untrack(() => runWithOwner(sharedBridgeOwner, () => attach()));
-    entry.read = mounted.read;
-    entry.dispose = mounted.dispose;
-  }
+  e.refs++;
+  if (!e.read) Object.assign(e, untrack(() => runWithOwner(sharedBridgeOwner, attach)));
   solidOnCleanup(() => {
-    entry.refs--;
-    if (entry.refs <= 0 && !entry.detachScheduled) {
-      entry.detachScheduled = true;
+    if (--e.refs <= 0 && !e.detachScheduled) {
+      e.detachScheduled = true;
       queueMicrotask(() => {
-        entry.detachScheduled = false;
-        if (entry.refs <= 0 && entry.dispose) {
-          const d = entry.dispose;
-          entry.dispose = undefined;
-          entry.read = undefined;
+        e.detachScheduled = false;
+        if (e.refs <= 0 && e.dispose) {
+          const d = e.dispose;
+          e.dispose = e.read = undefined;
           d();
         }
       });
     }
   });
-  return entry.read!;
+  return e.read!;
 }
 
 function attachTrackedValue<T>(source: LiveSubscribable<T>, granular: boolean): { readonly read: () => T; readonly dispose: () => void } {

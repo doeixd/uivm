@@ -447,6 +447,11 @@ class SharedArrangement {
   readonly subscribers = new Set<CutSession>();
 
   private liveCounter = 0;
+  private exposeCap?: number;
+  private hasMoreOverCap = false;
+  private exposedRootManual?: ManualCollection<any>;
+  private readonly rootRawRefs = new Map<string, unknown>();
+  private readonly rootLiveKeyToKey = new Map<unknown, string>();
 
   constructor(
     registryKey: string,
@@ -468,61 +473,11 @@ class SharedArrangement {
     return best ?? "user-visible";
   }
 
-  hasMoreBeyondLimit(effectiveLimit: number, params: Params): boolean {
-    const baseLimit = this.ctx.plan.server.limit;
-    const overscan = this.zeroOverscan ? 0 : (baseLimit?.overscan ?? 0);
-    if (this.rootRows.size > effectiveLimit) return true;
-    if (overscan > 0) return false;
-    if (this.rootRows.size < effectiveLimit) return false;
-    if (this.ctx.plan.serverAggregate) return false;
-    const rootTable = this.ctx.tables.get(this.ctx.plan.root);
-    if (!rootTable || rootTable.collection.size <= effectiveLimit) return false;
-
-    // Exact +1 probe for filtered/parameterized/scoped queries when rootCount === effectiveLimit
-    const probePlan: CutPlan = {
-      ...this.ctx.plan,
-      server: {
-        ...this.ctx.plan.server,
-        limit: { count: effectiveLimit + 1, overscan: 0 },
-      },
-    };
-    const pushdownPreds = this.ctx.pushdownPredicates;
-    const hasCustomRootFilter =
-      this.ctx.hasRootScope || Boolean(pushdownPreds && pushdownPreds.length > 0);
-    const probeBuilder = buildServerRootQuery(
-      probePlan,
-      rootTable.collection as AnyCollection,
-      params,
-      hasCustomRootFilter
-        ? {
-            rootFilter: (row) => {
-              const cleaned = cleanRow(row);
-              if (
-                this.ctx.hasRootScope &&
-                !this.ctx.isRowVisible(probePlan.root, this.ctx.rootMeta, cleaned)
-              ) {
-                return false;
-              }
-              if (pushdownPreds && pushdownPreds.length > 0) {
-                if (!evaluatePushdownPredicates(cleaned, pushdownPreds, params)) return false;
-              }
-              return true;
-            },
-          }
-        : undefined,
-    );
-    const probeLive = createLiveQueryCollection({
-      id: `sh:probe:${this.ctx.view.name}:${this.ctx.nextLiveId()}`,
-      query: probeBuilder as any,
-      autoIndex: "eager",
-      defaultIndexType: BasicIndex,
-    } as any) as unknown as AnyCollection & { startSyncImmediate(): void };
-    try {
-      probeLive.startSyncImmediate();
-      return probeLive.size > effectiveLimit;
-    } finally {
-      cleanupLive(probeLive);
+  hasMoreBeyondLimit(effectiveLimit: number): boolean {
+    if (this.exposeCap !== undefined && effectiveLimit === this.exposeCap) {
+      return this.hasMoreOverCap;
     }
+    return this.rootRows.size > effectiveLimit;
   }
 
   private makeLive(builder: unknown, tag: string): AnyCollection {
@@ -539,15 +494,32 @@ class SharedArrangement {
 
   private build(params: Params): void {
     const basePlan = this.ctx.plan;
-    const plan: CutPlan =
-      this.limitOverride !== undefined
+    const effectiveLimit = this.limitOverride ?? basePlan.server.limit?.count;
+    const requestedOverscan = this.zeroOverscan ? 0 : (basePlan.server.limit?.overscan ?? 0);
+    const useLookaheadProbe =
+      !basePlan.serverAggregate &&
+      effectiveLimit !== undefined &&
+      effectiveLimit > 0 &&
+      requestedOverscan === 0;
+    this.exposeCap = useLookaheadProbe ? effectiveLimit : undefined;
+    this.hasMoreOverCap = false;
+
+    const plan: CutPlan = useLookaheadProbe
+      ? {
+          ...basePlan,
+          server: {
+            ...basePlan.server,
+            limit: { count: effectiveLimit, overscan: 1 },
+          },
+        }
+      : this.limitOverride !== undefined
         ? {
             ...basePlan,
             server: {
               ...basePlan.server,
               limit: {
                 count: this.limitOverride,
-                overscan: this.zeroOverscan ? 0 : (basePlan.server.limit?.overscan ?? 0),
+                overscan: requestedOverscan,
               },
             },
           }
@@ -598,10 +570,19 @@ class SharedArrangement {
     );
     const rootLive = this.makeLive(rootBuilder, "root");
     this.rootLive = rootLive;
+    if (useLookaheadProbe && (plan.server.joins.length > 0 || plan.server.includes.length > 0)) {
+      this.exposedRootManual = createManualCollection(this.ctx.rootMeta, {
+        id: `sh:exposed:${this.ctx.view.name}:${this.ctx.nextLiveId()}`,
+        withSchema: false,
+      });
+    }
     this.trackRoot(rootLive);
 
     const resolveTable = (name: string): AnyCollection | undefined =>
       this.ctx.tables.get(name)?.collection as AnyCollection | undefined;
+    const joinRootLive = this.exposedRootManual
+      ? (this.exposedRootManual.collection as unknown as AnyCollection)
+      : rootLive;
 
     for (const joinSpec of plan.server.joins) {
       const rightTable = this.ctx.tables.get(joinSpec.table);
@@ -609,7 +590,7 @@ class SharedArrangement {
       const builder = buildServerSideJoinQuery(
         plan,
         joinSpec,
-        rootLive,
+        joinRootLive,
         resolveTable,
         params,
         paramCollections.size > 0 ? { paramCollections } : undefined,
@@ -625,7 +606,7 @@ class SharedArrangement {
       const builder = buildServerIncludeQuery(
         plan,
         includeSpec,
-        rootLive,
+        joinRootLive,
         resolveTable,
         params,
         paramCollections.size > 0 ? { paramCollections } : undefined,
@@ -753,10 +734,99 @@ class SharedArrangement {
     this.subs.push(() => unsubscribeOf(sub));
   }
 
+  private syncCappedRoot(live: AnyCollection, changes: readonly any[]): void {
+    for (let i = 0; i < changes.length; i++) {
+      const ch = changes[i];
+      if (ch && ch.type === "delete") {
+        this.rootLiveKeyToKey.delete(ch.key);
+      }
+    }
+
+    const cap = this.exposeCap!;
+    const desiredKeys = new Set<string>();
+    const exposedManualChanges: CollectionChange<AnyRow>[] = [];
+    let hasMore = false;
+    let count = 0;
+
+    for (const [liveKey, rawValue] of live.entries()) {
+      if (!rawValue) continue;
+      let key: string;
+      let rawFull: AnyRow | undefined;
+      const cachedKey = this.rootLiveKeyToKey.get(liveKey);
+      const prevRef = cachedKey !== undefined ? this.rootRawRefs.get(cachedKey) : undefined;
+      if (cachedKey !== undefined && prevRef === rawValue) {
+        key = cachedKey;
+      } else {
+        rawFull = cleanRow(rawValue as AnyRow);
+        if (!this.ctx.isRowVisible(this.ctx.plan.root, this.ctx.rootMeta, rawFull)) {
+          continue;
+        }
+        key = safeKey(this.ctx.rootMeta, rawFull) || String(liveKey);
+        this.rootLiveKeyToKey.set(liveKey, key);
+      }
+
+      if (desiredKeys.has(key)) continue;
+      if (count >= cap) {
+        hasMore = true;
+        break;
+      }
+      desiredKeys.add(key);
+      count++;
+
+      if (prevRef === rawValue && this.rootRows.has(key)) continue;
+
+      if (!rawFull) rawFull = cleanRow(rawValue as AnyRow);
+      this.rootRawRefs.set(key, rawValue);
+      const raw = pickWireRow(
+        this.ctx.projectedColumns,
+        this.ctx.plan.root,
+        rawFull,
+        this.ctx.getPrivateColumns?.(this.ctx.plan.root),
+      );
+      const old = this.rootRows.get(key);
+      if (old === undefined) {
+        this.rootRows.set(key, raw);
+        this.emitDelta({ path: [key], value: success(raw), weight: 1 });
+        if (this.exposedRootManual) {
+          exposedManualChanges.push({ type: "insert", key, value: rawFull });
+        }
+      } else if (!deepEquals(old, raw)) {
+        this.rootRows.set(key, raw);
+        this.emitDelta({ path: [key], value: success(old), weight: -1 });
+        this.emitDelta({ path: [key], value: success(raw), weight: 1 });
+        if (this.exposedRootManual) {
+          exposedManualChanges.push({ type: "update", key, value: rawFull });
+        }
+      } else if (this.exposedRootManual) {
+        exposedManualChanges.push({ type: "update", key, value: rawFull });
+      }
+    }
+
+    this.hasMoreOverCap = hasMore;
+
+    for (const [key, old] of [...this.rootRows]) {
+      if (!desiredKeys.has(key)) {
+        this.rootRows.delete(key);
+        this.rootRawRefs.delete(key);
+        this.emitDelta({ path: [key], value: success(old), weight: -1 });
+        if (this.exposedRootManual) {
+          exposedManualChanges.push({ type: "delete", key });
+        }
+      }
+    }
+    if (this.exposedRootManual && exposedManualChanges.length > 0) {
+      this.exposedRootManual.apply(exposedManualChanges);
+    }
+  }
+
   private trackRoot(live: AnyCollection): void {
     const sub = live.subscribeChanges(
       (changes: any[]) => {
         if (!this.active) return;
+        if (this.exposeCap !== undefined) {
+          this.syncCappedRoot(live, changes);
+          return;
+        }
         for (const change of changes) {
           const changeKey = String(change.key);
           if (change.type === "delete") {
@@ -1006,6 +1076,10 @@ class SharedArrangement {
     for (const unsub of this.subs.splice(0)) unsub();
     for (const include of this.includeLives.splice(0).reverse()) cleanupLive(include.live);
     for (const side of this.sideLives.splice(0).reverse()) cleanupLive(side.live);
+    if (this.exposedRootManual) {
+      this.exposedRootManual.cleanup();
+      this.exposedRootManual = undefined;
+    }
     if (this.rootLive) cleanupLive(this.rootLive);
     this.rootLive = undefined;
     for (const scoped of this.scopedLives.splice(0).reverse()) cleanupLive(scoped);
@@ -1016,6 +1090,9 @@ class SharedArrangement {
     this.rootRows.clear();
     this.rootChangeToKey.clear();
     this.rootKeyRefs.clear();
+    this.rootRawRefs.clear();
+    this.rootLiveKeyToKey.clear();
+    this.hasMoreOverCap = false;
     this.sideEntries.clear();
     this.sideChangeToEntry.clear();
     this.includeEntries.clear();
@@ -1113,6 +1190,8 @@ class CutSession {
   private pending: RowDelta[] = [];
   private disposed = false;
   private paramEpoch = 0;
+  private lastWindowReqId = 0;
+  private lastSentHasMore?: boolean;
   private currentParams: Params = {};
   private limitOverride?: number;
   private zeroOverscan = false;
@@ -1140,11 +1219,14 @@ class CutSession {
     },
   ): void {
     this.paramEpoch = paramEpoch;
+    this.lastWindowReqId = 0;
+    this.lastSentHasMore = undefined;
     this.currentParams = params;
     this.priority = options?.priority ?? "user-visible";
     if (options?.window && this.ctx.supportsScheduledWindows && Number.isFinite(options.window.limit)) {
       this.limitOverride = Math.max(1, Math.floor(options.window.limit));
       this.zeroOverscan = true;
+      this.lastWindowReqId = options.window.requestId;
     }
     const shared = this.ctx.registry.acquire(
       this,
@@ -1163,11 +1245,26 @@ class CutSession {
     });
   }
 
-  updateParams(params: Params, paramEpoch?: number): void {
+  updateParams(params: Params, paramEpoch?: number, limit?: number): void {
     if (this.disposed) return;
+    if (paramEpoch !== undefined && paramEpoch < this.paramEpoch) return;
     this.currentParams = params;
-    if (paramEpoch !== undefined && paramEpoch >= this.paramEpoch) {
+    if (paramEpoch !== undefined && paramEpoch > this.paramEpoch) {
       this.paramEpoch = paramEpoch;
+      this.lastWindowReqId = 0;
+    }
+    let limitChanged = false;
+    if (limit !== undefined && Number.isFinite(limit)) {
+      const wantsUnbounded = limit <= 0 && !this.ctx.plan.server.limit;
+      const baseLimit = this.ctx.plan.server.limit?.count;
+      const clamped = wantsUnbounded ? undefined : Math.max(1, Math.floor(limit));
+      const nextLimit = clamped === baseLimit ? undefined : clamped;
+      const nextZeroOverscan = wantsUnbounded || clamped === baseLimit ? false : this.zeroOverscan;
+      if (nextLimit !== this.limitOverride || nextZeroOverscan !== this.zeroOverscan) {
+        this.limitOverride = nextLimit;
+        this.zeroOverscan = nextZeroOverscan;
+        limitChanged = true;
+      }
     }
     if (!this.current) return;
     const { next, diffs } = this.ctx.registry.transition(
@@ -1177,7 +1274,7 @@ class CutSession {
       this.ctx.scopeId,
       params,
       this.limitOverride,
-      true,
+      !limitChanged,
       this.zeroOverscan,
     );
     this.current = next;
@@ -1202,6 +1299,22 @@ class CutSession {
     if (options?.paramEpoch !== undefined && options.paramEpoch < this.paramEpoch) {
       options?.onSent?.();
       return;
+    }
+    if (options?.priority) {
+      if (!isForegroundPriority(options.priority) && isForegroundPriority(this.priority)) {
+        options?.onSent?.();
+        return;
+      }
+      if (isForegroundPriority(options.priority) && !isForegroundPriority(this.priority)) {
+        this.lastWindowReqId = 0;
+      }
+    }
+    if (options?.requestId !== undefined) {
+      if (options.requestId < this.lastWindowReqId) {
+        options?.onSent?.();
+        return;
+      }
+      this.lastWindowReqId = options.requestId;
     }
     if (options?.priority) {
       this.priority = options.priority;
@@ -1250,6 +1363,9 @@ class CutSession {
   setPriority(nextPriority: Priority, paramEpoch?: number): void {
     if (this.disposed) return;
     if (paramEpoch !== undefined && paramEpoch < this.paramEpoch) return;
+    if (isForegroundPriority(nextPriority)) {
+      this.lastWindowReqId = 0;
+    }
     this.priority = nextPriority;
   }
 
@@ -1260,6 +1376,12 @@ class CutSession {
   pushDelta(delta: RowDelta): void {
     if (this.disposed) return;
     this.pending.push(delta);
+  }
+
+  private computeHasMore(): boolean | undefined {
+    const effectiveLimit = this.limitOverride ?? this.ctx.plan.server.limit?.count;
+    if (effectiveLimit === undefined) return undefined;
+    return this.current ? this.current.hasMoreBeyondLimit(effectiveLimit) : false;
   }
 
   flush(
@@ -1274,21 +1396,18 @@ class CutSession {
       options?.onSent?.();
       return;
     }
-    if (!force && this.pending.length === 0) {
+    const hasMore = this.computeHasMore();
+    const metaChanged =
+      this.lastSentHasMore !== undefined && hasMore !== this.lastSentHasMore;
+    if (!force && this.pending.length === 0 && !metaChanged) {
       options?.onSent?.();
       return;
     }
+    this.lastSentHasMore = hasMore;
     const lsn = this.ctx.getLsn();
     const deltas = this.pending.map((delta) => makeDelta(delta, lsn));
     this.pending = [];
-    const baseLimit = this.ctx.plan.server.limit;
-    const effectiveLimit = this.limitOverride ?? baseLimit?.count;
-    let hasMore: boolean | undefined;
-    if (effectiveLimit !== undefined) {
-      hasMore = this.current
-        ? this.current.hasMoreBeyondLimit(effectiveLimit, this.currentParams)
-        : false;
-    }
+    const effectiveLimit = this.limitOverride ?? this.ctx.plan.server.limit?.count;
     let windowReady: WindowReadyMeta | undefined;
     if (options?.windowRequestId !== undefined && this.ctx.supportsScheduledWindows) {
       const appliedLimit = effectiveLimit ?? (this.current?.rootRows.size ?? 0);
@@ -1580,6 +1699,24 @@ export function createServer(config: ServerConfig): IvmServer {
     }
   };
 
+  const promoteOutboundFramesForCut = (cutId: string) => {
+    if (backgroundOutbound.length === 0) return;
+    let moved = false;
+    for (let i = 0; i < backgroundOutbound.length; i++) {
+      const item = backgroundOutbound[i]!;
+      if (item.message.type === "frame" && item.message.frame.cutId === cutId) {
+        backgroundOutbound.splice(i, 1);
+        i--;
+        foregroundOutbound.push({
+          message: item.message,
+          ...(item.onSent ? { onSent: item.onSent } : {}),
+        });
+        moved = true;
+      }
+    }
+    if (moved) scheduleOutboundDrain();
+  };
+
   const send = (
     message: ServerMessage,
     priority: Priority = "critical",
@@ -1614,9 +1751,16 @@ export function createServer(config: ServerConfig): IvmServer {
       });
     }
     if (isFg) {
+      if (message.type === "frame" && backgroundOutbound.length > 0) {
+        promoteOutboundFramesForCut(message.frame.cutId);
+      }
       foregroundOutbound.push({ message, ...(onSent ? { onSent } : {}) });
     } else {
-      const bytes = message.type === "frame" ? estimateFrameBytes(message.frame) : 128;
+      const bytes = Number.isFinite(maxBgBytesPerSec)
+        ? message.type === "frame"
+          ? estimateFrameBytes(message.frame)
+          : 128
+        : 0;
       backgroundOutbound.push({ message, bytes, ...(onSent ? { onSent } : {}) });
     }
     scheduleOutboundDrain();
@@ -3176,12 +3320,19 @@ export function createServer(config: ServerConfig): IvmServer {
         });
         const view = viewsByName.get(cut.viewName);
         if (view) ensureSubsetLoaded(view.plan, cleanParams);
-        cut.updateParams(cleanParams, typeof msg.paramEpoch === "number" ? msg.paramEpoch : undefined);
+        cut.updateParams(
+          cleanParams,
+          typeof msg.paramEpoch === "number" ? msg.paramEpoch : undefined,
+          typeof msg.limit === "number" ? msg.limit : undefined,
+        );
       }
     } else if (msg.type === "setLimit") {
       if (typeof msg.cutId !== "string" || typeof msg.limit !== "number") return;
       const cut = cuts.get(msg.cutId);
       const priority: Priority = validPriority(msg.priority) ?? cut?.effectivePriority() ?? "user-visible";
+      if (isForegroundPriority(priority)) {
+        promoteOutboundFramesForCut(msg.cutId);
+      }
       const executeSetLimit = (releasePermit: () => void) => {
         const target = cuts.get(msg.cutId);
         if (!target) {
@@ -3205,6 +3356,7 @@ export function createServer(config: ServerConfig): IvmServer {
         cut.setPriority(nextPrio, typeof msg.paramEpoch === "number" ? msg.paramEpoch : undefined);
       }
       if (isForegroundPriority(nextPrio)) {
+        promoteOutboundFramesForCut(msg.cutId);
         promoteQueuedTasksForCut(msg.cutId);
       }
     } else if (msg.type === "unsubscribe") {

@@ -7,6 +7,7 @@
  */
 import {
   AsyncResult,
+  Option,
   clock,
   createLiveValue,
   mapEntry,
@@ -94,6 +95,61 @@ interface InternalDerivedEntry {
 }
 
 const clientDerivedRegistry = new WeakMap<object, Set<InternalDerivedEntry>>();
+
+function buildDerivedCtx(
+  viewEntries: ReadonlyArray<readonly [string, MountedView<any>]>,
+  nativeEntries: ReadonlyArray<readonly [string, AnyCollection]>,
+  stateEntries: ReadonlyArray<readonly [string, ReturnType<IvmClient["singleton"]>]>,
+): Record<string, unknown> {
+  const ctx: Record<string, unknown> = {};
+  for (const [alias, m] of viewEntries) {
+    const vals: unknown[] = [];
+    for (const k of m.rows.keys()) {
+      const e = m.rows.get(k);
+      if (e && AsyncResult.isSuccess(e)) vals.push(e.value);
+    }
+    ctx[alias] = vals;
+  }
+  for (const [alias, coll] of nativeEntries) {
+    ctx[alias] = (coll.toArray as Record<string, unknown>[]).map((r) => cleanRow(r));
+  }
+  for (const [alias, s] of stateEntries) ctx[alias] = s.get();
+  return ctx;
+}
+
+function shallowRowEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  }
+  const pa = Object.getPrototypeOf(a);
+  const pb = Object.getPrototypeOf(b);
+  if ((pa !== Object.prototype && pa !== null) || (pb !== Object.prototype && pb !== null)) return false;
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const ak = Object.keys(ao);
+  if (ak.length !== Object.keys(bo).length) return false;
+  for (const k of ak) if (!(k in bo) || !Object.is(ao[k], bo[k])) return false;
+  return true;
+}
+
+export function entriesEqual<A, E>(
+  a: Entry<A, E>,
+  b: Entry<A, E>,
+  valueEq: (x: unknown, y: unknown) => boolean = shallowRowEqual,
+): boolean {
+  if (a === b) return true;
+  if (a._tag !== b._tag || a.waiting !== b.waiting) return false;
+  if (AsyncResult.isSuccess(a) && AsyncResult.isSuccess(b)) return valueEq(a.value, b.value);
+  if (AsyncResult.isFailure(a) && AsyncResult.isFailure(b)) {
+    if (a.cause !== b.cause) return false;
+    const ap = Option.isSome(a.previousSuccess) ? a.previousSuccess.value : undefined;
+    const bp = Option.isSome(b.previousSuccess) ? b.previousSuccess.value : undefined;
+    return ap === bp || (Boolean(ap && bp) && entriesEqual(ap!, bp!, valueEq));
+  }
+  return true;
+}
 
 function registerClientDerived(client: object, entry: InternalDerivedEntry): () => void {
   let set = clientDerivedRegistry.get(client);
@@ -315,6 +371,9 @@ export function mountDerivedView<BaseRow, OutRow>(
   const exposed = new Map<string, Entry<OutRow, unknown>>();
   let orderVer = 0;
   let disposed = false;
+  let cachedCtx: Record<string, unknown> | undefined;
+  const getParentOrderVer = (parent.rows as { orderVersion?: () => number }).orderVersion;
+  let lastParentOrderVer: number | undefined;
 
   const listeners = new Set<(deltas: readonly Delta<OutRow, unknown>[]) => void>();
   const oneListeners = new Set<(entry: Entry<OutRow, unknown> | undefined) => void>();
@@ -322,81 +381,8 @@ export function mountDerivedView<BaseRow, OutRow>(
   let lastOne: Entry<OutRow, unknown> | undefined;
   let lastCount = 0;
 
-  const buildCtx = (): Record<string, unknown> => {
-    const ctx: Record<string, unknown> = {};
-    for (const [alias, m] of withEntries) {
-      const vals: unknown[] = [];
-      for (const k of m.rows.keys()) {
-        const e = m.rows.get(k);
-        if (e && AsyncResult.isSuccess(e)) vals.push(e.value);
-      }
-      ctx[alias] = vals;
-    }
-    for (const [alias, coll] of withNativeEntries) {
-      ctx[alias] = (coll.toArray as Record<string, unknown>[]).map((r) => cleanRow(r));
-    }
-    for (const [alias, s] of stateEntries) {
-      ctx[alias] = s.get();
-    }
-    return ctx;
-  };
-
-  const recompute = (emit: boolean) => {
-    if (disposed) return;
-    const ctx = buildCtx();
-    const nextKeys: string[] = [];
-    const nextEntries = new Map<string, Entry<OutRow, unknown>>();
-
-    for (const key of parent.rows.keys()) {
-      const entry = parent.rows.get(key);
-      if (!entry) continue;
-      if (def.filter && !matchesFilter(entry, (row) => def.filter!(row, ctx as any))) {
-        continue;
-      }
-      const mapped: Entry<OutRow, unknown> = def.map
-        ? mapEntry(entry, (row) => def.map!(row, ctx as any))
-        : (entry as unknown as Entry<OutRow, unknown>);
-      nextKeys.push(key);
-      nextEntries.set(key, mapped);
-    }
-
-    const deltas: Delta<OutRow, unknown>[] = [];
-    const clk = clock(parent.watermark, 0);
-    let orderChanged = nextKeys.length !== orderedKeys.length;
-    if (!orderChanged) {
-      for (let i = 0; i < nextKeys.length; i++) {
-        if (nextKeys[i] !== orderedKeys[i]) {
-          orderChanged = true;
-          break;
-        }
-      }
-    }
-
-    for (const [key, prev] of exposed) {
-      if (!nextEntries.has(key)) {
-        exposed.delete(key);
-        deltas.push({ path: [key], value: prev, weight: -1, clock: clk });
-      }
-    }
-    for (const [key, next] of nextEntries) {
-      const prev = exposed.get(key);
-      if (prev !== next) {
-        exposed.set(key, next);
-        deltas.push({ path: [key], value: next, weight: 1, clock: clk });
-      }
-    }
-
-    orderedKeys = nextKeys;
-    if (orderChanged) orderVer++;
-
-    if (!emit) {
-      lastCount = exposed.size;
-      lastOne = orderedKeys[0] !== undefined ? exposed.get(orderedKeys[0]) : undefined;
-      return;
-    }
-    if (deltas.length > 0) {
-      for (const l of [...listeners]) l(deltas);
-    }
+  const emitNotifications = (deltas: readonly Delta<OutRow, unknown>[]) => {
+    if (deltas.length > 0) for (const l of [...listeners]) l(deltas);
     const nextCount = exposed.size;
     if (nextCount !== lastCount) {
       lastCount = nextCount;
@@ -409,9 +395,97 @@ export function mountDerivedView<BaseRow, OutRow>(
     }
   };
 
+  const syncOrder = (nextKeys: string[]) => {
+    let changed = nextKeys.length !== orderedKeys.length;
+    if (!changed) for (let i = 0; i < nextKeys.length; i++) if (nextKeys[i] !== orderedKeys[i]) { changed = true; break; }
+    orderedKeys = nextKeys;
+    if (changed) orderVer++;
+  };
+
+  const projectEntry = (entry: Entry<BaseRow, unknown>, ctx: Record<string, unknown>): Entry<OutRow, unknown> | undefined =>
+    def.filter && !matchesFilter(entry, (row) => def.filter!(row, ctx as any))
+      ? undefined
+      : def.map
+        ? mapEntry(entry, (row) => def.map!(row, ctx as any))
+        : (entry as unknown as Entry<OutRow, unknown>);
+
+  const recompute = (emit: boolean) => {
+    if (disposed) return;
+    const ctx = (cachedCtx = buildDerivedCtx(withEntries, withNativeEntries, stateEntries));
+    const nextKeys: string[] = [];
+    const nextEntries = new Map<string, Entry<OutRow, unknown>>();
+    for (const key of parent.rows.keys()) {
+      const entry = parent.rows.get(key);
+      const mapped = entry ? projectEntry(entry, ctx) : undefined;
+      if (!mapped) continue;
+      nextKeys.push(key);
+      nextEntries.set(key, mapped);
+    }
+    const deltas: Delta<OutRow, unknown>[] = [];
+    const clk = clock(parent.watermark, 0);
+    for (const [key, prev] of exposed) {
+      if (!nextEntries.has(key)) {
+        exposed.delete(key);
+        deltas.push({ path: [key], value: prev, weight: -1, clock: clk });
+      }
+    }
+    for (const [key, next] of nextEntries) {
+      const prev = exposed.get(key);
+      if (!prev || !entriesEqual(prev, next)) {
+        exposed.set(key, next);
+        deltas.push({ path: [key], value: next, weight: 1, clock: clk });
+      }
+    }
+    syncOrder(nextKeys);
+    lastParentOrderVer = getParentOrderVer?.();
+    if (!emit) {
+      lastCount = exposed.size;
+      lastOne = orderedKeys[0] !== undefined ? exposed.get(orderedKeys[0]) : undefined;
+      return;
+    }
+    emitNotifications(deltas);
+  };
+
+  const applyParentDeltas = (parentDeltas: readonly Delta<BaseRow, unknown>[]) => {
+    if (disposed || parentDeltas.length === 0) return;
+    if (!cachedCtx || (def as { sort?: unknown }).sort) return recompute(true);
+    const changedKeys = new Set<string>();
+    for (const d of parentDeltas) {
+      if (d.path.length !== 1) return recompute(true);
+      changedKeys.add(d.path[0]!);
+    }
+    const deltas: Delta<OutRow, unknown>[] = [];
+    const clk = clock(parent.watermark, 0);
+    let membershipChanged = false;
+    for (const key of changedKeys) {
+      const entry = parent.rows.get(key);
+      const prev = exposed.get(key);
+      const mapped = entry ? projectEntry(entry, cachedCtx) : undefined;
+      if (!mapped) {
+        if (prev !== undefined) {
+          exposed.delete(key);
+          deltas.push({ path: [key], value: prev, weight: -1, clock: clk });
+          membershipChanged = true;
+        }
+      } else if (!prev || !entriesEqual(prev, mapped)) {
+        if (!prev) membershipChanged = true;
+        exposed.set(key, mapped);
+        deltas.push({ path: [key], value: mapped, weight: 1, clock: clk });
+      }
+    }
+    const nextPVer = getParentOrderVer?.();
+    if (membershipChanged || nextPVer === undefined || nextPVer !== lastParentOrderVer) {
+      lastParentOrderVer = nextPVer;
+      const nextKeys: string[] = [];
+      for (const k of parent.rows.keys()) if (exposed.has(k)) nextKeys.push(k);
+      syncOrder(nextKeys);
+    }
+    emitNotifications(deltas);
+  };
+
   recompute(false);
 
-  const unsubs: Array<() => void> = [parent.rows.subscribe(() => recompute(true))];
+  const unsubs: Array<() => void> = [parent.rows.subscribe((deltas) => applyParentDeltas(deltas))];
   for (const [, m] of withEntries) unsubs.push(m.rows.subscribe(() => recompute(true)));
   for (const [, coll] of withNativeEntries) {
     const sub = coll.subscribeChanges(() => recompute(true), { includeInitialState: false }) as any;
@@ -454,6 +528,7 @@ export function mountDerivedView<BaseRow, OutRow>(
     countListeners.clear();
     exposed.clear();
     orderedKeys = [];
+    cachedCtx = undefined;
     if (options?.owned !== false) {
       for (const m of ownedMounts.splice(0)) {
         if (parkOpts?.parkMs && parkOpts.parkMs > 0) {
@@ -554,6 +629,12 @@ export function mountDerivedView<BaseRow, OutRow>(
     (l) => parent.hasMore.subscribe((v) => l(disposed ? false : v)),
   );
 
+  const expanding: LiveValue<boolean> = createLiveValue(
+    () => (disposed ? false : Boolean(parent.expanding?.get())),
+    (l) =>
+      parent.expanding ? parent.expanding.subscribe((v) => l(disposed ? false : v)) : () => {},
+  );
+
   return {
     cutId: `derived:${def.name}:${parent.cutId}`,
     view: def.from,
@@ -569,6 +650,7 @@ export function mountDerivedView<BaseRow, OutRow>(
     count,
     loading,
     hasMore,
+    expanding,
     result: parent.result,
     tx: parent.tx,
     get watermark() {
@@ -649,24 +731,7 @@ export function mountDerivedValue<Out>(
   const listeners = new Set<(value: Out) => void>();
   let disposed = false;
 
-  const computeNow = (): Out => {
-    const ctx: Record<string, unknown> = {};
-    for (const [alias, m] of fromEntries) {
-      const vals: unknown[] = [];
-      for (const k of m.rows.keys()) {
-        const e = m.rows.get(k);
-        if (e && AsyncResult.isSuccess(e)) vals.push(e.value);
-      }
-      ctx[alias] = vals;
-    }
-    for (const [alias, coll] of fromNativeEntries) {
-      ctx[alias] = (coll.toArray as Record<string, unknown>[]).map((r) => cleanRow(r));
-    }
-    for (const [alias, s] of stateEntries) {
-      ctx[alias] = s.get();
-    }
-    return def.compute(ctx as any);
-  };
+  const computeNow = (): Out => def.compute(buildDerivedCtx(fromEntries, fromNativeEntries, stateEntries) as any);
 
   let currentValue: Out = computeNow();
 

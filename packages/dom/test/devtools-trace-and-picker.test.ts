@@ -916,6 +916,47 @@ describe("Passive observation invariant & Vite DevTools Kit read-only adapter (Â
     mounted.dispose();
     await harness.dispose();
   });
+
+  it("updates collapsed DevTools pill directly from client.status.get() with 0 client.inspect() calls until opened", async () => {
+    const base = createMockClient();
+    let status = { online: true, queuedMutations: 0, pendingMutations: 0, activeCuts: 1, watermark: 2n };
+    const statusSubs = new Set<(s: typeof status) => void>();
+    const clientWithStatus: DevtoolsClientLike = {
+      inspect: () => base.inspect(),
+      subscribeEvents: (fn) => base.subscribeEvents!(fn),
+      status: {
+        get: () => status,
+        subscribe: (fn) => {
+          statusSubs.add(fn);
+          return () => statusSubs.delete(fn);
+        },
+      },
+    };
+
+    const dt = mountDevtools(clientWithStatus, { target: root, initiallyOpen: false });
+    const pill = root.querySelector("[data-uivm-devtools-toggle]") as HTMLButtonElement;
+    expect(base.getInspectCount()).toBe(0);
+    expect(pill.textContent).toContain("1 cuts");
+    expect(pill.textContent).toContain("wm:2");
+
+    // Emit client events & status updates while closed -> 0 client.inspect() calls!
+    status = { online: false, queuedMutations: 2, pendingMutations: 1, activeCuts: 3, watermark: 9n };
+    base.emit({ type: "cut:frame", cutId: "c1", view: "issues", watermark: 9n, deltaCount: 4 });
+    for (const s of [...statusSubs]) s(status);
+    await Promise.resolve();
+
+    expect(base.getInspectCount()).toBe(0);
+    expect(pill.textContent).toContain("Offline (2q)");
+    expect(pill.textContent).toContain("3 cuts");
+    expect(pill.textContent).toContain("wm:9");
+    expect(pill.textContent).toContain("1 pending");
+
+    // Opening drawer triggers client.inspect()
+    dt.setOpen(true);
+    expect(base.getInspectCount()).toBe(1);
+
+    dt.unmount();
+  });
 });
 
 describe("Hardening: redactTraceValue, ring buffer edge cases, DOM attribution, Picker, live explain, & adapter cleanup", () => {

@@ -385,7 +385,7 @@ function getLazySurfaceCache(): WeakMap<Function, LazySurfaceCacheEntry> {
 
 function isSurfaceLike(v: unknown): v is SurfaceLike<any, any> {
   return (
-    typeof v === "object" &&
+    (typeof v === "object" || typeof v === "function") &&
     v !== null &&
     typeof (v as SurfaceLike<any, any>).resolve === "function" &&
     typeof (v as SurfaceLike<any, any>).render === "function"
@@ -719,6 +719,8 @@ interface RouterDisplayBridge {
   readonly displayed: Accessor<RouterMatchLike>;
   readonly requested: Accessor<RouterMatchLike>;
   readonly holding: Accessor<boolean>;
+  readonly routeVer: Accessor<number>;
+  retainRouteSub(): () => void;
   setDisplayState(displayed: RouterMatchLike, requested: RouterMatchLike, holding: boolean): void;
   setOutletActive(active: boolean): void;
   isOutletActive(): boolean;
@@ -730,15 +732,46 @@ function getRouterDisplayBridge(router: RouterLike): RouterDisplayBridge {
   let bridge = routerDisplayBridges.get(router as object);
   if (!bridge) {
     const initial = untrack(() => router.current());
-    const [displayed, setDisplayed] = createSignal<RouterMatchLike>(initial, { equals: false });
-    const [requested, setRequested] = createSignal<RouterMatchLike>(initial, { equals: false });
-    const [holding, setHolding] = createSignal(false);
+    const [displayed, setDisplayed] = runWithOwner(null, () =>
+      createSignal<RouterMatchLike>(initial, { equals: false, ownedWrite: true }),
+    );
+    const [requested, setRequested] = runWithOwner(null, () =>
+      createSignal<RouterMatchLike>(initial, { equals: false, ownedWrite: true }),
+    );
+    const [holding, setHolding] = runWithOwner(null, () =>
+      createSignal(false, { ownedWrite: true }),
+    );
+    const [routeVer, setRouteVer] = runWithOwner(null, () =>
+      createSignal(0, { ownedWrite: true }),
+    );
     let outletCount = 0;
+    let linkRefs = 0;
+    let linkUnsub: (() => void) | undefined;
 
     bridge = {
       displayed,
       requested,
       holding,
+      routeVer,
+      retainRouteSub() {
+        linkRefs++;
+        if (!linkUnsub) {
+          linkUnsub = router.subscribe(() => {
+            runWithOwner(null, () => setRouteVer((v) => v + 1));
+            if (getOwner() === null) flush();
+          });
+        }
+        let done = false;
+        return () => {
+          if (done) return;
+          done = true;
+          if (--linkRefs <= 0 && linkUnsub) {
+            const u = linkUnsub;
+            linkUnsub = undefined;
+            u();
+          }
+        };
+      },
       setDisplayState(disp, req, isHolding) {
         runWithOwner(null, () => {
           setDisplayed(disp);
@@ -756,6 +789,22 @@ function getRouterDisplayBridge(router: RouterLike): RouterDisplayBridge {
   return bridge;
 }
 
+function normRawPath(p: string): string {
+  const c = p.replace(/\/+/g, "/").replace(/\/$/, "");
+  return c.length === 0 ? "/" : c.startsWith("/") ? c : `/${c}`;
+}
+
+function matchRawUrl(m: RouterMatchLike, rawHref: string): boolean {
+  const target = new URL(rawHref, "http://uivm.local");
+  const current = new URL(m.url || m.pathname, "http://uivm.local");
+  if (normRawPath(target.pathname) !== normRawPath(current.pathname)) return false;
+  if (!target.search) return true;
+  for (const [k, v] of target.searchParams) {
+    if (!current.searchParams.getAll(k).includes(v)) return false;
+  }
+  return true;
+}
+
 function matchHasLink(
   m: RouterMatchLike,
   isRawUrl: boolean,
@@ -763,7 +812,7 @@ function matchHasLink(
   targetParams: Record<string, string> | undefined,
   activeIds: readonly string[] | undefined,
 ): boolean {
-  if (isRawUrl) return m.pathname === hrefOrId;
+  if (isRawUrl) return matchRawUrl(m, hrefOrId);
   const ids = activeIds && activeIds.length > 0 ? activeIds : [hrefOrId];
   return m.chain.some((layer) => {
     if (!ids.includes(layer.id)) return false;
@@ -791,6 +840,15 @@ function acquireClientPriorityScope(client: unknown): (() => void) | undefined {
   return undefined;
 }
 
+function hasFocusWithin(el: Element): boolean {
+  return (
+    typeof document !== "undefined" &&
+    typeof Node !== "undefined" &&
+    document.activeElement instanceof Node &&
+    el.contains(document.activeElement)
+  );
+}
+
 function focusCommittedBoundary(targetParent: Element): void {
   if (typeof document === "undefined") return;
   const candidate =
@@ -798,14 +856,12 @@ function focusCommittedBoundary(targetParent: Element): void {
       '[autofocus], [data-uivm-focus], h1, main, [tabindex]:not([tabindex="-1"])',
     ) as HTMLElement | null) ?? (targetParent as HTMLElement);
   if (!candidate || typeof candidate.focus !== "function") return;
-  if (candidate === targetParent) {
-    if (!candidate.hasAttribute("tabindex")) candidate.setAttribute("tabindex", "-1");
-    if (candidate.style && !candidate.style.outline) candidate.style.outline = "none";
-  } else if (
-    (candidate.tagName === "H1" || candidate.tagName === "MAIN") &&
-    candidate.style &&
-    !candidate.style.outline
-  ) {
+  const isHeadingOrLandmark =
+    candidate === targetParent || candidate.tagName === "H1" || candidate.tagName === "MAIN";
+  if (!candidate.hasAttribute("tabindex") && (isHeadingOrLandmark || candidate.tabIndex < 0)) {
+    candidate.setAttribute("tabindex", "-1");
+  }
+  if (isHeadingOrLandmark && candidate.style && !candidate.style.outline) {
     candidate.style.outline = "none";
   }
   try {
@@ -821,13 +877,14 @@ function focusCommittedBoundary(targetParent: Element): void {
 
 interface MountedLayer {
   readonly instanceKey: string;
-  readonly loaderKey?: string;
+  loaderKey?: string;
   readonly routeId: string;
   readonly routeTransition?: RouteTransitionPolicyLike;
   readonly container: Element;
   readonly childOutlet: HTMLElement;
   handle: SurfaceMountHandle<any>;
   readonly disposeLoaderSub?: () => void;
+  readonly syncLoaderKey?: (nextKey: string) => void;
   errored: boolean;
 }
 
@@ -889,6 +946,7 @@ export function mountRouterOutlet(
   let navigationSeq = 0;
   let displayedMatch: RouterMatchLike | undefined;
   let busyTarget: Element | undefined;
+  let pendingFocusRestore = false;
 
   // Built-in transition.indicator host (preserved across swaps)
   let indicatorHost: HTMLDivElement | undefined;
@@ -914,6 +972,7 @@ export function mountRouterOutlet(
     stale: boolean;
     settled: boolean;
     swappedIntoDom: boolean;
+    focusWasInsideReplaced: boolean;
     fallbackRevealed: boolean;
     warmHit: boolean;
     codePending: boolean;
@@ -1153,6 +1212,8 @@ export function mountRouterOutlet(
       keepCount++;
     }
     if (keepCount < mountedLayers.length) {
+      const preTargetParent = keepCount > 0 ? mountedLayers[keepCount - 1]!.childOutlet : container;
+      if (hasFocusWithin(preTargetParent)) pendingFocusRestore = true;
       unmountLayersFrom(keepCount, true);
     }
   });
@@ -1344,6 +1405,8 @@ export function mountRouterOutlet(
       const prevAttempt = activeAttempt;
       let carryIndicatorVisible = false;
       let carryIndicatorShownAt: number | undefined;
+      let carryFocusRestore = pendingFocusRestore;
+      pendingFocusRestore = false;
 
       const desired = current.chain.filter((l) => Boolean(l.route.surface));
 
@@ -1358,19 +1421,30 @@ export function mountRouterOutlet(
         keepCount++;
       }
 
+      // Sync loaderKey for any kept layers whose query/loaderKey changed
+      let keptLoaderChanged = false;
+      for (let i = 0; i < keepCount; i++) {
+        const nextKey = desired[i]!.loaderKey;
+        if (nextKey && nextKey !== mountedLayers[i]!.loaderKey) {
+          mountedLayers[i]!.syncLoaderKey?.(nextKey);
+          mountedLayers[i]!.loaderKey = nextKey;
+          keptLoaderChanged = true;
+        }
+      }
+
       if (keepCount === mountedLayers.length && keepCount === desired.length) {
         // Navigating back to the already-displayed screen while a previous attempt was holding
         if (prevAttempt && !prevAttempt.stale && !prevAttempt.settled) {
           prevAttempt.cancel();
           activeAttempt = undefined;
           setAriaBusy(undefined, false);
-          if (displayedMatch) {
-            displayBridge.setDisplayState(displayedMatch, displayedMatch, false);
-          }
+          displayedMatch = current;
+          displayBridge.setDisplayState(current, current, false);
           runWithOwner(null, () =>
             setRawTransition({
               navigationId: prevAttempt.navigationId,
-              ...(displayedMatch ? { from: displayedMatch.id, to: displayedMatch.id } : {}),
+              from: current.id,
+              to: current.id,
               phase: "idle",
               indicatorVisible: false,
               pendingRequired: [],
@@ -1380,6 +1454,10 @@ export function mountRouterOutlet(
             }),
           );
           unmountIndicator();
+          watchAllActiveViews();
+        } else if (keptLoaderChanged || !displayedMatch || displayedMatch.url !== current.url) {
+          displayedMatch = current;
+          displayBridge.setDisplayState(current, current, false);
           watchAllActiveViews();
         }
         return;
@@ -1392,6 +1470,7 @@ export function mountRouterOutlet(
         carryIndicatorVisible = prevAttempt.indicatorVisible;
         carryIndicatorShownAt = prevAttempt.indicatorShownAt;
         if (!prevAttempt.settled) {
+          if (prevAttempt.focusWasInsideReplaced) carryFocusRestore = true;
           prevAttempt.supersessionReason = "superseded";
           prevAttempt.outcome = "superseded";
           prevAttempt.cancel();
@@ -1408,7 +1487,7 @@ export function mountRouterOutlet(
       const isSsr = Boolean(
         (globalThis as Record<PropertyKey, unknown>)[Symbol.for("uivm.ssr.active")],
       );
-      const hasPreviousScreen = mountedLayers.length > 0;
+      const hasPreviousScreen = mountedLayers.length > keepCount;
       const policy = resolveOutletPolicy(current, options, dev);
       const navId = ++navigationSeq;
       const startedAt = clock.now();
@@ -1430,6 +1509,7 @@ export function mountRouterOutlet(
         stale: false,
         settled: false,
         swappedIntoDom: false,
+        focusWasInsideReplaced: carryFocusRestore,
         fallbackRevealed: false,
         warmHit: false,
         codePending: false,
@@ -1525,11 +1605,7 @@ export function mountRouterOutlet(
         attempt.stagedLayers = undefined;
         attempt.stageRoot = undefined;
 
-        const focusWasInsideReplaced =
-          typeof document !== "undefined" &&
-          typeof Node !== "undefined" &&
-          document.activeElement instanceof Node &&
-          targetParent.contains(document.activeElement);
+        if (hasFocusWithin(targetParent)) attempt.focusWasInsideReplaced = true;
 
         unmountAttemptFallback(attempt);
 
@@ -1546,7 +1622,8 @@ export function mountRouterOutlet(
         watchAllActiveViews();
 
         if (isCommitBoundary) {
-          if (focusWasInsideReplaced) {
+          if (attempt.focusWasInsideReplaced) {
+            attempt.focusWasInsideReplaced = false;
             focusCommittedBoundary(targetParent);
           }
           if (router.cache.restoreScroll && typeof window !== "undefined") {
@@ -1566,18 +1643,15 @@ export function mountRouterOutlet(
         clearAttemptUnsubs(attempt.depUnsubs);
 
         const wasSwapped = attempt.swappedIntoDom;
-        const focusWasInsideReplaced =
-          !wasSwapped &&
-          typeof document !== "undefined" &&
-          typeof Node !== "undefined" &&
-          document.activeElement instanceof Node &&
-          targetParent.contains(document.activeElement);
 
         if (!wasSwapped && attempt.stageRoot && attempt.stagedLayers) {
           swapStagedIntoDom(true);
         } else if (wasSwapped) {
-          // Shell was revealed during fallback; restore scroll once on commit if needed
-          if (focusWasInsideReplaced) focusCommittedBoundary(targetParent);
+          // Shell was revealed during fallback; restore focus & scroll once on commit if needed
+          if (attempt.focusWasInsideReplaced) {
+            attempt.focusWasInsideReplaced = false;
+            focusCommittedBoundary(targetParent);
+          }
           if (router.cache.restoreScroll && typeof window !== "undefined") {
             const saved = router.savedScrollY();
             if (saved !== undefined) {
@@ -1632,7 +1706,8 @@ export function mountRouterOutlet(
           // Code is already staged: swap destination shell (with its own skeletons) directly!
           swapStagedIntoDom(false);
         } else {
-          // Code is still pending: unmount old tail & render eager route/outlet fallback!
+          // Code is still pending: capture focus, unmount old tail & render eager route/outlet fallback!
+          if (hasFocusWithin(targetParent)) attempt.focusWasInsideReplaced = true;
           unmountLayersFrom(keepCount, true);
           clearTargetChildren(targetParent);
           displayedMatch = current;
@@ -1683,307 +1758,349 @@ export function mountRouterOutlet(
         const stageRoot = document.createElement("div");
         const newlyMounted: MountedLayer[] = [];
         let hasError = false;
+        let pendingLoaderSub: (() => void) | undefined;
 
         let currentStageParent: Element = stageRoot;
-        for (let i = keepCount; i < desired.length; i++) {
-          const layerSpec = desired[i]!;
-          const outcome = outcomes[i - keepCount]!;
-          const childOutlet = document.createElement("div");
-          childOutlet.className = "uivm-route-outlet";
+        try {
+          for (let i = keepCount; i < desired.length; i++) {
+            pendingLoaderSub = undefined;
+            const layerSpec = desired[i]!;
+            const outcome = outcomes[i - keepCount]!;
+            const childOutlet = document.createElement("div");
+            childOutlet.className = "uivm-route-outlet";
 
-          const effectiveErrorSurface = findErrorSurface(current.chain, layerSpec);
+            const effectiveErrorSurface = findErrorSurface(current.chain, layerSpec);
 
-          if (!outcome.ok) {
-            hasError = true;
-            const err = outcome.error;
-            attempt.errorMessage = err instanceof Error ? err.message : String(err);
-            if (!effectiveErrorSurface && !options.errorFallback) {
-              break;
-            }
-            let activeErrorResolved:
-              | { readonly req: any; dispose(opts?: SurfaceDisposeOptionsLike): void }
-              | undefined;
-            const disposeErrorResolved = () => {
-              const r = activeErrorResolved;
-              activeErrorResolved = undefined;
-              if (r) r.dispose({ parkMs: 0 });
-            };
-            const wrappedReset = () => {
-              if (disposed) return;
-              runWithOwner(null, () => setRetryVersion((v) => v + 1));
-              if (getOwner() === null) flush();
-            };
+            if (!outcome.ok) {
+              hasError = true;
+              const err = outcome.error;
+              attempt.errorMessage = err instanceof Error ? err.message : String(err);
+              if (!effectiveErrorSurface && !options.errorFallback) {
+                break;
+              }
+              let activeErrorResolved:
+                | { readonly req: any; dispose(opts?: SurfaceDisposeOptionsLike): void }
+                | undefined;
+              const disposeErrorResolved = () => {
+                const r = activeErrorResolved;
+                activeErrorResolved = undefined;
+                if (r) r.dispose({ parkMs: 0 });
+              };
+              const wrappedReset = () => {
+                if (disposed) return;
+                runWithOwner(null, () => setRetryVersion((v) => v + 1));
+                if (getOwner() === null) flush();
+              };
 
-            const errorHandle = runWithOwner(owner, () =>
-              mount(currentStageParent, () => {
-                if (effectiveErrorSurface) {
-                  const errResolved = effectiveErrorSurface.resolve(
-                    router.client,
-                    options.services !== undefined ? { services: options.services } : undefined,
-                  );
-                  activeErrorResolved = errResolved;
-                  if (getOwner()) {
-                    onCleanup(() => {
-                      if (activeErrorResolved === errResolved) {
-                        activeErrorResolved = undefined;
-                        errResolved.dispose({ parkMs: 0 });
-                      }
+              const errorHandle = runWithOwner(owner, () =>
+                mount(currentStageParent, () => {
+                  if (effectiveErrorSurface) {
+                    const errResolved = effectiveErrorSurface.resolve(
+                      router.client,
+                      options.services !== undefined ? { services: options.services } : undefined,
+                    );
+                    activeErrorResolved = errResolved;
+                    if (getOwner()) {
+                      onCleanup(() => {
+                        if (activeErrorResolved === errResolved) {
+                          activeErrorResolved = undefined;
+                          errResolved.dispose({ parkMs: 0 });
+                        }
+                      });
+                    }
+                    return effectiveErrorSurface.render(errResolved.req, {
+                      error: err,
+                      reset: wrappedReset,
+                      params: layerSpec.params,
+                      query: layerSpec.query,
+                      routeId: layerSpec.id,
                     });
                   }
-                  return effectiveErrorSurface.render(errResolved.req, {
+                  return options.errorFallback!({
                     error: err,
                     reset: wrappedReset,
-                    params: layerSpec.params,
-                    query: layerSpec.query,
                     routeId: layerSpec.id,
+                    params: layerSpec.params,
+                  });
+                }),
+              );
+
+              let unmounted = false;
+              newlyMounted.push({
+                instanceKey: layerSpec.instanceKey,
+                routeId: layerSpec.id,
+                ...(layerSpec.route.transition ? { routeTransition: layerSpec.route.transition } : {}),
+                container: currentStageParent,
+                childOutlet,
+                errored: true,
+                handle: {
+                  container: errorHandle.container,
+                  get root() {
+                    return errorHandle.root;
+                  },
+                  req: undefined,
+                  stats: () => errorHandle.stats(),
+                  unmount() {
+                    if (unmounted) return;
+                    unmounted = true;
+                    try {
+                      errorHandle.unmount();
+                    } finally {
+                      disposeErrorResolved();
+                    }
+                  },
+                },
+              });
+              break;
+            }
+
+            const resolvedSurface = outcome.surface;
+
+            // Reactive loaderData signal for parallel route `loader()` results
+            let currentLoaderKey = layerSpec.loaderKey;
+            let loaderSub: (() => void) | undefined;
+            let loaderData: Accessor<any> | undefined;
+            let disposeLoaderSub: (() => void) | undefined;
+            let syncLoaderKey: ((nextKey: string) => void) | undefined;
+            if (currentLoaderKey && router.getLoaderState && router.subscribeLoader) {
+              const [lState, setLState] = createSignal(router.getLoaderState(currentLoaderKey), {
+                equals: false,
+              });
+              loaderData = lState;
+              const bindLoader = (key: string) => {
+                loaderSub?.();
+                loaderSub = router.subscribeLoader!(key, () => {
+                  if (disposed) return;
+                  runWithOwner(null, () => setLState(router.getLoaderState!(key)));
+                  queueMicrotask(() => {
+                    if (!disposed) flush();
+                  });
+                });
+              };
+              bindLoader(currentLoaderKey);
+              disposeLoaderSub = () => {
+                loaderSub?.();
+                loaderSub = undefined;
+              };
+              pendingLoaderSub = disposeLoaderSub;
+              syncLoaderKey = (nextKey: string) => {
+                if (nextKey === currentLoaderKey) return;
+                currentLoaderKey = nextKey;
+                mountedLayer.loaderKey = nextKey;
+                bindLoader(nextKey);
+                if (!disposed) {
+                  runWithOwner(null, () => setLState(router.getLoaderState!(nextKey)));
+                  queueMicrotask(() => {
+                    if (!disposed) flush();
                   });
                 }
-                return options.errorFallback!({
-                  error: err,
-                  reset: wrappedReset,
-                  routeId: layerSpec.id,
-                  params: layerSpec.params,
-                });
-              }),
-            );
+              };
+            }
 
-            let unmounted = false;
-            newlyMounted.push({
+            const surfaceProps = {
+              child: childOutlet,
+              params: layerSpec.params,
+              query: layerSpec.query,
+              routeId: layerSpec.id,
+              ...(loaderData ? { loaderData } : {}),
+            };
+            const hasErrorBoundary = Boolean(effectiveErrorSurface || options.errorFallback);
+
+            const mountedLayer: MountedLayer = {
               instanceKey: layerSpec.instanceKey,
               routeId: layerSpec.id,
               ...(layerSpec.route.transition ? { routeTransition: layerSpec.route.transition } : {}),
+              ...(currentLoaderKey ? { loaderKey: currentLoaderKey } : {}),
               container: currentStageParent,
               childOutlet,
-              errored: true,
-              handle: {
-                container: errorHandle.container,
-                get root() {
-                  return errorHandle.root;
-                },
-                req: undefined,
-                stats: () => errorHandle.stats(),
-                unmount() {
-                  if (unmounted) return;
-                  unmounted = true;
-                  try {
-                    errorHandle.unmount();
-                  } finally {
-                    disposeErrorResolved();
-                  }
-                },
-              },
-            });
-            break;
-          }
-
-          const resolvedSurface = outcome.surface;
-
-          // Reactive loaderData signal for parallel route `loader()` results
-          const loaderKey = layerSpec.loaderKey;
-          let loaderSub: (() => void) | undefined;
-          let loaderData: Accessor<any> | undefined;
-          if (loaderKey && router.getLoaderState && router.subscribeLoader) {
-            const [lState, setLState] = createSignal(router.getLoaderState(loaderKey), {
-              equals: false,
-            });
-            loaderData = lState;
-            loaderSub = router.subscribeLoader(loaderKey, () => {
-              if (disposed) return;
-              runWithOwner(null, () => setLState(router.getLoaderState!(loaderKey)));
-              queueMicrotask(() => {
-                if (!disposed) flush();
-              });
-            });
-          }
-
-          const surfaceProps = {
-            child: childOutlet,
-            params: layerSpec.params,
-            query: layerSpec.query,
-            routeId: layerSpec.id,
-            ...(loaderData ? { loaderData } : {}),
-          };
-          const hasErrorBoundary = Boolean(effectiveErrorSurface || options.errorFallback);
-
-          const mountedLayer: MountedLayer = {
-            instanceKey: layerSpec.instanceKey,
-            routeId: layerSpec.id,
-            ...(layerSpec.route.transition ? { routeTransition: layerSpec.route.transition } : {}),
-            ...(loaderKey ? { loaderKey } : {}),
-            container: currentStageParent,
-            childOutlet,
-            handle: undefined as unknown as SurfaceMountHandle<any>,
-            ...(loaderSub ? { disposeLoaderSub: loaderSub } : {}),
-            errored: false,
-          };
-
-          const mergedLayerParams =
-            current.params && Object.keys(current.params).length > 0
-              ? current.params
-              : layerSpec.params;
-          const surfaceResolveOpts = {
-            ...(options.services !== undefined ? { services: options.services } : {}),
-            ...(mergedLayerParams && Object.keys(mergedLayerParams).length > 0
-              ? { params: mergedLayerParams }
-              : {}),
-          };
-          const isStagedLayerVisible = () => attempt.swappedIntoDom;
-
-          if (!hasErrorBoundary) {
-            mountedLayer.handle = runWithOwner(owner, () =>
-              withHotkeysGate(isStagedLayerVisible, () =>
-                mountSurface(currentStageParent, resolvedSurface, router.client, {
-                  props: surfaceProps,
-                  ...surfaceResolveOpts,
-                }),
-              ),
-            );
-          } else {
-            let activeResolved:
-              | { readonly req: any; dispose(opts?: SurfaceDisposeOptionsLike): void }
-              | undefined;
-            let activeErrorResolved:
-              | { readonly req: any; dispose(opts?: SurfaceDisposeOptionsLike): void }
-              | undefined;
-            let layerUnmounting = false;
-
-            const disposeActiveResolved = (opts?: SurfaceDisposeOptionsLike) => {
-              const r = activeResolved;
-              activeResolved = undefined;
-              if (r) r.dispose(opts);
-            };
-            const disposeErrorResolved = () => {
-              const r = activeErrorResolved;
-              activeErrorResolved = undefined;
-              if (r) r.dispose({ parkMs: 0 });
+              handle: undefined as unknown as SurfaceMountHandle<any>,
+              ...(disposeLoaderSub ? { disposeLoaderSub } : {}),
+              ...(syncLoaderKey ? { syncLoaderKey } : {}),
+              errored: false,
             };
 
-            const boundaryHandle = runWithOwner(owner, () =>
-              mount(currentStageParent, () =>
-                h.div(
-                  [h.Class("uivm-route-boundary"), h.Style({ display: "contents" })],
-                  [
-                    h.catchError(
-                      () => {
-                        mountedLayer.errored = false;
-                        disposeErrorResolved();
-                        const resolved = resolvedSurface.resolve(
-                          router.client,
-                          Object.keys(surfaceResolveOpts).length > 0
-                            ? surfaceResolveOpts
-                            : undefined,
-                        );
-                        activeResolved = resolved;
-                        if (getOwner()) {
-                          onCleanup(() => {
-                            if (!layerUnmounting && activeResolved === resolved) {
-                              activeResolved = undefined;
-                              resolved.dispose({ parkMs: 0 });
-                            }
-                          });
-                        }
-                        try {
-                          const node = withHotkeysGate(isStagedLayerVisible, () =>
-                            resolvedSurface.render(resolved.req, surfaceProps),
-                          );
-                          if (!disposed) {
-                            queueMicrotask(() => {
-                              if (!disposed && !hasActivePendingTransition()) watchAllActiveViews();
-                            });
-                          }
-                          return node;
-                        } catch (err) {
-                          if (activeResolved === resolved) {
-                            activeResolved = undefined;
-                            resolved.dispose({ parkMs: 0 });
-                          }
-                          throw err;
-                        }
-                      },
-                      ({ error, reset }) => {
-                        mountedLayer.errored = true;
-                        disposeActiveResolved({ parkMs: 0 });
-                        const wrappedReset = () => {
+            const mergedLayerParams =
+              current.params && Object.keys(current.params).length > 0
+                ? current.params
+                : layerSpec.params;
+            const surfaceResolveOpts = {
+              ...(options.services !== undefined ? { services: options.services } : {}),
+              ...(mergedLayerParams && Object.keys(mergedLayerParams).length > 0
+                ? { params: mergedLayerParams }
+                : {}),
+            };
+            const isStagedLayerVisible = () => attempt.swappedIntoDom;
+
+            if (!hasErrorBoundary) {
+              mountedLayer.handle = runWithOwner(owner, () =>
+                withHotkeysGate(isStagedLayerVisible, () =>
+                  mountSurface(currentStageParent, resolvedSurface, router.client, {
+                    props: surfaceProps,
+                    ...surfaceResolveOpts,
+                  }),
+                ),
+              );
+            } else {
+              let activeResolved:
+                | { readonly req: any; dispose(opts?: SurfaceDisposeOptionsLike): void }
+                | undefined;
+              let activeErrorResolved:
+                | { readonly req: any; dispose(opts?: SurfaceDisposeOptionsLike): void }
+                | undefined;
+              let layerUnmounting = false;
+
+              const disposeActiveResolved = (opts?: SurfaceDisposeOptionsLike) => {
+                const r = activeResolved;
+                activeResolved = undefined;
+                if (r) r.dispose(opts);
+              };
+              const disposeErrorResolved = () => {
+                const r = activeErrorResolved;
+                activeErrorResolved = undefined;
+                if (r) r.dispose({ parkMs: 0 });
+              };
+
+              const boundaryHandle = runWithOwner(owner, () =>
+                mount(currentStageParent, () =>
+                  h.div(
+                    [h.Class("uivm-route-boundary"), h.Style({ display: "contents" })],
+                    [
+                      h.catchError(
+                        () => {
                           mountedLayer.errored = false;
                           disposeErrorResolved();
-                          reset();
-                        };
-                        if (effectiveErrorSurface) {
-                          const errResolved = effectiveErrorSurface.resolve(
+                          const resolved = resolvedSurface.resolve(
                             router.client,
-                            options.services !== undefined
-                              ? { services: options.services }
+                            Object.keys(surfaceResolveOpts).length > 0
+                              ? surfaceResolveOpts
                               : undefined,
                           );
-                          activeErrorResolved = errResolved;
+                          activeResolved = resolved;
                           if (getOwner()) {
                             onCleanup(() => {
-                              if (activeErrorResolved === errResolved) {
-                                activeErrorResolved = undefined;
-                                errResolved.dispose({ parkMs: 0 });
+                              if (!layerUnmounting && activeResolved === resolved) {
+                                activeResolved = undefined;
+                                resolved.dispose({ parkMs: 0 });
                               }
                             });
                           }
-                          return effectiveErrorSurface.render(errResolved.req, {
+                          try {
+                            const node = withHotkeysGate(isStagedLayerVisible, () =>
+                              resolvedSurface.render(resolved.req, surfaceProps),
+                            );
+                            if (!disposed) {
+                              queueMicrotask(() => {
+                                if (!disposed && !hasActivePendingTransition()) watchAllActiveViews();
+                              });
+                            }
+                            return node;
+                          } catch (err) {
+                            if (activeResolved === resolved) {
+                              activeResolved = undefined;
+                              resolved.dispose({ parkMs: 0 });
+                            }
+                            throw err;
+                          }
+                        },
+                        ({ error, reset }) => {
+                          mountedLayer.errored = true;
+                          disposeActiveResolved({ parkMs: 0 });
+                          const wrappedReset = () => {
+                            mountedLayer.errored = false;
+                            disposeErrorResolved();
+                            reset();
+                          };
+                          if (effectiveErrorSurface) {
+                            const errResolved = effectiveErrorSurface.resolve(
+                              router.client,
+                              options.services !== undefined
+                                ? { services: options.services }
+                                : undefined,
+                            );
+                            activeErrorResolved = errResolved;
+                            if (getOwner()) {
+                              onCleanup(() => {
+                                if (activeErrorResolved === errResolved) {
+                                  activeErrorResolved = undefined;
+                                  errResolved.dispose({ parkMs: 0 });
+                                }
+                              });
+                            }
+                            return effectiveErrorSurface.render(errResolved.req, {
+                              error,
+                              reset: wrappedReset,
+                              params: layerSpec.params,
+                              query: layerSpec.query,
+                              routeId: layerSpec.id,
+                            });
+                          }
+                          return options.errorFallback!({
                             error,
                             reset: wrappedReset,
-                            params: layerSpec.params,
-                            query: layerSpec.query,
                             routeId: layerSpec.id,
+                            params: layerSpec.params,
                           });
-                        }
-                        return options.errorFallback!({
-                          error,
-                          reset: wrappedReset,
-                          routeId: layerSpec.id,
-                          params: layerSpec.params,
-                        });
-                      },
-                    ),
-                  ],
+                        },
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            );
+              );
 
-            let unmounted = false;
-            mountedLayer.handle = {
-              container: boundaryHandle.container,
-              get root() {
-                return boundaryHandle.root;
-              },
-              get req() {
-                return activeResolved?.req;
-              },
-              stats: () => boundaryHandle.stats(),
-              unmount(disposeOptions?: SurfaceDisposeOptionsLike) {
-                if (unmounted) return;
-                unmounted = true;
-                layerUnmounting = true;
-                try {
-                  boundaryHandle.unmount();
-                } finally {
-                  disposeErrorResolved();
-                  disposeActiveResolved(mountedLayer.errored ? { parkMs: 0 } : disposeOptions);
-                }
-              },
-            };
+              let unmounted = false;
+              mountedLayer.handle = {
+                container: boundaryHandle.container,
+                get root() {
+                  return boundaryHandle.root;
+                },
+                get req() {
+                  return activeResolved?.req;
+                },
+                stats: () => boundaryHandle.stats(),
+                unmount(disposeOptions?: SurfaceDisposeOptionsLike) {
+                  if (unmounted) return;
+                  unmounted = true;
+                  layerUnmounting = true;
+                  try {
+                    boundaryHandle.unmount();
+                  } finally {
+                    disposeErrorResolved();
+                    disposeActiveResolved(mountedLayer.errored ? { parkMs: 0 } : disposeOptions);
+                  }
+                },
+              };
+            }
+
+            if (mountedLayer.errored) hasError = true;
+            newlyMounted.push(mountedLayer);
+            pendingLoaderSub = undefined;
+            currentStageParent = childOutlet;
           }
 
-          if (mountedLayer.errored) hasError = true;
-          newlyMounted.push(mountedLayer);
-          currentStageParent = childOutlet;
+          return { stageRoot, newlyMounted, hasError };
+        } catch (err) {
+          pendingLoaderSub?.();
+          disposeStagedLayers(newlyMounted);
+          throw err;
         }
+      };
 
-        return { stageRoot, newlyMounted, hasError };
+      const failAttempt = (err: unknown, flushNow: boolean) => {
+        attempt.phase = "idle";
+        attempt.outcome = "error";
+        attempt.errorMessage = err instanceof Error ? err.message : String(err);
+        attempt.cancel();
+        setAriaBusy(targetParent, false);
+        if (displayedMatch) displayBridge.setDisplayState(displayedMatch, displayedMatch, false);
+        emitTransitionSnapshot(attempt, flushNow);
+        watchAllActiveViews();
       };
 
       const classifyLayerDeps = (newlyMounted: readonly MountedLayer[]) => {
         const overrideWait = current.transitionOverride?.waitFor
           ? new Set(normalizeWaitTargets(current.transitionOverride.waitFor))
           : undefined;
-        const outletWait = options.transition?.waitFor
-          ? new Set(normalizeWaitTargets(options.transition.waitFor))
-          : undefined;
+        const fallbackWait = policy.waitFor ? new Set(policy.waitFor) : undefined;
 
         for (const layer of newlyMounted) {
           if (layer.errored) continue;
@@ -1991,7 +2108,7 @@ export function mountRouterOutlet(
             ? overrideWait
             : layer.routeTransition?.waitFor !== undefined
               ? new Set(normalizeWaitTargets(layer.routeTransition.waitFor))
-              : outletWait;
+              : fallbackWait;
 
           const views = (
             layer.handle.req as
@@ -2107,7 +2224,7 @@ export function mountRouterOutlet(
       let hasAsyncLazy = false;
       for (let i = keepCount; i < desired.length; i++) {
         const rawSurface = desired[i]!.route.surface!;
-        if (typeof rawSurface === "function") {
+        if (typeof rawSurface === "function" && !isSurfaceLike(rawSurface)) {
           const cached = getCachedLazySurface(rawSurface);
           if (cached) {
             syncOutcomes.push({ ok: true, surface: cached });
@@ -2116,14 +2233,19 @@ export function mountRouterOutlet(
             hasAsyncLazy = true;
           }
         } else {
-          syncOutcomes.push({ ok: true, surface: rawSurface });
+          syncOutcomes.push({ ok: true, surface: rawSurface as SurfaceLike<any, any> });
         }
       }
 
       if (!hasAsyncLazy) {
-        const { stageRoot, newlyMounted, hasError } = stageResolvedTail(
-          syncOutcomes as ResolvedLayerOutcome[],
-        );
+        let staged: ReturnType<typeof stageResolvedTail>;
+        try {
+          staged = stageResolvedTail(syncOutcomes as ResolvedLayerOutcome[]);
+        } catch (err) {
+          failAttempt(err, false);
+          return;
+        }
+        const { stageRoot, newlyMounted, hasError } = staged;
         attempt.stageRoot = stageRoot;
         attempt.stagedLayers = newlyMounted;
         classifyLayerDeps(newlyMounted);
@@ -2243,7 +2365,14 @@ export function mountRouterOutlet(
         if (!isCurrent() || attempt.settled) return;
         attempt.codePending = false;
 
-        const { stageRoot, newlyMounted, hasError } = stageResolvedTail(outcomes);
+        let staged: ReturnType<typeof stageResolvedTail>;
+        try {
+          staged = stageResolvedTail(outcomes);
+        } catch (err) {
+          failAttempt(err, true);
+          return;
+        }
+        const { stageRoot, newlyMounted, hasError } = staged;
         attempt.stageRoot = stageRoot;
         attempt.stagedLayers = newlyMounted;
         classifyLayerDeps(newlyMounted);
@@ -2290,6 +2419,10 @@ export function mountRouterOutlet(
       activeAttempt.cancel();
     }
     activeAttempt = undefined;
+    if (!displayBridge.isOutletActive()) {
+      const cur = untrack(() => router.current());
+      displayBridge.setDisplayState(cur, cur, false);
+    }
     setAriaBusy(undefined, false);
     unmountIndicator();
     unsubBeforeCommit?.();
@@ -2413,19 +2546,15 @@ export function routerLink(
     router.prefetchUrl(untrack(computeHref));
   };
 
-  const [routeVer, setRouteVer] = createSignal(0);
-  const unsub = router.subscribe(() => {
-    runWithOwner(null, () => setRouteVer((v) => v + 1));
-    if (getOwner() === null) flush();
-  });
+  const unsub = bridge.retainRouteSub();
 
   const isDisplayedActive = () => {
-    routeVer();
+    bridge.routeVer();
     const currentParams = resolveParams();
     if (bridge.isOutletActive()) {
       return matchHasLink(bridge.displayed(), isRawUrl, hrefOrId, currentParams, activeIds);
     }
-    if (isRawUrl) return router.current().pathname === hrefOrId;
+    if (isRawUrl) return matchRawUrl(router.current(), hrefOrId);
     if (typeof router.isActive !== "function") return false;
     return activeIds && activeIds.length > 0
       ? activeIds.some((id) => router.isActive(id, currentParams))
@@ -2433,7 +2562,7 @@ export function routerLink(
   };
 
   const isRequestedPending = () => {
-    routeVer();
+    bridge.routeVer();
     if (!bridge.isOutletActive() || !bridge.holding()) return false;
     const currentParams = resolveParams();
     const disp = bridge.displayed();

@@ -1076,6 +1076,10 @@ export function defineRouter<
     });
   const routeTableName = getTableMeta(ownedRouteTable).name;
   const routeTableInitial = getSingletonMeta(ownedRouteTable).initial as Record<string, unknown>;
+  const queryTablesByName = new Map<string, UrlStateDef<any>>();
+  for (const qt of config.queryTables ?? []) {
+    queryTablesByName.set(getTableMeta(qt.table).name, qt);
+  }
 
   const stripBase = (p: string): string => {
     if (!basePath || basePath === "/") return p;
@@ -1266,6 +1270,7 @@ export function defineRouter<
     view: ViewDef<any, any>,
     node: CompiledNode,
     match: RouteMatch,
+    omitUnmatchedForeign = false,
   ): Params => {
     // Allow explicit route-level cutParams override
     for (let i = node.chain.length - 1; i >= 0; i--) {
@@ -1273,15 +1278,21 @@ export function defineRouter<
       if (fn) return fn(match.params, match.query);
     }
     const routeState = deriveRouteTableState(match);
+    let parsedQueryStates: Record<string, Record<string, unknown>> | undefined;
     const out: Record<string, readonly unknown[]> = {};
     for (const spec of view.plan.params) {
       let value: unknown;
+      const qt = queryTablesByName.get(spec.table);
       if (routeTableName && spec.table === routeTableName) {
         value = routeState[spec.column];
+      } else if (qt) {
+        value = ((parsedQueryStates ??= {})[spec.table] ??= qt.parse(match.url) as Record<string, unknown>)[spec.column];
       } else if (spec.column in match.params) {
         value = match.params[spec.column];
       } else if (spec.column in match.query) {
         value = match.query[spec.column];
+      } else if (omitUnmatchedForeign) {
+        continue;
       }
       out[spec.key] = value !== undefined && value !== null && value !== "" ? [value] : [];
     }
@@ -1526,6 +1537,7 @@ export function defineRouter<
       const querySyncs: UrlTableSyncHandle<any>[] = (config.queryTables ?? []).map((def) =>
         syncUrlTable(client, def, {
           adapter,
+          subscribeToAdapter: false,
           onUrlChange: (url) => syncQueryTableUrl?.(url),
         }),
       );
@@ -1627,16 +1639,14 @@ export function defineRouter<
         }
         // Bounded LRU eviction for unused loader entries
         const maxEntries = Math.max(8, cache.maxParked * 2);
-        while (loaderCache.size >= maxEntries) {
-          const oldestKey = loaderCache.keys().next().value;
-          if (oldestKey === undefined) break;
-          const oldest = loaderCache.get(oldestKey);
-          if (oldest && oldest.listeners.size === 0) {
-            if (oldest.timer !== undefined) clearTimeout(oldest.timer);
-            oldest.controller.abort();
-            loaderCache.delete(oldestKey);
-          } else {
-            break;
+        if (loaderCache.size >= maxEntries) {
+          for (const [evictKey, evictEntry] of loaderCache) {
+            if (loaderCache.size < maxEntries) break;
+            if (evictEntry.listeners.size === 0) {
+              if (evictEntry.timer !== undefined) clearTimeout(evictEntry.timer);
+              evictEntry.controller.abort();
+              loaderCache.delete(evictKey);
+            }
           }
         }
 
@@ -1716,6 +1726,7 @@ export function defineRouter<
       let activeNavHoldRelease: (() => void) | undefined;
       let activeSpeculativeCancels: Array<() => void> = [];
       let activeSpeculativeController: AbortController | undefined;
+      let pendingDeferredSpecCancel: (() => void) | undefined;
       const recentUrls: string[] = [currentMatch.url];
       let ignoringAdapter = false;
       let initialized = false;
@@ -1724,6 +1735,8 @@ export function defineRouter<
         activeNavHoldRelease?.();
         activeNavHoldRelease = undefined;
       };
+
+      const flushDeferredSpecCancel = () => pendingDeferredSpecCancel?.();
 
       const cancelSpeculativePrefetches = (cancels: Array<() => void>, controller?: AbortController) => {
         if (controller) {
@@ -1874,6 +1887,7 @@ export function defineRouter<
         // in-flight `popstate` has temporarily moved the browser pathname!
         if (next.pathname !== currentMatch.pathname) return;
         if (next.url === currentMatch.url && next.id === currentMatch.id) return;
+        startChainLoadersInParallel(next);
         currentMatch = next;
         notify();
       };
@@ -1908,8 +1922,8 @@ export function defineRouter<
         if (disposed) return;
         activeNavController = undefined;
 
+        if (!isInitial) saveCurrentScroll();
         if (!fromPopState) {
-          if (!isInitial) saveCurrentScroll();
           const mode = forcedReplace ? "replace" : (navOpts?.history ?? "push");
           ignoringAdapter = true;
           try {
@@ -1929,34 +1943,55 @@ export function defineRouter<
           next.id === currentMatch.id &&
           Boolean(next.notFound) === Boolean(currentMatch.notFound);
 
+        const committed: RouteMatch<RouteIdOf<Routes>> = navOpts?.transition
+          ? { ...next, transitionOverride: navOpts.transition }
+          : next;
+
         if (!same) {
           if (!isInitial) {
             (client as { expireHydration?: () => void }).expireHydration?.();
           }
-          for (const listener of [...beforeCommitListeners]) listener(next);
+          for (const listener of [...beforeCommitListeners]) listener(committed);
           // Launch ALL entering route loaders in parallel BEFORE mounting DOM (zero waterfall!)
-          startChainLoadersInParallel(next);
+          startChainLoadersInParallel(committed);
         }
         const prevSpecCancels = activeSpeculativeCancels;
         const prevSpecController = activeSpeculativeController;
         if (!same) {
           activeSpeculativeCancels = [];
           activeSpeculativeController = undefined;
-          recentUrls.unshift(next.url);
+          recentUrls.unshift(committed.url);
           if (recentUrls.length > 32) recentUrls.length = 32;
         }
-        const committed: RouteMatch<RouteIdOf<Routes>> = navOpts?.transition
-          ? { ...next, transitionOverride: navOpts.transition }
-          : next;
         currentMatch = committed;
         syncRouteTable(committed);
         for (const qs of querySyncs) qs.syncFromUrl(committed.url);
         if (!same && (initialized || !isInitial)) notify();
         releaseNavHold();
         if (!same) {
-          // Cancel previous route's unused speculative leases AFTER destination mounts have adopted compatible warm cuts!
-          cancelSpeculativePrefetches(prevSpecCancels, prevSpecController);
-          startRouteSpeculativePrefetches(next);
+          flushDeferredSpecCancel();
+          // Defer cancelling previous speculative leases if destination has uncached lazy surfaces
+          const pendingLazy: Array<Promise<unknown>> = [];
+          if (prevSpecCancels.length > 0 || prevSpecController) {
+            for (const layer of committed.chain) {
+              const raw = layer.route.surface;
+              if (isLazySurface(raw) && !getCachedLazySurface(raw)) {
+                pendingLazy.push(resolveLazySurface(raw).catch(() => {}));
+              }
+            }
+          }
+          if (pendingLazy.length > 0) {
+            const runCancel = () => {
+              if (pendingDeferredSpecCancel !== runCancel) return;
+              pendingDeferredSpecCancel = undefined;
+              cancelSpeculativePrefetches(prevSpecCancels, prevSpecController);
+            };
+            pendingDeferredSpecCancel = runCancel;
+            void Promise.all(pendingLazy).then(() => queueMicrotask(runCancel));
+          } else {
+            cancelSpeculativePrefetches(prevSpecCancels, prevSpecController);
+          }
+          startRouteSpeculativePrefetches(committed);
         }
       };
 
@@ -1983,8 +2018,8 @@ export function defineRouter<
           return;
         }
 
-        if (!activeNavController) activeNavController = new AbortController();
-        const signal = activeNavController.signal;
+        const controller = activeNavController ?? (activeNavController = new AbortController());
+        const signal = controller.signal;
         const guardCtx: RouteGuardContext = {
           params: candidate.params,
           query: candidate.query,
@@ -1992,6 +2027,14 @@ export function defineRouter<
           pathname: candidate.pathname,
           client,
           signal,
+        };
+
+        const abortGuard = () => {
+          if (activeNavController === controller) activeNavController = undefined;
+          releaseNavHold();
+          if (!isInitial && !disposed && seq === navSeq && (fromPopState || adapter.getUrl() !== currentMatch.url)) {
+            restorePopUrl();
+          }
         };
 
         const handleGuardResult = (
@@ -2002,10 +2045,7 @@ export function defineRouter<
           | { readonly redirect: RouteRedirect }
           | { readonly notFound: RouteNotFound } => {
           if (result === false) {
-            releaseNavHold();
-            if (!isInitial && (fromPopState || adapter.getUrl() !== currentMatch.url)) {
-              restorePopUrl();
-            }
+            abortGuard();
             return "stop";
           }
           if (isRouteRedirect(result)) return { redirect: result };
@@ -2016,6 +2056,7 @@ export function defineRouter<
         const applyRedirect = (redir: RouteRedirect) => {
           const nextHops = hops + 1;
           if (nextHops > MAX_REDIRECTS) {
+            abortGuard();
             throw new Error(
               `Maximum router redirects (${MAX_REDIRECTS}) exceeded while navigating to "${targetUrl}"`,
             );
@@ -2043,32 +2084,42 @@ export function defineRouter<
         for (let i = 0; i < candidate.chain.length; i++) {
           const guard = candidate.chain[i]!.route.beforeEnter;
           if (typeof guard !== "function") continue;
-          const res = guard(guardCtx);
+          let res: unknown;
+          try {
+            res = guard(guardCtx);
+          } catch {
+            abortGuard();
+            return;
+          }
           if (isPromiseLike(res)) {
             void (async () => {
-              let curRes = await res;
-              if (disposed || seq !== navSeq || signal.aborted) return;
-              let step = handleGuardResult(curRes);
-              if (step === "stop") return;
-              if (typeof step === "object") {
-                if ("redirect" in step) applyRedirect(step.redirect);
-                else applyNotFound(step.notFound);
-                return;
-              }
-              for (let j = i + 1; j < candidate.chain.length; j++) {
-                const nextGuard = candidate.chain[j]!.route.beforeEnter;
-                if (typeof nextGuard !== "function") continue;
-                curRes = await nextGuard(guardCtx);
+              try {
+                let curRes = await res;
                 if (disposed || seq !== navSeq || signal.aborted) return;
-                step = handleGuardResult(curRes);
+                let step = handleGuardResult(curRes);
                 if (step === "stop") return;
                 if (typeof step === "object") {
                   if ("redirect" in step) applyRedirect(step.redirect);
                   else applyNotFound(step.notFound);
                   return;
                 }
+                for (let j = i + 1; j < candidate.chain.length; j++) {
+                  const nextGuard = candidate.chain[j]!.route.beforeEnter;
+                  if (typeof nextGuard !== "function") continue;
+                  curRes = await nextGuard(guardCtx);
+                  if (disposed || seq !== navSeq || signal.aborted) return;
+                  step = handleGuardResult(curRes);
+                  if (step === "stop") return;
+                  if (typeof step === "object") {
+                    if ("redirect" in step) applyRedirect(step.redirect);
+                    else applyNotFound(step.notFound);
+                    return;
+                  }
+                }
+                finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
+              } catch {
+                if (!disposed && seq === navSeq) abortGuard();
               }
-              finalizeCommit(candidate, fromPopState, navOpts, forcedReplace, isInitial);
             })();
             return;
           }
@@ -2195,17 +2246,21 @@ export function defineRouter<
           sharedPrefix++;
         }
         // Start ALL views AND ALL async loaders across every entering layer in parallel!
-        // Skip preloading any (view, params) cut that is already live on `client`
-        // (avoids duplicate subscriptions when prefetching sibling routes sharing a view).
-        const liveCuts = client.inspect().activeCuts;
-        const isAlreadyLive = (viewName: string, params: Params): boolean => {
-          const targetJson = JSON.stringify(params);
-          for (const cut of liveCuts) {
-            if (cut.view === viewName && JSON.stringify(cut.params) === targetJson) {
-              return true;
-            }
-          }
-          return false;
+        // Check foreground cuts live inside `preloadView` (including after async lazy chunks resolve).
+        const isAlreadyLive = (view: ViewDef<any, any>, params: Params): boolean => {
+          const c = client as {
+            hasForegroundCut?: (v: any, p?: Params) => boolean;
+            computeParamsFor?: (v: any) => Params;
+          };
+          if (typeof c.hasForegroundCut === "function") return c.hasForegroundCut(view, params);
+          const targetJson = JSON.stringify(
+            typeof c.computeParamsFor === "function"
+              ? { ...c.computeParamsFor(view), ...params }
+              : params,
+          );
+          return client.inspect().activeCuts.some(
+            (cut) => cut.view === view.name && JSON.stringify(cut.params) === targetJson,
+          );
         };
 
         const views = collectNodeViews(node, sharedPrefix);
@@ -2215,8 +2270,8 @@ export function defineRouter<
         const preloadView = (view: ViewDef<any, any>) => {
           if (preloadedViewNames.has(view.name)) return;
           preloadedViewNames.add(view.name);
-          const params = deriveCutParamsForView(view, node, match);
-          if (isAlreadyLive(view.name, params)) return;
+          const params = deriveCutParamsForView(view, node, match, true);
+          if (isAlreadyLive(view, params)) return;
           cancels.push(
             client.preload(view, params, {
               priority: "user-visible",
@@ -2352,7 +2407,14 @@ export function defineRouter<
           if (!entry) return () => {};
           entry.listeners.add(listener);
           return () => {
-            entry.listeners.delete(listener);
+            if (
+              entry.listeners.delete(listener) &&
+              !disposed &&
+              entry.listeners.size === 0 &&
+              loaderCache.get(loaderKey) === entry
+            ) {
+              scheduleLoaderExpiry(loaderKey, entry, Math.max(cache.parkMs, cache.prefetchTtlMs));
+            }
           };
         },
         invalidateLoader,
@@ -2379,6 +2441,7 @@ export function defineRouter<
           if (disposed) return;
           disposed = true;
           releaseNavHold();
+          flushDeferredSpecCancel();
           cancelSpeculativePrefetches(activeSpeculativeCancels, activeSpeculativeController);
           activeSpeculativeCancels = [];
           activeSpeculativeController = undefined;

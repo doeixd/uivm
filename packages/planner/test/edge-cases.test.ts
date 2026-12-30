@@ -16,6 +16,7 @@ import {
 } from "@doeixd/uivm-core";
 import {
   createClient,
+  createInMemoryTransport,
   createMemoryHarness,
   createMemoryUrlAdapter,
   createOfflineTransport,
@@ -42,6 +43,7 @@ import {
   type ServerMessage,
   type Transport,
 } from "../src/index.js";
+import { PreloadScheduler, type SchedulerCutRuntime } from "../src/scheduler.js";
 import {
   IvmRpcGroup,
   createRpcServerBridge,
@@ -1320,5 +1322,430 @@ describe("Planner, protocol & Z-set edge cases", () => {
     filterSync.dispose();
     mounted.dispose();
     await harness.dispose();
+  });
+
+  it("ignores out-of-order setLimit messages with stale requestId and resets requestId tracking on paramEpoch advance", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const route = localSingleton("route", { projectId: "p1" });
+    const view = defineView({
+      name: "orderedSetLimitView",
+      tables: { todos, route },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ route: t.route }, ({ todos: td, route: r }) => eq(td.projectId, r.projectId))
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id)
+          .limit(25),
+    });
+
+    const rows: Todo[] = [];
+    for (let i = 1; i <= 150; i++) {
+      rows.push({
+        id: `t${String(i).padStart(3, "0")}`,
+        projectId: "p1",
+        assigneeId: "u1",
+        title: `Task ${i}`,
+        priority: i,
+        done: false,
+      });
+    }
+    for (let i = 1; i <= 40; i++) {
+      rows.push({
+        id: `p2-${String(i).padStart(3, "0")}`,
+        projectId: "p2",
+        assigneeId: "u1",
+        title: `P2 Task ${i}`,
+        priority: i,
+        done: false,
+      });
+    }
+
+    const mem = createInMemoryTransport();
+    const receivedFrames: DeltaFrame[] = [];
+    mem.client.onMessage((msg: ServerMessage) => {
+      if (msg.type === "frame") receivedFrames.push(msg.frame);
+    });
+
+    const server = createServer({
+      transport: mem.server,
+      views: [view],
+      tables: [todos],
+      initialData: { todos: rows },
+    });
+
+    mem.client.send({
+      type: "subscribe",
+      cutId: "c1",
+      view: view.name,
+      params: { "route.projectId": ["p1"] },
+      paramEpoch: 0,
+    });
+    await mem.idle();
+    expect(server.inspect().activeCuts[0]!.rootRows).toBe(25);
+
+    // Reversed setLimit messages: requestId 2 (limit 125) arrives BEFORE requestId 1 (limit 50)
+    mem.client.send({
+      type: "setLimit",
+      cutId: "c1",
+      limit: 125,
+      paramEpoch: 0,
+      requestId: 2,
+    });
+    mem.client.send({
+      type: "setLimit",
+      cutId: "c1",
+      limit: 50,
+      paramEpoch: 0,
+      requestId: 1,
+    });
+    await mem.idle();
+
+    expect(server.inspect().activeCuts[0]!.rootRows).toBe(125);
+    const readyLimits = receivedFrames
+      .map((f) => f.windowReady)
+      .filter((w): w is NonNullable<typeof w> => Boolean(w));
+    expect(readyLimits.map((w) => [w.requestId, w.appliedLimit])).toEqual([[2, 125]]);
+
+    // Advancing paramEpoch resets lastWindowReqId so requestId 1 works in epoch 1
+    mem.client.send({
+      type: "updateParams",
+      cutId: "c1",
+      params: { "route.projectId": ["p2"] },
+      paramEpoch: 1,
+      limit: 25,
+    });
+    mem.client.send({
+      type: "setLimit",
+      cutId: "c1",
+      limit: 35,
+      paramEpoch: 1,
+      requestId: 1,
+    });
+    await mem.idle();
+
+    expect(server.inspect().activeCuts[0]!.rootRows).toBe(35);
+    server.close();
+  });
+
+  it("atomically resets limitOverride on updateParams when limit is supplied", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const route = localSingleton("route", { projectId: "p1" });
+    const view = defineView({
+      name: "atomicLimitUpdateParams",
+      tables: { todos, route },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .innerJoin({ route: t.route }, ({ todos: td, route: r }) => eq(td.projectId, r.projectId))
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id)
+          .limit(25),
+    });
+
+    const rows: Todo[] = [];
+    for (const projectId of ["p1", "p2"]) {
+      for (let i = 1; i <= 60; i++) {
+        rows.push({
+          id: `${projectId}-${String(i).padStart(3, "0")}`,
+          projectId,
+          assigneeId: "u1",
+          title: `${projectId} item ${i}`,
+          priority: i,
+          done: false,
+        });
+      }
+    }
+
+    const mem = createInMemoryTransport();
+    const frames: DeltaFrame[] = [];
+    mem.client.onMessage((msg: ServerMessage) => {
+      if (msg.type === "frame") frames.push(msg.frame);
+    });
+
+    const server = createServer({
+      transport: mem.server,
+      views: [view],
+      tables: [todos],
+      initialData: { todos: rows },
+    });
+
+    mem.client.send({
+      type: "subscribe",
+      cutId: "c1",
+      view: view.name,
+      params: { "route.projectId": ["p1"] },
+      paramEpoch: 0,
+    });
+    await mem.idle();
+    expect(server.inspect().activeCuts[0]!.rootRows).toBe(25);
+
+    mem.client.send({ type: "setLimit", cutId: "c1", limit: 50, paramEpoch: 0 });
+    await mem.idle();
+    expect(server.inspect().activeCuts[0]!.rootRows).toBe(50);
+
+    const buildsBefore = server.stats().arrangementBuilds;
+    mem.client.send({
+      type: "updateParams",
+      cutId: "c1",
+      params: { "route.projectId": ["p2"] },
+      paramEpoch: 1,
+      limit: 25,
+    });
+    await mem.idle();
+
+    expect(server.inspect().activeCuts[0]!.rootRows).toBe(25);
+    expect(server.stats().arrangementBuilds).toBe(buildsBefore + 1);
+    const lastFrame = frames[frames.length - 1]!;
+    expect(lastFrame.paramEpoch).toBe(1);
+    expect(lastFrame.hasMore).toBe(true);
+    const addedKeys = lastFrame.deltas.filter((d) => d.weight === 1).map((d) => d.path[0]);
+    expect(addedKeys.length).toBe(25);
+    expect(addedKeys.every((k) => k?.startsWith("p2-"))).toBe(true);
+
+    server.close();
+  });
+
+  it("emits zero-delta metadata frames when unseen lookahead boundary row #26 is deleted or reinserted", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const view = defineView({
+      name: "boundaryHasMoreView",
+      tables: { todos },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id)
+          .limit(25),
+    });
+
+    const rows: Todo[] = [];
+    for (let i = 1; i <= 26; i++) {
+      rows.push({
+        id: `t${String(i).padStart(2, "0")}`,
+        projectId: "p1",
+        assigneeId: "u1",
+        title: `Row ${i}`,
+        priority: i,
+        done: false,
+      });
+    }
+
+    const mem = createInMemoryTransport();
+    const frames: DeltaFrame[] = [];
+    const spyingClientTransport: Transport = {
+      send: (m) => mem.client.send(m),
+      onMessage: (listener) =>
+        mem.client.onMessage((m: ServerMessage) => {
+          if (m.type === "frame") frames.push(m.frame);
+          listener(m);
+        }),
+    };
+
+    const server = createServer({
+      transport: mem.server,
+      views: [view],
+      tables: [todos],
+      initialData: { todos: rows },
+    });
+    const client = createClient({ transport: spyingClientTransport, views: [view] });
+    const mounted = client.mount(view);
+    await mem.idle();
+
+    expect(mounted.rows.keys().length).toBe(25);
+    expect(mounted.hasMore()).toBe(true);
+
+    // Delete unseen boundary row #26 -> zero-delta metadata frame flips hasMore to false
+    const frameCountBeforeDelete = frames.length;
+    server.delete(todos, "t26");
+    await mem.idle();
+
+    expect(frames.length).toBe(frameCountBeforeDelete + 1);
+    expect(frames[frames.length - 1]!.deltas).toEqual([]);
+    expect(frames[frames.length - 1]!.hasMore).toBe(false);
+    expect(mounted.hasMore()).toBe(false);
+
+    // Re-insert unseen boundary row #26 -> zero-delta metadata frame flips hasMore back to true
+    const frameCountBeforeInsert = frames.length;
+    server.insert(todos, {
+      id: "t26",
+      projectId: "p1",
+      assigneeId: "u1",
+      title: "Row 26 back",
+      priority: 26,
+      done: false,
+    });
+    await mem.idle();
+
+    expect(frames.length).toBe(frameCountBeforeInsert + 1);
+    expect(frames[frames.length - 1]!.deltas).toEqual([]);
+    expect(frames[frames.length - 1]!.hasMore).toBe(true);
+    expect(mounted.hasMore()).toBe(true);
+
+    mounted.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("does not invent confirmedLimit when parking an unsettled cut and updates parked hasMore on live metadata frames", () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const view = defineView({
+      name: "parkedMetaView",
+      tables: { todos },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id)
+          .limit(25),
+    });
+
+    const scheduler = new PreloadScheduler({
+      isOnline: () => true,
+      createWarmRuntime: () => {
+        throw new Error("unused");
+      },
+      hasForegroundLease: () => false,
+      canonicalKey: (v, p) => `${v}:${JSON.stringify(p)}`,
+    });
+
+    const makeMockRuntime = (cutId: string, rows: number): SchedulerCutRuntime => ({
+      cutId,
+      view,
+      remote: true,
+      params: () => ({}),
+      getParamEpoch: () => 0,
+      confirmedRowCount: () => rows,
+      windowLimit: () => 25,
+      requestWindowLimit() {},
+      sendPriority() {},
+      dispose() {},
+    });
+
+    // P1-9: Parking an unsettled cut (explicit confirmedMeta with confirmedLimit: undefined)
+    // must NOT invent confirmedLimit: 25 from runtime.windowLimit()!
+    const unsettledRt = makeMockRuntime("cut-unsettled", 0);
+    scheduler.parkRuntime(unsettledRt, 30_000, undefined, {
+      confirmedLimit: undefined,
+      requestedLimit: 25,
+      hasMore: undefined,
+      exhausted: false,
+    });
+    const adoptedUnsettled = scheduler.adoptForMount(view, {});
+    expect(adoptedUnsettled.kind).toBe("adopted-runtime");
+    if (adoptedUnsettled.kind === "adopted-runtime") {
+      expect(adoptedUnsettled.confirmedLimit).toBeUndefined();
+      expect(adoptedUnsettled.requestedLimit).toBe(25);
+    }
+
+    // Legacy caller omitting confirmedMeta still falls back to runtime.windowLimit()
+    const legacyRt = makeMockRuntime("cut-legacy", 25);
+    scheduler.parkRuntime(legacyRt, 30_000);
+    const adoptedLegacy = scheduler.adoptForMount(view, {});
+    expect(adoptedLegacy.kind).toBe("adopted-runtime");
+    if (adoptedLegacy.kind === "adopted-runtime") {
+      expect(adoptedLegacy.confirmedLimit).toBe(25);
+    }
+
+    // P1-10: Live metadata frame with hasMore: true (no windowReady) clears exhausted on parked cut
+    const parkedRt = makeMockRuntime("cut-parked", 25);
+    scheduler.parkRuntime(parkedRt, 30_000, undefined, {
+      confirmedLimit: 25,
+      requestedLimit: 25,
+      hasMore: false,
+      exhausted: true,
+    });
+    scheduler.onFrameApplied("cut-parked", {
+      cutId: "cut-parked",
+      watermark: 10n,
+      deltas: [],
+      hasMore: true,
+    });
+    const adoptedRefreshed = scheduler.adoptForMount(view, {});
+    expect(adoptedRefreshed.kind).toBe("adopted-runtime");
+    if (adoptedRefreshed.kind === "adopted-runtime") {
+      expect(adoptedRefreshed.hasMore).toBe(true);
+      expect(adoptedRefreshed.exhausted).toBe(false);
+    }
+
+    scheduler.dispose();
+  });
+
+  it("preserves per-cut FIFO outbound frame order when a background cut is promoted to foreground", async () => {
+    const todos = table<Todo>("todos", { key: "id" });
+    const view = defineView({
+      name: "fifoPromoteView",
+      tables: { todos },
+      query: (q, t) =>
+        q
+          .from({ todos: t.todos })
+          .select(({ todos: td }) => ({ id: td.id, title: td.title }))
+          .orderBy(({ todos: td }) => td.id)
+          .limit(50),
+    });
+
+    const rows: Todo[] = [];
+    for (let i = 1; i <= 40; i++) {
+      rows.push({
+        id: `t${String(i).padStart(2, "0")}`,
+        projectId: "p1",
+        assigneeId: "u1",
+        title: `Row ${i}`,
+        priority: i,
+        done: false,
+      });
+    }
+
+    // Synchronous inbound delivery so subscribe(bg) + setPriority(fg) + setLimit(fg)
+    // run before the server's outbound microtask drains backgroundOutbound!
+    let serverListener!: (msg: ClientMessage) => void;
+    const deliveredFrames: DeltaFrame[] = [];
+    const serverTransport: Transport = {
+      send(msg) {
+        const m = msg as ServerMessage;
+        if (m.type === "frame") deliveredFrames.push(m.frame);
+      },
+      onMessage(l) {
+        serverListener = l;
+        return () => {};
+      },
+    };
+
+    const server = createServer({
+      transport: serverTransport,
+      views: [view],
+      tables: [todos],
+      initialData: { todos: rows },
+    });
+
+    serverListener({
+      type: "subscribe",
+      cutId: "c1",
+      view: view.name,
+      params: {},
+      priority: "background",
+      window: { requestId: 1, limit: 10 },
+    });
+    serverListener({
+      type: "setPriority",
+      cutId: "c1",
+      priority: "user-visible",
+    });
+    serverListener({
+      type: "setLimit",
+      cutId: "c1",
+      limit: 25,
+      requestId: 2,
+      priority: "user-visible",
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+
+    const seq = deliveredFrames
+      .filter((f) => f.cutId === "c1")
+      .map((f) => f.windowReady?.requestId);
+    expect(seq).toEqual([1, 2]);
+
+    server.close();
   });
 });

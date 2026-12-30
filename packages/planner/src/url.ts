@@ -464,6 +464,8 @@ export interface SyncUrlTableOptions {
   readonly adapter?: UrlAdapter;
   /** Hydrate the singleton immediately from the current URL. Defaults to `true`. */
   readonly hydrateOnInit?: boolean;
+  /** Subscribe directly to adapter `popstate` events. Defaults to `true`. */
+  readonly subscribeToAdapter?: boolean;
   /** Optional hook invoked whenever this sync writes a new URL to `adapter` (used by `defineRouter` to keep `router.current()`/`query()` in sync). */
   readonly onUrlChange?: (url: string) => void;
 }
@@ -574,7 +576,10 @@ export function syncUrlTable<State extends object>(
     options.onUrlChange?.(targetUrl);
   });
 
-  const unsubUrl = adapter.subscribe((url) => applyUrlToSingleton(url));
+  const unsubUrl =
+    options.subscribeToAdapter === false
+      ? () => {}
+      : adapter.subscribe((url) => applyUrlToSingleton(url));
 
   return {
     singleton,

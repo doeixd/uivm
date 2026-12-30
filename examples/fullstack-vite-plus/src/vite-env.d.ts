@@ -3,6 +3,7 @@ interface ImportMetaEnv {
   readonly PROD: boolean;
   readonly MODE: string;
   readonly VITE_STATIC_DEMO?: string;
+  readonly VITE_ENABLE_DEVTOOLS?: string;
 }
 
 interface ImportMeta {

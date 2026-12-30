@@ -146,7 +146,7 @@ export function createOfflineTransport(
   };
   const activeCuts = new Map<
     string,
-    { readonly view: string; params: Record<string, readonly unknown[]>; paramEpoch?: number }
+    { readonly view: string; params: Record<string, readonly unknown[]>; paramEpoch?: number; limit?: number }
   >();
   const inFlight = new Map<string, QueuedMutationMessage>();
   const mutationKey = (clientSeq: number, clientId?: string) => `${clientId ?? ""}:${clientSeq}`;
@@ -279,6 +279,14 @@ export function createOfflineTransport(
             params: info.params,
             ...(info.paramEpoch !== undefined ? { paramEpoch: info.paramEpoch } : {}),
           });
+          if (info.limit !== undefined) {
+            base.send({
+              type: "setLimit",
+              cutId,
+              limit: info.limit,
+              ...(info.paramEpoch !== undefined ? { paramEpoch: info.paramEpoch } : {}),
+            });
+          }
         } catch {
           /* ignore */
         }
@@ -373,6 +381,7 @@ export function createOfflineTransport(
           view: msg.view,
           params: msg.params,
           ...(msg.paramEpoch !== undefined ? { paramEpoch: msg.paramEpoch } : {}),
+          ...(msg.window?.limit !== undefined ? { limit: msg.window.limit } : {}),
         });
         if (online) base.send(msg);
         return;
@@ -382,7 +391,15 @@ export function createOfflineTransport(
         if (existing) {
           existing.params = msg.params;
           if (msg.paramEpoch !== undefined) existing.paramEpoch = msg.paramEpoch;
+          const lim = (msg as { limit?: number }).limit;
+          if (lim !== undefined) existing.limit = lim;
         }
+        if (online) base.send(msg);
+        return;
+      }
+      if (msg.type === "setLimit") {
+        const existing = activeCuts.get(msg.cutId);
+        if (existing) existing.limit = msg.limit;
         if (online) base.send(msg);
         return;
       }

@@ -161,10 +161,6 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-body.drawer-open {
-  overflow: hidden;
-}
-
 a,
 button {
   touch-action: manipulation;
@@ -1215,6 +1211,8 @@ h1:focus,
   cursor: pointer;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 42px;
   transition: background-color 100ms ease;
 }
 
@@ -2202,6 +2200,7 @@ h1:focus,
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  min-block-size: 52px;
   padding: 10px 12px;
   background: var(--bg-sidebar);
   border: 1px solid var(--border);
@@ -2214,10 +2213,30 @@ h1:focus,
   font-variant-numeric: tabular-nums;
 }
 
-.pagination-actions {
+.pagination-actions,
+.pagination-complete {
+  min-block-size: 32px;
   display: inline-flex;
   align-items: center;
+}
+
+.pagination-actions {
   gap: 6px;
+}
+
+[data-load-more] {
+  min-inline-size: 122px;
+  justify-content: center;
+}
+
+[data-load-more-100] {
+  min-inline-size: 62px;
+  justify-content: center;
+}
+
+[data-load-all] {
+  min-inline-size: 80px;
+  justify-content: center;
 }
 
 .pagination-complete {
@@ -2521,6 +2540,10 @@ h1:focus,
     --content-pad: 14px;
   }
 
+  body.drawer-open {
+    overflow: hidden;
+  }
+
   .shell {
     display: flex;
     flex-direction: column;
@@ -2775,7 +2798,7 @@ h1:focus,
   .detail-textarea,
   .create-bar-input,
   .detail-title-input,
-  .comment-input,
+  .comment-composer-input,
   .palette-input {
     font-size: 16px;
   }
@@ -2851,6 +2874,11 @@ h1:focus,
     align-items: center;
     padding: 8px 2px;
     min-height: 48px;
+    contain-intrinsic-size: auto 48px;
+  }
+
+  .issue-skeleton-row {
+    display: flex;
   }
 
   .issue-checkbox {
@@ -2975,11 +3003,16 @@ h1:focus,
   }
 
   .prop-row {
+    display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: 3px;
     padding: 0;
     border-bottom: none;
+  }
+
+  .prop-control {
+    width: 100%;
   }
 
   .comment-composer {
@@ -3001,7 +3034,7 @@ h1:focus,
     flex-direction: column;
     align-items: flex-start;
     gap: 8px;
-    padding: 10px 0;
+    padding: 12px 14px;
   }
 
   .modal-card,

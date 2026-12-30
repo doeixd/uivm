@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createMemoryHarness,
   createMemoryUrlAdapter,
   defineSurface,
+  defineUrlState,
   defineView,
   eq,
   hydrateClient,
@@ -391,5 +392,407 @@ describe("@doeixd/uivm/router — nested layouts, intent prefetch, live BFCache 
     handle.unmount();
     router.dispose();
     await harness.dispose();
+  });
+
+  it("handles queryTables & foreign local params in deriveCutParamsForView, live hasForegroundCut in prefetchUrl, and defers speculative cancel for lazy surfaces", async () => {
+    const items = table<{ id: string; projectId: string; status: string; orgId: string }>("items", {
+      key: "id",
+    });
+    const route = localSingleton("rt_pref", { page: "home", projectId: "p1" });
+    const filters = localSingleton("flt_pref", { status: "all" });
+    const org = localSingleton("org_pref", { orgId: "org-1" });
+    const filtersUrl = defineUrlState(filters, {
+      query: { status: urlParam.string("all") },
+    });
+
+    const filteredItems = defineView({
+      name: "rFilteredItems",
+      tables: { items, route, filters, org },
+      query: (q, t) =>
+        q
+          .from({ items: t.items })
+          .innerJoin({ route: t.route }, ({ items: i, route: r }) => eq(i.projectId, r.projectId))
+          .innerJoin({ filters: t.filters }, ({ items: i, filters: f }) => eq(i.status, f.status))
+          .innerJoin({ org: t.org }, ({ items: i, org: o }) => eq(i.orgId, o.orgId))
+          .select(({ items: i }) => ({ id: i.id, status: i.status, orgId: i.orgId })),
+    });
+
+    const ItemsSurface = defineSurface({ views: { items: filteredItems } }, (req) =>
+      h.div([h.Class("items-view")], [
+        h.list(req.views.items, {
+          tag: "ul",
+          render: (entry, id) =>
+            h.li([h.Attr("data-item", id)], [
+              h.matchEntry(entry, { onSuccess: (r) => h.text(() => r().id) }),
+            ]),
+        }),
+      ]),
+    );
+
+    let resolveLazy!: (s: typeof ItemsSurface) => void;
+    const LazyItems = () => new Promise<typeof ItemsSurface>((r) => (resolveLazy = r));
+
+    const routes = [
+      defineRoute({
+        id: "home",
+        path: "/",
+        surface: defineSurface({}, () => h.div([h.Class("home")], ["Home"])),
+        prefetch: () => [
+          {
+            view: filteredItems,
+            params: { projectId: "p2", status: "open" },
+          },
+        ],
+      }),
+      defineRoute({
+        id: "items",
+        path: "/projects/:projectId/items",
+        surface: LazyItems,
+      }),
+    ] as const;
+
+    const routerDef = defineRouter({
+      routes,
+      routeTable: route,
+      queryTables: [filtersUrl],
+      cache: { parkMs: 0, maxParked: 4, prefetchTtlMs: 5_000, restoreScroll: false },
+    });
+
+    const harness = createMemoryHarness({
+      views: [filteredItems],
+      tables: [items],
+      localTables: [route, filters, org],
+      initialData: {
+        items: [
+          { id: "it-1", projectId: "p2", status: "open", orgId: "org-1" },
+          { id: "it-2", projectId: "p2", status: "closed", orgId: "org-1" },
+          { id: "it-3", projectId: "p2", status: "open", orgId: "org-2" },
+        ],
+      },
+    });
+
+    // SSR dehydrate consults queryTables (`status=open`)
+    const snap = routerDef.dehydrate(harness.server, "/projects/p2/items?status=open");
+    // org is foreign and not in URL, so SSR produces empty orgId unless passed via cutParams;
+    // verify queryTable param was parsed (no crash, snapshot generated)
+    expect(snap.tables).toBeDefined();
+
+    // Client speculative prefetch on "/" preloads filteredItems for p2/open/org-1
+    const adapter = createMemoryUrlAdapter("/");
+    const router = routerDef.createClientRouter(harness.client, { adapter });
+    const outletEl = document.createElement("div");
+    const hnd = mount(root, () => {
+      mountRouterOutlet(outletEl, router);
+      return outletEl;
+    });
+    await harness.flush();
+
+    const subsAfterSpec = harness.server.stats().subscribeCount;
+    expect(subsAfterSpec).toBe(1);
+
+    // Navigate to lazy destination -> speculative prefetch MUST stay alive until lazy surface resolves & adopts!
+    router.navigateUrl("/projects/p2/items?status=open");
+    flush();
+    await harness.flush();
+    expect(harness.server.stats().activeCuts).toBe(1);
+
+    resolveLazy(ItemsSurface);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    await harness.flush();
+
+    expect(root.querySelector('[data-item="it-1"]')?.textContent).toBe("it-1");
+    // Adopted warm speculative cut with 0 extra subscribes!
+    expect(harness.server.stats().subscribeCount).toBe(subsAfterSpec);
+
+    // Test prefetchUrl live hasForegroundCut + omitUnmatchedForeign with a lazy route
+    let fgLive = false;
+    const preloadedArgs: Array<{ view: any; params: any }> = [];
+    const fakeClient = Object.assign(Object.create(Object.getPrototypeOf(harness.client)), harness.client, {
+      hasForegroundCut: () => fgLive,
+      preload(view: any, params: any, opts: any) {
+        preloadedArgs.push({ view, params });
+        return harness.client.preload(view, params, opts);
+      },
+    });
+    let resolveLazy2!: (s: typeof ItemsSurface) => void;
+    const LazyItems2 = () => new Promise<typeof ItemsSurface>((r) => (resolveLazy2 = r));
+    const r2Def = defineRouter({
+      routes: [
+        defineRoute({ id: "home", path: "/", surface: defineSurface({}, () => h.div()) }),
+        defineRoute({ id: "items", path: "/projects/:projectId/items", surface: LazyItems2 }),
+      ] as const,
+      routeTable: route,
+      queryTables: [filtersUrl],
+    });
+    const r2 = r2Def.createClientRouter(fakeClient, { adapter: createMemoryUrlAdapter("/") });
+    // Start prefetch while fgLive=false; flip fgLive=true BEFORE lazy chunk resolves!
+    r2.prefetchUrl("/projects/p2/items?status=open");
+    fgLive = true;
+    resolveLazy2(ItemsSurface);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    expect(preloadedArgs).toHaveLength(0);
+
+    // Now prefetch when fgLive=false (cached lazy surface) -> preloads & omits foreign orgId!
+    fgLive = false;
+    const cancelPref = r2.prefetchUrl("/projects/p2/items?status=open");
+    expect(preloadedArgs).toHaveLength(1);
+    expect(preloadedArgs[0]!.params).toEqual({
+      "rt_pref.projectId": ["p2"],
+      "flt_pref.status": ["open"],
+    });
+    cancelPref();
+
+    hnd.unmount();
+    r2.dispose();
+    router.dispose();
+    await harness.dispose();
+  });
+
+  it("supports Surface.Class constructors, same-instanceKey loaderKey/queryTable updates, and raw URL routerLink matching", async () => {
+    const tabState = localSingleton("tab_state", { tab: "one" });
+    const tabUrl = defineUrlState(tabState, {
+      query: { tab: urlParam.string("one") },
+    });
+
+    // Callable Surface.Class-like constructor (typeof === "function" with resolve & render)
+    function ClassLikeSurface() {}
+    ClassLikeSurface.__ivmSurface = true;
+    ClassLikeSurface.requires = {};
+    ClassLikeSurface.resolve = () => ({ req: {}, dispose() {} });
+    ClassLikeSurface.render = (_req: any, props: { loaderData: () => any }) =>
+      h.div([h.Class("class-surface")], [
+        h.matchEntry(props.loaderData, {
+          onInitial: () => "loading",
+          onSuccess: (v) => h.span([h.Class("loaded-val")], [h.text(() => String(v()))]),
+        }),
+      ]);
+
+    const loaderCalls: string[] = [];
+    const routes = [
+      defineRoute({
+        id: "board",
+        path: "/board",
+        query: { tab: urlParam.string("one") },
+        surface: ClassLikeSurface as any,
+        loader: async ({ query }) => {
+          loaderCalls.push(query.tab);
+          return `tab:${query.tab}`;
+        },
+      }),
+    ] as const;
+
+    const routerDef = defineRouter({
+      routes,
+      queryTables: [tabUrl],
+      cache: { parkMs: 0, maxParked: 4, prefetchTtlMs: 5_000, restoreScroll: false },
+    });
+
+    const harness = createMemoryHarness({ views: [], tables: [], localTables: [tabState] });
+    const adapter = createMemoryUrlAdapter("/board?tab=one");
+    const router = routerDef.createClientRouter(harness.client, { adapter });
+
+    const outletEl = document.createElement("div");
+    let linkSlash!: HTMLAnchorElement;
+    let linkTwo!: HTMLAnchorElement;
+    let linkThree!: HTMLAnchorElement;
+
+    const hnd = mount(root, () => {
+      mountRouterOutlet(outletEl, router);
+      linkSlash = h.a([...routerLink(router, "/board/")], ["Board"]) as HTMLAnchorElement;
+      linkTwo = h.a([...routerLink(router, "/board?tab=two")], ["Two"]) as HTMLAnchorElement;
+      linkThree = h.a([...routerLink(router, "/board?tab=three")], ["Three"]) as HTMLAnchorElement;
+      return h.div([], [linkSlash, linkTwo, linkThree, outletEl]);
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    flush();
+    expect(root.querySelector(".loaded-val")?.textContent).toBe("tab:one");
+    expect(linkSlash.getAttribute("aria-current")).toBe("page");
+    expect(linkTwo.getAttribute("aria-current")).toBeNull();
+
+    // Same-instanceKey navigation changing query param -> rebinds loaderKey without remounting!
+    router.navigate("board", undefined, { tab: "two" });
+    flush();
+    await new Promise((r) => setTimeout(r, 10));
+    flush();
+    expect(root.querySelector(".loaded-val")?.textContent).toBe("tab:two");
+    expect(linkTwo.getAttribute("aria-current")).toBe("page");
+    expect(linkThree.getAttribute("aria-current")).toBeNull();
+
+    // Direct queryTable singleton mutation triggers syncQueryTableUrl -> starts loader & updates UI!
+    harness.client.singleton(tabState).set({ tab: "three" });
+    flush();
+    await new Promise((r) => setTimeout(r, 10));
+    flush();
+    expect(root.querySelector(".loaded-val")?.textContent).toBe("tab:three");
+    expect(linkThree.getAttribute("aria-current")).toBe("page");
+    expect(loaderCalls).toEqual(["one", "two", "three"]);
+
+    // Also verify raw URL matching when no outlet is mounted
+    hnd.unmount();
+    const standalone = mount(root, () =>
+      h.div([], [
+        h.a([h.Class("s-slash"), ...routerLink(router, "/board/")], ["Slash"]),
+        h.a([h.Class("s-three"), ...routerLink(router, "/board?tab=three")], ["Three"]),
+        h.a([h.Class("s-two"), ...routerLink(router, "/board?tab=two")], ["Two"]),
+      ]),
+    );
+    expect(root.querySelector(".s-slash")?.getAttribute("aria-current")).toBe("page");
+    expect(root.querySelector(".s-three")?.getAttribute("aria-current")).toBe("page");
+    expect(root.querySelector(".s-two")?.getAttribute("aria-current")).toBeNull();
+
+    standalone.unmount();
+    router.dispose();
+    await harness.dispose();
+  });
+
+  it("handles throwing/rejecting beforeEnter guards, blocks queryTables on guarded popstate, saves scroll on popstate, passes transitionOverride to beforeCommit, and evicts loaderCache past active layouts", async () => {
+    const filters = localSingleton("flt_guard", { q: "init" });
+    const filtersUrl = defineUrlState(filters, {
+      query: { q: urlParam.string("init") },
+    });
+
+    const pageA = defineSurface({}, () => h.div([h.Class("page-a")], ["A"]));
+    const pageB = defineSurface({}, () => h.div([h.Class("page-b")], ["B"]));
+
+    let layoutLoaderCalls = 0;
+    const childLoaderCalls: string[] = [];
+
+    const routes = [
+      defineRoute({
+        id: "root",
+        path: "/",
+        surface: defineSurface({}, (_req, props: { child: HTMLElement }) =>
+          h.div([h.Class("root-layout")], [props.child]),
+        ),
+        loader: async () => {
+          layoutLoaderCalls++;
+          return "layout";
+        },
+        children: [
+          defineRoute({ id: "a", path: "a", surface: pageA }),
+          defineRoute({ id: "b", path: "b", surface: pageB }),
+          defineRoute({
+            id: "item",
+            path: "items/:id",
+            surface: pageB,
+            loader: async ({ params }) => {
+              childLoaderCalls.push(params.id);
+              return params.id;
+            },
+          }),
+          defineRoute({
+            id: "syncThrow",
+            path: "sync-throw",
+            surface: pageB,
+            beforeEnter: () => {
+              throw new Error("boom-sync");
+            },
+          }),
+          defineRoute({
+            id: "asyncReject",
+            path: "async-reject",
+            surface: pageB,
+            beforeEnter: async () => {
+              throw new Error("boom-async");
+            },
+          }),
+        ],
+      }),
+    ] as const;
+
+    const routerDef = defineRouter({
+      routes,
+      queryTables: [filtersUrl],
+      cache: { parkMs: 0, maxParked: 2, prefetchTtlMs: 30, restoreScroll: true },
+    });
+
+    const harness = createMemoryHarness({ views: [], tables: [], localTables: [filters] });
+    let activeHolds = 0;
+    const origAcquire = harness.client.acquireForegroundHold.bind(harness.client);
+    harness.client.acquireForegroundHold = (reason, prio) => {
+      activeHolds++;
+      const rel = origAcquire(reason, prio);
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        activeHolds--;
+        rel();
+      };
+    };
+
+    const adapter = createMemoryUrlAdapter("/a?q=init");
+    const router = routerDef.createClientRouter(harness.client, { adapter });
+
+    // Capture transitionOverride in onBeforeCommit
+    const beforeCommits: Array<any> = [];
+    router.onBeforeCommit((next) => beforeCommits.push(next));
+
+    // Mock window.scrollY for Back/Forward scroll saving
+    let mockScrollY = 120;
+    const scrollSpy = vi.spyOn(window, "scrollY", "get").mockImplementation(() => mockScrollY);
+
+    try {
+      // 1. transitionOverride reaches onBeforeCommit
+      router.navigate("b", undefined, undefined, { transition: { holdMs: 250 } });
+      expect(beforeCommits.at(-1)?.transitionOverride?.holdMs).toBe(250);
+      expect(adapter.getUrl()).toBe("/b");
+
+      // 2. Scroll on /b to 480, go Back to /a, then Forward to /b -> /b's 480 was saved on popstate!
+      mockScrollY = 480;
+      router.back();
+      expect(adapter.getUrl()).toBe("/a?q=init");
+      expect(router.savedScrollY()).toBe(120);
+      router.forward();
+      expect(adapter.getUrl()).toBe("/b");
+      expect(router.savedScrollY()).toBe(480);
+
+      // 3. Throwing/rejecting beforeEnter releases nav hold and does not wedge router
+      router.navigate("syncThrow");
+      expect(adapter.getUrl()).toBe("/b");
+      expect(activeHolds).toBe(0);
+
+      router.navigate("asyncReject");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(adapter.getUrl()).toBe("/b");
+      expect(activeHolds).toBe(0);
+
+      // 4. Blocker prevents queryTables from mutating on popstate!
+      const unblock = router.block(() => true);
+      expect(harness.client.singleton(filters).get().q).toBe("init");
+      // Move to /b?q=changed while unblocked, then block Back to /a?q=init
+      unblock();
+      router.navigateUrl("/b?q=changed");
+      expect(harness.client.singleton(filters).get().q).toBe("changed");
+      const unblock2 = router.block(() => true);
+      adapter.back();
+      expect(adapter.getUrl()).toBe("/b?q=changed");
+      expect(harness.client.singleton(filters).get().q).toBe("changed");
+      unblock2();
+
+      // 5. loaderCache LRU eviction past active layout + post-unmount expiry
+      const rootLayerKey = router.current().chain[0]!.loaderKey;
+      const unsubLayout = router.subscribeLoader(rootLayerKey, () => {});
+      // Trigger 10 child loaders (maxEntries = max(8, maxParked*2) = 8)
+      for (let i = 1; i <= 10; i++) {
+        router.navigate("item", { id: String(i) });
+      }
+      await new Promise((r) => setTimeout(r, 5));
+      // Oldest inactive child ("1") was evicted even though root layout had active listener!
+      expect(router.getLoaderState("item:id=1")._tag).toBe("Initial");
+      // Most recent child ("10") is cached
+      expect(router.getLoaderState("item:id=10")._tag).toBe("Success");
+      expect(layoutLoaderCalls).toBeGreaterThanOrEqual(1);
+
+      // Post-unmount expiry: unsubscribe layout listener -> reschedules expiry (prefetchTtlMs = 30ms)
+      unsubLayout();
+      await new Promise((r) => setTimeout(r, 60));
+      expect(router.getLoaderState(rootLayerKey)._tag).toBe("Initial");
+    } finally {
+      scrollSpy.mockRestore();
+      router.dispose();
+      await harness.dispose();
+    }
   });
 });

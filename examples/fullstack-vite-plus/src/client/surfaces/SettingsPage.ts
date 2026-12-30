@@ -181,10 +181,17 @@ export const SettingsPage = defineSurface(
                   type: "button",
                   class: "btn",
                   "data-toggle-role": "true",
-                  onClick: () =>
-                    void req.services.controls.setRole(
-                      req.state.runtime().role === "admin" ? "member" : "admin",
-                    ),
+                  onClick: () => {
+                    const prev = req.state.runtime.get().role;
+                    const next = prev === "admin" ? "member" : "admin";
+                    void req.services.controls.setRole(next).catch((err) => {
+                      req.state.runtime.set({ role: prev });
+                      req.services.feedback.notify(
+                        "error",
+                        `Failed to switch RBAC role: ${err instanceof Error ? err.message : String(err)}`,
+                      );
+                    });
+                  },
                 },
                 () =>
                   `Role: ${req.state.runtime().role} → ${req.state.runtime().role === "admin" ? "member" : "admin"}`,

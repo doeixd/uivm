@@ -9,7 +9,7 @@ import {
   type Html,
 } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { projectModal, projects } from "../../shared/tables.js";
+import { projectModal, projects, ui } from "../../shared/tables.js";
 import { overviewProjectsView, totalIssuesValue } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -60,7 +60,7 @@ export const OverviewPage = defineSurface(
       totalIssues: totalIssuesValue,
     },
     writes: { projects },
-    state: { projectModal },
+    state: { projectModal, ui },
     services: {
       router: RouterService,
       feedback: FeedbackService,
@@ -87,10 +87,18 @@ export const OverviewPage = defineSurface(
       modal.set({ open: true });
     };
 
-    bindHotkeys({
-      c: () => openModal(),
-      n: () => openModal(),
-    });
+    bindHotkeys(
+      {
+        c: () => openModal(),
+        n: () => openModal(),
+      },
+      {
+        enabled: () => {
+          const u = req.state.ui();
+          return !u.paletteOpen && !u.shortcutsOpen && !u.sidebarOpen && !modal().open;
+        },
+      },
+    );
 
     const createProject = (e: Event) => {
       e.preventDefault();

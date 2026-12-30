@@ -37,6 +37,7 @@ export type ClientMessage =
       readonly cutId: string;
       readonly params: Record<string, readonly unknown[]>;
       readonly paramEpoch?: number;
+      readonly limit?: number;
     }
   | {
       readonly type: "setLimit";

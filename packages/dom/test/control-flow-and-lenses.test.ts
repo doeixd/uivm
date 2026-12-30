@@ -136,6 +136,63 @@ describe("Follow-up 1 & 3: row() lens (Collection + MountedView) & WritableField
     app.dispose();
   });
 
+  it("demultiplexes many row(stream, key) lenses onto 1 shared stream subscription with O(1) per-key invalidation and clean teardown", () => {
+    const entries = new Map<string, any>();
+    const listeners = new Set<(deltas: readonly any[]) => void>();
+    let subCalls = 0;
+    for (let i = 0; i < 50; i++) {
+      entries.set(`k${i}`, AsyncResult.success({ id: `k${i}`, count: i }, { waiting: false }));
+    }
+    const stream = {
+      keys: () => [...entries.keys()],
+      get: (k: string) => entries.get(k),
+      entries: () => entries,
+      subscribe: (l: (d: readonly any[]) => void) => {
+        subCalls++;
+        listeners.add(l);
+        return () => listeners.delete(l);
+      },
+      dispose() {},
+    };
+
+    let renders0 = 0;
+    let renders1 = 0;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const handle = mount(container, () =>
+      h.div(
+        [],
+        Array.from({ length: 50 }, (_, i) => {
+          const lens = row(stream as any, `k${i}`);
+          return h.span([h.Attr("data-k", `k${i}`)], [
+            h.text(() => {
+              if (i === 0) renders0++;
+              if (i === 1) renders1++;
+              return String(lens.value()?.count ?? "");
+            }),
+          ]);
+        }),
+      ),
+    );
+
+    expect(subCalls).toBe(1);
+    expect(listeners.size).toBe(1);
+    expect(renders0).toBe(1);
+    expect(renders1).toBe(1);
+
+    const next0 = AsyncResult.success({ id: "k0", count: 999 }, { waiting: false });
+    entries.set("k0", next0);
+    for (const l of [...listeners]) {
+      l([{ path: ["k0"], value: next0, weight: 1, clock: { serverLsn: 1n, clientSeq: 0 } }]);
+    }
+    expect(container.querySelector('[data-k="k0"]')!.textContent).toBe("999");
+    expect(renders0).toBe(2);
+    expect(renders1).toBe(1);
+
+    handle.unmount();
+    expect(listeners.size).toBe(0);
+  });
+
   it("binds WritableField<T> cleanly across h.bindInput (with debounce cleanup), h.bindCheckbox, and h.bindSelect", async () => {
     const db = defineDb({
       filters: singleton({

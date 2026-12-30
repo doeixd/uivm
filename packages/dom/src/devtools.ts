@@ -218,6 +218,7 @@ export interface DevtoolsClientLike {
   inspect(): DevtoolsInspectSnapshot;
   subscribeEvents?(listener: (event: DevtoolsClientEvent) => void): () => void;
   readonly status?: {
+    get?(): DevtoolsStatusSnapshot;
     subscribe(listener: (status: DevtoolsStatusSnapshot) => void): () => void;
   };
 }
@@ -407,6 +408,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
       else if (k === "style") node.setAttribute("style", String(v));
       else if (k === "onClick" && typeof v === "function") node.addEventListener("click", v as EventListener);
       else if (k === "onInput" && typeof v === "function") node.addEventListener("input", v as EventListener);
+      else if (k === "onKeyDown" && typeof v === "function") node.addEventListener("keydown", v as EventListener);
       else node.setAttribute(k, v === true ? "" : String(v));
     }
   }
@@ -418,6 +420,18 @@ const div = (c?: string, ch?: Child, p?: Record<string, unknown>) => el("div", c
 const sp = (c?: string, ch?: Child) => el("span", c ? { class: c } : undefined, ch);
 const mkBtn = (label: Child, onClick: (e: Event) => void, p?: Record<string, unknown>) =>
   el("button", { type: "button", class: "uvdt-btn", onClick, ...p }, label);
+const expProps = (isExp: boolean, onToggle: () => void) => ({
+  role: "button",
+  tabindex: "0",
+  "aria-expanded": isExp ? "true" : "false",
+  onClick: onToggle,
+  onKeyDown: (e: KeyboardEvent) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onToggle();
+    }
+  },
+});
 
 function readStorage(key: string): string | null {
   try {
@@ -579,7 +593,7 @@ function tabFingerprint(
   let out = `${snap.lastWatermark}|${st?.online ?? 1}|${st?.queuedMutations ?? 0}|${st?.pendingMutations ?? 0}|${snap.preloadCount}|${snap.pendingMutations.length}`;
   if (activeTab === "cuts") {
     for (const c of snap.activeCuts) {
-      out += `|c:${c.cutId}:${c.watermark}:${c.stats.visible}:${c.stats.nestedEntries}:${safeJson(c.params, 0)}`;
+      out += `|c:${c.cutId}:${c.watermark}:${c.stats.visible}:${c.stats.nestedStreams}:${c.stats.nestedEntries}:${c.stats.mirrorRows}:${safeJson(c.params, 0)}`;
       if (expanded.has(`cut:${c.cutId}`)) out += `:${safeJson(c.sampleRows, 0)}`;
     }
     if (snap.derivedViews) {
@@ -589,13 +603,20 @@ function tabFingerprint(
       }
     }
   } else if (activeTab === "scheduler") {
-    out += safeJson([snap.scheduler, navRecords], 0);
+    const sch = snap.scheduler, m = sch?.metrics;
+    out += `|s:${snap.activeCuts.length}:${sch?.activeHolds ?? sch?.activeHoldReasons}:${m?.prefetchedBytesUsed}:${m?.unusedBytesEvicted ?? m?.prefetchedBytesWasted}:${m?.activeCuts}:${m?.parkedCuts ?? sch?.cache?.parkedViews}`;
+    if (sch) for (const j of sch.jobs) {
+      const js = j.status ?? j;
+      out += `|j:${j.id}:${js.state}:${j.confirmedRows ?? js.loadedRows}/${js.targetRows ?? j.requestedLimit}:${j.effectivePriority}:${j.promotionReason}:${js.reason}:${js.bytes}`;
+    }
+    const n = navRecords?.at(-1);
+    if (n) out += `|n:${navRecords!.length}:${n.navigationId}:${n.phase}:${n.outcome}:${n.holdRemainingMs}:${n.timeToShellMs}:${n.timeToUsableMs}:${n.indicatorVisible ?? n.indicatorShown}:${n.skeletonVisible ?? n.fallbackRevealed}:${n.pendingRequired?.length}:${n.pendingDeferred?.length}:${n.supersessionReason}`;
   } else if (activeTab === "state") {
     for (const m of snap.pendingMutations) out += `|m:${m.clientSeq}:${m.op}:${m.table}:${m.key}`;
     const locals = snap.localTableDetails;
     if (locals) {
       for (const t of locals) {
-        out += `|l:${t.name}:${t.rows}`;
+        out += `|l:${t.name}:${t.rows}:${t.readiness ?? ""}:${t.ownership ?? ""}:${t.execution ?? ""}:${t.singleton ? 1 : 0}:${String(t.persist)}:${t.broadcast ? 1 : 0}`;
         if (t.singleton || expanded.has(`local:${t.name}`)) out += `:${safeJson(t.sampleRows, 0)}`;
       }
     } else {
@@ -605,11 +626,8 @@ function tabFingerprint(
   return out;
 }
 
-function dotClass(snap: DevtoolsInspectSnapshot): string {
-  if (snap.status && !snap.status.online) return "uvdt-dot off";
-  if (snap.pendingMutations.length > 0) return "uvdt-dot warn";
-  return "uvdt-dot";
-}
+const dotCls = (online: boolean, pending: number): string =>
+  !online ? "uvdt-dot off" : pending > 0 ? "uvdt-dot warn" : "uvdt-dot";
 
 function renderDataBlock(title: string, data: unknown): HTMLElement {
   const json = safeJson(data, 2);
@@ -665,11 +683,13 @@ export function mountDevtools(
   const ownsRecorder = !options.recorder;
   const recorder = options.recorder ?? createTraceRecorder(client, { maxEvents: Math.max(maxEvents, 500) });
 
+  const hasStatusGet = typeof client.status?.get === "function";
   let open = Boolean(options.initiallyOpen);
   let theme: Theme = resolveInitialTheme(options.theme);
   let wide = false;
   let tab: TabKey = "cuts";
-  let snapshot: DevtoolsInspectSnapshot = client.inspect();
+  let snapshot!: DevtoolsInspectSnapshot;
+  if (open || !hasStatusGet) snapshot = client.inspect();
   let lastPaneFp = "";
   let lastPillText = "";
   let lastPillDot = "";
@@ -694,7 +714,15 @@ export function mountDevtools(
   // Custom draggable position (null = anchored to default bottom-left / bottom-right corner)
   let customPos: { x: number; y: number } | null = loadSavedPos();
   let suppressNextPillClick = false;
+  let suppressTimer: ReturnType<typeof setTimeout> | undefined;
   let activeDragCleanup: (() => void) | undefined;
+  const clearSuppress = () => {
+    if (suppressTimer) {
+      clearTimeout(suppressTimer);
+      suppressTimer = undefined;
+    }
+    suppressNextPillClick = false;
+  };
 
   const rootEl = el(
     "div",
@@ -744,6 +772,7 @@ export function mountDevtools(
       if (e.button !== 0) return;
       // Don't start drag when clicking header action buttons, or on mobile full-width bottom sheet
       if (!isLauncher && ((e.target as HTMLElement | null)?.closest("button") || (typeof window !== "undefined" && window.innerWidth <= 640))) return;
+      if (isLauncher) clearSuppress();
 
       const startX = e.clientX;
       const startY = e.clientY;
@@ -782,7 +811,12 @@ export function mountDevtools(
         activeDragCleanup = undefined;
         handleEl.classList.remove("drag");
         if (moved) {
-          if (isLauncher) suppressNextPillClick = true;
+          if (isLauncher) {
+            clearSuppress();
+            suppressNextPillClick = true;
+            suppressTimer = setTimeout(clearSuppress, 0);
+            (suppressTimer as { unref?: () => void }).unref?.();
+          }
           if (customPos) writeStorage(POS_STORAGE_KEY, JSON.stringify(customPos));
         }
       };
@@ -809,7 +843,7 @@ export function mountDevtools(
       "data-uivm-devtools-toggle": "true",
       onClick: () => {
         if (suppressNextPillClick) {
-          suppressNextPillClick = false;
+          clearSuppress();
           return;
         }
         setOpen(true);
@@ -849,6 +883,7 @@ export function mountDevtools(
             lastPaneFp = "";
             renderTabs();
             renderActivePane(true);
+            if (customPos) applyPosition(true);
           },
         },
         [label, cnt],
@@ -918,10 +953,14 @@ export function mountDevtools(
     }
     if (deferredPaneSync) {
       deferredPaneSync = false;
-      renderActivePane(false);
+      if (open) {
+        if (tab === "events") renderEventsList();
+        else renderActivePane(false);
+      }
     }
   };
-  const onBodyPointerDown = () => {
+  const onBodyPointerDown = (e: PointerEvent) => {
+    if (e.button !== 0) return;
     pointerDownInBody = true;
     if (releaseTimer) {
       clearTimeout(releaseTimer);
@@ -936,6 +975,7 @@ export function mountDevtools(
   };
   bodyEl.addEventListener("pointerdown", onBodyPointerDown);
   bodyEl.addEventListener("click", flushDeferredPane);
+  bodyEl.addEventListener("contextmenu", flushDeferredPane);
   const inspectorCardEl = div("", undefined, { style: "display:none" });
 
   function renderInspectorCard(): void {
@@ -968,36 +1008,36 @@ export function mountDevtools(
           div("uvdt-dim", "No UIVM attribution metadata registered on this node or its ancestors.", { style: "margin-top:4px" }),
         ], { "data-uivm-dt-inspector": "empty" }),
       );
-      return;
+    } else {
+      const r = inspectedChain.resolved;
+      const summaryRows: HTMLElement[] = [];
+      if (r.binding) summaryRows.push(statCell("Binding", r.binding));
+      if (r.component || r.surface) summaryRows.push(statCell("Component / Surface", [r.component, r.surface].filter(Boolean).join(" · ")));
+      if (r.view) summaryRows.push(statCell("View", r.parentViews?.length ? `${r.view} ← ${r.parentViews.join(" ← ")}` : r.view));
+      if (r.fragment || r.relation) summaryRows.push(statCell("Fragment / Relation", [r.fragment, r.relation].filter(Boolean).join(" · ")));
+      if (r.cutId || r.placement) summaryRows.push(statCell("Cut / Placement", [r.cutId, r.placement].filter(Boolean).join(" · ")));
+      if (r.table || r.key) summaryRows.push(statCell("Table / Key", [r.table, r.key].filter(Boolean).join(":")));
+      if (r.source) summaryRows.push(statCell("Source", `${r.source.file}${r.source.line !== undefined ? `:${r.source.line}` : ""}${r.source.column !== undefined ? `:${r.source.column}` : ""}`));
+
+      const chainSteps = inspectedChain.chain.map((entry, idx) => {
+        const m = entry.meta;
+        const parts = [m.label, m.binding && `binding=${m.binding}`, m.component && `component=${m.component}`, m.surface && `surface=${m.surface}`, m.view && `view=${m.view}`, m.fragment && `fragment=${m.fragment}`, m.relation && `rel=${m.relation}`, m.cutId && `cut=${m.cutId}`].filter(Boolean);
+        return div("uvdt-chain-step uvdt-mono", [
+          sp("uvdt-dim", idx === 0 ? "Node" : "↑"),
+          sp("uvdt-ok", entry.tagName),
+          parts.length > 0 && sp("uvdt-muted", parts.join(" · ")),
+        ]);
+      });
+
+      inspectorCardEl.replaceChildren(
+        div("uvdt-insp", [
+          div("uvdt-top", [sp("uvdt-name uvdt-mono", `Picked: ${inspectedChain.target}`), closeBtn]),
+          summaryRows.length > 0 && div("uvdt-grid", summaryRows, { style: "margin-top:6px;margin-bottom:4px" }),
+          div("uvdt-chain", chainSteps),
+        ], { "data-uivm-dt-inspector": "true" }),
+      );
     }
-
-    const r = inspectedChain.resolved;
-    const summaryRows: HTMLElement[] = [];
-    if (r.binding) summaryRows.push(statCell("Binding", r.binding));
-    if (r.component || r.surface) summaryRows.push(statCell("Component / Surface", [r.component, r.surface].filter(Boolean).join(" · ")));
-    if (r.view) summaryRows.push(statCell("View", r.parentViews?.length ? `${r.view} ← ${r.parentViews.join(" ← ")}` : r.view));
-    if (r.fragment || r.relation) summaryRows.push(statCell("Fragment / Relation", [r.fragment, r.relation].filter(Boolean).join(" · ")));
-    if (r.cutId || r.placement) summaryRows.push(statCell("Cut / Placement", [r.cutId, r.placement].filter(Boolean).join(" · ")));
-    if (r.table || r.key) summaryRows.push(statCell("Table / Key", [r.table, r.key].filter(Boolean).join(":")));
-    if (r.source) summaryRows.push(statCell("Source", `${r.source.file}${r.source.line !== undefined ? `:${r.source.line}` : ""}${r.source.column !== undefined ? `:${r.source.column}` : ""}`));
-
-    const chainSteps = inspectedChain.chain.map((entry, idx) => {
-      const m = entry.meta;
-      const parts = [m.label, m.binding && `binding=${m.binding}`, m.component && `component=${m.component}`, m.surface && `surface=${m.surface}`, m.view && `view=${m.view}`, m.fragment && `fragment=${m.fragment}`, m.relation && `rel=${m.relation}`, m.cutId && `cut=${m.cutId}`].filter(Boolean);
-      return div("uvdt-chain-step uvdt-mono", [
-        sp("uvdt-dim", idx === 0 ? "Node" : "↑"),
-        sp("uvdt-ok", entry.tagName),
-        parts.length > 0 && sp("uvdt-muted", parts.join(" · ")),
-      ]);
-    });
-
-    inspectorCardEl.replaceChildren(
-      div("uvdt-insp", [
-        div("uvdt-top", [sp("uvdt-name uvdt-mono", `Picked: ${inspectedChain.target}`), closeBtn]),
-        summaryRows.length > 0 && div("uvdt-grid", summaryRows, { style: "margin-top:6px;margin-bottom:4px" }),
-        div("uvdt-chain", chainSteps),
-      ], { "data-uivm-dt-inspector": "true" }),
-    );
+    if (customPos) applyPosition(true);
   }
 
   function removeHighlight(): void {
@@ -1152,6 +1192,7 @@ export function mountDevtools(
     else expanded.add(key);
     lastPaneFp = "";
     renderActivePane(true);
+    if (customPos) applyPosition(true);
   };
 
   function setTheme(next: Theme): void {
@@ -1163,27 +1204,23 @@ export function mountDevtools(
   }
 
   function renderPill(): void {
-    const s = snapshot;
-    const nextDot = dotClass(s);
-    if (nextDot !== lastPillDot) {
-      pillDot.className = nextDot;
-      lastPillDot = nextDot;
-    }
+    const st = !open && hasStatusGet ? client.status!.get!() : undefined;
+    const online = st ? st.online : (snapshot.status?.online ?? true);
+    const pending = st ? st.pendingMutations : snapshot.pendingMutations.length;
+    const nextDot = dotCls(online, pending);
+    if (nextDot !== lastPillDot) pillDot.className = lastPillDot = nextDot;
+    const cuts = st ? st.activeCuts : snapshot.activeCuts.length;
+    const derived = st ? 0 : (snapshot.derivedViews?.length ?? 0);
     const parts: string[] = [];
-    if (s.status && !s.status.online) parts.push(`Offline (${s.status.queuedMutations}q)`);
-    const derived = s.derivedViews?.length ?? 0;
-    parts.push(derived > 0 ? `${s.activeCuts.length} cuts +${derived}` : `${s.activeCuts.length} cuts`);
-    parts.push(`wm:${s.lastWatermark.toString()}`);
-    if (s.pendingMutations.length > 0) parts.push(`${s.pendingMutations.length} pending`);
+    if (!online) parts.push(`Offline (${st ? st.queuedMutations : snapshot.status?.queuedMutations ?? 0}q)`);
+    parts.push(derived > 0 ? `${cuts} cuts +${derived}` : `${cuts} cuts`, `wm:${st ? st.watermark : snapshot.lastWatermark}`);
+    if (pending > 0) parts.push(`${pending} pending`);
     const nextText = parts.join(" · ");
-    if (nextText !== lastPillText) {
-      pillSummary.textContent = nextText;
-      lastPillText = nextText;
-    }
+    if (nextText !== lastPillText) pillSummary.textContent = lastPillText = nextText;
   }
 
   function renderHeader(): void {
-    hdrDot.className = dotClass(snapshot);
+    hdrDot.className = dotCls(snapshot.status?.online ?? true, snapshot.pendingMutations.length);
     hdrWm.textContent = `wm:${snapshot.lastWatermark.toString()}`;
   }
 
@@ -1264,7 +1301,7 @@ export function mountDevtools(
                 sp("uvdt-dim", `root=${cut.plan.root}`),
                 ...paramPairs.map(([k, v]) => sp("", [sp("uvdt-dim", `${k}:`), v])),
               ]),
-            ], { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(cardKey) }),
+            ], expProps(isExp, () => toggleExpanded(cardKey))),
             isExp &&
               div("uvdt-exp", [
                 div("uvdt-grid", [
@@ -1303,7 +1340,7 @@ export function mountDevtools(
                 sp("uvdt-dim", `from ${d.sources.join(", ") || "local"}`),
                 d.kind === "value" && sample !== undefined && sp("uvdt-mono", compactValue(sample, 48)),
               ]),
-            ], { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(cardKey) }),
+            ], expProps(isExp, () => toggleExpanded(cardKey))),
             isExp &&
               div("uvdt-exp", sample !== undefined ? renderDataBlock(d.kind === "value" ? "Current value" : "Derived rows", sample) : div("uvdt-dim", "No sample available.")),
           ], { "data-uivm-derived": d.name }),
@@ -1363,7 +1400,7 @@ export function mountDevtools(
               sp("uvdt-chev", isExp ? "▾" : "▸"),
               sp("uvdt-warn", m.op),
               sp("", `#${m.clientSeq} ${m.table}:${m.key}`),
-            ]), { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(mutKey) }),
+            ]), expProps(isExp, () => toggleExpanded(mutKey))),
             isExp && div("uvdt-exp", renderDataBlock("Mutation", m)),
           ]),
         );
@@ -1396,7 +1433,7 @@ export function mountDevtools(
                 traits && sp("uvdt-sub-r uvdt-mono", traits),
               ]),
               kvEntries.length > 0 && div("uvdt-sub uvdt-mono", kvEntries.map(([k, v]) => sp("", [sp("uvdt-dim", `${k}:`), " ", compactValue(v, 24)]))),
-            ], { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(cardKey) }),
+            ], expProps(isExp, () => toggleExpanded(cardKey))),
             isExp &&
               div("uvdt-exp", [
                 (t.sourceId || t.ownership || t.readiness) &&
@@ -1427,9 +1464,9 @@ export function mountDevtools(
         sp("uvdt-dim uvdt-mono", item.time),
         sp(`uvdt-ev-type uvdt-mono ${eventToneClass(item.event)}`, item.event.type),
         sp("uvdt-muted", summarizeEvent(item.event)),
-      ]),
+      ], expProps(isExp, () => toggleExpanded(evKey))),
       isExp && div("", renderDataBlock("Event payload", item.event), { style: "margin-top:6px" }),
-    ], { "data-uivm-event": item.event.type, role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(evKey) });
+    ], { "data-uivm-event": item.event.type });
   }
 
   function updateErrorFilterLabel(): void {
@@ -1467,6 +1504,10 @@ export function mountDevtools(
   /** O(batch) incremental prepend for live Activity updates without rebuilding the list. */
   function prependEvents(batchNewestFirst: readonly RecordedEvent[]): void {
     updateErrorFilterLabel();
+    if (eventFilter !== "all" && events.length >= maxEvents) {
+      renderEventsList();
+      return;
+    }
     const matching = batchNewestFirst.filter((item) => matchesEventFilter(item.event, eventFilter));
     if (matching.length === 0) return;
     if (!eventsContainerEl) {
@@ -1523,7 +1564,7 @@ export function mountDevtools(
         const isExp = expanded.has(jobKey);
         append(
           tbody,
-          el("tr", { class: "uvdt-tr", "data-uivm-scheduler-job": j.id, role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(jobKey) }, [
+          el("tr", { class: "uvdt-tr", "data-uivm-scheduler-job": j.id, ...expProps(isExp, () => toggleExpanded(jobKey)) }, [
             el("td", { class: "uvdt-name uvdt-mono" }, `${isExp ? "▾" : "▸"} ${j.view}`),
             el("td", { class: "uvdt-mono uvdt-muted" }, reqP && reqP !== j.effectivePriority ? `${j.effectivePriority} (←${reqP})` : j.effectivePriority),
             el("td", { class: "uvdt-mono" }, tgt !== undefined ? `${conf}/${tgt}` : String(conf)),
@@ -1585,7 +1626,7 @@ export function mountDevtools(
               ]),
               div("uvdt-sub uvdt-mono", meta || n.phase),
               deps && div("uvdt-sub uvdt-mono", deps),
-            ], { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(navKey) }),
+            ], expProps(isExp, () => toggleExpanded(navKey))),
             isExp && div("uvdt-exp", renderDataBlock("Transition details", n)),
           ], { "data-uivm-nav-entry": String(n.navigationId) }),
         );
@@ -1650,19 +1691,26 @@ export function mountDevtools(
 
   function syncSnapshot(force = false): void {
     if (unmounted) return;
-    snapshot = client.inspect();
     if (open) {
+      snapshot = client.inspect();
       renderHeader();
       renderTabs();
       renderProfilerBar();
       renderActivePane(force);
     } else {
+      if (!hasStatusGet) snapshot = client.inspect();
       renderPill();
     }
   }
 
   function setOpen(next: boolean): void {
     if (unmounted) return;
+    pointerDownInBody = false;
+    deferredPaneSync = false;
+    if (releaseTimer) {
+      clearTimeout(releaseTimer);
+      releaseTimer = undefined;
+    }
     open = next;
     rootEl.setAttribute("data-open", open ? "true" : "false");
     if (open) {
@@ -1701,6 +1749,7 @@ export function mountDevtools(
     window.addEventListener("resize", onResize);
     window.addEventListener("pointerup", onBodyPointerEnd);
     window.addEventListener("pointercancel", onBodyPointerEnd);
+    window.addEventListener("blur", flushDeferredPane);
   }
 
   let unsubEvents: (() => void) | undefined;
@@ -1720,17 +1769,19 @@ export function mountDevtools(
         if (batch.length > 0) {
           events = [...batch, ...events].slice(0, maxEvents);
         }
-        snapshot = client.inspect();
         if (open) {
+          snapshot = client.inspect();
           renderHeader();
           renderTabs();
           renderProfilerBar();
           if (tab === "events") {
-            prependEvents(batch);
+            if (pointerDownInBody) deferredPaneSync = true;
+            else prependEvents(batch);
           } else {
             renderActivePane(false);
           }
         } else {
+          if (!hasStatusGet) snapshot = client.inspect();
           renderPill();
         }
       });
@@ -1776,13 +1827,16 @@ export function mountDevtools(
       setPolling(false);
       setPickerActive(false);
       activeDragCleanup?.();
+      clearSuppress();
       if (releaseTimer) {
         clearTimeout(releaseTimer);
         releaseTimer = undefined;
       }
+      bodyEl.removeEventListener("contextmenu", flushDeferredPane);
       if (typeof window !== "undefined") {
         window.removeEventListener("pointerup", onBodyPointerEnd);
         window.removeEventListener("pointercancel", onBodyPointerEnd);
+        window.removeEventListener("blur", flushDeferredPane);
         if (onKeyDown) {
           window.removeEventListener("keydown", onKeyDown);
           onKeyDown = undefined;

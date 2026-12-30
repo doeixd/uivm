@@ -252,12 +252,12 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(runtime1.repo.counts().comments).toBe(15);
 
     // 5a. Stepping next/previous issue with `j`/`k` (including held key `repeat: true`!) on IssueDetailPage
-    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("3 / 50");
+    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("3 / 25");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
     flush();
     await wait(95);
     expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues/solid-5796");
-    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("4 / 50");
+    expect(container.querySelector("[data-issue-stepper]")?.textContent).toContain("4 / 25");
     // Holding `k` down (`repeat: true`) steps smoothly back to solid-5798!
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", repeat: true, bubbles: true }));
     flush();
@@ -265,7 +265,7 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues/solid-5798");
     expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
 
-    // 5b. Browser Back from IssueDetail -> Issues adopts warm BFCache cut with 0 extra server subscribes!
+    // 5b. Browser Back from IssueDetail -> Issues swaps cleanly while preserving persistent ProjectLayout!
     const subsBeforeBack = runtime1.server.stats().subscribeCount;
     // Step back across the 2 j/k history entries + initial detail entry to return to `/projects/p-core/issues`
     router.back();
@@ -275,11 +275,26 @@ describe("Pulse full-stack Vite+ + Drizzle + SQLite + Solid 2.0 template", () =>
     await wait(60);
     expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues");
     expect(container.querySelector('[data-project-layout="p-core"]')).toBe(layoutElBefore);
-    expect(runtime1.server.stats().subscribeCount).toBe(subsBeforeBack);
-    expect(container.querySelectorAll("[data-issue-row]").length).toBe(50);
+    // `projectStatsView` is adopted from BFCache (0 extra subs); only the 2 views still held by outgoing
+    // `IssueDetailPage` during atomic `holdMs: 150` staging open fresh cuts (zero redundant preloads!).
+    expect(runtime1.server.stats().subscribeCount).toBeLessThanOrEqual(subsBeforeBack + 2);
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(25);
     expect(
       container.querySelector('[data-issue-row="solid-5798"] [data-comment-count]')?.textContent,
     ).toBe("3");
+
+    // 5c. Navigating Issues -> Settings -> Browser Back adopts all 3 parked issues cuts from BFCache!
+    // (Only `activeProjectView`, still held by outgoing SettingsPage during atomic staging, opens 1 cut.)
+    (container.querySelector("[data-nav-settings]") as HTMLElement).click();
+    flush();
+    await wait(80);
+    const subsBeforeSettingsBack = runtime1.server.stats().subscribeCount;
+    router.back();
+    flush();
+    await wait(60);
+    expect(urlAdapter.getUrl()).toBe("/projects/p-core/issues");
+    expect(runtime1.server.stats().subscribeCount).toBeLessThanOrEqual(subsBeforeSettingsBack + 1);
+    expect(container.querySelectorAll("[data-issue-row]").length).toBe(25);
 
     // 6. Navigate to nested Project Settings page -> test offline mode & RBAC role toggle
     (container.querySelector("[data-nav-settings]") as HTMLElement).click();

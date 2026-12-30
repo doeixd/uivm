@@ -53,8 +53,6 @@ const clampDelayMs = (value: unknown): number => {
   return Math.min(2000, Math.round(n));
 };
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
 const issuesRedirect = (fields: Readonly<Record<string, string | readonly string[]>>) =>
   `/projects/${encodeURIComponent(String(fields.projectId ?? "p-core").trim() || "p-core")}/issues`;
 
@@ -72,6 +70,58 @@ export function createPulseRuntime(options?: {
   let currentRole: DemoRole = options?.initialRole ?? "admin";
   let currentDelayMs = clampDelayMs(options?.initialDelayMs ?? 0);
 
+  interface DelayWaiter {
+    readonly startedAt: number;
+    readonly initialDelay: number;
+    timer: ReturnType<typeof setTimeout> | undefined;
+    readonly resolve: () => void;
+  }
+  const activeWaiters = new Set<DelayWaiter>();
+
+  const scheduleWaiter = (w: DelayWaiter) => {
+    if (w.timer !== undefined) {
+      clearTimeout(w.timer);
+      w.timer = undefined;
+    }
+    const effectiveDelay = Math.min(w.initialDelay, currentDelayMs);
+    const remaining = w.startedAt + effectiveDelay - Date.now();
+    if (remaining <= 0) {
+      activeWaiters.delete(w);
+      w.resolve();
+      return;
+    }
+    w.timer = setTimeout(() => {
+      w.timer = undefined;
+      activeWaiters.delete(w);
+      w.resolve();
+    }, remaining);
+  };
+
+  const waitWithReclamp = (startedAt: number, initialDelay: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const w: DelayWaiter = { startedAt, initialDelay, timer: undefined, resolve };
+      activeWaiters.add(w);
+      scheduleWaiter(w);
+    });
+
+  const reclampWaiters = () => {
+    for (const w of [...activeWaiters]) scheduleWaiter(w);
+  };
+
+  const clearAllWaiters = () => {
+    for (const w of [...activeWaiters]) {
+      if (w.timer !== undefined) clearTimeout(w.timer);
+      activeWaiters.delete(w);
+      w.resolve();
+    }
+  };
+
+  const updateDelayMs = (value: unknown): number => {
+    currentDelayMs = clampDelayMs(value);
+    reclampWaiters();
+    return currentDelayMs;
+  };
+
   const server = createServer({
     views: pulseRouterDef.views,
     tables: pulseDb,
@@ -86,8 +136,7 @@ export function createPulseRuntime(options?: {
       }),
       implementAction(setApiDelayAction, {
         handler: ({ input }) => {
-          currentDelayMs = clampDelayMs(input.delayMs);
-          return { delayMs: currentDelayMs };
+          return { delayMs: updateDelayMs(input.delayMs) };
         },
       }),
     ],
@@ -151,7 +200,7 @@ export function createPulseRuntime(options?: {
           if (req.method === "POST") {
             try {
               const body = (await req.json()) as { delayMs?: unknown };
-              currentDelayMs = clampDelayMs(body.delayMs);
+              updateDelayMs(body.delayMs);
             } catch {
               return Response.json({ ok: false }, { status: 400 });
             }
@@ -164,39 +213,64 @@ export function createPulseRuntime(options?: {
 
   // Wrap handler to inject configurable artificial API latency on control, SSR, and form calls
   // (skipping `demo.setApiDelay` itself so turning latency off is always instantaneous).
+  // Delayed `/control` requests are serialized through a FIFO promise chain so newer or
+  // lower-latency requests can never overtake earlier in-flight control requests.
+  let controlChain: Promise<void> = Promise.resolve();
+  let pendingDelayedControls = 0;
+
   const handler: UivmHandler = {
     ...baseHandler,
     async handle(req: Request): Promise<Response> {
-      const delay = currentDelayMs;
-      if (delay > 0 && req.method !== "OPTIONS") {
+      if (req.method !== "OPTIONS") {
         const url = new URL(req.url, "http://localhost");
         const pathname = url.pathname;
-        const isDelayable =
-          pathname.endsWith("/control") ||
-          pathname.endsWith("/ssr") ||
-          pathname.includes("/form/");
-        if (isDelayable) {
+        const isControlPost = pathname.endsWith("/control") && req.method === "POST";
+        if (isControlPost && (currentDelayMs > 0 || pendingDelayedControls > 0)) {
           let skipDelay = false;
-          if (pathname.endsWith("/control") && req.method === "POST") {
+          try {
+            const preview = (await req.clone().json()) as {
+              readonly type?: string;
+              readonly name?: string;
+              readonly action?: string;
+            };
+            if (preview?.name === "demo.setApiDelay" || preview?.action === "demo.setApiDelay") {
+              skipDelay = true;
+            }
+          } catch {
+            /* ignore malformed body; baseHandler will validate */
+          }
+          if (!skipDelay) {
+            const enqueuedAt = Date.now();
+            const targetDelay = currentDelayMs;
+            pendingDelayedControls += 1;
+            const prev = controlChain;
+            let release!: () => void;
+            controlChain = new Promise<void>((r) => {
+              release = r;
+            });
             try {
-              const preview = (await req.clone().json()) as {
-                readonly type?: string;
-                readonly name?: string;
-                readonly action?: string;
-              };
-              if (preview?.name === "demo.setApiDelay" || preview?.action === "demo.setApiDelay") {
-                skipDelay = true;
+              await prev;
+              const effectiveDelay = Math.min(targetDelay, currentDelayMs);
+              if (enqueuedAt + effectiveDelay - Date.now() > 0) {
+                await waitWithReclamp(enqueuedAt, targetDelay);
               }
-            } catch {
-              /* ignore malformed body; baseHandler will validate */
+              return await baseHandler.handle(req);
+            } finally {
+              pendingDelayedControls -= 1;
+              release();
             }
           }
-          if (!skipDelay) await sleep(delay);
+        } else if (
+          currentDelayMs > 0 &&
+          (pathname.endsWith("/ssr") || pathname.includes("/form/"))
+        ) {
+          await waitWithReclamp(Date.now(), currentDelayMs);
         }
       }
       return baseHandler.handle(req);
     },
     close() {
+      clearAllWaiters();
       baseHandler.close();
     },
   };
@@ -212,7 +286,7 @@ export function createPulseRuntime(options?: {
     },
     getDelayMs: () => currentDelayMs,
     setDelayMs: (ms) => {
-      currentDelayMs = clampDelayMs(ms);
+      updateDelayMs(ms);
     },
     close() {
       handler.close();

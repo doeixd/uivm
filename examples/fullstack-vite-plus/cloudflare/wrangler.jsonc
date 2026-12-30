@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "uivm-pulse-api",
+  "main": "./worker.ts",
+  "compatibility_date": "2025-05-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "uivm-pulse-demo",
+      "database_id": "a034a8d0-7174-45e9-9cfc-bf49eca67ae7"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PULSE_ROOM",
+        "class_name": "PulseRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PulseRoom"]
+    }
+  ]
+}

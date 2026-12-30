@@ -543,6 +543,7 @@ interface ResolvedSqliteTable {
   readonly insertIgnoreSql: string;
   readonly deleteSql: string;
   readonly countSql: string;
+  readonly existsSql: string;
   readonly toDbRow?: (row: Record<string, unknown>) => Record<string, unknown>;
   readonly fromDbRow?: (dbRow: Record<string, unknown>) => Record<string, unknown>;
   selectStmt?: SqliteStatementLike;
@@ -583,9 +584,10 @@ function resolveRawTableName(
 function resolveColumnsFromSpecs(
   specs: readonly SqliteColumnSpec[],
   keyColumn: string | undefined,
+  adapterName = "createSqlitePersistence",
 ): { columns: ResolvedSqliteColumn[]; pkColumn: ResolvedSqliteColumn } {
   if (specs.length === 0) {
-    throw new TypeError("createSqlitePersistence requires at least one column per table");
+    throw new TypeError(`${adapterName} requires at least one column per table`);
   }
   const seenSqlNames = new Set<string>();
   const cols: ResolvedSqliteColumn[] = specs.map((spec) => {
@@ -615,12 +617,13 @@ function resolveColumnsFromSpecs(
     };
   });
 
-  return finalizePrimaryKey(cols, keyColumn);
+  return finalizePrimaryKey(cols, keyColumn, adapterName);
 }
 
 function resolveColumnsFromDrizzleTable(
   tableObj: Record<string, unknown>,
   keyColumn: string | undefined,
+  adapterName = "createSqlitePersistence",
 ): { columns: ResolvedSqliteColumn[]; pkColumn: ResolvedSqliteColumn } {
   const seenSqlNames = new Set<string>();
   const cols: ResolvedSqliteColumn[] = [];
@@ -657,15 +660,16 @@ function resolveColumnsFromDrizzleTable(
   }
 
   if (cols.length === 0) {
-    throw new TypeError("createSqlitePersistence could not infer any columns from table definition");
+    throw new TypeError(`${adapterName} could not infer any columns from table definition`);
   }
 
-  return finalizePrimaryKey(cols, keyColumn);
+  return finalizePrimaryKey(cols, keyColumn, adapterName);
 }
 
 function finalizePrimaryKey(
   cols: ResolvedSqliteColumn[],
   keyColumn: string | undefined,
+  adapterName = "createSqlitePersistence",
 ): { columns: ResolvedSqliteColumn[]; pkColumn: ResolvedSqliteColumn } {
   let pkIdx = cols.findIndex((c) => c.primary);
   if (pkIdx === -1 && keyColumn === undefined) {
@@ -674,8 +678,8 @@ function finalizePrimaryKey(
   if (pkIdx === -1) {
     throw new TypeError(
       keyColumn !== undefined
-        ? `createSqlitePersistence could not find keyColumn "${keyColumn}" among table columns`
-        : "createSqlitePersistence could not infer a primary key column; specify keyColumn or mark a column primary",
+        ? `${adapterName} could not find keyColumn "${keyColumn}" among table columns`
+        : `${adapterName} could not infer a primary key column; specify keyColumn or mark a column primary`,
     );
   }
   const pk = cols[pkIdx]!;
@@ -761,19 +765,10 @@ function deserializeDbRow(
   return entry.fromDbRow ? sanitizeRowObject(entry.fromDbRow(mapped)) : mapped;
 }
 
-/**
- * Creates a zero-boilerplate, zero-dependency synchronous SQLite persistence adapter
- * for `createServer({ persistence, initialData })`:
- * - Works directly with Node 22+ `node:sqlite` (`DatabaseSync`), `better-sqlite3`, and `bun:sqlite`
- * - Structurally introspects Drizzle `sqliteTable(...)` columns (or explicit `{ tableName, columns }` specs)
- * - Generates strict quoted-identifier, 100% `?`-parameterized SQL with automatic boolean/JSON round-tripping
- * - Wraps multi-op `persist(ops)` batches and `seedIfEmpty(data)` in atomic `BEGIN IMMEDIATE` / `COMMIT` transactions
- */
-export function createSqlitePersistence(
-  db: SqliteSyncLike,
+function resolveSqliteBindings(
   bindings: Readonly<Record<string, SqliteTableBinding<any> | Record<string, any>>>,
-  options?: CreateSqlitePersistenceOptions,
-): SqlitePersistenceAdapter {
+  adapterName = "createSqlitePersistence",
+): Map<string, ResolvedSqliteTable> {
   const resolved = new Map<string, ResolvedSqliteTable>();
 
   for (const [bindingName, raw] of Object.entries(bindings)) {
@@ -820,8 +815,12 @@ export function createSqlitePersistence(
         : undefined);
 
     const { columns, pkColumn } = explicitColumns
-      ? resolveColumnsFromSpecs(explicitColumns, keyColumn)
-      : resolveColumnsFromDrizzleTable((tableObj ?? {}) as Record<string, unknown>, keyColumn);
+      ? resolveColumnsFromSpecs(explicitColumns, keyColumn, adapterName)
+      : resolveColumnsFromDrizzleTable(
+          (tableObj ?? {}) as Record<string, unknown>,
+          keyColumn,
+          adapterName,
+        );
 
     const byPropOrName = new Map<string, ResolvedSqliteColumn>();
     for (const col of columns) {
@@ -865,10 +864,99 @@ export function createSqlitePersistence(
       insertIgnoreSql: `INSERT OR IGNORE INTO ${quotedTable} (${quotedCols}) VALUES (${placeholders})`,
       deleteSql: `DELETE FROM ${quotedTable} WHERE ${quotedPk} = ?`,
       countSql: `SELECT COUNT(*) AS count FROM ${quotedTable}`,
+      existsSql: `SELECT 1 FROM ${quotedTable} LIMIT 1`,
       toDbRow: binding?.toDbRow,
       fromDbRow: binding?.fromDbRow,
     });
   }
+
+  return resolved;
+}
+
+function buildSqliteSubsetQuery(
+  entry: ResolvedSqliteTable,
+  req: SubsetLoadRequest,
+): {
+  readonly sql: string;
+  readonly boundValues: unknown[];
+  readonly selectedCols?: ResolvedSqliteColumn[];
+} {
+  const { params, limit, columns } = req;
+  const clauses: string[] = [];
+  const boundValues: unknown[] = [];
+
+  for (const [paramKey, values] of Object.entries(params)) {
+    if (!Array.isArray(values) || values.length === 0) continue;
+    const rawKey = paramKey.includes(".")
+      ? paramKey.slice(paramKey.lastIndexOf(".") + 1)
+      : paramKey;
+    const col = entry.byPropOrName.get(rawKey);
+    if (!col) continue;
+
+    if (values.length === 1) {
+      const val = values[0];
+      if (val === null || val === undefined) {
+        clauses.push(`${quoteSqlIdent(col.name)} IS NULL`);
+      } else {
+        clauses.push(`${quoteSqlIdent(col.name)} = ?`);
+        boundValues.push(toSqliteBindValue(val, col));
+      }
+    } else {
+      const placeholders = values.map(() => "?").join(", ");
+      clauses.push(`${quoteSqlIdent(col.name)} IN (${placeholders})`);
+      for (const val of values) {
+        boundValues.push(toSqliteBindValue(val, col));
+      }
+    }
+  }
+
+  let selectedCols: ResolvedSqliteColumn[] | undefined;
+  if (Array.isArray(columns) && columns.length > 0) {
+    const picked = new Map<string, ResolvedSqliteColumn>();
+    picked.set(entry.pkColumn.name, entry.pkColumn);
+    for (const reqCol of columns) {
+      const col = entry.byPropOrName.get(reqCol);
+      if (col) picked.set(col.name, col);
+    }
+    selectedCols = [...picked.values()];
+  }
+
+  let sql = selectedCols
+    ? `SELECT ${selectedCols.map((c) => quoteSqlIdent(c.name)).join(", ")} FROM ${quoteSqlIdent(entry.sqlTableName)}`
+    : entry.selectSql;
+  if (clauses.length > 0) {
+    sql += ` WHERE ${clauses.join(" AND ")}`;
+  }
+  if (limit !== undefined) {
+    if (
+      typeof limit !== "number" ||
+      !Number.isFinite(limit) ||
+      !Number.isInteger(limit) ||
+      limit < 0
+    ) {
+      throw new TypeError(`Invalid SQLite LIMIT value: ${String(limit)}`);
+    }
+    sql += " LIMIT ?";
+    boundValues.push(limit);
+  }
+
+  return { sql, boundValues, selectedCols };
+}
+
+/**
+ * Creates a zero-boilerplate, zero-dependency synchronous SQLite persistence adapter
+ * for `createServer({ persistence, initialData })`:
+ * - Works directly with Node 22+ `node:sqlite` (`DatabaseSync`), `better-sqlite3`, and `bun:sqlite`
+ * - Structurally introspects Drizzle `sqliteTable(...)` columns (or explicit `{ tableName, columns }` specs)
+ * - Generates strict quoted-identifier, 100% `?`-parameterized SQL with automatic boolean/JSON round-tripping
+ * - Wraps multi-op `persist(ops)` batches and `seedIfEmpty(data)` in atomic `BEGIN IMMEDIATE` / `COMMIT` transactions
+ */
+export function createSqlitePersistence(
+  db: SqliteSyncLike,
+  bindings: Readonly<Record<string, SqliteTableBinding<any> | Record<string, any>>>,
+  options?: CreateSqlitePersistenceOptions,
+): SqlitePersistenceAdapter {
+  const resolved = resolveSqliteBindings(bindings, "createSqlitePersistence");
 
   const getSelectStmt = (entry: ResolvedSqliteTable): SqliteStatementLike => {
     if (!entry.selectStmt) entry.selectStmt = db.prepare(entry.selectSql);
@@ -989,70 +1077,219 @@ export function createSqlitePersistence(
       return out;
     },
 
-    loadSubset({ table: tableName, params, limit, columns }) {
-      const entry = resolved.get(tableName);
+    loadSubset(req) {
+      const entry = resolved.get(req.table);
       if (!entry) return [];
 
-      const clauses: string[] = [];
-      const boundValues: unknown[] = [];
-
-      for (const [paramKey, values] of Object.entries(params)) {
-        if (!Array.isArray(values) || values.length === 0) continue;
-        const rawKey = paramKey.includes(".")
-          ? paramKey.slice(paramKey.lastIndexOf(".") + 1)
-          : paramKey;
-        const col = entry.byPropOrName.get(rawKey);
-        if (!col) continue;
-
-        if (values.length === 1) {
-          const val = values[0];
-          if (val === null || val === undefined) {
-            clauses.push(`${quoteSqlIdent(col.name)} IS NULL`);
-          } else {
-            clauses.push(`${quoteSqlIdent(col.name)} = ?`);
-            boundValues.push(toSqliteBindValue(val, col));
-          }
-        } else {
-          const placeholders = values.map(() => "?").join(", ");
-          clauses.push(`${quoteSqlIdent(col.name)} IN (${placeholders})`);
-          for (const val of values) {
-            boundValues.push(toSqliteBindValue(val, col));
-          }
-        }
-      }
-
-      let selectedCols: ResolvedSqliteColumn[] | undefined;
-      if (Array.isArray(columns) && columns.length > 0) {
-        const picked = new Map<string, ResolvedSqliteColumn>();
-        picked.set(entry.pkColumn.name, entry.pkColumn);
-        for (const req of columns) {
-          const col = entry.byPropOrName.get(req);
-          if (col) picked.set(col.name, col);
-        }
-        selectedCols = [...picked.values()];
-      }
-
-      let sql = selectedCols
-        ? `SELECT ${selectedCols.map((c) => quoteSqlIdent(c.name)).join(", ")} FROM ${quoteSqlIdent(entry.sqlTableName)}`
-        : entry.selectSql;
-      if (clauses.length > 0) {
-        sql += ` WHERE ${clauses.join(" AND ")}`;
-      }
-      if (limit !== undefined) {
-        if (
-          typeof limit !== "number" ||
-          !Number.isFinite(limit) ||
-          !Number.isInteger(limit) ||
-          limit < 0
-        ) {
-          throw new TypeError(`Invalid SQLite LIMIT value: ${String(limit)}`);
-        }
-        sql += " LIMIT ?";
-        boundValues.push(limit);
-      }
-
+      const { sql, boundValues, selectedCols } = buildSqliteSubsetQuery(entry, req);
       const rows = db.prepare(sql).all(...boundValues);
       if (!Array.isArray(rows)) return [];
+      if (!selectedCols) return rows.map((r) => deserializeDbRow(entry, r));
+      const partialEntry: ResolvedSqliteTable = { ...entry, columns: selectedCols };
+      return rows.map((r) => deserializeDbRow(partialEntry, r));
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Zero-boilerplate Cloudflare D1 persistence adapter (async edge SQLite)
+// ---------------------------------------------------------------------------
+
+export interface D1ResultLike<T = Record<string, unknown>> {
+  readonly results?: readonly T[];
+  readonly success?: boolean;
+  readonly error?: string;
+}
+
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  all<T = Record<string, unknown>>(): Promise<{ readonly results?: readonly T[] }>;
+  run(): Promise<unknown>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+  batch<T = unknown>(
+    statements: readonly D1PreparedStatementLike[],
+  ): Promise<readonly (D1ResultLike<T> | T)[]>;
+  exec?(query: string): Promise<unknown>;
+}
+
+export type ServerPersistOp = PersistenceMutationOp;
+export type D1ColumnSpec = SqliteColumnSpec;
+export type D1TableBinding<Row extends Record<string, unknown> = Record<string, unknown>> =
+  SqliteTableBinding<Row>;
+
+export interface CreateD1PersistenceOptions {
+  /**
+   * Maximum number of `INSERT OR IGNORE` statements per `db.batch(...)` call in
+   * `seedIfEmpty()`. Defaults to `50` so Cloudflare D1 stays well under per-batch
+   * statement and payload limits.
+   */
+  readonly seedBatchSize?: number;
+}
+
+export interface D1PersistenceAdapter extends ServerPersistenceAdapter {
+  /** Executes `CREATE TABLE IF NOT EXISTS ...` for every bound table via `db.batch(...)`. */
+  migrate(): Promise<void>;
+  /**
+   * Checks whether all bound tables are empty (`SELECT 1 FROM <table> LIMIT 1`).
+   * If empty, inserts seed rows via `INSERT OR IGNORE` in chunked `db.batch(...)`
+   * calls and returns `true`; returns `false` if already populated or no rows to seed.
+   */
+  seedIfEmpty(
+    data: Readonly<Record<string, readonly Record<string, unknown>[]>>,
+  ): Promise<boolean>;
+  /** Loads all rows for every bound table in a single `db.batch(...)` round-trip. */
+  loadInitial(): Promise<Record<string, Record<string, unknown>[]>>;
+  /** Atomically persists insert/update/delete operations via `db.batch(...)`. */
+  persist(ops: readonly ServerPersistOp[]): Promise<void>;
+  /** Loads a filtered/projected subset of a bound table using parameterized SQL. */
+  loadSubset(req: SubsetLoadRequest): Promise<Record<string, unknown>[]>;
+}
+
+function assertD1ResultOk(result: unknown): void {
+  if (result && typeof result === "object") {
+    const rec = result as { readonly success?: unknown; readonly error?: unknown };
+    if (rec.success === false) {
+      throw new Error(
+        typeof rec.error === "string" ? rec.error : "D1 statement execution failed",
+      );
+    }
+  }
+}
+
+function extractD1Results(result: unknown): readonly Record<string, unknown>[] {
+  assertD1ResultOk(result);
+  if (Array.isArray(result)) {
+    return result as readonly Record<string, unknown>[];
+  }
+  if (result && typeof result === "object") {
+    const rec = result as { readonly results?: unknown };
+    if (Array.isArray(rec.results)) {
+      return rec.results as readonly Record<string, unknown>[];
+    }
+  }
+  return [];
+}
+
+/**
+ * Creates a zero-boilerplate, zero-dependency Cloudflare D1 persistence adapter
+ * for `createServer({ persistence, initialData })`:
+ * - Structurally accepts Cloudflare Workers `D1Database` without requiring `@cloudflare/workers-types`
+ * - Reuses exact Drizzle `sqliteTable(...)` introspection, quoted-identifier `?`-parameterized SQL,
+ *   and boolean/JSON row serialization/deserialization shared with `createSqlitePersistence`
+ * - Uses single-round-trip `db.batch(...)` for `migrate()`, `loadInitial()`, and atomic `persist(ops)`
+ * - Chunks `seedIfEmpty()` inserts across `db.batch(...)` calls to respect D1 batch limits
+ */
+export function createD1Persistence(
+  db: D1DatabaseLike,
+  bindings: Readonly<Record<string, SqliteTableBinding<any> | Record<string, any>>>,
+  options?: CreateD1PersistenceOptions,
+): D1PersistenceAdapter {
+  const seedBatchSize = options?.seedBatchSize ?? 50;
+  if (
+    typeof seedBatchSize !== "number" ||
+    !Number.isFinite(seedBatchSize) ||
+    !Number.isInteger(seedBatchSize) ||
+    seedBatchSize < 1
+  ) {
+    throw new TypeError(`Invalid D1 seedBatchSize: ${String(seedBatchSize)}`);
+  }
+
+  const resolved = resolveSqliteBindings(bindings, "createD1Persistence");
+  const entries = [...resolved.values()];
+
+  return {
+    async migrate() {
+      if (entries.length === 0) return;
+      const stmts = entries.map((entry) => db.prepare(entry.createSql));
+      const results = await db.batch(stmts);
+      for (const res of results) {
+        assertD1ResultOk(res);
+      }
+    },
+
+    async seedIfEmpty(data) {
+      if (entries.length === 0) return false;
+
+      const checkStmts = entries.map((entry) => db.prepare(entry.existsSql));
+      const checkResults = await db.batch(checkStmts);
+      for (const res of checkResults) {
+        if (extractD1Results(res).length > 0) {
+          return false;
+        }
+      }
+
+      const insertStmts: D1PreparedStatementLike[] = [];
+      for (const [tableName, rows] of Object.entries(data)) {
+        const entry = resolved.get(tableName);
+        if (!entry || !Array.isArray(rows) || rows.length === 0) continue;
+        for (const row of rows) {
+          const params = serializeRowParams(entry, row);
+          insertStmts.push(db.prepare(entry.insertIgnoreSql).bind(...params));
+        }
+      }
+
+      if (insertStmts.length === 0) return false;
+
+      for (let i = 0; i < insertStmts.length; i += seedBatchSize) {
+        const chunk = insertStmts.slice(i, i + seedBatchSize);
+        const batchResults = await db.batch(chunk);
+        for (const res of batchResults) {
+          assertD1ResultOk(res);
+        }
+      }
+
+      return true;
+    },
+
+    async loadInitial() {
+      const out: Record<string, Record<string, unknown>[]> = {};
+      if (entries.length === 0) return out;
+      const selectStmts = entries.map((entry) => db.prepare(entry.selectSql));
+      const batchResults = await db.batch(selectStmts);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
+        const rawRows = extractD1Results(batchResults[i]);
+        out[entry.bindingName] = rawRows.map((r) => deserializeDbRow(entry, r));
+      }
+      return out;
+    },
+
+    async persist(ops) {
+      if (ops.length === 0) return;
+      const stmts: D1PreparedStatementLike[] = [];
+      for (const item of ops) {
+        const entry = resolved.get(item.table);
+        if (!entry) continue;
+        if (item.op === "delete") {
+          stmts.push(
+            db.prepare(entry.deleteSql).bind(toSqliteBindValue(item.key, entry.pkColumn)),
+          );
+        } else if ((item.op === "insert" || item.op === "update") && item.row) {
+          const params = serializeRowParams(entry, item.row, item.key);
+          stmts.push(db.prepare(entry.upsertSql).bind(...params));
+        }
+      }
+      if (stmts.length === 0) return;
+      const results = await db.batch(stmts);
+      for (const res of results) {
+        assertD1ResultOk(res);
+      }
+    },
+
+    async loadSubset(req) {
+      const entry = resolved.get(req.table);
+      if (!entry) return [];
+
+      const { sql, boundValues, selectedCols } = buildSqliteSubsetQuery(entry, req);
+      const stmt =
+        boundValues.length > 0
+          ? db.prepare(sql).bind(...boundValues)
+          : db.prepare(sql);
+      const res = await stmt.all<Record<string, unknown>>();
+      const rows = extractD1Results(res);
       if (!selectedCols) return rows.map((r) => deserializeDbRow(entry, r));
       const partialEntry: ResolvedSqliteTable = { ...entry, columns: selectedCols };
       return rows.map((r) => deserializeDbRow(partialEntry, r));

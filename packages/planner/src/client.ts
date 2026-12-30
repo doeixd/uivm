@@ -55,6 +55,7 @@ import {
   type ManualCollection,
 } from "./collections.js";
 import {
+  entriesEqual,
   getClientDerivedSnapshots,
   isDerivedValue,
   isDerivedView,
@@ -310,6 +311,8 @@ export interface MountedView<RowType = unknown> {
    * True when the view uses `.limit(K)` and more rows exist on the server beyond `windowLimit()`.
    */
   readonly hasMore: LiveValue<boolean>;
+  /** True while a foreground window expansion (`loadMore`) is awaiting server confirmation. */
+  readonly expanding?: LiveValue<boolean>;
   readonly result: Collection<any, string>;
   readonly tx: ClientTx;
   readonly watermark: bigint;
@@ -483,6 +486,11 @@ export interface IvmClient {
   enterPriorityScope(priority: Priority): PriorityScopeHandle;
   /** Acquire a ref-counted foreground hold for custom/router orchestration (returns idempotent release fn). */
   acquireForegroundHold(reason: string, priority?: Priority): () => void;
+  /** Returns true if a live foreground cut is already mounted for `(view, params)` (excludes unadopted preloads & parked warm cuts). */
+  hasForegroundCut(
+    view: AnyViewDef<any> | string,
+    params?: Params | ReactiveParamInput,
+  ): boolean;
   /**
    * Parks an active mounted view in the client's warm BFCache (Back/Forward cache)
    * for `ttlMs` (default 30s, bounded LRU `maxParked` default 12). While parked,
@@ -603,21 +611,8 @@ function sameValue(a: unknown, b: unknown): boolean {
   }
 }
 
-function entryEqual(a: Entry<unknown, unknown>, b: Entry<unknown, unknown>): boolean {
-  if (a._tag !== b._tag || a.waiting !== b.waiting) return false;
-  if (AsyncResult.isSuccess(a) && AsyncResult.isSuccess(b)) {
-    return sameValue(a.value, b.value);
-  }
-  if (AsyncResult.isFailure(a) && AsyncResult.isFailure(b)) {
-    if (a.cause !== b.cause) return false;
-    const aPrev = Option.isSome(a.previousSuccess) ? a.previousSuccess.value : undefined;
-    const bPrev = Option.isSome(b.previousSuccess) ? b.previousSuccess.value : undefined;
-    if ((aPrev === undefined) !== (bPrev === undefined)) return false;
-    if (aPrev && bPrev && !entryEqual(aPrev, bPrev)) return false;
-    return true;
-  }
-  return true;
-}
+const entryEqual = (a: Entry<unknown, unknown>, b: Entry<unknown, unknown>): boolean =>
+  entriesEqual(a, b, sameValue);
 
 const causeError = (cause: Cause.Cause<unknown>): unknown => {
   const found = Cause.findErrorOption(cause);
@@ -628,18 +623,27 @@ const causeError = (cause: Cause.Cause<unknown>): unknown => {
 };
 
 function canonicalParams(params: Params): string {
-  const normalize = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(normalize);
-    if (value && typeof value === "object") {
-      const out: Record<string, unknown> = {};
-      for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-        out[key] = normalize((value as Record<string, unknown>)[key]);
-      }
+  let firstKey: string | undefined;
+  let count = 0;
+  for (const k in params) {
+    if (++count > 1) break;
+    firstKey = k;
+  }
+  if (!count) return "{}";
+  const norm = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.some((x) => x && typeof x === "object") ? v.map(norm) : v;
+    if (v && typeof v === "object") {
+      const out: AnyRow = {};
+      for (const k of Object.keys(v as AnyRow).sort()) out[k] = norm((v as AnyRow)[k]);
       return out;
     }
-    return value;
+    return v;
   };
-  return JSON.stringify(normalize(params));
+  if (count === 1) {
+    const s = JSON.stringify(norm(params[firstKey!]));
+    return s === undefined ? "{}" : `{${JSON.stringify(firstKey!)}:${s}}`;
+  }
+  return JSON.stringify(norm(params));
 }
 
 function replaceDraft(draft: Record<string, any>, next: AnyRow): void {
@@ -685,6 +689,36 @@ function attemptTx(fn: () => any): TxResult {
     return txResultFromPromise(Promise.reject(error));
   }
 }
+
+const baseVersionOf = (meta: TableMeta | undefined, row: AnyRow | undefined): string | number | undefined =>
+  meta?.versionColumn && row && meta.versionColumn in row
+    ? (row[meta.versionColumn] as string | number)
+    : undefined;
+
+const watchReactive = (
+  resolve: () => Params,
+  initial: Params,
+  isStopped: () => boolean,
+  onChange: (next: Params) => void,
+): (() => void) => {
+  let lastCanon = canonicalParams(initial);
+  let scheduled = false;
+  return observeReactive(() => {
+    if (isStopped()) return;
+    const canon = canonicalParams(resolve());
+    if (canon === lastCanon || scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (isStopped()) return;
+      const next = resolve();
+      const nextCanon = canonicalParams(next);
+      if (nextCanon === lastCanon) return;
+      lastCanon = nextCanon;
+      onChange(next);
+    });
+  });
+};
 
 const tableNameOf = (table: Table<any, any, any> | string): string =>
   typeof table === "string" ? table : getTableMeta(table).name;
@@ -895,6 +929,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   readonly count: LiveValue<number>;
   readonly loading: LiveValue<boolean>;
   readonly hasMore: LiveValue<boolean>;
+  readonly expanding: LiveValue<boolean>;
   readonly tx: ClientTx;
 
   values(): readonly RowType[] {
@@ -937,13 +972,16 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private readonly bufChanges: any[] = [];
   private readonly refreshSet = new Set<string>();
   private readonly orderCols: readonly string[] | null;
-  private waitingKeys: string[] | undefined;
+  private waitingKeys: readonly string[] | undefined;
   private orderVer = 0;
+  private cachedOrderedKeys: readonly string[] | undefined;
+  private cachedOrderVer = -1;
   private readonly listeners = new Set<(deltas: readonly Delta<RowType, unknown>[]) => void>();
   private readonly oneListeners = new Set<(entry: Entry<RowType, unknown> | undefined) => void>();
   private readonly countListeners = new Set<(count: number) => void>();
   private readonly loadingListeners = new Set<(loading: boolean) => void>();
   private readonly hasMoreListeners = new Set<(hasMore: boolean) => void>();
+  private readonly expandingListeners = new Set<(expanding: boolean) => void>();
   private lastOneEntry: Entry<RowType, unknown> | undefined;
   private lastCountValue = 0;
   private loadingValue = false;
@@ -960,6 +998,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private requestedLimit?: number;
   private serverHasMore = false;
   private hasConfirmedFrame = false;
+  private needsInitialReconcile = false;
   private inFlightWindowRequest = false;
   private inFlightPrefetchRequest = false;
   private windowRequestSeq = 0;
@@ -969,6 +1008,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private releasePaginationHold?: () => void;
   private paramWaiting = false;
   private awaitingParamFrame = false;
+  private awaitingFreshSnapshot = false;
   private lastWatermarkValue = 0n;
   private disposed = false;
   private applyingFrame = false;
@@ -1088,22 +1128,6 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         !!(this.sideMirrors.size + this.includeMirrors.size + this.extraMirrors.size);
     }
 
-    const buildPrivateParamRow = (
-      tableName: string,
-      key: string,
-      keyColumn: string,
-      initial: AnyRow,
-      params: Params,
-    ): AnyRow => {
-      const row: AnyRow = { ...initial, [keyColumn]: key };
-      for (const spec of this.plan.params) {
-        if (spec.table !== tableName) continue;
-        const vals = params[spec.key];
-        if (vals && vals.length > 0) row[spec.column] = vals[0];
-      }
-      return row;
-    };
-
     const bound: Record<string, Collection<any, any>> = {};
     for (const [key, tableDef] of Object.entries(view.tables) as Array<[string, AnyTableSource]>) {
       if (isComposableViewSource(tableDef)) {
@@ -1119,7 +1143,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         (key === "$params" || this.plan.params.some((s) => s.table === meta.name))
       ) {
         const sMeta = getSingletonMeta(tableDef);
-        const seedRow = buildPrivateParamRow(
+        const seedRow = this.buildPrivateParamRow(
           meta.name,
           sMeta.key,
           meta.keyColumn,
@@ -1293,27 +1317,14 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     );
     this.rows = rowsStream;
 
-    this.one = createLiveValue(
-      () => (this.disposed ? undefined : this.firstEntry()),
-      (listener) => {
-        this.oneListeners.add(listener);
-        return () => this.oneListeners.delete(listener);
-      },
-    );
-
-    this.count = createLiveValue(
-      () => (this.disposed ? 0 : this.exposed.size),
-      (listener) => {
-        this.countListeners.add(listener);
-        return () => this.countListeners.delete(listener);
-      },
-    );
+    const lv = <T>(read: () => T, fb: T, set: Set<(v: T) => void>) =>
+      createLiveValue<T>(() => (this.disposed ? fb : read()), (l) => (set.add(l), () => set.delete(l)));
+    this.one = lv(() => this.firstEntry(), undefined, this.oneListeners);
+    this.count = lv(() => this.exposed.size, 0, this.countListeners);
 
     const hydratedRoot = this.remote && client.isTableHydrated(this.rootMeta.name);
-    this.hasConfirmedFrame = !this.remote || hydratedRoot;
-    if (hydratedRoot && this.currentLimit !== undefined) {
-      this.confirmedLimit = this.currentLimit;
-    }
+    this.hasConfirmedFrame = !this.remote;
+    this.needsInitialReconcile = hydratedRoot;
     this.loadingValue = this.remote && !hydratedRoot;
     this.serverHasMore =
       this.currentLimit !== undefined && this.rootMirror.collection.size > this.currentLimit;
@@ -1321,21 +1332,11 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
     this.loading = sharedPhysical
       ? sharedPhysical.runtime.loading
-      : createLiveValue(
-          () => (this.disposed ? false : this.loadingValue),
-          (listener) => {
-            this.loadingListeners.add(listener);
-            return () => this.loadingListeners.delete(listener);
-          },
-        );
-
-    this.hasMore = createLiveValue(
-      () => (this.disposed ? false : this.hasMoreValue),
-      (listener) => {
-        this.hasMoreListeners.add(listener);
-        return () => this.hasMoreListeners.delete(listener);
-      },
-    );
+      : lv(() => this.loadingValue, false, this.loadingListeners);
+    this.hasMore = lv(() => this.hasMoreValue, false, this.hasMoreListeners);
+    this.expanding = sharedPhysical
+      ? sharedPhysical.runtime.expanding
+      : lv(() => this.inFlightWindowRequest, false, this.expandingListeners);
 
     this.tx = client.txFor(sharedPhysical ? sharedPhysical.runtime : this);
     this.currentParams = initialParams ?? client.computeParamsFor(view);
@@ -1372,6 +1373,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       },
       { includeInitialState: true },
     );
+
+    if (hydratedRoot && this.currentLimit !== undefined && this.result.size > this.currentLimit) {
+      this.syncVisibleCap();
+    }
 
     if (this.remote) {
       const planFingerprint = this.bypassCompiledPlan
@@ -1420,12 +1425,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       await Promise.all(
         (transaction.mutations ?? []).map((m: any) => {
           const effOp = (m.type ?? op) as "insert" | "update" | "delete";
-          const verCol = meta.versionColumn;
-          const orig = m.original as AnyRow | undefined;
-          const baseVersion =
-            verCol && effOp !== "insert" && orig && verCol in orig
-              ? (orig[verCol] as string | number)
-              : undefined;
+          const baseVersion = effOp !== "insert" ? baseVersionOf(meta, m.original as AnyRow | undefined) : undefined;
           return this.client.sendMutation(this, meta, {
             op: effOp,
             key: String(m.key),
@@ -1485,7 +1485,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   private resultRowKey(row: AnyRow): string {
     try {
-      const k = String(this.rootMeta.getKey(cleanRow(row)));
+      const k = String(this.rootMeta.getKey(row));
       if (k && k !== "undefined") return k;
     } catch {
       /* fall through */
@@ -1560,8 +1560,11 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   /** Ordered keys read directly from TanStack DB's incrementally maintained B-tree (no toArray). */
-  private orderedKeys(): string[] {
-    if (this.waitingKeys) return [...this.waitingKeys];
+  private orderedKeys(): readonly string[] {
+    if (this.waitingKeys) return this.waitingKeys;
+    if (this.cachedOrderedKeys !== undefined && this.cachedOrderVer === this.orderVer) {
+      return this.cachedOrderedKeys;
+    }
     const out: string[] = [];
     const seen = new Set<string>();
     for (const rawKey of this.result.keys()) {
@@ -1572,6 +1575,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         out.push(key);
       }
     }
+    this.cachedOrderedKeys = out;
+    this.cachedOrderVer = this.orderVer;
     return out;
   }
 
@@ -1606,7 +1611,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
    * Reconcile `this.exposed` to the top `this.currentLimit` ordered keys from `this.result`
    * when `prefetchMore()` has buffered extra rows ahead of the visible window.
    */
-  private syncVisibleCap(): void {
+  private syncVisibleCap(forceOrderDirty = false): void {
     if (this.disposed || this.awaitingParamFrame) return;
     const cap = this.currentLimit;
     if (cap === undefined) return;
@@ -1627,7 +1632,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
     }
     const deltas: Delta<RowType, unknown>[] = [];
-    let orderDirty = false;
+    let orderDirty = forceOrderDirty;
     for (const [key, old] of [...this.exposed]) {
       if (!visibleSet.has(key)) {
         this.exposed.delete(key);
@@ -1650,25 +1655,36 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.emitDeltas(deltas, true);
   }
 
-  /**
-   * Strict O(Δ) incremental reconciliation directly from TanStack DB's `subscribeChanges`
-   * deltas — zero `toArray` scans, zero sibling comparisons, zero order-array splices.
-   */
+  private unlinkKey(rKey: string, prev: unknown): string {
+    const key = this.rKey2Key.get(rKey) ?? (prev ? this.resultRowKey(prev as AnyRow) : rKey);
+    this.rKey2Key.delete(rKey);
+    if (this.key2RKey.get(key) === rKey) this.key2RKey.delete(key);
+    this.key2Root.delete(key);
+    return key;
+  }
+
+  private isOrderChange(raw: AnyRow | undefined, pv: AnyRow | undefined): boolean {
+    return (
+      this.orderCols === null ||
+      (Boolean(raw) &&
+        this.orderCols.length > 0 &&
+        (!pv || this.orderCols.some((c) => !(c in raw!) || !Object.is(pv[c], raw![c]))))
+    );
+  }
+
   private applyChanges(changes: readonly any[]): void {
     if (this.disposed || this.awaitingParamFrame || changes.length === 0) return;
     if (this.hasBufferedCap()) {
+      let forceOrderDirty = false;
       for (const change of changes) {
-        const rKey = String(change.key);
         if (change.type === "delete") {
-          const key =
-            this.rKey2Key.get(rKey) ??
-            (change.previousValue ? this.resultRowKey(change.previousValue as AnyRow) : rKey);
-          this.rKey2Key.delete(rKey);
-          if (this.key2RKey.get(key) === rKey) this.key2RKey.delete(key);
-          this.key2Root.delete(key);
+          this.unlinkKey(String(change.key), change.previousValue);
+          forceOrderDirty = true;
+        } else if (!forceOrderDirty && this.isOrderChange(change.value, change.previousValue)) {
+          forceOrderDirty = true;
         }
       }
-      this.syncVisibleCap();
+      this.syncVisibleCap(forceOrderDirty);
       return;
     }
     const deltas: Delta<RowType, unknown>[] = [];
@@ -1677,12 +1693,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     for (const change of changes) {
       const rKey = String(change.key);
       if (change.type === "delete") {
-        const key =
-          this.rKey2Key.get(rKey) ??
-          (change.previousValue ? this.resultRowKey(change.previousValue as AnyRow) : rKey);
-        this.rKey2Key.delete(rKey);
-        if (this.key2RKey.get(key) === rKey) this.key2RKey.delete(key);
-        this.key2Root.delete(key);
+        const key = this.unlinkKey(rKey, change.previousValue);
         const old = this.exposed.get(key);
         if (!old) continue;
         this.exposed.delete(key);
@@ -1701,14 +1712,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
       const entry = this.buildEntry(key, raw, rootKey);
       const prev = this.exposed.get(key);
-      if (prev === undefined) {
-        orderDirty = true;
-      } else if (!orderDirty && this.orderCols !== null && this.orderCols.length > 0) {
-        const pv = change.previousValue as AnyRow | undefined;
-        if (!pv || this.orderCols.some((c) => !(c in raw) || !Object.is(pv[c], raw[c]))) {
-          orderDirty = true;
-        }
-      } else if (this.orderCols === null) {
+      if (prev === undefined || (!orderDirty && this.isOrderChange(raw, change.previousValue))) {
         orderDirty = true;
       }
 
@@ -1740,6 +1744,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     const deltas: Delta<RowType, unknown>[] = [];
     for (const key of targets) {
+      if (this.hasBufferedCap() && !this.exposed.has(key)) continue;
       const rKey = this.key2RKey.get(key) ?? key;
       const raw = (this.result.get(rKey) ?? this.result.get(key)) as AnyRow | undefined;
       if (!raw) continue;
@@ -1747,6 +1752,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       const entry = this.buildEntry(key, raw, rootKey);
       const prev = this.exposed.get(key);
       if (prev && entryEqual(prev, entry)) continue;
+      if (prev === undefined) this.orderVer++;
       this.exposed.set(key, entry);
       deltas.push({ path: [key], value: entry, weight: 1, clock: clock(this.lastWatermarkValue, 0) });
     }
@@ -1811,7 +1817,12 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   private sendParams(next: Params): void {
     this.currentParams = next;
     this.paramEpoch += 1;
+    this.releasePaginationHold?.();
+    this.releasePaginationHold = undefined;
     this.prefetchedLimit = undefined;
+    this.confirmedLimit = undefined;
+    this.requestedLimit = this.currentLimit;
+    this.setExpanding(false);
     this.inFlightPrefetchRequest = false;
     this.serverHasMore = false;
     if (this.client.hasForegroundLease(this.cutId)) {
@@ -1829,7 +1840,33 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       cutId: this.cutId,
       params: next,
       paramEpoch: this.paramEpoch,
-    });
+      ...(this.currentLimit !== undefined ? { limit: this.currentLimit } : {}),
+    } as any);
+  }
+
+  private buildPrivateParamRow(
+    tableName: string,
+    key: string,
+    keyColumn: string,
+    initial: AnyRow,
+    params: Params,
+  ): AnyRow {
+    const row: AnyRow = { ...initial, [keyColumn]: key };
+    for (const spec of this.plan.params) {
+      if (spec.table !== tableName) continue;
+      const vals = params[spec.key];
+      if (vals && vals.length > 0) row[spec.column] = vals[0];
+    }
+    return row;
+  }
+
+  private syncPrivateParams(params: Params): void {
+    const pm = this.privateParamsMirror;
+    if (pm) {
+      pm.manual.apply([
+        { type: "update", key: pm.key, value: this.buildPrivateParamRow(pm.tableName, pm.key, pm.keyColumn, pm.initial, params) },
+      ]);
+    }
   }
 
   applyLocalParams(): void {
@@ -1837,32 +1874,14 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (this.privateParamsMirror && !this.followLocalTables) return;
     const next = this.computeParams();
     if (canonicalParams(next) === canonicalParams(this.currentParams)) return;
-    if (this.privateParamsMirror) {
-      const pm = this.privateParamsMirror;
-      const nextRow: AnyRow = { ...pm.initial, [pm.keyColumn]: pm.key };
-      for (const spec of this.plan.params) {
-        if (spec.table !== pm.tableName) continue;
-        const vals = next[spec.key];
-        if (vals && vals.length > 0) nextRow[spec.column] = vals[0];
-      }
-      pm.manual.apply([{ type: "update", key: pm.key, value: nextRow }]);
-    }
+    this.syncPrivateParams(next);
     this.markWaiting();
     this.sendParams(next);
   }
 
   updateParams(params: Params): void {
     if (this.disposed || !this.remote) return;
-    if (this.privateParamsMirror) {
-      const pm = this.privateParamsMirror;
-      const nextRow: AnyRow = { ...pm.initial, [pm.keyColumn]: pm.key };
-      for (const spec of this.plan.params) {
-        if (spec.table !== pm.tableName) continue;
-        const vals = params[spec.key];
-        if (vals && vals.length > 0) nextRow[spec.column] = vals[0];
-      }
-      pm.manual.apply([{ type: "update", key: pm.key, value: nextRow }]);
-    }
+    this.syncPrivateParams(params);
     this.markWaiting();
     this.sendParams(params);
   }
@@ -1873,7 +1892,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (this.disposed) return;
     const frameEpoch = frame.paramEpoch ?? 0;
     const isEarlierEpoch = frameEpoch < this.paramEpoch;
-    if (isEarlierEpoch && !this.awaitingParamFrame) return;
+    if (isEarlierEpoch && (this.awaitingFreshSnapshot || !this.awaitingParamFrame)) return;
     this.lastWatermarkValue = frame.watermark;
     this.client.noteWatermark(frame.watermark);
     this.client.emitEvent({
@@ -1887,7 +1906,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (settledParam) {
       this.awaitingParamFrame = false;
       this.paramWaiting = false;
-      this.waitingKeys = undefined;
+      this.waitingKeys = this.cachedOrderedKeys = undefined;
     }
 
     const rootOps = new Map<string, FrameOp>();
@@ -1945,11 +1964,42 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
     }
 
+    const shouldReconcile = this.needsInitialReconcile && !isEarlierEpoch;
+    if (shouldReconcile) {
+      this.needsInitialReconcile = false;
+    }
+
     this.applyingFrame = true;
     try {
       applyMirrorOps(this.rootMirror, rootOps);
       for (const [alias, ops] of sideOps) applyMirrorOps(this.aliasSideMirror.get(alias), ops);
       for (const [field, ops] of includeOps) applyMirrorOps(this.fieldInclude.get(field)?.mirror, ops);
+      if (shouldReconcile) {
+        const presentByMirror = new Map<ManualCollection, Set<string>>();
+        const recordPresent = (mirror: ManualCollection | undefined, ops: Map<string, FrameOp>) => {
+          if (!mirror) return;
+          let set = presentByMirror.get(mirror);
+          if (!set) presentByMirror.set(mirror, (set = new Set()));
+          for (const [key, op] of ops) {
+            if (op.weight >= 0 && op.insert !== undefined) set.add(key);
+          }
+        };
+        recordPresent(this.rootMirror, rootOps);
+        for (const [alias, ops] of sideOps) recordPresent(this.aliasSideMirror.get(alias), ops);
+        for (const [field, ops] of includeOps) recordPresent(this.fieldInclude.get(field)?.mirror, ops);
+        for (const mirror of this.allMirrors()) {
+          const present = presentByMirror.get(mirror);
+          const removals: Array<{ readonly type: "delete"; readonly key: string }> = [];
+          for (const row of mirror.collection.toArray as AnyRow[]) {
+            if (row.$hasPendingWrites === true) continue;
+            const key = String(mirror.meta.getKey(row));
+            if (!present || !present.has(key)) {
+              removals.push({ type: "delete", key });
+            }
+          }
+          if (removals.length > 0) mirror.apply(removals);
+        }
+      }
     } finally {
       this.applyingFrame = false;
     }
@@ -1957,6 +2007,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     if (!this.awaitingParamFrame) {
       if (this.bufChanges.length > 0) {
         this.applyChanges(this.bufChanges.splice(0));
+      }
+      if (this.currentLimit !== undefined && this.exposed.size < Math.min(this.currentLimit, this.result.size)) {
+        this.syncVisibleCap();
       }
       if (settledParam) this.clearWaiting();
       if (this.refreshSet.size > 0) {
@@ -1967,33 +2020,25 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
 
     if (!isEarlierEpoch) {
+      this.awaitingFreshSnapshot = false;
       this.hasConfirmedFrame = true;
       if (settledParam) {
         this.releaseParamHold?.();
         this.releaseParamHold = undefined;
       }
       if (frame.windowReady) {
-        this.confirmedLimit = frame.windowReady.appliedLimit;
-        this.serverHasMore = frame.windowReady.hasMore;
+        const wr = frame.windowReady;
+        this.confirmedLimit = wr.appliedLimit;
+        this.serverHasMore = wr.hasMore;
         this.setHasMore(this.computeEffectiveHasMore());
-        const reachedReq =
-          this.requestedLimit === undefined ||
-          frame.windowReady.appliedLimit >= this.requestedLimit ||
-          frame.windowReady.exhausted === true ||
-          frame.windowReady.hasMore === false;
-        const reachedVisible =
-          this.currentLimit === undefined ||
-          frame.windowReady.appliedLimit >= this.currentLimit ||
-          frame.windowReady.exhausted === true ||
-          frame.windowReady.hasMore === false;
-        if (reachedVisible) {
-          this.inFlightWindowRequest = false;
-          this.releaseSubscribeHold?.();
-          this.releaseSubscribeHold = undefined;
-          this.releasePaginationHold?.();
-          this.releasePaginationHold = undefined;
+        const done = wr.exhausted === true || wr.hasMore === false;
+        const reached = (lim: number | undefined) =>
+          done || (lim === undefined ? !this.inFlightWindowRequest : wr.appliedLimit >= lim);
+        if (reached(this.currentLimit)) {
+          this.setExpanding(false);
+          this.clearHolds(false);
         }
-        if (reachedReq) {
+        if (reached(this.requestedLimit)) {
           this.inFlightPrefetchRequest = false;
         }
       } else {
@@ -2003,14 +2048,16 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
           this.serverHasMore = this.rootMirror.collection.size > (this.prefetchedLimit ?? this.currentLimit);
         }
         this.setHasMore(this.computeEffectiveHasMore());
-        if (this.confirmedLimit === undefined && this.currentLimit !== undefined) {
-          this.confirmedLimit = this.currentLimit;
-        }
-        if (!this.inFlightWindowRequest) {
-          this.releaseSubscribeHold?.();
-          this.releaseSubscribeHold = undefined;
-          this.releasePaginationHold?.();
-          this.releasePaginationHold = undefined;
+        const unsupported = this.client.isScheduledWindowsUnsupported();
+        if (!this.inFlightWindowRequest || unsupported) {
+          this.setExpanding(false);
+          if (unsupported) {
+            this.inFlightPrefetchRequest = false;
+            this.confirmedLimit = this.requestedLimit ?? this.currentLimit;
+          } else if (!this.inFlightPrefetchRequest) {
+            this.confirmedLimit = this.requestedLimit ?? this.currentLimit;
+          }
+          this.clearHolds(false);
         }
       }
       const targetRows = this.currentLimit ?? this.plan.server.limit?.count;
@@ -2026,10 +2073,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
   }
 
-  private setLoading(next: boolean): void {
-    if (this.loadingValue === next) return;
-    this.loadingValue = next;
-    for (const l of [...this.loadingListeners]) {
+  private notifyBool(set: ReadonlySet<(v: boolean) => void>, next: boolean): void {
+    for (const l of [...set]) {
       try {
         l(next);
       } catch {
@@ -2038,16 +2083,40 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
   }
 
+  private setLoading(next: boolean): void {
+    if (this.loadingValue === next) return;
+    this.loadingValue = next;
+    this.notifyBool(this.loadingListeners, next);
+  }
+
   private setHasMore(next: boolean): void {
     if (this.hasMoreValue === next) return;
     this.hasMoreValue = next;
-    for (const l of [...this.hasMoreListeners]) {
-      try {
-        l(next);
-      } catch {
-        /* ignore */
-      }
+    this.notifyBool(this.hasMoreListeners, next);
+  }
+
+  private setExpanding(next: boolean): void {
+    if (this.inFlightWindowRequest === next) return;
+    this.inFlightWindowRequest = next;
+    this.notifyBool(this.expandingListeners, next);
+  }
+
+  private clearHolds(all = true): void {
+    this.releaseSubscribeHold?.();
+    this.releaseSubscribeHold = undefined;
+    this.releasePaginationHold?.();
+    this.releasePaginationHold = undefined;
+    if (all) {
+      this.releaseParamHold?.();
+      this.releaseParamHold = undefined;
     }
+  }
+
+  onOffline(): void {
+    this.releasePaginationHold?.();
+    this.releasePaginationHold = undefined;
+    this.setExpanding(false);
+    this.inFlightPrefetchRequest = false;
   }
 
   // ---- rejections ---------------------------------------------------------
@@ -2088,11 +2157,16 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     return out;
   }
 
-  seedFromHydration(tables: ReadonlyMap<string, ReadonlyArray<AnyRow>>): void {
+  seedFromHydration(
+    tables: ReadonlyMap<string, ReadonlyArray<AnyRow>>,
+    options?: { readonly hasMore?: boolean },
+  ): void {
     if (this.disposed || this.awaitingParamFrame) return;
+    let populated = false;
     for (const mirror of this.allMirrors()) {
       const rows = tables.get(mirror.meta.name);
       if (!rows) continue;
+      populated = true;
       const nextKeys = new Set(rows.map((row) => String(mirror.meta.getKey(row))));
       const changes: Array<
         | { readonly type: "insert" | "update"; readonly key: string; readonly value: AnyRow }
@@ -2108,32 +2182,51 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
       if (changes.length) mirror.apply(changes);
     }
+    if (populated && !this.hasConfirmedFrame) {
+      this.needsInitialReconcile = true;
+    }
+    if (this.currentLimit !== undefined && this.result.size > this.currentLimit) {
+      this.syncVisibleCap();
+    }
+    if (options?.hasMore !== undefined) {
+      this.serverHasMore = options.hasMore;
+      this.setHasMore(this.computeEffectiveHasMore());
+    }
     if (tables.has(this.rootMeta.name)) {
       this.setLoading(false);
     }
   }
 
+  private sendLimit(limit: number, priority: Priority = "user-visible", requestId = ++this.windowRequestSeq): void {
+    sendSafe(this.client.transport, {
+      type: "setLimit",
+      cutId: this.cutId,
+      limit,
+      paramEpoch: this.paramEpoch,
+      requestId,
+      priority,
+    });
+  }
+
   prefetchMore(delta: number): void {
-    if (this.disposed || !this.remote || !Number.isFinite(delta) || delta <= 0) return;
+    if (this.disposed || !this.remote || !this.client.isOnline || !Number.isFinite(delta) || delta <= 0) return;
     const base = this.currentLimit ?? this.exposed.size;
     const target = base + Math.floor(delta);
     const alreadyRequested = this.prefetchedLimit ?? this.currentLimit ?? 0;
     if (target <= alreadyRequested) return;
-    if (!this.serverHasMore && this.hasConfirmedFrame && this.confirmedLimit !== undefined && this.confirmedLimit >= alreadyRequested) {
+    if (
+      !this.awaitingParamFrame &&
+      !this.serverHasMore &&
+      this.hasConfirmedFrame &&
+      this.confirmedLimit !== undefined &&
+      this.confirmedLimit >= alreadyRequested
+    ) {
       return;
     }
     this.prefetchedLimit = target;
     this.requestedLimit = Math.max(this.requestedLimit ?? 0, target);
     this.inFlightPrefetchRequest = true;
-    const reqId = ++this.windowRequestSeq;
-    sendSafe(this.client.transport, {
-      type: "setLimit",
-      cutId: this.cutId,
-      limit: target,
-      paramEpoch: this.paramEpoch,
-      requestId: reqId,
-      priority: "user-visible",
-    });
+    this.sendLimit(target);
   }
 
   loadMore(delta: number): void {
@@ -2142,49 +2235,41 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     const nextLimit = base + Math.floor(delta);
     this.currentLimit = nextLimit;
 
-    // Reveal any rows already buffered by `prefetchMore()` synchronously (0ms!).
-    if (this.prefetchedLimit !== undefined) {
-      this.syncVisibleCap();
-      if (this.currentLimit >= this.prefetchedLimit) {
-        this.prefetchedLimit = undefined;
-      }
+    // Reveal any buffered rows synchronously whenever currentLimit increases.
+    this.syncVisibleCap();
+    if (this.prefetchedLimit !== undefined && this.currentLimit >= this.prefetchedLimit) {
+      this.prefetchedLimit = undefined;
     }
 
     // If `prefetchMore()` already confirmed `nextLimit` (or exhausted the server), zero wire round-trip needed!
     const alreadyConfirmed =
-      (this.confirmedLimit !== undefined && this.confirmedLimit >= nextLimit) ||
-      (!this.serverHasMore && !this.inFlightPrefetchRequest && this.hasConfirmedFrame);
+      !this.awaitingParamFrame &&
+      ((this.confirmedLimit !== undefined && this.confirmedLimit >= nextLimit) ||
+        (!this.serverHasMore && !this.inFlightPrefetchRequest && this.hasConfirmedFrame));
     if (alreadyConfirmed) {
       this.setHasMore(this.computeEffectiveHasMore());
       return;
     }
 
-    // If an in-flight `prefetchMore()` already requested >= `nextLimit`, promote it to foreground
-    // without restarting a duplicate server request (preserves all hover lead time!).
-    if (this.inFlightPrefetchRequest && (this.requestedLimit ?? 0) >= nextLimit) {
-      this.inFlightWindowRequest = true;
+    const beginExpand = () => {
+      if (!this.client.isOnline) return this.setExpanding(false);
+      this.setExpanding(true);
       if (this.client.hasForegroundLease(this.cutId)) {
         this.releasePaginationHold?.();
         this.releasePaginationHold = this.client.acquireForegroundHold("pagination", "user-visible");
       }
+    };
+
+    // If an in-flight `prefetchMore()` already requested >= `nextLimit`, promote it to foreground
+    // without restarting a duplicate server request (preserves all hover lead time!).
+    if (this.inFlightPrefetchRequest && (this.requestedLimit ?? 0) >= nextLimit) {
+      if (this.client.isOnline) beginExpand();
       return;
     }
 
     this.requestedLimit = Math.max(this.requestedLimit ?? 0, nextLimit);
-    this.inFlightWindowRequest = true;
-    const reqId = ++this.windowRequestSeq;
-    if (this.client.hasForegroundLease(this.cutId)) {
-      this.releasePaginationHold?.();
-      this.releasePaginationHold = this.client.acquireForegroundHold("pagination", "user-visible");
-    }
-    sendSafe(this.client.transport, {
-      type: "setLimit",
-      cutId: this.cutId,
-      limit: nextLimit,
-      paramEpoch: this.paramEpoch,
-      requestId: reqId,
-      priority: "user-visible",
-    });
+    beginExpand();
+    this.sendLimit(nextLimit);
   }
 
   windowLimit(): number | undefined {
@@ -2204,17 +2289,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   requestWindowLimit(limit: number, requestId: number, priority: Priority): void {
     if (this.disposed || !this.remote) return;
-    this.currentLimit = limit;
-    this.requestedLimit = limit;
-    this.inFlightWindowRequest = true;
-    sendSafe(this.client.transport, {
-      type: "setLimit",
-      cutId: this.cutId,
-      limit,
-      paramEpoch: this.paramEpoch,
-      requestId,
-      priority,
-    });
+    this.currentLimit = limit > 0 ? limit : undefined;
+    this.requestedLimit = limit > 0 ? limit : undefined;
+    this.setExpanding(true);
+    this.sendLimit(limit, priority, requestId);
   }
 
   sendPriority(priority: Priority): void {
@@ -2242,62 +2320,51 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     if (this.remote) {
       this.sendPriority("user-visible");
-      if (options.declaredLimit !== undefined && !options.exhausted) {
+      const supportsWindowed = !this.client.isScheduledWindowsUnsupported();
+      let needSubscribeHold = !this.hasConfirmedFrame;
+
+      if (options.declaredLimit !== undefined) {
         const alreadyRequested =
           options.requestedLimit ?? this.requestedLimit ?? this.confirmedLimit ?? 0;
-        if (alreadyRequested < options.declaredLimit) {
+        const effectiveWindow = options.exhausted
+          ? (this.currentLimit ?? 0)
+          : alreadyRequested;
+        if (effectiveWindow < options.declaredLimit) {
           this.currentLimit = options.declaredLimit;
           this.requestedLimit = options.declaredLimit;
-          this.inFlightWindowRequest = true;
-          this.releaseSubscribeHold?.();
-          this.releaseSubscribeHold = this.client.acquireForegroundHold(
-            "foreground-subscribe",
-            "user-visible",
-          );
-          const reqId = ++this.windowRequestSeq;
-          sendSafe(this.client.transport, {
-            type: "setLimit",
-            cutId: this.cutId,
-            limit: options.declaredLimit,
-            paramEpoch: this.paramEpoch,
-            requestId: reqId,
-            priority: "user-visible",
-          });
+          if (!options.exhausted) {
+            if (supportsWindowed) this.setExpanding(true);
+            needSubscribeHold = true;
+          }
+          this.sendLimit(options.declaredLimit);
         } else if (
-          !this.hasConfirmedFrame ||
-          (this.confirmedLimit !== undefined && this.confirmedLimit < options.declaredLimit)
+          !options.exhausted &&
+          (!this.hasConfirmedFrame ||
+            (this.confirmedLimit !== undefined && this.confirmedLimit < options.declaredLimit))
         ) {
           this.currentLimit = options.declaredLimit;
           this.requestedLimit = options.declaredLimit;
-          this.inFlightWindowRequest = true;
-          this.releaseSubscribeHold?.();
-          this.releaseSubscribeHold = this.client.acquireForegroundHold(
-            "foreground-subscribe",
-            "user-visible",
-          );
+          if (this.inFlightWindowRequest && !supportsWindowed) {
+            this.setExpanding(false);
+          }
+          needSubscribeHold = true;
         }
-      } else if (
-        options.declaredLimit === undefined &&
-        !options.exhausted &&
-        this.currentLimit !== undefined
-      ) {
+      } else if (this.currentLimit !== undefined) {
         this.currentLimit = undefined;
         this.requestedLimit = undefined;
-        this.inFlightWindowRequest = true;
+        if (!options.exhausted) {
+          if (supportsWindowed) this.setExpanding(true);
+          needSubscribeHold = true;
+        }
+        this.sendLimit(0);
+      }
+
+      if (needSubscribeHold) {
         this.releaseSubscribeHold?.();
         this.releaseSubscribeHold = this.client.acquireForegroundHold(
           "foreground-subscribe",
           "user-visible",
         );
-        const reqId = ++this.windowRequestSeq;
-        sendSafe(this.client.transport, {
-          type: "setLimit",
-          cutId: this.cutId,
-          limit: 0,
-          paramEpoch: this.paramEpoch,
-          requestId: reqId,
-          priority: "user-visible",
-        });
       }
     }
     if (
@@ -2354,11 +2421,19 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   getConfirmedMeta(): {
     readonly confirmedLimit?: number;
+    readonly requestedLimit?: number;
     readonly hasMore: boolean;
     readonly exhausted: boolean;
   } {
+    const effectiveRequestedLimit =
+      this.requestedLimit !== undefined && this.currentLimit !== undefined
+        ? Math.max(this.requestedLimit, this.currentLimit)
+        : (this.requestedLimit ?? this.currentLimit);
     return {
       ...(this.confirmedLimit !== undefined ? { confirmedLimit: this.confirmedLimit } : {}),
+      ...(effectiveRequestedLimit !== undefined
+        ? { requestedLimit: effectiveRequestedLimit }
+        : {}),
       hasMore: this.hasMoreValue,
       exhausted: !this.hasMoreValue && this.hasConfirmedFrame,
     };
@@ -2366,6 +2441,21 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   resetForSession(): void {
     if (this.disposed || !this.remote) return;
+    this.clearHolds();
+    this.awaitingParamFrame = false;
+    this.paramWaiting = false;
+    this.waitingKeys = this.cachedOrderedKeys = undefined;
+    this.needsInitialReconcile = false;
+    this.includeRefs.clear();
+    this.setExpanding(false);
+    this.inFlightPrefetchRequest = false;
+    this.prefetchedLimit = undefined;
+    this.currentLimit = this.plan.server.limit?.count;
+    this.hasConfirmedFrame = false;
+    this.confirmedLimit = undefined;
+    this.requestedLimit = this.currentLimit;
+    this.serverHasMore = false;
+    this.setHasMore(false);
     this.applyingFrame = true;
     try {
       for (const mirror of this.allMirrors()) {
@@ -2380,9 +2470,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     }
     this.rejections.clear();
     this.pendingKeys.clear();
-    this.prefetchedLimit = undefined;
-    this.inFlightPrefetchRequest = false;
-    this.serverHasMore = false;
+    this.refreshSet.clear();
     if (this.bufChanges.length > 0) {
       this.applyChanges(this.bufChanges.splice(0));
     }
@@ -2392,8 +2480,25 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   resubscribe(): void {
     if (this.disposed || !this.remote) return;
+    this.clearHolds();
+    this.prefetchedLimit = undefined;
+    this.inFlightPrefetchRequest = false;
+    this.setExpanding(false);
+    this.confirmedLimit = undefined;
+    this.requestedLimit = this.currentLimit;
+    this.hasConfirmedFrame = false;
+    this.serverHasMore = false;
     this.paramEpoch += 1;
     this.awaitingParamFrame = true;
+    this.awaitingFreshSnapshot = true;
+    this.needsInitialReconcile = true;
+    this.includeRefs.clear();
+    if (this.client.hasForegroundLease(this.cutId)) {
+      this.releaseSubscribeHold = this.client.acquireForegroundHold(
+        "foreground-subscribe",
+        "user-visible",
+      );
+    }
     const planFingerprint = this.bypassCompiledPlan
       ? undefined
       : this.client.compiledPlanFingerprintFor(this.view.name);
@@ -2406,11 +2511,10 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       ...(planFingerprint ? { planFingerprint } : {}),
     });
     if (this.currentLimit !== undefined && this.currentLimit !== this.plan.server.limit?.count) {
-      sendSafe(this.client.transport, {
-        type: "setLimit",
-        cutId: this.cutId,
-        limit: this.currentLimit,
-      });
+      if (!this.client.isScheduledWindowsUnsupported()) {
+        this.setExpanding(true);
+      }
+      this.sendLimit(this.currentLimit);
     }
   }
 
@@ -2531,66 +2635,21 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   attachReactiveParams(paramInput: ReactiveParamInput): void {
-    const specs = this.plan.params;
-    const resolveNow = (): Params => {
-      const base = this.computeParams();
-      const next: Record<string, readonly unknown[]> = { ...base };
-      for (const [k, raw] of Object.entries(paramInput)) {
-        const val = typeof raw === "function" ? (raw as () => unknown)() : raw;
-        const vals = val === undefined || val === null ? [] : Array.isArray(val) ? val : [val];
-        let matched = false;
-        for (const spec of specs) {
-          if (spec.key === k || spec.column === k) {
-            next[spec.key] = vals;
-            matched = true;
-          }
-        }
-        if (!matched) next[k] = vals;
-      }
-      return next;
-    };
-    let lastCanon = canonicalParams(this.currentParams);
-    let scheduled = false;
-    const apply = () => {
-      if (this.disposed) return;
-      const next = resolveNow();
-      const canon = canonicalParams(next);
-      if (canon === lastCanon) return;
-      lastCanon = canon;
-      if (this.privateParamsMirror) {
-        const pm = this.privateParamsMirror;
-        const nextRow: AnyRow = { ...pm.initial, [pm.keyColumn]: pm.key };
-        for (const spec of specs) {
-          if (spec.table !== pm.tableName) continue;
-          const vals = next[spec.key];
-          if (vals && vals.length > 0) nextRow[spec.column] = vals[0];
-        }
-        pm.manual.apply([{ type: "update", key: pm.key, value: nextRow }]);
-      }
-      this.updateParams(next);
-    };
-    this.paramObserverStop = observeReactive(() => {
-      const next = resolveNow();
-      const canon = canonicalParams(next);
-      if (canon === lastCanon) return;
-      if (scheduled) return;
-      scheduled = true;
-      queueMicrotask(() => {
-        scheduled = false;
-        apply();
-      });
-    });
+    this.paramObserverStop = watchReactive(
+      () => this.client.normalizeViewParams(this.view, paramInput),
+      this.currentParams,
+      () => this.disposed,
+      (next) => {
+        this.syncPrivateParams(next);
+        this.updateParams(next);
+      },
+    );
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.releaseSubscribeHold?.();
-    this.releaseSubscribeHold = undefined;
-    this.releaseParamHold?.();
-    this.releaseParamHold = undefined;
-    this.releasePaginationHold?.();
-    this.releasePaginationHold = undefined;
+    this.clearHolds();
     if (this.paramObserverStop) {
       try {
         this.paramObserverStop();
@@ -2627,8 +2686,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.countListeners.clear();
     this.loadingListeners.clear();
     this.hasMoreListeners.clear();
+    this.expandingListeners.clear();
     this.exposed.clear();
-    this.waitingKeys = undefined;
+    this.waitingKeys = this.cachedOrderedKeys = undefined;
     this.rKey2Key.clear();
     this.key2RKey.clear();
     this.key2Root.clear();
@@ -3468,6 +3528,38 @@ class ClientRuntime implements IvmClient {
     return this.foregroundCuts.has(cutId);
   }
 
+  isScheduledWindowsUnsupported(): boolean {
+    return this.scheduler.isScheduledWindowsUnsupported();
+  }
+
+  hasForegroundCut(
+    viewOrName: AnyViewDef<any> | string,
+    params?: Params | ReactiveParamInput,
+  ): boolean {
+    if (this.disposed) return false;
+    if (isDerivedView(viewOrName)) {
+      const bases = unwrapViewDefs(viewOrName);
+      return bases.length > 0 && bases.every((base) => this.hasForegroundCut(base, params));
+    }
+    const view =
+      typeof viewOrName === "string"
+        ? this.views.get(viewOrName)
+        : (this.views.get(viewOrName.name) ?? viewOrName);
+    if (!view || !("plan" in view)) return false;
+    const targetKey = this.preloadKey(view.name, this.normalizeViewParams(view, params));
+    for (const cutId of this.foregroundCuts) {
+      const runtime = this.mounts.get(cutId);
+      if (
+        runtime &&
+        runtime.view.name === view.name &&
+        this.preloadKey(runtime.view.name, runtime.params()) === targetKey
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   acquireForegroundHold(reason: string, priority: Priority = "user-visible"): () => void {
     return this.scheduler.acquireHold(reason, priority, false);
   }
@@ -3485,6 +3577,7 @@ class ClientRuntime implements IvmClient {
     this.activeMutationHolds.clear();
     for (const release of this.activeActionHolds.values()) release();
     this.activeActionHolds.clear();
+    for (const runtime of this.mounts.values()) runtime.onOffline();
   }
 
   private isUnadoptedPreload(runtime: MountRuntime): boolean {
@@ -3559,7 +3652,7 @@ class ClientRuntime implements IvmClient {
     return cv.planFingerprint;
   }
 
-  private normalizeViewParams(
+  normalizeViewParams(
     view: ViewDef<any, any>,
     rawParams?: Params | ReactiveParamInput,
     baseParams?: Params,
@@ -3638,11 +3731,23 @@ class ClientRuntime implements IvmClient {
     poolEntry: PhysicalPoolEntry,
     initialParams: Params,
     hadExplicitParams: boolean,
+    reactiveParams?: ReactiveParamInput,
   ): MountedView<RowType> {
     const isPhysical = view.name === physicalView.name;
     let attachedPool: PhysicalPoolEntry | undefined = poolEntry;
     let released = false;
     let orderVerOffset = 0;
+    let paramObserverStop: (() => void) | undefined;
+    const stopParamObserver = () => {
+      if (paramObserverStop) {
+        try {
+          paramObserverStop();
+        } catch {
+          /* ignore */
+        }
+        paramObserverStop = undefined;
+      }
+    };
 
     let delegate: MountRuntime<RowType>;
     if (isPhysical) {
@@ -3668,6 +3773,7 @@ class ClientRuntime implements IvmClient {
     const countListeners = new Set<(count: number) => void>();
     const loadingListeners = new Set<(loading: boolean) => void>();
     const hasMoreListeners = new Set<(hasMore: boolean) => void>();
+    const expandingListeners = new Set<(expanding: boolean) => void>();
 
     let unbindFns: Array<() => void> = [];
     const unbindDelegate = () => {
@@ -3681,36 +3787,14 @@ class ClientRuntime implements IvmClient {
     };
     const bindDelegate = (rt: MountRuntime<RowType>) => {
       unbindDelegate();
-      unbindFns.push(
-        rt.rows.subscribe((deltas) => {
-          if (released || rt !== delegate) return;
-          for (const l of [...rowListeners]) l(deltas);
-        }),
-      );
-      unbindFns.push(
-        rt.one.subscribe((v) => {
-          if (released || rt !== delegate) return;
-          for (const l of [...oneListeners]) l(v);
-        }),
-      );
-      unbindFns.push(
-        rt.count.subscribe((v) => {
-          if (released || rt !== delegate) return;
-          for (const l of [...countListeners]) l(v);
-        }),
-      );
-      unbindFns.push(
-        rt.loading.subscribe((v) => {
-          if (released || rt !== delegate) return;
-          for (const l of [...loadingListeners]) l(v);
-        }),
-      );
-      unbindFns.push(
-        rt.hasMore.subscribe((v) => {
-          if (released || rt !== delegate) return;
-          for (const l of [...hasMoreListeners]) l(v);
-        }),
-      );
+      const fwd = <T>(src: { subscribe(fn: (v: T) => void): () => void }, dst: Set<(v: T) => void>) =>
+        unbindFns.push(src.subscribe((v) => { if (!released && rt === delegate) for (const l of [...dst]) l(v); }));
+      fwd(rt.rows, rowListeners);
+      fwd(rt.one, oneListeners);
+      fwd(rt.count, countListeners);
+      fwd(rt.loading, loadingListeners);
+      fwd(rt.hasMore, hasMoreListeners);
+      fwd(rt.expanding, expandingListeners);
     };
     bindDelegate(delegate);
 
@@ -3722,6 +3806,7 @@ class ClientRuntime implements IvmClient {
       const prevCount = prevRuntime.count();
       const prevLoading = prevRuntime.loading();
       const prevHasMore = prevRuntime.hasMore();
+      const prevExpanding = prevRuntime.expanding();
       const prevOrderVer = (prevRuntime.rows as { orderVersion?: () => number }).orderVersion?.() ?? 0;
 
       unbindDelegate();
@@ -3757,24 +3842,13 @@ class ClientRuntime implements IvmClient {
           for (const l of [...oneListeners]) l(nextOne);
         }
       }
-      if (countListeners.size > 0) {
-        const nextCount = nextRuntime.count();
-        if (nextCount !== prevCount) {
-          for (const l of [...countListeners]) l(nextCount);
-        }
-      }
-      if (loadingListeners.size > 0) {
-        const nextLoading = nextRuntime.loading();
-        if (nextLoading !== prevLoading) {
-          for (const l of [...loadingListeners]) l(nextLoading);
-        }
-      }
-      if (hasMoreListeners.size > 0) {
-        const nextHasMore = nextRuntime.hasMore();
-        if (nextHasMore !== prevHasMore) {
-          for (const l of [...hasMoreListeners]) l(nextHasMore);
-        }
-      }
+      const emitIfChanged = <T>(dst: Set<(v: T) => void>, prev: T, next: T) => {
+        if (dst.size > 0 && next !== prev) for (const l of [...dst]) l(next);
+      };
+      emitIfChanged(countListeners, prevCount, nextRuntime.count());
+      emitIfChanged(loadingListeners, prevLoading, nextRuntime.loading());
+      emitIfChanged(hasMoreListeners, prevHasMore, nextRuntime.hasMore());
+      emitIfChanged(expandingListeners, prevExpanding, nextRuntime.expanding());
     };
 
     const fallbackToDynamic = () => {
@@ -3817,14 +3891,7 @@ class ClientRuntime implements IvmClient {
       );
       this.mounts.set(dedicatedCutId, dedicated);
       this.notifyStatus();
-      this.emitEvent({
-        type: "cut:mount",
-        cutId: dedicatedCutId,
-        view: view.name,
-        params: dedicated.params(),
-        plan: view.plan,
-        fromPreload: false,
-      });
+      this.emitMountEvent(dedicated, false);
       switchDelegate(dedicated);
       if (oldAdapter) {
         this.mergedAdapters.delete(oldAdapter);
@@ -3833,9 +3900,11 @@ class ClientRuntime implements IvmClient {
       releasePoolRef(false);
     };
 
-    const disposeHandle = () => {
+    const releaseHandle = (ttlMs = 0, maxParked = 12) => {
       if (released) return;
+      const allowPark = !this.disposed && ttlMs > 0;
       released = true;
+      stopParamObserver();
       this.activeManagedControllers.delete(controller);
       unbindDelegate();
       rowListeners.clear();
@@ -3843,46 +3912,22 @@ class ClientRuntime implements IvmClient {
       countListeners.clear();
       loadingListeners.clear();
       hasMoreListeners.clear();
+      expandingListeners.clear();
       if (attachedPool) {
         if (!isPhysical) {
           this.mergedAdapters.delete(delegate);
           delegate.dispose();
         }
-        releasePoolRef(false);
-      } else {
-        delegate.dispose();
-      }
-    };
-
-    const parkHandle = (ttlMs: number, maxParked: number) => {
-      if (released) return;
-      if (this.disposed || ttlMs <= 0) {
-        disposeHandle();
-        return;
-      }
-      released = true;
-      this.activeManagedControllers.delete(controller);
-      unbindDelegate();
-      rowListeners.clear();
-      oneListeners.clear();
-      countListeners.clear();
-      loadingListeners.clear();
-      hasMoreListeners.clear();
-      if (attachedPool) {
-        if (!isPhysical) {
-          this.mergedAdapters.delete(delegate);
-          delegate.dispose();
-        }
-        releasePoolRef(true, ttlMs, maxParked);
-      } else if (this.mounts.has(delegate.cutId)) {
+        releasePoolRef(allowPark, ttlMs, maxParked);
+      } else if (allowPark && this.mounts.has(delegate.cutId)) {
         this.parkRuntime(delegate, ttlMs, maxParked);
       } else {
         delegate.dispose();
       }
     };
-
+    const disposeHandle = () => releaseHandle();
     const controller: ManagedMountController = {
-      park: parkHandle,
+      park: (ttlMs, maxParked) => releaseHandle(ttlMs, maxParked),
       dispose: disposeHandle,
     };
 
@@ -3928,34 +3973,13 @@ class ClientRuntime implements IvmClient {
       },
     );
 
-    const one = createLiveValue<Entry<RowType, unknown> | undefined>(
-      () => (released ? undefined : delegate.one()),
-      (l) => {
-        oneListeners.add(l);
-        return () => oneListeners.delete(l);
-      },
-    );
-    const count = createLiveValue<number>(
-      () => (released ? 0 : delegate.count()),
-      (l) => {
-        countListeners.add(l);
-        return () => countListeners.delete(l);
-      },
-    );
-    const loading = createLiveValue<boolean>(
-      () => (released ? false : delegate.loading()),
-      (l) => {
-        loadingListeners.add(l);
-        return () => loadingListeners.delete(l);
-      },
-    );
-    const hasMore = createLiveValue<boolean>(
-      () => (released ? false : delegate.hasMore()),
-      (l) => {
-        hasMoreListeners.add(l);
-        return () => hasMoreListeners.delete(l);
-      },
-    );
+    const lv = <T>(read: () => T, fb: T, set: Set<(v: T) => void>) =>
+      createLiveValue<T>(() => (released ? fb : read()), (l) => (set.add(l), () => set.delete(l)));
+    const one = lv(() => delegate.one(), undefined, oneListeners);
+    const count = lv(() => delegate.count(), 0, countListeners);
+    const loading = lv(() => delegate.loading(), false, loadingListeners);
+    const hasMore = lv(() => delegate.hasMore(), false, hasMoreListeners);
+    const expanding = lv(() => delegate.expanding(), false, expandingListeners);
 
     const handle: MountedView<RowType> = {
       get cutId() {
@@ -3970,6 +3994,7 @@ class ClientRuntime implements IvmClient {
       count,
       loading,
       hasMore,
+      expanding,
       get result() {
         return delegate.result;
       },
@@ -4037,6 +4062,15 @@ class ClientRuntime implements IvmClient {
             }
           : delegate.stats(),
     };
+
+    if (reactiveParams && Object.values(reactiveParams).some((v) => typeof v === "function")) {
+      paramObserverStop = watchReactive(
+        () => this.normalizeViewParams(view, reactiveParams),
+        initialParams,
+        () => released,
+        (next) => handle.updateParams(next),
+      );
+    }
 
     this.managedHandles.set(handle, controller);
     this.activeManagedControllers.add(controller);
@@ -4111,6 +4145,7 @@ class ClientRuntime implements IvmClient {
                 physicalView,
                 physInitialParams,
                 options?.params,
+                false,
               );
               if (adopted) {
                 this.seedLoadingRuntimeFromSettled(adopted);
@@ -4126,22 +4161,9 @@ class ClientRuntime implements IvmClient {
                   Boolean(options?.params),
                 );
                 this.foregroundCuts.add(physCutId);
-                if (
-                  options?.params &&
-                  Object.values(options.params).some((v) => typeof v === "function")
-                ) {
-                  physicalRuntime.attachReactiveParams(options.params);
-                }
                 this.mounts.set(physCutId, physicalRuntime);
                 this.notifyStatus();
-                this.emitEvent({
-                  type: "cut:mount",
-                  cutId: physCutId,
-                  view: physicalView.name,
-                  params: physicalRuntime.params(),
-                  plan: physicalView.plan,
-                  fromPreload: false,
-                });
+                this.emitMountEvent(physicalRuntime, false);
               }
               poolEntry = {
                 key: poolKey,
@@ -4161,6 +4183,7 @@ class ClientRuntime implements IvmClient {
               poolEntry,
               initialParams,
               Boolean(options?.params),
+              options?.params,
             );
           }
         }
@@ -4199,30 +4222,50 @@ class ClientRuntime implements IvmClient {
     }
     this.mounts.set(cutId, runtime);
     this.notifyStatus();
+    this.emitMountEvent(runtime, false);
+    return runtime;
+  }
+
+  private emitMountEvent(runtime: MountRuntime, fromPreload: boolean): void {
     this.emitEvent({
       type: "cut:mount",
-      cutId,
-      view: view.name,
+      cutId: runtime.cutId,
+      view: runtime.view.name,
       params: runtime.params(),
-      plan: view.plan,
-      fromPreload: false,
+      plan: runtime.view.plan,
+      fromPreload,
     });
-    return runtime;
   }
 
   private seedLoadingRuntimeFromSettled(runtime: MountRuntime): void {
     if (!runtime.loading.get()) return;
     const targetKey = this.preloadKey(runtime.view.name, runtime.params());
+    const targetLimit = runtime.windowLimit();
     for (const existing of this.mounts.values()) {
+      const cov = existing.coverage();
       if (
         existing !== runtime &&
+        !this.isUnadoptedPreload(existing) &&
         existing.view.name === runtime.view.name &&
         !existing.loading.get() &&
+        cov.complete &&
+        !cov.partial &&
+        existing.windowLimit() === targetLimit &&
         this.preloadKey(existing.view.name, existing.params()) === targetKey
       ) {
         const snap = existing.snapshotConfirmedTables();
+        if (targetLimit !== undefined && existing.confirmedRowCount() > targetLimit) {
+          const rName = existing.rootMeta.name;
+          const rows = snap[rName];
+          if (rows) {
+            const vis = new Set(existing.rows.keys().slice(0, targetLimit));
+            snap[rName] = rows.filter((r) => vis.has(String(existing.rootMeta.getKey(r))));
+          }
+        }
         if (Object.keys(snap).length > 0) {
-          runtime.seedFromHydration(new Map(Object.entries(snap)));
+          runtime.seedFromHydration(new Map(Object.entries(snap)), {
+            hasMore: existing.hasMore.get(),
+          });
         }
         break;
       }
@@ -4233,76 +4276,52 @@ class ClientRuntime implements IvmClient {
     view: ViewDef<any, any>,
     normalizedParams: Params,
     rawParamInput?: ReactiveParamInput,
+    attachReactive = true,
   ): MountRuntime | undefined {
-    // 1. Check scheduled warming & parked LRU warm cuts first
-    const schedOutcome = this.scheduler.adoptForMount(view, normalizedParams);
-    if (schedOutcome.kind === "adopted-runtime") {
-      const runtime = schedOutcome.runtime as MountRuntime;
+    const requirePrivateParamsMirror =
+      rawParamInput !== undefined && view.plan.params.length > 0;
+    const declaredLimit = view.plan.server.limit?.count;
+    const adopt = (
+      runtime: MountRuntime,
+      meta: { readonly confirmedLimit?: number; readonly requestedLimit?: number; readonly exhausted?: boolean },
+    ): MountRuntime => {
       this.foregroundCuts.add(runtime.cutId);
       runtime.promoteToForeground({
-        ...(view.plan.server.limit?.count !== undefined
-          ? { declaredLimit: view.plan.server.limit.count }
-          : {}),
-        ...(schedOutcome.confirmedLimit !== undefined
-          ? { confirmedLimit: schedOutcome.confirmedLimit }
-          : {}),
-        ...(schedOutcome.requestedLimit !== undefined
-          ? { requestedLimit: schedOutcome.requestedLimit }
-          : {}),
-        exhausted: schedOutcome.exhausted,
+        ...(declaredLimit !== undefined ? { declaredLimit } : {}),
+        ...(meta.confirmedLimit !== undefined ? { confirmedLimit: meta.confirmedLimit } : {}),
+        ...(meta.requestedLimit !== undefined ? { requestedLimit: meta.requestedLimit } : {}),
+        exhausted: meta.exhausted,
         followLocalTables: !rawParamInput,
-        ...(rawParamInput ? { reactiveParams: rawParamInput } : {}),
+        ...(attachReactive && rawParamInput ? { reactiveParams: rawParamInput } : {}),
       });
-      this.emitEvent({
-        type: "cut:mount",
-        cutId: runtime.cutId,
-        view: view.name,
-        params: runtime.params(),
-        plan: view.plan,
-        fromPreload: true,
-      });
+      this.emitMountEvent(runtime, true);
       return runtime;
+    };
+
+    const schedOutcome = this.scheduler.adoptForMount(view, normalizedParams, {
+      requirePrivateParamsMirror,
+    });
+    if (schedOutcome.kind === "adopted-runtime") {
+      return adopt(schedOutcome.runtime as MountRuntime, schedOutcome);
     }
     if (schedOutcome.kind === "promoted-queued") {
-      // Queued speculative job was promoted before subscribing; fall through so mount issues ONE foreground subscribe.
       return undefined;
     }
 
-    // 2. Check legacy eager preloads (now supporting explicit normalized params too!)
     const key = this.preloadKey(view.name, normalizedParams);
     const preloaded = this.preloads.get(key);
     if (preloaded && !preloaded.adopted) {
-      const declaredLimit = view.plan.server.limit?.count;
+      if (requirePrivateParamsMirror && !preloaded.runtime.hasPrivateParamsMirror) {
+        return undefined;
+      }
       const preloadLimit = preloaded.runtime.windowLimit();
-      if (
-        declaredLimit !== undefined &&
-        preloadLimit !== undefined &&
-        preloadLimit > declaredLimit
-      ) {
+      if (declaredLimit !== undefined && preloadLimit !== undefined && preloadLimit > declaredLimit) {
         return undefined;
       }
       clearTimeout(preloaded.timer);
       preloaded.adopted = true;
       this.preloads.delete(key);
-      const runtime = preloaded.runtime;
-      this.foregroundCuts.add(runtime.cutId);
-      const meta = runtime.getConfirmedMeta();
-      runtime.promoteToForeground({
-        ...(declaredLimit !== undefined ? { declaredLimit } : {}),
-        ...(meta.confirmedLimit !== undefined ? { confirmedLimit: meta.confirmedLimit } : {}),
-        exhausted: meta.exhausted,
-        followLocalTables: !rawParamInput,
-        ...(rawParamInput ? { reactiveParams: rawParamInput } : {}),
-      });
-      this.emitEvent({
-        type: "cut:mount",
-        cutId: runtime.cutId,
-        view: view.name,
-        params: runtime.params(),
-        plan: view.plan,
-        fromPreload: true,
-      });
-      return runtime;
+      return adopt(preloaded.runtime, preloaded.runtime.getConfirmedMeta());
     }
 
     return undefined;
@@ -4717,10 +4736,7 @@ class ClientRuntime implements IvmClient {
     }
     const meta = this.resolveServerMeta(table);
     const prev = (meta ? this.findServerRow(meta, key) : undefined) ?? {};
-    const baseVersion =
-      meta?.versionColumn && meta.versionColumn in prev
-        ? (prev[meta.versionColumn] as string | number)
-        : undefined;
+    const baseVersion = baseVersionOf(meta, prev);
     return txResultFromPromise(
       this.sendMutation(undefined, tableNameOf(table), {
         op: "update",
@@ -4819,10 +4835,7 @@ class ClientRuntime implements IvmClient {
         const key = meta ? String(meta.getKey(cleaned)) : String(cleaned.id ?? "");
         const prevRow = readServerRow(name, key);
         const isUpdate = item.kind === "upsert" && prevRow !== undefined;
-        const baseVersion =
-          isUpdate && meta?.versionColumn && prevRow && meta.versionColumn in prevRow
-            ? (prevRow[meta.versionColumn] as string | number)
-            : undefined;
+        const baseVersion = isUpdate ? baseVersionOf(meta, prevRow) : undefined;
         writeStage(name, key, cleaned);
         wireOps.push({
           table: name,
@@ -4841,10 +4854,7 @@ class ClientRuntime implements IvmClient {
         }
       } else if (item.kind === "update") {
         const prevRow = readServerRow(name, item.key) ?? {};
-        const baseVersion =
-          meta?.versionColumn && meta.versionColumn in prevRow
-            ? (prevRow[meta.versionColumn] as string | number)
-            : undefined;
+        const baseVersion = baseVersionOf(meta, prevRow);
         const next = clean(item.fn(prevRow));
         writeStage(name, item.key, next);
         wireOps.push({
@@ -4859,11 +4869,7 @@ class ClientRuntime implements IvmClient {
           optimisticApplies.push(() => this.txUpdate(item.table, item.key, () => next, target.runtime));
         }
       } else {
-        const prevRow = readServerRow(name, item.key);
-        const baseVersion =
-          meta?.versionColumn && prevRow && meta.versionColumn in prevRow
-            ? (prevRow[meta.versionColumn] as string | number)
-            : undefined;
+        const baseVersion = baseVersionOf(meta, readServerRow(name, item.key));
         writeStage(name, item.key, null);
         wireOps.push({
           table: name,
@@ -4973,11 +4979,7 @@ class ClientRuntime implements IvmClient {
       return attemptTx(() => target.manual.collection.delete(key));
     }
     const meta = this.resolveServerMeta(table);
-    const prev = meta ? this.findServerRow(meta, key) : undefined;
-    const baseVersion =
-      meta?.versionColumn && prev && meta.versionColumn in prev
-        ? (prev[meta.versionColumn] as string | number)
-        : undefined;
+    const baseVersion = baseVersionOf(meta, meta ? this.findServerRow(meta, key) : undefined);
     return txResultFromPromise(
       this.sendMutation(undefined, tableNameOf(table), {
         op: "delete",
@@ -5377,6 +5379,10 @@ class ClientRuntime implements IvmClient {
       return;
     }
     if (frame.cutId === "@resync") {
+      this.scheduler.resetSession("resync");
+      for (const key of [...this.preloads.keys()]) {
+        this.cancelPreload(key);
+      }
       for (const runtime of [...this.mounts.values()]) {
         if (!this.isUnadoptedPreload(runtime)) runtime.resubscribe();
       }
@@ -5392,10 +5398,19 @@ class ClientRuntime implements IvmClient {
     this.scheduler.onFrameApplied(frame.cutId, frame);
   }
 
+  private ackMeta(delta: Delta<any, any>): { ok: boolean; conflict?: true; errorTag?: string } {
+    const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
+    if (ok || !AsyncResult.isFailure(delta.value)) return { ok };
+    const err = causeError(delta.value.cause as Cause.Cause<unknown>);
+    return {
+      ok,
+      ...(isIvmConflictError(err) ? { conflict: true as const } : {}),
+      ...(err && typeof err === "object" && "_tag" in err ? { errorTag: String((err as { _tag?: unknown })._tag) } : {}),
+    };
+  }
+
   private handleAck(frame: DeltaFrame): void {
-    if (frame.clientId !== undefined && frame.clientId !== this.clientInstanceId) {
-      return;
-    }
+    if (frame.clientId !== undefined && frame.clientId !== this.clientInstanceId) return;
     for (const delta of frame.deltas) {
       const seq = delta.ackClientSeq;
       if (seq === undefined) continue;
@@ -5406,30 +5421,20 @@ class ClientRuntime implements IvmClient {
       this.pendingAcks.delete(seq);
       if (pending.epoch !== this.sessionEpoch) continue;
       this.notifyStatus();
-      const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
-      let conflict = false;
-      let errorTag: string | undefined;
-      if (!ok && AsyncResult.isFailure(delta.value)) {
-        const err = causeError(delta.value.cause as Cause.Cause<unknown>);
-        conflict = isIvmConflictError(err);
-        if (err && typeof err === "object" && "_tag" in err) {
-          errorTag = String((err as { _tag?: unknown })._tag);
-        }
-      }
+      const meta = this.ackMeta(delta);
       this.emitEvent({
         type: "mutation:ack",
         clientSeq: seq,
         table: pending.table,
         op: pending.op,
         key: pending.key,
-        ok,
         watermark: frame.watermark,
-        ...(conflict ? { conflict: true } : {}),
-        ...(errorTag ? { errorTag } : {}),
+        ...meta,
       });
-      if (ok) {
-        pending.onSuccess?.((delta.value as AsyncResult.Success<unknown, unknown>).value);
-        pending.resolve((delta.value as AsyncResult.Success<unknown, unknown>).value);
+      if (meta.ok) {
+        const val = (delta.value as AsyncResult.Success<unknown, unknown>).value;
+        pending.onSuccess?.(val);
+        pending.resolve(val);
       } else if (AsyncResult.isFailure(delta.value)) {
         const cause = delta.value.cause as Cause.Cause<unknown>;
         pending.onReject?.(cause);
@@ -5441,9 +5446,7 @@ class ClientRuntime implements IvmClient {
   }
 
   private handleActionFrame(frame: DeltaFrame): void {
-    if (frame.clientId !== undefined && frame.clientId !== this.clientInstanceId) {
-      return;
-    }
+    if (frame.clientId !== undefined && frame.clientId !== this.clientInstanceId) return;
     this.noteWatermark(frame.watermark);
     for (const delta of frame.deltas) {
       const seq = delta.ackClientSeq;
@@ -5455,26 +5458,15 @@ class ClientRuntime implements IvmClient {
       this.pendingActions.delete(seq);
       if (pending.epoch !== this.sessionEpoch) continue;
       this.notifyStatus();
-      const ok = delta.weight === 1 && AsyncResult.isSuccess(delta.value);
-      let conflict = false;
-      let errorTag: string | undefined;
-      if (!ok && AsyncResult.isFailure(delta.value)) {
-        const err = causeError(delta.value.cause as Cause.Cause<unknown>);
-        conflict = isIvmConflictError(err);
-        if (err && typeof err === "object" && "_tag" in err) {
-          errorTag = String((err as { _tag?: unknown })._tag);
-        }
-      }
+      const meta = this.ackMeta(delta);
       this.emitEvent({
         type: "action:ack",
         clientSeq: seq,
         action: pending.action,
-        ok,
         watermark: frame.watermark,
-        ...(conflict ? { conflict: true } : {}),
-        ...(errorTag ? { errorTag } : {}),
+        ...meta,
       });
-      if (ok) {
+      if (meta.ok) {
         pending.resolve((delta.value as AsyncResult.Success<unknown, unknown>).value);
       } else if (AsyncResult.isFailure(delta.value)) {
         pending.reject(causeError(delta.value.cause as Cause.Cause<unknown>));

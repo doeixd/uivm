@@ -13,6 +13,30 @@ import {
 } from "./fragments.js";
 import { comments, filters, issues, pins, projects } from "./tables.js";
 
+const EMPTY_COUNT_MAP = new Map<string, number>();
+const countIndexCache = new WeakMap<readonly unknown[], Map<string, number>>();
+
+/**
+ * Memoizes a `key -> total` Map per aggregate snapshot array so mapping N rows
+ * against M grouped counts runs in O(N + M) instead of O(N · M).
+ */
+function indexCounts<
+  K extends string,
+  T extends Record<K, string> & { readonly total: unknown },
+>(rows: readonly T[], keyField: K): Map<string, number> {
+  if (rows.length === 0) return EMPTY_COUNT_MAP;
+  let map = countIndexCache.get(rows);
+  if (!map) {
+    map = new Map<string, number>();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      map.set(row[keyField], Number(row.total));
+    }
+    countIndexCache.set(rows, map);
+  }
+  return map;
+}
+
 /** All projects in the workspace (drives the sidebar + overview grid). */
 export const allProjectsView = view("allProjects", {
   from: { projects },
@@ -43,7 +67,7 @@ export const overviewProjectsView = view("overviewProjects", {
   with: { stats: projectStatsView },
   map: (project, { stats }) => ({
     ...project,
-    issueCount: Number(stats.find((s) => s.projectId === project.id)?.total ?? 0),
+    issueCount: indexCounts(stats, "projectId").get(project.id) ?? 0,
   }),
 });
 
@@ -100,9 +124,9 @@ export const filteredIssuesView = view("filteredIssues", {
   filter: (row, { filters: f }) => {
     if (f.status !== "all" && row.status !== f.status) return false;
     if (f.priority !== "all" && row.priority !== f.priority) return false;
-    if (f.search.trim()) {
+    if (f.search) {
       const q = f.search.trim().toLowerCase();
-      if (!row.title.toLowerCase().includes(q) && !row.key.toLowerCase().includes(q)) {
+      if (q && !row.title.toLowerCase().includes(q) && !row.key.toLowerCase().includes(q)) {
         return false;
       }
     }
@@ -110,7 +134,7 @@ export const filteredIssuesView = view("filteredIssues", {
   },
   map: (row, { commentCounts }) => ({
     ...row,
-    commentCount: Number(commentCounts.find((c) => c.issueId === row.id)?.total ?? 0),
+    commentCount: indexCounts(commentCounts, "issueId").get(row.id) ?? 0,
   }),
 });
 

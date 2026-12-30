@@ -364,12 +364,16 @@ function createSurface<
         }
         return mounted;
       };
+      const noop = () => {};
+      const def = (value: unknown): PropertyDescriptor => ({ value, enumerable: true, configurable: true, writable: true });
+      const bindNoop = <T extends object>(o: T, keys: string, extra?: PropertyDescriptorMap): T => {
+        const d: PropertyDescriptorMap = { dispose: def(noop), ...extra };
+        for (const k of keys.split(",")) if (typeof (o as any)[k] === "function") d[k] = def((o as any)[k].bind(o));
+        return Object.create(o, d);
+      };
       const wrapNoopDispose = <M extends MountedView<any>>(m: M): M =>
-        Object.create(m, {
-          rows: {
-            enumerable: true,
-            value: Object.create(m.rows, { dispose: { value() {} } }),
-          },
+        bindNoop(m, "loadMore,prefetchMore,updateParams,windowLimit,coverage,values,value,first,params,stats", {
+          rows: def(bindNoop(m.rows, "keys,get,entries,values,value,subscribe,orderVersion")),
         });
       try {
         const entries = Object.entries(requires.views ?? {}) as Array<[string, AnyViewDef<any>]>;
@@ -479,34 +483,21 @@ function createSurface<
     preload(client, options) {
       const cancels: Array<() => void> = [];
       const seen = new Set<string>();
-      for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<
-        [string, AnyViewDef<any>]
-      >) {
-        const viewParams = (options?.params as Record<string, Params> | undefined)?.[alias];
+      const add = (base: ViewDef<any, any>, p?: Params) => {
+        if (seen.has(base.name)) return;
+        seen.add(base.name);
+        cancels.push(
+          client.preload(base, p, options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : undefined),
+        );
+      };
+      for (const [alias, viewDef] of Object.entries(requires.views ?? {}) as Array<[string, AnyViewDef<any>]>) {
+        const vp = (options?.params as Record<string, Params> | undefined)?.[alias];
         for (const base of unwrapViewDefs(viewDef)) {
-          if (seen.has(base.name)) continue;
-          seen.add(base.name);
-          cancels.push(
-            client.preload(
-              base,
-              base === (isDerivedView(viewDef) ? viewDef.from : viewDef) ? viewParams : undefined,
-              options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : undefined,
-            ),
-          );
+          add(base, base === (isDerivedView(viewDef) ? viewDef.from : viewDef) ? vp : undefined);
         }
       }
       for (const valDef of Object.values(requires.values ?? {}) as DerivedValueDef<any, any, any>[]) {
-        for (const base of unwrapDerivedValueViews(valDef)) {
-          if (seen.has(base.name)) continue;
-          seen.add(base.name);
-          cancels.push(
-            client.preload(
-              base,
-              undefined,
-              options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : undefined,
-            ),
-          );
-        }
+        for (const base of unwrapDerivedValueViews(valDef)) add(base);
       }
       return () => {
         for (const cancel of cancels) cancel();

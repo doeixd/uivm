@@ -13,13 +13,17 @@ import {
   createClient,
   createInMemoryTransport,
   createMemoryUrlAdapter,
+  createOfflineTransport,
   createServer,
   defineDerivedView,
+  defineSurface,
   defineView,
+  hydrateClient,
   localSingleton,
   localTable,
   table,
   type ClientMessage,
+  type CompiledPlanBundle,
   type PreloadHandle,
   type SchedulerClock,
   type ServerMessage,
@@ -144,12 +148,15 @@ interface ControlledTransport {
   flushClientMessages(count?: number): void;
   flushServerFrames(count?: number): void;
   deliverCustomFrame(frame: DeltaFrame): void;
+  setStatus(status: string): void;
   idle(): Promise<void>;
 }
 
 function createControlledTransport(): ControlledTransport {
   const clientListeners = new Set<(m: any) => void>();
   const serverListeners = new Set<(m: any) => void>();
+  const statusListeners = new Set<(status: string) => void>();
+  let currentStatus = "open";
   const sentByClient: ClientMessage[] = [];
   const sentByServer: ServerMessage[] = [];
   const heldServerFrames: ServerMessage[] = [];
@@ -162,24 +169,32 @@ function createControlledTransport(): ControlledTransport {
     heldServerFrames,
     holdClientMessages: false,
     heldClientMessages,
-    client: {
-      send(message: ClientMessage | ServerMessage) {
-        const cm = message as ClientMessage;
-        sentByClient.push(cm);
-        if (ctrl.holdClientMessages) {
-          heldClientMessages.push(cm);
-          return;
-        }
-        queueMicrotask(() => {
-          for (const l of [...serverListeners]) l(cm);
-        });
+    client: Object.assign(
+      {
+        send(message: ClientMessage | ServerMessage) {
+          const cm = message as ClientMessage;
+          sentByClient.push(cm);
+          if (ctrl.holdClientMessages) {
+            heldClientMessages.push(cm);
+            return;
+          }
+          queueMicrotask(() => {
+            for (const l of [...serverListeners]) l(cm);
+          });
+        },
+        onMessage(listener: (m: any) => void) {
+          clientListeners.add(listener);
+          return () => clientListeners.delete(listener);
+        },
+        get status() {
+          return currentStatus;
+        },
+        onStatusChange(listener: (s: string) => void) {
+          statusListeners.add(listener);
+          return () => statusListeners.delete(listener);
+        },
       },
-      onMessage(listener) {
-        clientListeners.add(listener);
-        return () => clientListeners.delete(listener);
-      },
-      status: "open",
-    },
+    ) as Transport,
     server: {
       send(message: ClientMessage | ServerMessage) {
         const sm = message as ServerMessage;
@@ -215,6 +230,10 @@ function createControlledTransport(): ControlledTransport {
     deliverCustomFrame(frame: DeltaFrame) {
       const msg: ServerMessage = { type: "frame", frame };
       for (const l of [...clientListeners]) l(msg);
+    },
+    setStatus(status: string) {
+      currentStatus = status;
+      for (const l of [...statusListeners]) l(status);
     },
     async idle() {
       for (let i = 0; i < 30; i++) {
@@ -1409,6 +1428,1133 @@ describe("RFC #4: Priority-aware background preloading, negotiated windows & fai
     expect(mounted.hasMore()).toBe(false);
 
     mounted.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("11. buffered cap regressions: refreshKeys never leaks buffered rows, syncVisibleCap bumps orderVer on in-window reorder, sendParams shrinks prefetched window & loadMore/prefetchMore respect awaitingParamFrame", async () => {
+    const paged5View = defineView(
+      "paged5",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .orderBy(({ i }) => i.seq, "asc")
+          .limit(5)
+          .select(({ i }) => ({
+            id: i.id,
+            projectId: i.projectId,
+            title: i.title,
+            seq: i.seq,
+            status: i.status,
+          })),
+    );
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [paged5View],
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }, { id: "p2", name: "Mobile" }],
+        issues: [...makeIssues("p1", 15), ...makeIssues("p2", 15)],
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [paged5View],
+      localTables: [routeState],
+    });
+
+    const mounted = client.mount(paged5View, { params: { projectId: "p1" } });
+    await transport.idle();
+    expect(mounted.count()).toBe(5);
+
+    // Prefetch 5 extra rows into buffer (rows 6..10 are in mirror/result, NOT exposed)
+    mounted.prefetchMore(5);
+    await transport.idle();
+    expect(mounted.count()).toBe(5);
+
+    // (Bug 1) Optimistic mutation on buffered row 6 triggers rootSub -> refreshKeys:
+    // MUST NOT emit buffered row 6 into exposed stream!
+    const emittedKeys: string[] = [];
+    const unsub = mounted.rows.subscribe((deltas) => {
+      for (const d of deltas) emittedKeys.push(d.path[0]!);
+    });
+    const patchTx = client.tx.patch(issues, "p1-i006", { title: "Buffered Edit" });
+    await transport.idle();
+    await patchTx.settled;
+    expect(emittedKeys).not.toContain("p1-i006");
+    expect(mounted.count()).toBe(5);
+    expect(mounted.value("p1-i006")).toBeUndefined();
+
+    // (Bug 2) In-window reorder while buffered cap is active MUST bump orderVersion()!
+    const orderVerBefore = (mounted.rows as unknown as { orderVersion(): number }).orderVersion();
+    const reorderTx = client.tx.patch(issues, "p1-i001", { seq: 3.5 });
+    await transport.idle();
+    await reorderTx.settled;
+    const orderVerAfter = (mounted.rows as unknown as { orderVersion(): number }).orderVersion();
+    expect(orderVerAfter).toBeGreaterThan(orderVerBefore);
+    expect(mounted.values().map((r) => r.id)).toEqual([
+      "p1-i002",
+      "p1-i003",
+      "p1-i001",
+      "p1-i004",
+      "p1-i005",
+    ]);
+    unsub();
+
+    // (Bug 3A) Switching params while prefetchedLimit > currentLimit shrinks server window back to 5!
+    const seenCountsDuringSwitch: number[] = [];
+    const unsubCount = mounted.count.subscribe((c) => seenCountsDuringSwitch.push(c));
+    mounted.updateParams({ "route.projectId": ["p2"] });
+    await transport.idle();
+    unsubCount();
+    expect(mounted.count()).toBe(5);
+    expect(mounted.values().every((r) => r.projectId === "p2")).toBe(true);
+    expect(seenCountsDuringSwitch.every((c) => c <= 5)).toBe(true);
+
+    // (Bug 3B) Calling loadMore / prefetchMore while awaitingParamFrame MUST NOT short-circuit as confirmed!
+    transport.holdServerFrames = true;
+    const setLimitsBefore = transport.sentByClient.filter((m) => m.type === "setLimit").length;
+    mounted.updateParams({ "route.projectId": ["p1"] });
+    mounted.prefetchMore(5);
+    mounted.loadMore(5);
+    expect(
+      transport.sentByClient.filter((m) => m.type === "setLimit").length,
+    ).toBeGreaterThan(setLimitsBefore);
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(mounted.count()).toBe(10);
+
+    mounted.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("12. in-flight eager preload adoption releases holds cleanly + promoteToForeground expand edge cases (7A/7B) + legacy server fallback", async () => {
+    const clock = new FakeClock();
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [projectIssuesView, allProjectsView],
+      initialData: {
+        projects: Array.from({ length: 30 }, (_, i) => ({
+          id: `p${String(i + 1).padStart(2, "0")}`,
+          name: `Project ${i + 1}`,
+        })),
+        issues: makeIssues("p01", 5),
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [projectIssuesView, allProjectsView],
+      localTables: [routeState],
+      scheduler: { clock, background: { concurrency: 2, chunkSize: 10, resumeDelayMs: 50 } },
+    });
+
+    // (Bug 4) In-flight eager preload adoption for both bounded & unbounded views MUST release holds!
+    transport.holdServerFrames = true;
+    const warmBounded = client.preload(projectIssuesView, { projectId: ["p01"] }, {
+      priority: "background",
+      strategy: "eager",
+    });
+    const warmUnbounded = client.preload(allProjectsView, undefined, {
+      priority: "background",
+      strategy: "eager",
+    });
+    await clock.flushMicrotasks();
+
+    const fgBounded = client.mount(projectIssuesView, { params: { projectId: "p01" } });
+    const fgUnbounded = client.mount(allProjectsView);
+    expect(client.inspect().scheduler.holdCount).toBeGreaterThanOrEqual(2);
+    expect(await warmBounded.done).toEqual({ state: "promoted" });
+    expect(await warmUnbounded.done).toEqual({ state: "promoted" });
+
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await clock.flushMicrotasks();
+    await transport.idle();
+
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+    expect(fgBounded.coverage().complete).toBe(true);
+    expect(fgUnbounded.coverage().complete).toBe(true);
+    fgBounded.dispose();
+    fgUnbounded.dispose();
+    await clock.advanceBy(100);
+    await transport.idle();
+
+    // (Bug 7A) Unbounded expand preload promoted mid-flight MUST NOT complete on intermediate chunk!
+    transport.holdServerFrames = true;
+    const warmUnboundedExpand = client.preload(allProjectsView, undefined, {
+      priority: "background",
+      strategy: "expand",
+      chunkSize: 10,
+    });
+    await clock.flushMicrotasks();
+    // Deliver chunk 1 (10 rows); chunk 2 (20 rows, hasMore: true) is now held on wire
+    transport.flushServerFrames(1);
+    await clock.flushMicrotasks();
+    expect(warmUnboundedExpand.status().loadedRows).toBe(10);
+    expect(transport.heldServerFrames.length).toBe(1);
+    expect(transport.heldServerFrames[0]!.frame.windowReady?.appliedLimit).toBe(20);
+
+    // Promote unbounded view while chunk 2 (20, hasMore: true) is in flight -> sends setLimit(0)
+    const mountedAll = client.mount(allProjectsView);
+    await clock.flushMicrotasks();
+    // Deliver chunk 2 (appliedLimit: 20, hasMore: true) ONLY
+    transport.flushServerFrames(1);
+    await clock.flushMicrotasks();
+    // MUST STILL be warming & hold active until setLimit(0) exhausted frame arrives!
+    expect(mountedAll.coverage().complete).toBe(false);
+    expect(client.inspect().scheduler.holdCount).toBeGreaterThan(0);
+
+    // Deliver setLimit(0) exhausted frame (30 rows)
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await clock.flushMicrotasks();
+    await transport.idle();
+    expect(mountedAll.values().length).toBe(30);
+    expect(mountedAll.coverage().complete).toBe(true);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+    mountedAll.dispose();
+    await clock.advanceBy(100);
+    await transport.idle();
+
+    // (Bug 7B) Exhausted expand preload with smaller chunkSize restores declared limit / unbounded on mount!
+    const exhaustedBounded = client.preload(projectIssuesView, { projectId: ["p01"] }, {
+      priority: "background",
+      strategy: "expand",
+      chunkSize: 10,
+      maxRows: 100,
+    });
+    await transport.idle();
+    expect(await exhaustedBounded.done).toEqual({ state: "completed", reason: "exhausted" });
+
+    const mountedP01 = client.mount(projectIssuesView, { params: { projectId: "p01" } });
+    await transport.idle();
+    expect(mountedP01.windowLimit()).toBe(100);
+    // Insert 15 more rows on server -> all 20 MUST flow through (not capped at chunkSize 10!)
+    for (const row of makeIssues("p01", 15, 6)) {
+      await client.tx.insert(issues, row).settled;
+    }
+    await transport.idle();
+    expect(mountedP01.values().length).toBe(20);
+
+    mountedP01.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("13. seedLoadingRuntimeFromSettled filters partial/unadopted/mismatched cuts, copies hasMore, and reconciles ghost rows on first confirmed frame", async () => {
+    const paged5View = defineView(
+      "paged5Seed",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .orderBy(({ i }) => i.seq, "asc")
+          .limit(5)
+          .select(({ i }) => ({
+            id: i.id,
+            projectId: i.projectId,
+            title: i.title,
+            seq: i.seq,
+            status: i.status,
+          })),
+    );
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [paged5View],
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }],
+        issues: makeIssues("p1", 12),
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [paged5View],
+      localTables: [routeState],
+    });
+
+    const m1 = client.mount(paged5View, { params: { projectId: "p1" } });
+    await transport.idle();
+    expect(m1.values().length).toBe(5);
+    expect(m1.hasMore()).toBe(true);
+
+    // Mount m2 with explicit cutId while holding server frames so it seeds from m1
+    transport.holdServerFrames = true;
+    const m2 = client.mount(paged5View, { cutId: "explicit-m2", params: { projectId: "p1" } });
+    expect(m2.loading()).toBe(false);
+    expect(m2.hasMore()).toBe(true);
+    expect(m2.values().length).toBe(5);
+    await transport.idle();
+
+    // Deliver a first confirmed snapshot frame for m2 where p1-i001 was removed on server:
+    // ghost row p1-i001 MUST be reconciled away!
+    const m2FrameIdx = transport.heldServerFrames.findIndex((m) => m.frame.cutId === "explicit-m2");
+    expect(m2FrameIdx).toBeGreaterThanOrEqual(0);
+    const [m2Msg] = transport.heldServerFrames.splice(m2FrameIdx, 1);
+    const filteredFrame: DeltaFrame = {
+      ...m2Msg!.frame,
+      deltas: m2Msg!.frame.deltas.filter((d) => d.path[0] !== "p1-i001"),
+    };
+    transport.deliverCustomFrame(filteredFrame);
+    await transport.idle();
+    expect(m2.values().map((r) => r.id)).not.toContain("p1-i001");
+    expect(m2.values().length).toBe(4);
+
+    // Expand m1 to limit 10 (and dispose m2 so only m1 remains) -> m3 (limit 5) MUST NOT seed 10 rows from m1!
+    m2.dispose();
+    transport.holdServerFrames = false;
+    m1.loadMore(5);
+    await transport.idle();
+    expect(m1.windowLimit()).toBe(10);
+    expect(m1.values().length).toBe(10);
+
+    transport.holdServerFrames = true;
+    const m3 = client.mount(paged5View, { cutId: "explicit-m3", params: { projectId: "p1" } });
+    expect(m3.loading()).toBe(true);
+    expect(m3.values().length).toBe(0);
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(m3.values().length).toBe(5);
+
+    m1.dispose();
+    m3.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("14. parkRuntime + onFrameApplied reject adopting wider in-flight/settled loadMore + adoption isolation (8A) + hasForegroundCut (14)", async () => {
+    const paged5View = defineView(
+      "paged5Park",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .orderBy(({ i }) => i.seq, "asc")
+          .limit(5)
+          .select(({ i }) => ({
+            id: i.id,
+            projectId: i.projectId,
+            title: i.title,
+            seq: i.seq,
+            status: i.status,
+          })),
+    );
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [paged5View],
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }, { id: "p2", name: "Mobile" }],
+        issues: [...makeIssues("p1", 15), ...makeIssues("p2", 15)],
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [paged5View],
+      localTables: [routeState],
+    });
+
+    // (Bug 14) hasForegroundCut distinguishes foreground mounts from preloads & parked cuts
+    expect(client.hasForegroundCut(paged5View, { projectId: "p1" })).toBe(false);
+    const warm = client.preload(paged5View, { projectId: ["p1"] }, { priority: "background", strategy: "eager" });
+    await transport.idle();
+    await warm.done;
+    expect(client.hasForegroundCut(paged5View, { projectId: "p1" })).toBe(false);
+
+    const m1 = client.mount(paged5View, { params: { projectId: "p1" } });
+    await transport.idle();
+    expect(client.hasForegroundCut(paged5View, { projectId: "p1" })).toBe(true);
+    expect(client.hasForegroundCut("paged5Park", { "route.projectId": ["p1"] })).toBe(true);
+    expect(client.hasForegroundCut(paged5View, { projectId: "p2" })).toBe(false);
+
+    // (Bug 6) Park with an IN-FLIGHT loadMore(5): must NOT be adopted before OR after the 10-row frame arrives!
+    transport.holdServerFrames = true;
+    m1.loadMore(5);
+    client.park(m1, { ttlMs: 30_000 });
+    expect(client.hasForegroundCut(paged5View, { projectId: "p1" })).toBe(false);
+
+    const subsBefore = transport.sentByClient.filter((m) => m.type === "subscribe").length;
+    // Before 10-row frame arrives: adoptForMount MUST refuse (requestedLimit 10 > declaredLimit 5)
+    const m2 = client.mount(paged5View, { params: { projectId: "p1" } });
+    expect(transport.sentByClient.filter((m) => m.type === "subscribe").length).toBe(subsBefore + 1);
+    // Deliver held frames (including parked m1's 10-row windowReady frame with !grant!)
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(m2.values().length).toBe(5);
+    m2.dispose();
+    await transport.idle();
+
+    // After parked m1's 10-row frame arrived while parked: adoptForMount STILL refuses (confirmedLimit 10 > 5)!
+    const subsBeforeM3 = transport.sentByClient.filter((m) => m.type === "subscribe").length;
+    const m3 = client.mount(paged5View, { params: { projectId: "p1" } });
+    await transport.idle();
+    expect(transport.sentByClient.filter((m) => m.type === "subscribe").length).toBe(subsBeforeM3 + 1);
+    expect(m3.values().length).toBe(5);
+    m3.dispose();
+    await transport.idle();
+
+    // (Bug 8A) Mount WITHOUT explicit params (no privateParamsMirror), park it,
+    // then mount WITH explicit params -> MUST NOT adopt (must stay isolated from global routeState)!
+    client.singleton(routeState).set({ projectId: "p2" });
+    await transport.idle();
+    const unisolated = client.mount(paged5View);
+    await transport.idle();
+    client.park(unisolated, { ttlMs: 30_000 });
+
+    const subsBeforeIsolated = transport.sentByClient.filter((m) => m.type === "subscribe").length;
+    const isolated = client.mount(paged5View, { params: { projectId: "p2" } });
+    await transport.idle();
+    expect(transport.sentByClient.filter((m) => m.type === "subscribe").length).toBe(
+      subsBeforeIsolated + 1,
+    );
+    // Changing global routeState MUST NOT affect isolated mount!
+    client.singleton(routeState).set({ projectId: "p1" });
+    await transport.idle();
+    expect(isolated.values().every((r) => r.projectId === "p2")).toBe(true);
+
+    isolated.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("15. resetForSession clears rows while awaitingParamFrame + @resync evicts parked/warming cuts & resubscribes with paramEpoch/requestId", async () => {
+    const paged5View = defineView(
+      "paged5Reset",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .orderBy(({ i }) => i.seq, "asc")
+          .limit(5)
+          .select(({ i }) => ({
+            id: i.id,
+            projectId: i.projectId,
+            title: i.title,
+            seq: i.seq,
+            status: i.status,
+          })),
+    );
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [paged5View],
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }, { id: "p2", name: "Mobile" }],
+        issues: [...makeIssues("p1", 15), ...makeIssues("p2", 15)],
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [paged5View],
+      localTables: [routeState],
+    });
+
+    const mounted = client.mount(paged5View, { params: { projectId: "p1" } });
+    await transport.idle();
+    expect(mounted.count()).toBe(5);
+    expect(mounted.hasMore()).toBe(true);
+
+    // Put mount into awaitingParamFrame = true, then call resetSession():
+    // old rows MUST clear synchronously, hasMore -> false, holds released!
+    transport.holdServerFrames = true;
+    mounted.updateParams({ "route.projectId": ["p2"] });
+    client.resetSession();
+    expect(mounted.count()).toBe(0);
+    expect(mounted.hasMore()).toBe(false);
+    expect(mounted.loading()).toBe(true);
+
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(mounted.count()).toBe(5);
+    expect(mounted.values().every((r) => r.projectId === "p2")).toBe(true);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+
+    // Expand window to 10, park another warm cut, then trigger @resync!
+    mounted.loadMore(5);
+    await transport.idle();
+    expect(mounted.count()).toBe(10);
+
+    const warmP1 = client.preload(paged5View, { projectId: ["p1"] }, {
+      priority: "background",
+      strategy: "eager",
+      ttlMs: 30_000,
+    });
+    await transport.idle();
+    await warmP1.done;
+    expect(client.inspect().scheduler.cache.parkedViews).toBe(1);
+
+    const sentBeforeResync = transport.sentByClient.length;
+    transport.deliverCustomFrame({ cutId: "@resync", watermark: 100n, deltas: [] });
+    await transport.idle();
+
+    expect(client.inspect().scheduler.cache.parkedViews).toBe(0);
+    const resyncMsgs = transport.sentByClient.slice(sentBeforeResync);
+    const resyncSub = resyncMsgs.find((m) => m.type === "subscribe");
+    const resyncLimit = resyncMsgs.find((m) => m.type === "setLimit");
+    expect(resyncSub).toBeDefined();
+    expect(resyncLimit).toBeDefined();
+    if (resyncSub?.type === "subscribe" && resyncLimit?.type === "setLimit") {
+      expect(resyncLimit.limit).toBe(10);
+      expect(resyncLimit.paramEpoch).toBe(resyncSub.paramEpoch);
+      expect(resyncLimit.requestId).toBeTypeOf("number");
+    }
+    expect(mounted.count()).toBe(10);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+
+    mounted.dispose();
+    client.dispose();
+    server.close();
+  });
+
+  it("16. scheduler regressions: eager-over-partial-expand, no orphaning, parked TTL preservation, idle queue recovery, byte-budget eviction, and online wakeup under holds", async () => {
+    const clock = new FakeClock();
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [projectIssuesView],
+      initialData: {
+        projects: [
+          { id: "p1", name: "P1" },
+          { id: "p2", name: "P2" },
+          { id: "p3", name: "P3" },
+          { id: "p4", name: "P4" },
+          { id: "p5", name: "P5" },
+        ],
+        issues: [
+          ...makeIssues("p1", 120),
+          ...makeIssues("p2", 120),
+          ...makeIssues("p3", 30),
+          ...makeIssues("p4", 30),
+          ...makeIssues("p5", 30),
+        ],
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [projectIssuesView],
+      localTables: [routeState],
+      scheduler: {
+        clock,
+        background: { concurrency: 1, chunkSize: 25, resumeDelayMs: 50, maxBufferedBytes: 24_000 },
+        cache: { maxViews: 10 },
+      },
+    });
+
+    // (Bug 10A/10B) Expand job paused at 25/100 + smaller job completes without orphaning + eager job requests 100!
+    transport.holdServerFrames = true;
+    const expand100 = client.preload(projectIssuesView, { projectId: ["p1"] }, {
+      priority: "background",
+      strategy: "expand",
+      chunkSize: 25,
+      maxRows: 100,
+      ttlMs: 60_000,
+    });
+    await clock.flushMicrotasks();
+    expand100.pause();
+    transport.flushServerFrames(1);
+    await clock.flushMicrotasks();
+    expect(expand100.status().loadedRows).toBe(25);
+    expect(expand100.status().state).toBe("suspended");
+
+    // Smaller job (maxRows: 25) settles immediately WITHOUT parking/orphaning expand100!
+    const small25 = client.preload(projectIssuesView, { projectId: ["p1"] }, {
+      priority: "background",
+      strategy: "expand",
+      chunkSize: 25,
+      maxRows: 25,
+      ttlMs: 5_000,
+    });
+    expect(await small25.done).toEqual({ state: "completed", reason: "target" });
+    expect(client.inspect().scheduler.cache.parkedViews).toBe(0);
+
+    // Eager job on same partial cut MUST NOT complete at 25 rows — must request declaredLimit (100)!
+    const eager100 = client.preload(projectIssuesView, { projectId: ["p1"] }, {
+      priority: "background",
+      strategy: "eager",
+      ttlMs: 60_000,
+    });
+    await clock.flushMicrotasks();
+    expect(eager100.status().state).toBe("running");
+    const lastSetLimit = [...transport.sentByClient]
+      .reverse()
+      .find((m) => m.type === "setLimit");
+    expect(lastSetLimit && lastSetLimit.type === "setLimit" ? lastSetLimit.limit : undefined).toBe(100);
+
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await clock.flushMicrotasks();
+    await transport.idle();
+    expect(await eager100.done).toEqual({ state: "completed", reason: "target" });
+    expect(await expand100.done).toEqual({ state: "completed", reason: "target" });
+
+    // (Bug 10C) Already-done parked cut preserves Math.max(remainingParkedTtlMs, ttlMs)
+    await clock.advanceBy(5_000); // 55s remaining on p1
+    const quickHit = client.preload(projectIssuesView, { projectId: ["p1"] }, {
+      priority: "background",
+      strategy: "eager",
+      ttlMs: 1_000,
+    });
+    expect(await quickHit.done).toEqual({ state: "completed", reason: "target" });
+    await clock.advanceBy(2_000); // Would have expired if 1_000 overwrote 55_000!
+    expect(client.inspect().scheduler.cache.parkedViews).toBe(1);
+
+    // (Bug 12) pump() evicts oldest parked cut (p1, >5KB) so p3 can dispatch under maxBufferedBytes: 5_000!
+    const warmP3 = client.preload(projectIssuesView, { projectId: ["p3"] }, {
+      priority: "background",
+      strategy: "eager",
+      ttlMs: 60_000,
+    });
+    await clock.flushMicrotasks();
+    await transport.idle();
+    expect(await warmP3.done).toEqual({ state: "completed", reason: "exhausted" });
+    expect(client.inspect().scheduler.metrics.evictions).toBeGreaterThanOrEqual(1);
+
+    // (Bug 11A) Idle cut cancelled by foreground hold MUST re-queue and complete after hold releases!
+    const idleJob = client.preload(projectIssuesView, { projectId: ["p4"] }, {
+      priority: "idle",
+      strategy: "eager",
+    });
+    await clock.flushMicrotasks();
+    expect(clock.pendingIdleCount()).toBe(1);
+    const hold = client.acquireForegroundHold("navigation", "critical");
+    expect(clock.pendingIdleCount()).toBe(0);
+    hold();
+    await clock.advanceBy(50);
+    expect(clock.pendingIdleCount()).toBe(1);
+    await clock.runIdleCallbacks();
+    await transport.idle();
+    expect(await idleJob.done).toEqual({ state: "completed", reason: "exhausted" });
+
+    // (Bug 11B) Idle cut promoted by a higher-priority job cancels idlePendingHandle & dispatches immediately!
+    const idleP5 = client.preload(projectIssuesView, { projectId: ["p5"] }, {
+      priority: "idle",
+      strategy: "eager",
+    });
+    await clock.flushMicrotasks();
+    expect(clock.pendingIdleCount()).toBe(1);
+    const bgP5 = client.preload(projectIssuesView, { projectId: ["p5"] }, {
+      priority: "background",
+      strategy: "eager",
+    });
+    await clock.flushMicrotasks();
+    expect(clock.pendingIdleCount()).toBe(0);
+    await transport.idle();
+    expect(await idleP5.done).toEqual({ state: "completed", reason: "exhausted" });
+    expect(await bgP5.done).toEqual({ state: "completed", reason: "exhausted" });
+
+    // (Bug 13) onOnlineChange(true) wakes queued user-visible preloads even while a foreground hold is active!
+    transport.setStatus("reconnecting");
+    const navHold = client.acquireForegroundHold("navigation", "critical");
+    const uvOnline = client.preload(projectIssuesView, { projectId: ["p2"] }, {
+      priority: "user-visible",
+      strategy: "eager",
+    });
+    await clock.flushMicrotasks();
+    expect(uvOnline.status().state).toBe("suspended");
+    expect(uvOnline.status().reason).toBe("offline");
+
+    // Go back online while navHold is STILL active -> user-visible preload MUST wake immediately!
+    transport.setStatus("open");
+    await clock.flushMicrotasks();
+    await transport.idle();
+    expect(await uvOnline.done).toEqual({ state: "completed", reason: "target" });
+    navHold();
+
+    client.dispose();
+    server.close();
+  });
+
+  it("17. reactive params on physicalCutPool merged cuts route through managed handle without corrupting sibling pooled mounts (8B)", async () => {
+    const openProjectIssuesView = defineView(
+      "openProjectIssues",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .where(({ i }) => eq(i.status, "open"))
+          .orderBy(({ i }) => i.seq, "asc")
+          .select(({ i }) => ({
+            id: i.id,
+            projectId: i.projectId,
+            title: i.title,
+            seq: i.seq,
+            status: i.status,
+          })),
+    );
+    const bundle: CompiledPlanBundle = {
+      protocolVersion: 1,
+      graphFingerprint: "g-reactive-pool",
+      bundleFingerprint: "b-reactive-pool",
+      views: {
+        projectIssues: {
+          viewName: "projectIssues",
+          planFingerprint: "fp-all",
+          rootTable: "issues",
+          wireProjection: "minimal",
+          projectedColumns: { issues: ["id", "projectId", "title", "seq", "status"] },
+        },
+        openProjectIssues: {
+          viewName: "openProjectIssues",
+          planFingerprint: "fp-open",
+          rootTable: "issues",
+          wireProjection: "minimal",
+          projectedColumns: { issues: ["id", "projectId", "title", "seq", "status"] },
+          mergedInto: "projectIssues",
+        },
+      },
+      mergedCuts: [
+        {
+          physicalCutName: "projectIssues",
+          rootTable: "issues",
+          routeIds: ["board"],
+          logicalViews: ["projectIssues", "openProjectIssues"],
+          subsumedViews: ["openProjectIssues"],
+          unionProjectedColumns: { issues: ["id", "projectId", "title", "seq", "status"] },
+          clientRefinements: {
+            openProjectIssues: {
+              columns: ["id", "projectId", "title", "seq", "status"],
+              filterPredicate: { op: "eq", field: "status", value: "open" },
+            },
+          },
+          savedSubscriptions: 1,
+        },
+      ],
+      relCountRewrites: [],
+      pushdownRewrites: [],
+      sqlProjections: { projectIssues: { issues: ["id", "projectId", "title", "seq", "status"] } },
+      routeSsrPlans: {},
+    };
+
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [projectIssuesView, openProjectIssuesView],
+      compiledPlans: bundle,
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }, { id: "p2", name: "Mobile" }],
+        issues: [...makeIssues("p1", 6), ...makeIssues("p2", 4)],
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [projectIssuesView, openProjectIssuesView],
+      localTables: [routeState],
+      compiledPlans: bundle,
+    });
+
+    let activeProject = "p1";
+    const reactiveObservers = new Set<() => void>();
+    setReactiveBridge({
+      readValue: (src) => src.get(),
+      trackStream: () => {},
+      observe: (fn) => {
+        reactiveObservers.add(fn);
+        fn();
+        return () => reactiveObservers.delete(fn);
+      },
+    });
+    try {
+      // Both physical and subsumed mounts share one physicalCutPool cut for p1
+      const physHandle = client.mount(projectIssuesView, {
+        params: { projectId: () => activeProject },
+      });
+      const subHandle = client.mount(openProjectIssuesView, {
+        params: { projectId: "p1" },
+      });
+      await transport.idle();
+      expect(transport.sentByClient.filter((m) => m.type === "subscribe").length).toBe(1);
+      expect(physHandle.values().length).toBe(6);
+      expect(subHandle.values().length).toBe(3);
+
+      // Update reactive param on physHandle -> MUST detach physHandle to p2 via handle.updateParams
+      // WITHOUT corrupting sibling pooled subHandle (which stays on p1)!
+      activeProject = "p2";
+      for (const fn of [...reactiveObservers]) fn();
+      await transport.idle();
+      expect(physHandle.values().length).toBe(4);
+      expect(physHandle.values().every((r) => r.projectId === "p2")).toBe(true);
+      expect(subHandle.values().length).toBe(3);
+      expect(subHandle.values().every((r) => r.projectId === "p1")).toBe(true);
+
+      physHandle.dispose();
+      subHandle.dispose();
+    } finally {
+      setReactiveBridge(undefined);
+      client.dispose();
+      server.close();
+    }
+  });
+
+  it("18. surface wrapNoopDispose binds prefetchMore/loadMore to underlying MountRuntime without spilling buffered rows or leaking pagination holds (P0-1, P0-2)", async () => {
+    const paged25View = defineView(
+      "paged25Surface",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .orderBy(({ i }) => i.seq, "asc")
+          .limit(25)
+          .select(({ i }) => ({
+            id: i.id,
+            projectId: i.projectId,
+            title: i.title,
+            seq: i.seq,
+            status: i.status,
+          })),
+    );
+    const issuesSurface = defineSurface({ views: { list: paged25View } }, () => null);
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [paged25View],
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }],
+        issues: makeIssues("p1", 150),
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [paged25View],
+      localTables: [routeState],
+    });
+
+    const resolved = issuesSurface.resolve(client);
+    const list = resolved.req.views.list;
+    await transport.idle();
+
+    expect(list.count()).toBe(25);
+    expect(list.values().length).toBe(25);
+    expect(list.hasMore()).toBe(true);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+
+    // Calling wrapper.dispose() / wrapper.rows.dispose() must be a no-op
+    list.dispose();
+    list.rows.dispose();
+    expect(list.stats().active).toBe(true);
+
+    // Hover +25 via surface wrapper -> visible count MUST stay 25 (zero spill!)
+    list.prefetchMore(25);
+    await transport.idle();
+    expect(list.count()).toBe(25);
+    expect(list.values().length).toBe(25);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+
+    // Hover +100 via surface wrapper -> visible count MUST stay 25!
+    list.prefetchMore(100);
+    await transport.idle();
+    expect(list.count()).toBe(25);
+    expect(list.values().length).toBe(25);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+
+    // Click loadMore(25) after hover +100 -> reveals 50 synchronously and NEVER shrinks back or spills!
+    const setLimitsBefore = transport.sentByClient.filter((m) => m.type === "setLimit").length;
+    list.loadMore(25);
+    expect(list.count()).toBe(50);
+    expect(list.values().length).toBe(50);
+    expect(list.windowLimit()).toBe(50);
+    expect(transport.sentByClient.filter((m) => m.type === "setLimit").length).toBe(setLimitsBefore);
+    await transport.idle();
+    expect(list.count()).toBe(50);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+
+    // Cold loadMore(100) beyond buffered 125 acquires hold, settles cleanly, and releases hold to 0
+    transport.holdServerFrames = true;
+    list.loadMore(100);
+    expect(client.inspect().scheduler.holdCount).toBe(1);
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(list.count()).toBe(150);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+
+    // Hold during dispose also returns to 0
+    resolved.dispose();
+    await transport.idle();
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+
+    client.dispose();
+    server.close();
+  });
+
+  it("19. resetSession rejects delayed old-epoch prefetchMore frames (P0-3), resubscribe with hidden buffer reveals all 50 on loadMore (P1-2), second mount never flashes >25 (P1-5), SSR hydration respects cap (P1-7), offline pagination replays on reconnect (P1-8)", async () => {
+    const paged25View = defineView(
+      "paged25Regressions",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .orderBy(({ i }) => i.seq, "asc")
+          .limit(25)
+          .select(({ i }) => ({
+            id: i.id,
+            projectId: i.projectId,
+            title: i.title,
+            seq: i.seq,
+            status: i.status,
+          })),
+    );
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [paged25View],
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }],
+        issues: makeIssues("p1", 80),
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [paged25View],
+      localTables: [routeState],
+    });
+
+    const m1 = client.mount(paged25View, { params: { projectId: "p1" } });
+    await transport.idle();
+    expect(m1.count()).toBe(25);
+
+    // (P0-3) Delayed old-epoch prefetchMore frame arriving after resetSession() MUST be rejected
+    transport.holdServerFrames = true;
+    m1.prefetchMore(25);
+    await transport.idle();
+    const oldPrefetchFrame = transport.heldServerFrames.splice(0, 1)[0]!;
+    expect(oldPrefetchFrame.frame.deltas.length).toBe(25);
+
+    client.resetSession();
+    expect(m1.count()).toBe(0);
+    // Deliver delayed old-epoch prefetchMore frame BEFORE the fresh subscribe snapshot arrives!
+    transport.deliverCustomFrame(oldPrefetchFrame.frame);
+    await transport.idle();
+    expect(m1.count()).toBe(0);
+
+    // Now deliver fresh snapshot -> ONLY 25 rows (rows 26..50 never resurrected!)
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(m1.count()).toBe(25);
+    expect(m1.values().length).toBe(25);
+    expect(m1.stats().mirrorRows).toBe(25);
+
+    // (P1-5) Second mount while first mount has hidden buffered rows (50 in mirror, 25 visible) MUST NEVER flash >25!
+    m1.prefetchMore(25);
+    await transport.idle();
+    expect(m1.count()).toBe(25);
+    expect(m1.stats().mirrorRows).toBe(50);
+
+    transport.holdServerFrames = true;
+    const seenM2Counts: number[] = [];
+    const m2 = client.mount(paged25View, { cutId: "explicit-m2-buf", params: { projectId: "p1" } });
+    seenM2Counts.push(m2.count());
+    const unsubM2 = m2.count.subscribe((c) => seenM2Counts.push(c));
+    expect(m2.count()).toBe(25);
+    expect(m2.values().length).toBe(25);
+    expect(m2.hasMore()).toBe(true);
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    unsubM2();
+    expect(seenM2Counts.every((c) => c <= 25)).toBe(true);
+    expect(m2.count()).toBe(25);
+    m2.dispose();
+    await transport.idle();
+
+    // (P1-2) Resubscribe with hidden buffer: subsequent loadMore(25) still reveals all 50 rows!
+    // m1 still has 50 rows in mirror & 25 visible; trigger @resync (resubscribe) and deliver a snapshot with 50 rows
+    transport.holdServerFrames = true;
+    transport.deliverCustomFrame({ cutId: "@resync", watermark: 500n, deltas: [] });
+    await transport.idle();
+    // Flush fresh snapshot & then loadMore(25)
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(m1.count()).toBe(25);
+    m1.loadMore(25);
+    await transport.idle();
+    expect(m1.count()).toBe(50);
+    expect(m1.values().length).toBe(50);
+
+    m1.dispose();
+    client.dispose();
+
+    // (P1-7) SSR hydration with >25 rows respects currentLimit(25) and does NOT assume confirmed window
+    const ssrTransport = createControlledTransport();
+    server.attachTransport(ssrTransport.server);
+    const ssrClient = createClient({
+      transport: ssrTransport.client,
+      views: [paged25View],
+      localTables: [routeState],
+    });
+    hydrateClient(ssrClient, {
+      watermark: "10",
+      tables: { issues: makeIssues("p1", 50) },
+    });
+    ssrTransport.holdServerFrames = true;
+    const ssrMount = ssrClient.mount(paged25View, { params: { projectId: "p1" } });
+    expect(ssrMount.loading()).toBe(false);
+    expect(ssrMount.count()).toBe(25);
+    expect(ssrMount.coverage().complete).toBe(false);
+    ssrTransport.holdServerFrames = false;
+    ssrTransport.flushServerFrames();
+    await ssrTransport.idle();
+    expect(ssrMount.count()).toBe(25);
+    expect(ssrMount.coverage().complete).toBe(true);
+    ssrMount.dispose();
+    ssrClient.dispose();
+
+    // (P1-8) Offline pagination: reveals buffered rows offline without acquiring holds/stuck expanding, and replays setLimit on reconnect
+    const rawOff = createControlledTransport();
+    const offlineTransport = createOfflineTransport(rawOff.client, { autoDetectOnline: false });
+    server.attachTransport(rawOff.server);
+    const offClient = createClient({
+      transport: offlineTransport,
+      views: [paged25View],
+      localTables: [routeState],
+    });
+    const offMount = offClient.mount(paged25View, { params: { projectId: "p1" } });
+    await rawOff.idle();
+    expect(offMount.count()).toBe(25);
+
+    offMount.prefetchMore(25);
+    await rawOff.idle();
+    expect(offMount.count()).toBe(25);
+
+    offlineTransport.setOnline(false);
+    // Offline loadMore(25) reveals buffered rows synchronously
+    offMount.loadMore(25);
+    expect(offMount.count()).toBe(50);
+    expect(offMount.expanding?.()).toBe(false);
+    expect(offClient.inspect().scheduler.holdCount).toBe(0);
+
+    // Offline loadMore(25) beyond buffer does NOT stick expanding=true or acquire holds, and replays limit=75 on reconnect!
+    offMount.loadMore(25);
+    expect(offMount.expanding?.()).toBe(false);
+    expect(offClient.inspect().scheduler.holdCount).toBe(0);
+
+    offlineTransport.setOnline(true);
+    await rawOff.idle();
+    expect(offMount.count()).toBe(75);
+    expect(offMount.expanding?.()).toBe(false);
+
+    offMount.dispose();
+    offClient.dispose();
+    offlineTransport.close();
+    server.close();
+  });
+
+  it("20. reactive expanding() LiveValue tracks cold loadMore, stays false on prefetchMore & 0ms buffered loadMore, and forwards through derived & surface views (P1-12)", async () => {
+    const paged25View = defineView(
+      "paged25Expanding",
+      { issues, route: routeState },
+      (q, { issues, route }) =>
+        q
+          .from({ i: issues })
+          .innerJoin({ r: route }, ({ i, r }) => eq(i.projectId, r.projectId))
+          .orderBy(({ i }) => i.seq, "asc")
+          .limit(25)
+          .select(({ i }) => ({
+            id: i.id,
+            projectId: i.projectId,
+            title: i.title,
+            seq: i.seq,
+            status: i.status,
+          })),
+    );
+    const derivedPaged = defineDerivedView({
+      name: "derivedPaged25Expanding",
+      from: paged25View,
+    });
+    const surf = defineSurface({ views: { base: paged25View, derived: derivedPaged } }, () => null);
+    const transport = createControlledTransport();
+    const server = createServer({
+      transport: transport.server,
+      tables: [projects, issues],
+      views: [paged25View],
+      initialData: {
+        projects: [{ id: "p1", name: "Core" }],
+        issues: makeIssues("p1", 100),
+      },
+    });
+    const client = createClient({
+      transport: transport.client,
+      views: [paged25View],
+      localTables: [routeState],
+    });
+
+    const resolved = surf.resolve(client);
+    const base = resolved.req.views.base;
+    const derived = resolved.req.views.derived;
+    await transport.idle();
+
+    const baseTransitions: boolean[] = [];
+    const derivedTransitions: boolean[] = [];
+    const u1 = base.expanding!.subscribe((v) => baseTransitions.push(v));
+    const u2 = derived.expanding!.subscribe((v) => derivedTransitions.push(v));
+
+    expect(base.expanding!()).toBe(false);
+    expect(derived.expanding!()).toBe(false);
+
+    // 1. Cold loadMore(25) -> expanding flips true while awaiting server, then false on confirm!
+    transport.holdServerFrames = true;
+    base.loadMore(25);
+    expect(base.expanding!()).toBe(true);
+    expect(derived.expanding!()).toBe(true);
+    expect(baseTransitions).toEqual([true]);
+    expect(derivedTransitions).toEqual([true]);
+
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(base.count()).toBe(50);
+    expect(base.expanding!()).toBe(false);
+    expect(derived.expanding!()).toBe(false);
+    expect(baseTransitions).toEqual([true, false]);
+    expect(derivedTransitions).toEqual([true, false]);
+
+    // 2. prefetchMore(25) -> expanding MUST stay false!
+    transport.holdServerFrames = true;
+    base.prefetchMore(25);
+    expect(base.expanding!()).toBe(false);
+    expect(derived.expanding!()).toBe(false);
+    transport.holdServerFrames = false;
+    transport.flushServerFrames();
+    await transport.idle();
+    expect(base.count()).toBe(50);
+    expect(base.expanding!()).toBe(false);
+    expect(baseTransitions).toEqual([true, false]);
+
+    // 3. loadMore(25) revealing already-buffered rows in 0ms -> expanding MUST stay false!
+    base.loadMore(25);
+    expect(base.count()).toBe(75);
+    expect(base.expanding!()).toBe(false);
+    expect(derived.expanding!()).toBe(false);
+    expect(baseTransitions).toEqual([true, false]);
+    expect(derivedTransitions).toEqual([true, false]);
+
+    u1();
+    u2();
+    resolved.dispose();
     client.dispose();
     server.close();
   });

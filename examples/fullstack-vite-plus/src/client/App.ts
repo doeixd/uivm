@@ -168,6 +168,22 @@ export function createPulseApp(
     document.body.classList.toggle("drawer-open", uiState().sidebarOpen);
   });
 
+  // Auto-close mobile drawer if viewport grows past 768px
+  if (typeof window !== "undefined") {
+    const mq = window.matchMedia?.("(min-width: 769px)");
+    const syncDesktopDrawer = () => {
+      if (mq ? mq.matches : window.innerWidth > 768) {
+        closeSidebar();
+      }
+    };
+    mq?.addEventListener?.("change", syncDesktopDrawer);
+    window.addEventListener("resize", syncDesktopDrawer);
+    onCleanup(() => {
+      mq?.removeEventListener?.("change", syncDesktopDrawer);
+      window.removeEventListener("resize", syncDesktopDrawer);
+    });
+  }
+
   const openPalette = () => {
     uiState.set({
       sidebarOpen: false,
@@ -188,14 +204,52 @@ export function createPulseApp(
 
   const feedback: FeedbackHandle = { notify, openPalette, toggleShortcuts };
 
-  const setDelay = (delayMs: number) => {
+  const formatErr = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+  const setDelay = (delayMs: number, announce = false) => {
+    const prev = runtimeState.get().apiDelayMs;
     runtimeState.set({ apiDelayMs: delayMs });
-    if (controls.setApiDelay) {
-      void controls.setApiDelay(delayMs);
+    if (!controls.setApiDelay) {
+      if (announce) {
+        notify(
+          "info",
+          delayMs > 0 ? `API delay enabled (+${delayMs}ms)` : "API delay disabled (0ms)",
+        );
+      }
+      return;
     }
+    void controls.setApiDelay(delayMs).then(
+      () => {
+        if (announce) {
+          const applied = runtimeState.get().apiDelayMs;
+          notify(
+            "info",
+            applied > 0 ? `API delay enabled (+${applied}ms)` : "API delay disabled (0ms)",
+          );
+        }
+      },
+      (err) => {
+        runtimeState.set({ apiDelayMs: prev });
+        notify("error", `Failed to update API delay: ${formatErr(err)}`);
+      },
+    );
+  };
+
+  const setRole = (role: "admin" | "member", announce = false) => {
+    const prev = runtimeState.get().role;
+    void controls.setRole(role).then(
+      () => {
+        if (announce) notify("info", `RBAC role set to ${runtimeState.get().role}`);
+      },
+      (err) => {
+        runtimeState.set({ role: prev });
+        notify("error", `Failed to switch RBAC role: ${formatErr(err)}`);
+      },
+    );
   };
 
   const clearCache = () => {
+    uiState.set({ previewIssue: null });
     client.resetSession();
     void router.invalidateLoader();
     notify("info", "Cache cleared — preloads & mirrors evicted");
@@ -264,8 +318,7 @@ export function createPulseApp(
         group: "Runtime",
         run: () => {
           const next = apiDelayMs > 0 ? 0 : 500;
-          setDelay(next);
-          notify("info", next > 0 ? `API delay enabled (+${next}ms)` : "API delay disabled (0ms)");
+          setDelay(next, true);
         },
       },
       {
@@ -280,7 +333,7 @@ export function createPulseApp(
         group: "Security",
         run: () => {
           const next = runtimeState().role === "admin" ? "member" : "admin";
-          void controls.setRole(next).then(() => notify("info", `RBAC role set to ${next}`));
+          setRole(next, true);
         },
       },
       {
@@ -340,34 +393,42 @@ export function createPulseApp(
         notify("info", `Switched to ${themeState().mode} theme`);
       },
       "?": () => toggleShortcuts(),
-      "mod+k": {
-        allowInInputs: true,
-        handler: () => {
-          if (uiState().paletteOpen) uiState.set({ paletteOpen: false });
-          else openPalette();
-        },
-      },
-      Escape: {
-        allowInInputs: true,
-        preventDefault: false,
-        handler: () => {
-          if (uiState.get().sidebarOpen) {
-            closeSidebar();
-            return;
-          }
-          if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
-            const tag = document.activeElement.tagName;
-            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-              document.activeElement.blur();
-            }
-          }
-        },
-      },
     },
     {
+      enabled: () => {
+        const u = uiState();
+        return !u.paletteOpen && !u.shortcutsOpen && !u.sidebarOpen;
+      },
       onChordChange: (prefix) => uiState.set({ chord: prefix ?? "" }),
     },
   );
+
+  // Command palette toggle and Escape remain active even while overlays/drawers are open
+  bindHotkeys({
+    "mod+k": {
+      allowInInputs: true,
+      handler: () => {
+        if (uiState().paletteOpen) uiState.set({ paletteOpen: false });
+        else openPalette();
+      },
+    },
+    Escape: {
+      allowInInputs: true,
+      preventDefault: false,
+      handler: () => {
+        if (uiState.get().sidebarOpen) {
+          closeSidebar();
+          return;
+        }
+        if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+          const tag = document.activeElement.tagName;
+          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+            document.activeElement.blur();
+          }
+        }
+      },
+    },
+  });
 
   // Declarative zero-flicker nested router outlet with progressive hold/indicator policy & route-level fault isolation!
   const outlet = routerOutlet(router, {
@@ -681,7 +742,7 @@ export function createPulseApp(
                   "role-seg-btn": true,
                   active: runtimeState().role === "admin",
                 }),
-                onClick: () => void controls.setRole("admin"),
+                onClick: () => setRole("admin"),
               },
               "Admin",
             ),
@@ -692,7 +753,7 @@ export function createPulseApp(
                   "role-seg-btn": true,
                   active: runtimeState().role === "member",
                 }),
-                onClick: () => void controls.setRole("member"),
+                onClick: () => setRole("member"),
               },
               "Member",
             ),
@@ -776,9 +837,51 @@ export function createPulseApp(
       backdropClass: "modal-backdrop",
       ariaLabel: "Command Palette",
       initialFocus: () => paletteInputEl,
-      content: () =>
-        h.div(
-          { class: "palette-card", "data-command-palette": "true" },
+      content: () => {
+        let paletteListEl: HTMLUListElement | undefined;
+        const scrollActiveIntoView = (targetIdx: number) => {
+          queueMicrotask(() => {
+            const active =
+              paletteListEl?.querySelector(".palette-item.active") ??
+              paletteListEl?.querySelectorAll(".palette-item")[targetIdx];
+            if (active && typeof (active as HTMLElement).scrollIntoView === "function") {
+              (active as HTMLElement).scrollIntoView({ block: "nearest" });
+            }
+          });
+        };
+
+        return h.div(
+          {
+            class: "palette-card",
+            "data-command-palette": "true",
+            onKeyDown: (e) => {
+              const items = buildCommands();
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                if (items.length > 0) {
+                  const nextIdx = (uiState().paletteIndex + 1) % items.length;
+                  uiState.set({ paletteIndex: nextIdx });
+                  items[nextIdx]?.prefetch?.();
+                  scrollActiveIntoView(nextIdx);
+                }
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                if (items.length > 0) {
+                  const nextIdx = (uiState().paletteIndex - 1 + items.length) % items.length;
+                  uiState.set({ paletteIndex: nextIdx });
+                  items[nextIdx]?.prefetch?.();
+                  scrollActiveIntoView(nextIdx);
+                }
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                const chosen = items[uiState().paletteIndex];
+                if (chosen) {
+                  uiState.set({ paletteOpen: false });
+                  chosen.run();
+                }
+              }
+            },
+          },
           h.div(
             { class: "palette-search-row" },
             SearchIcon(14),
@@ -792,36 +895,16 @@ export function createPulseApp(
               },
               value: () => uiState().paletteQuery,
               onInput: (paletteQuery) => uiState.set({ paletteQuery, paletteIndex: 0 }),
-              onKeyDown: (e) => {
-                const items = buildCommands();
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  if (items.length > 0) {
-                    const nextIdx = (uiState().paletteIndex + 1) % items.length;
-                    uiState.set({ paletteIndex: nextIdx });
-                    items[nextIdx]?.prefetch?.();
-                  }
-                } else if (e.key === "ArrowUp") {
-                  e.preventDefault();
-                  if (items.length > 0) {
-                    const nextIdx = (uiState().paletteIndex - 1 + items.length) % items.length;
-                    uiState.set({ paletteIndex: nextIdx });
-                    items[nextIdx]?.prefetch?.();
-                  }
-                } else if (e.key === "Enter") {
-                  e.preventDefault();
-                  const chosen = items[uiState().paletteIndex];
-                  if (chosen) {
-                    uiState.set({ paletteOpen: false });
-                    chosen.run();
-                  }
-                }
-              },
             }),
             h.span({ class: "kbd" }, "esc"),
           ),
           h.ul(
-            { class: "palette-list" },
+            {
+              class: "palette-list",
+              ref: (el) => {
+                paletteListEl = el;
+              },
+            },
             h.for(buildCommands, {
               keyed: (cmd) => cmd.id,
               fallback: () => h.li({ class: "empty-box" }, "No matching commands."),
@@ -830,6 +913,7 @@ export function createPulseApp(
                   h.button(
                     {
                       type: "button",
+                      tabIndex: -1,
                       class: () => ({
                         "palette-item": true,
                         active: uiState().paletteIndex === idx(),
@@ -854,7 +938,8 @@ export function createPulseApp(
                 ),
             }),
           ),
-        ),
+        );
+      },
     }),
 
     // Keyboard & Vim Shortcuts Cheat-Sheet Modal (?) via accessible `h.dialog`

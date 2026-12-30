@@ -1,7 +1,8 @@
+import { createEffect, createMemo } from "solid-js";
 import { defineSurface } from "@doeixd/uivm/client";
-import { bindHotkeys, createDraft, createTxState, effect, h, useHead } from "@doeixd/uivm/dom";
+import { bindHotkeys, createDraft, createTxState, effect, h, onCleanup, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { commentDraft, comments, issues, ui } from "../../shared/tables.js";
+import { commentDraft, comments, issues, pins, ui } from "../../shared/tables.js";
 import { filteredIssuesView, issueDetailView } from "../../shared/views.js";
 import {
   AlertCircleIcon,
@@ -29,10 +30,73 @@ function initialsOf(name: string): string {
 }
 
 function syncTitleHeight(el: HTMLTextAreaElement): void {
+  if (!el.isConnected) return;
   el.style.height = "auto";
-  if (el.scrollHeight > 0) {
-    el.style.height = `${el.scrollHeight}px`;
+  const scrollH = el.scrollHeight;
+  if (scrollH > 0) {
+    const borderY = el.offsetHeight - el.clientHeight;
+    el.style.height = `${scrollH + Math.max(0, borderY)}px`;
   }
+}
+
+function attachTitleAutoSize(el: HTMLTextAreaElement, getTitle: () => string): () => void {
+  let disposed = false;
+  let rafId: number | undefined;
+
+  const scheduleSync = () => {
+    if (disposed) return;
+    syncTitleHeight(el);
+    if (typeof requestAnimationFrame === "function" && rafId === undefined) {
+      rafId = requestAnimationFrame(() => {
+        rafId = undefined;
+        if (!disposed) syncTitleHeight(el);
+      });
+    }
+  };
+
+  let ro: ResizeObserver | undefined;
+  if (typeof ResizeObserver !== "undefined") {
+    ro = new ResizeObserver(() => {
+      if (!disposed) syncTitleHeight(el);
+    });
+    ro.observe(el);
+  }
+
+  const onWindowResize = () => {
+    if (!disposed) syncTitleHeight(el);
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", onWindowResize);
+  }
+
+  if (typeof document !== "undefined" && document.fonts?.ready) {
+    void document.fonts.ready.then(() => {
+      if (!disposed) syncTitleHeight(el);
+    });
+  }
+
+  effect(() => {
+    void getTitle();
+    queueMicrotask(scheduleSync);
+  });
+
+  scheduleSync();
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    if (rafId !== undefined && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+      rafId = undefined;
+    }
+    ro?.disconnect();
+    if (typeof window !== "undefined") {
+      window.removeEventListener("resize", onWindowResize);
+    }
+  };
+
+  onCleanup(cleanup);
+  return cleanup;
 }
 
 /** Decorative, non-focusable skeleton shown while `issueDetailView` is loading after hold expiry. */
@@ -82,7 +146,7 @@ export const IssueDetailPage = defineSurface(
       siblings: filteredIssuesView,
     },
     writes: { issues, comments },
-    state: { ui, commentDraft },
+    state: { ui, commentDraft, pins },
     services: {
       router: RouterService,
       feedback: FeedbackService,
@@ -110,6 +174,64 @@ export const IssueDetailPage = defineSurface(
       };
     });
 
+    // Keep cached previewIssue & pinned chip title fresh with live detail updates,
+    // and clear stale preview/pin if this issue is confirmed absent.
+    let detailSyncDisposed = false;
+    onCleanup(() => {
+      detailSyncDisposed = true;
+    });
+    createEffect(
+      () => ({
+        id: pinnedIssueId(),
+        cur: req.views.detail.first(),
+        loading: req.views.detail.loading(),
+      }),
+      ({ id, cur, loading }) => {
+        queueMicrotask(() => {
+          if (detailSyncDisposed) return;
+          if (cur) {
+            const prev = req.state.ui.get().previewIssue;
+            if (
+              !prev ||
+              prev.id !== cur.id ||
+              prev.projectId !== cur.projectId ||
+              prev.key !== cur.key ||
+              prev.title !== cur.title ||
+              prev.status !== cur.status ||
+              prev.priority !== cur.priority ||
+              prev.assignee !== cur.assignee
+            ) {
+              req.state.ui.set({
+                previewIssue: {
+                  id: cur.id,
+                  projectId: cur.projectId,
+                  key: cur.key,
+                  title: cur.title,
+                  status: cur.status,
+                  priority: cur.priority,
+                  assignee: cur.assignee,
+                },
+              });
+            }
+            const existingPin = req.state.pins.get(cur.id);
+            if (existingPin && existingPin.title !== cur.title) {
+              req.state.pins.update(cur.id, (draft) => {
+                draft.title = cur.title;
+              });
+            }
+          } else if (id && !loading) {
+            const prev = req.state.ui.get().previewIssue;
+            if (prev && prev.id === id) {
+              req.state.ui.set({ previewIssue: null });
+            }
+            if (req.state.pins.has(id)) {
+              req.state.pins.delete(id);
+            }
+          }
+        });
+      },
+    );
+
     let commentInputEl: HTMLInputElement | undefined;
 
     const getPositionFor = (issueId: string, projectId: string) => {
@@ -129,7 +251,7 @@ export const IssueDetailPage = defineSurface(
       };
     };
 
-    const getSiblingPosition = () => getPositionFor(pinnedIssueId(), pinnedProjectId());
+    const getSiblingPosition = createMemo(() => getPositionFor(pinnedIssueId(), pinnedProjectId()));
 
     // Eagerly prefetch immediate neighbors ([-3..+5]) AND cooperatively background-warm
     // the rest of the project's issues so holding j/k across 16+ issues stays 100% warm!
@@ -218,27 +340,37 @@ export const IssueDetailPage = defineSurface(
 
     const activeIssue = () => req.views.detail.first();
 
-    bindHotkeys({
-      j: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
-      ArrowDown: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
-      k: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(-1) },
-      ArrowUp: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(-1) },
-      u: () => goBack(),
-      h: () => goBack(),
-      c: () => commentInputEl?.focus(),
-      x: () => {
-        const cur = activeIssue();
-        if (!cur) return;
-        const done = !cur.done;
-        editTx.track(req.writes.issues.patch(cur.id, { done, status: done ? "done" : "in_progress" }));
+    bindHotkeys(
+      {
+        j: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
+        ArrowDown: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(1) },
+        k: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(-1) },
+        ArrowUp: { allowRepeat: true, repeatIntervalMs: 85, handler: () => stepSibling(-1) },
+        u: () => goBack(),
+        h: () => goBack(),
+        c: () => commentInputEl?.focus(),
+        x: () => {
+          const cur = activeIssue();
+          if (!cur) return;
+          const done = !cur.done;
+          editTx.track(
+            req.writes.issues.patch(cur.id, { done, status: done ? "done" : "in_progress" }),
+          );
+        },
+        s: () => {
+          const cur = activeIssue();
+          if (!cur) return;
+          const next = NEXT_STATUS[cur.status];
+          editTx.track(req.writes.issues.patch(cur.id, { status: next, done: next === "done" }));
+        },
       },
-      s: () => {
-        const cur = activeIssue();
-        if (!cur) return;
-        const next = NEXT_STATUS[cur.status];
-        editTx.track(req.writes.issues.patch(cur.id, { status: next, done: next === "done" }));
+      {
+        enabled: () => {
+          const u = req.state.ui();
+          return !u.paletteOpen && !u.shortcutsOpen && !u.sidebarOpen;
+        },
       },
-    });
+    );
 
     const renderCachedSummaryShell = (summary: () => NonNullable<ReturnType<typeof cachedSummary>>) => [
       h.div(
@@ -305,9 +437,7 @@ export const IssueDetailPage = defineSurface(
             "data-detail-title": "true",
             value: () => summary().title,
             readOnly: true,
-            ref: (el) => {
-              queueMicrotask(() => syncTitleHeight(el));
-            },
+            ref: (el) => attachTitleAutoSize(el, () => summary().title),
           }),
           h.div(
             {
@@ -436,12 +566,7 @@ export const IssueDetailPage = defineSurface(
                   const el = ev.currentTarget as HTMLTextAreaElement | null;
                   if (el) syncTitleHeight(el);
                 },
-                ref: (el) => {
-                  effect(() => {
-                    void issue().title;
-                    queueMicrotask(() => syncTitleHeight(el));
-                  });
-                },
+                ref: (el) => attachTitleAutoSize(el, () => issue().title),
                 attrs: editTx.field(req.writes.issues, issue, "title", { trim: true }),
               }),
               h.show(

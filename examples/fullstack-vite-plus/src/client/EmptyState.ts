@@ -2,8 +2,8 @@ import { defineComponent, type DomChild, type Html } from "@doeixd/uivm/dom";
 
 export interface EmptyStateOptions {
   readonly icon: DomChild;
-  readonly title: string;
-  readonly description: string;
+  readonly title: DomChild;
+  readonly description: DomChild;
   readonly action?: DomChild;
   readonly compact?: boolean;
   readonly inList?: boolean;

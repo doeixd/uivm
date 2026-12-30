@@ -935,6 +935,300 @@ describe("routerOutlet progressive transitions (RFC #4 Follow-up 1 §§2–6)", 
 
     skel.dispose();
   });
+
+  it("restores focus to committed h1 (adding tabindex=-1) across eager beforeCommit, hold-expiry fallback, and immediate fallback swaps", () => {
+    // Case 1: holdMs === 0 with cold data (onBeforeCommit unmounts A before swapStagedIntoDom(false) -> completeAttempt)
+    {
+      const clock = createFakeClock(0);
+      const viewB = createMockView("b", true);
+      const pageA = createMockSurface(
+        "A",
+        () => ({ a: createMockView("a", false) }),
+        () => h.div([h.Attr("data-route", "A")], [h.button([h.Class("btn-a")], ["Click A"])]),
+      );
+      const pageB = createMockSurface("B", () => ({ b: viewB }));
+      const router = createMockRouter(
+        {
+          a: { id: "a", pathname: "/a", surface: pageA.surface },
+          b: { id: "b", pathname: "/b", surface: pageB.surface },
+        },
+        "a",
+      );
+
+      let outlet!: ReturnType<typeof routerOutlet>;
+      const hnd = mount(root, () => {
+        outlet = routerOutlet(router, { transition: { holdMs: 0, clock } });
+        return outlet.el;
+      });
+
+      const btnA = outlet.el.querySelector(".btn-a") as HTMLButtonElement;
+      btnA.focus();
+      expect(document.activeElement).toBe(btnA);
+
+      router.navigate("b");
+      expect(outlet.transition().phase).toBe("fallback");
+
+      viewB.setLoading(false);
+      expect(outlet.transition().phase).toBe("committed");
+      const h1 = outlet.el.querySelector("h1")!;
+      expect(h1.getAttribute("tabindex")).toBe("-1");
+      expect(document.activeElement).toBe(h1);
+      hnd.unmount();
+    }
+
+    // Case 2: holdMs > 0 with lazy code -> expires into eager fallback -> code resolves -> data settles
+    {
+      const clock = createFakeClock(0);
+      const viewB = createMockView("b", true);
+      const pageA = createMockSurface(
+        "A",
+        () => ({ a: createMockView("a", false) }),
+        () => h.div([h.Attr("data-route", "A")], [h.button([h.Class("btn-a")], ["Click A"])]),
+      );
+      const pageB = createMockSurface("B", () => ({ b: viewB }));
+      let resolveLazy!: (s: SurfaceLike<any, any>) => void;
+      const lazyB: LazySurfaceLike = () => new Promise((r) => (resolveLazy = r));
+
+      const router = createMockRouter(
+        {
+          a: { id: "a", pathname: "/a", surface: pageA.surface },
+          b: { id: "b", pathname: "/b", surface: lazyB },
+        },
+        "a",
+      );
+
+      let outlet!: ReturnType<typeof routerOutlet>;
+      const hnd = mount(root, () => {
+        outlet = routerOutlet(router, {
+          transition: {
+            holdMs: 100,
+            clock,
+            fallback: () => h.div([h.Class("lazy-fb")], ["loading"]),
+          },
+        });
+        return outlet.el;
+      });
+
+      const btnA = outlet.el.querySelector(".btn-a") as HTMLButtonElement;
+      btnA.focus();
+      router.navigate("b");
+      clock.advanceTo(100);
+      expect(outlet.transition().phase).toBe("fallback");
+
+      resolveLazy(pageB.surface);
+      return Promise.resolve()
+        .then(() => Promise.resolve())
+        .then(() => Promise.resolve())
+        .then(() => {
+          viewB.setLoading(false);
+          const h1 = outlet.el.querySelector("h1")!;
+          expect(h1.getAttribute("tabindex")).toBe("-1");
+          expect(document.activeElement).toBe(h1);
+          hnd.unmount();
+        });
+    }
+  });
+
+  it("cleans up staged layers, timers, aria-busy, and priority lease when stageResolvedTail throws (sync and async lazy)", async () => {
+    const clock = createFakeClock(0);
+    const tracker = createPriorityTracker(clock);
+    const parentSurf = createMockSurface("Parent", () => ({ p: createMockView("p", false) }), () =>
+      h.div([h.Class("par")], []),
+    );
+    const throwingSurf: SurfaceLike<any, any> = {
+      resolve() {
+        throw new Error("boom-resolve");
+      },
+      render() {
+        return h.div();
+      },
+    };
+    let resolveLazy!: (s: SurfaceLike<any, any>) => void;
+    const lazyBad: LazySurfaceLike = () => new Promise((r) => (resolveLazy = r));
+
+    const router = createMockRouter(
+      {
+        a: { id: "a", pathname: "/a", surface: createMockSurface("A", () => ({})).surface },
+        syncBad: {
+          id: "syncBad",
+          pathname: "/sync-bad",
+          surface: throwingSurf,
+          parent: { id: "par", surface: parentSurf.surface },
+        },
+        lazyBad: {
+          id: "lazyBad",
+          pathname: "/lazy-bad",
+          surface: lazyBad,
+        },
+      },
+      "a",
+      tracker.client,
+    );
+
+    let outlet!: ReturnType<typeof routerOutlet>;
+    const hnd = mount(root, () => {
+      outlet = routerOutlet(router, {
+        transition: { holdMs: 150, indicatorDelayMs: 50, clock },
+      });
+      return outlet.el;
+    });
+
+    // 1. Sync throw on 2nd layer disposes 1st staged layer & settles attempt as "error" without halting reactivity
+    router.navigate("syncBad");
+    expect(parentSurf.stats.resolveCount).toBe(1);
+    expect(parentSurf.stats.disposeCount).toBe(1);
+    expect(outlet.el.getAttribute("aria-busy")).toBeNull();
+    expect(tracker.activeCount()).toBe(0);
+    expect(outlet.transition().phase).toBe("idle");
+    expect(outlet.getTransitionHistory().at(-1)?.outcome).toBe("error");
+    expect(outlet.getTransitionHistory().at(-1)?.errorMessage).toBe("boom-resolve");
+
+    // 2. Async lazy surface resolving to a throwing surface settles cleanly as "error" with 0 leaked timers/leases
+    router.navigate("lazyBad");
+    expect(tracker.activeCount()).toBe(1);
+    expect(outlet.el.getAttribute("aria-busy")).toBe("true");
+    resolveLazy(throwingSurf);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+
+    expect(tracker.activeCount()).toBe(0);
+    expect(outlet.el.getAttribute("aria-busy")).toBeNull();
+    expect(clock.pendingCount()).toBe(0);
+    expect(outlet.transition().phase).toBe("idle");
+    expect(outlet.isTransitioning()).toBe(false);
+    expect(outlet.getTransitionHistory().at(-1)?.outcome).toBe("error");
+
+    hnd.unmount();
+  });
+
+  it("inherits parent route waitFor in classifyLayerDeps, avoids holding blank childOutlet after fallback, and resets displayBridge on dispose", () => {
+    const clock = createFakeClock(0);
+    const reqView = createMockView("reqV", true);
+    const defView = createMockView("defV", true);
+    const coldC = createMockView("coldC", true);
+
+    const layoutSurf: SurfaceLike<any, any> = {
+      resolve: () => ({ req: {}, dispose() {} }),
+      render: (_req, props: { child: HTMLElement }) => h.div([h.Class("shared-layout")], [props.child]),
+    };
+    const pageA = createMockSurface("A", () => ({ a: createMockView("a", false) }));
+    const pageB = createMockSurface("B", () => ({ reqV: reqView, defV: defView }));
+    const pageC = createMockSurface("C", () => ({ coldC }));
+    const lazyNever: LazySurfaceLike = () => new Promise(() => {});
+
+    const parent = {
+      id: "layout",
+      surface: layoutSurf,
+      transition: { waitFor: [reqView] },
+    };
+
+    const router = createMockRouter(
+      {
+        a: { id: "a", pathname: "/a", surface: pageA.surface, parent },
+        b: { id: "b", pathname: "/b", surface: pageB.surface, parent },
+        lazy: { id: "lazy", pathname: "/lazy", surface: lazyNever, parent },
+        c: {
+          id: "c",
+          pathname: "/c",
+          surface: pageC.surface,
+          parent,
+          transition: { waitFor: [coldC] },
+        },
+      },
+      "a",
+    );
+
+    let outletEl!: HTMLDivElement;
+    let outletHandle!: ReturnType<typeof mountRouterOutlet>;
+    let linkA!: HTMLAnchorElement;
+    let linkC!: HTMLAnchorElement;
+
+    const hnd = mount(root, () => {
+      outletEl = h.div([h.Class("outlet")]) as HTMLDivElement;
+      outletHandle = mountRouterOutlet(outletEl, router, {
+        transition: { holdMs: 150, clock, fallback: () => h.div([h.Class("fb")], ["fb"]) },
+      });
+      linkA = h.a([...routerLink(router, "a")], ["A"]) as HTMLAnchorElement;
+      linkC = h.a([...routerLink(router, "c")], ["C"]) as HTMLAnchorElement;
+      return h.div([], [linkA, linkC, outletEl]);
+    });
+
+    // 1. Child B has no route waitFor -> inherits parent layout's waitFor: [reqView]!
+    router.navigate("b");
+    expect(outletHandle.transition().pendingRequired).toEqual(["reqV"]);
+    expect(outletHandle.transition().pendingDeferred).toEqual(["defV"]);
+    reqView.setLoading(false);
+    expect(outletHandle.transition().phase).toBe("committed");
+    expect(outletEl.querySelector('[data-route="B"]')).toBeTruthy();
+
+    // 2. Navigate to lazy child -> hold expires into fallback (unmounting B, leaving mountedLayers = [layout])
+    router.navigate("lazy");
+    clock.advanceTo(150);
+    expect(outletHandle.transition().phase).toBe("fallback");
+
+    // Supersede with cold child C -> mountedLayers.length (1) === keepCount (1) -> does NOT hold blank childOutlet!
+    router.navigate("c");
+    expect(outletHandle.transition().phase).toBe("fallback");
+    expect(outletEl.querySelector('[data-route="C"]')).toBeTruthy();
+
+    // 3. Navigate back to A, then start holding C, then dispose outlet -> displayBridge resets!
+    router.navigate("a");
+    coldC.setLoading(true);
+    router.navigate("c");
+    expect(outletHandle.transition().phase).toBe("holding");
+    expect(linkC.getAttribute("data-uivm-pending")).toBe("true");
+    expect(linkA.getAttribute("aria-current")).toBe("page");
+
+    outletHandle.dispose();
+    flush();
+    expect(linkC.getAttribute("data-uivm-pending")).toBeNull();
+    expect(linkC.getAttribute("aria-current")).toBe("page");
+
+    hnd.unmount();
+  });
+
+  it("shares 1 router.subscribe listener across many routerLink instances and cleans it up on unmount", () => {
+    const pageA = createMockSurface("A", () => ({}));
+    const pageB = createMockSurface("B", () => ({}));
+    const router = createMockRouter(
+      {
+        a: { id: "a", pathname: "/a", surface: pageA.surface },
+        b: { id: "b", pathname: "/b", surface: pageB.surface },
+      },
+      "a",
+    );
+    let subCalls = 0;
+    let activeSubs = 0;
+    const origSub = router.subscribe.bind(router);
+    router.subscribe = (fn) => {
+      subCalls++;
+      activeSubs++;
+      const u = origSub(fn);
+      return () => {
+        activeSubs--;
+        u();
+      };
+    };
+
+    const hnd = mount(root, () =>
+      h.nav(
+        [],
+        Array.from({ length: 40 }, (_, i) =>
+          h.a([...routerLink(router, i % 2 === 0 ? "a" : "b")], [`L${i}`]),
+        ),
+      ),
+    );
+    expect(subCalls).toBe(1);
+    expect(activeSubs).toBe(1);
+    expect(root.querySelectorAll('a[aria-current="page"]').length).toBe(20);
+
+    router.navigate("b");
+    expect(root.querySelectorAll('a[aria-current="page"]').length).toBe(20);
+    expect(root.querySelectorAll("a")[0]!.getAttribute("aria-current")).toBeNull();
+    expect(root.querySelectorAll("a")[1]!.getAttribute("aria-current")).toBe("page");
+
+    hnd.unmount();
+    expect(activeSubs).toBe(0);
+  });
 });
 
 // ---------------------------------------------------------------------------

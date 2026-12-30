@@ -11,7 +11,8 @@
  * - Safe during Node SSR (renders nothing when `open()` is false; never touches `window`/`activeElement` when absent)
  */
 import { h, onCleanup } from "./index.js";
-import type { AttrsInput, DomChild } from "./types.js";
+import { isSsrEnv } from "./template-runtime.js";
+import type { DomChild } from "./types.js";
 
 export interface DialogOptions {
   readonly open: () => boolean;
@@ -28,18 +29,18 @@ export interface DialogOptions {
   readonly content: () => DomChild;
 }
 
-const SSR_FLAG = Symbol.for("uivm.ssr.active");
 const FOCUSABLE = "a[href],area[href],button:not([disabled]),input:not([disabled]):not([type='hidden']),select:not([disabled]),textarea:not([disabled]),iframe,object,embed,[contenteditable]:not([contenteditable='false']),[tabindex]:not([tabindex='-1'])";
 
-interface OpenDialogEntry { readonly closeOnEscape: boolean; readonly onClose: () => void; }
-const openStack: OpenDialogEntry[] = [];
+const openStack: object[] = [];
 
 const getFocusable = (c: HTMLElement): HTMLElement[] =>
   typeof c.querySelectorAll !== "function"
     ? []
-    : Array.from(c.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-        (el) => !(el as HTMLButtonElement).disabled && !el.hasAttribute("hidden") && el.getAttribute("aria-hidden") !== "true" && el.getAttribute("tabindex") !== "-1" && el.style?.display !== "none" && el.style?.visibility !== "hidden",
-      );
+    : Array.from(c.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => {
+        if ((el as HTMLButtonElement).disabled || el.getAttribute("tabindex") === "-1" || el.closest?.("[hidden],[inert],[aria-hidden='true'],fieldset[disabled]")) return false;
+        const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : el.style;
+        return cs?.display !== "none" && cs?.visibility !== "hidden";
+      });
 
 export function createDialog(options: DialogOptions): Node {
   const closeBackdrop = options.closeOnBackdrop !== false;
@@ -51,15 +52,16 @@ export function createDialog(options: DialogOptions): Node {
     if (!target) return null;
 
     return h.portal(target, () => {
-      const isSsr = Boolean((globalThis as Record<PropertyKey, unknown>)[SSR_FLAG]);
-      const doc = !isSsr && typeof document !== "undefined" ? document : undefined;
+      const doc = !isSsrEnv() && typeof document !== "undefined" ? document : undefined;
       const prevFocus = doc && "activeElement" in doc ? (doc.activeElement as HTMLElement | null) ?? null : null;
       let dialogEl: HTMLElement | undefined;
+      let downOnBackdrop = true;
 
       const tree = h.div(
         {
           class: options.backdropClass,
-          onClick: closeBackdrop ? (e) => { if (e.target === e.currentTarget) options.onClose(); } : undefined,
+          onPointerDown: closeBackdrop ? (e) => { downOnBackdrop = e.target === e.currentTarget; } : undefined,
+          onClick: closeBackdrop ? (e) => { const ok = downOnBackdrop; downOnBackdrop = true; if (ok && e.target === e.currentTarget) options.onClose(); } : undefined,
         },
         h.div(
           {
@@ -75,45 +77,35 @@ export function createDialog(options: DialogOptions): Node {
         ),
       );
 
-      if (!isSsr && doc) {
-        const entry: OpenDialogEntry = { closeOnEscape: closeEsc, onClose: options.onClose };
+      if (doc) {
+        const entry = {};
         openStack.push(entry);
         const onKey = (ev: KeyboardEvent): void => {
-          if (openStack[openStack.length - 1] !== entry) return;
-          if (ev.key === "Escape") {
-            if (closeEsc) (ev.preventDefault(), ev.stopPropagation(), options.onClose());
-            return;
-          }
+          if (ev.isComposing || ev.defaultPrevented || openStack[openStack.length - 1] !== entry) return;
+          if (ev.key === "Escape") return void (closeEsc && (ev.preventDefault(), ev.stopPropagation(), options.onClose()));
           if (ev.key === "Tab" && trap && dialogEl) {
-            const list = getFocusable(dialogEl);
-            if (!list.length) return (ev.preventDefault(), dialogEl.focus?.());
-            const first = list[0]!;
-            const last = list[list.length - 1]!;
-            const act = doc.activeElement as HTMLElement | null;
-            if (!act || !dialogEl.contains(act)) return (ev.preventDefault(), (ev.shiftKey ? last : first).focus?.());
-            if (ev.shiftKey ? act === first || act === dialogEl : act === last) {
+            const list = getFocusable(dialogEl), first = list[0], last = list[list.length - 1], act = doc.activeElement as HTMLElement | null;
+            if (!first) return (ev.preventDefault(), dialogEl.focus?.());
+            if (!act || !dialogEl.contains(act) || (ev.shiftKey ? act === first || act === dialogEl : act === last)) {
               ev.preventDefault();
-              (ev.shiftKey ? last : first).focus?.();
+              (ev.shiftKey ? last! : first).focus?.();
             }
           }
         };
         const kt = typeof window !== "undefined" ? window : doc;
-        kt.addEventListener("keydown", onKey as EventListener, true);
+        kt.addEventListener("keydown", onKey as EventListener);
         let alive = true;
         queueMicrotask(() => {
           if (!alive || !dialogEl) return;
           const custom = options.initialFocus?.();
-          if (custom && typeof custom.focus === "function") return custom.focus();
-          (getFocusable(dialogEl)[0] ?? dialogEl).focus?.();
+          (custom?.focus ? custom : getFocusable(dialogEl)[0] ?? dialogEl).focus?.();
         });
         onCleanup(() => {
           alive = false;
           const idx = openStack.indexOf(entry);
           if (idx >= 0) openStack.splice(idx, 1);
-          try { kt.removeEventListener("keydown", onKey as EventListener, true); } catch {}
-          if (prevFocus && typeof prevFocus.focus === "function" && prevFocus.isConnected !== false) {
-            try { prevFocus.focus(); } catch {}
-          }
+          try { kt.removeEventListener("keydown", onKey as EventListener); } catch {}
+          if (prevFocus?.focus && prevFocus.isConnected !== false) try { prevFocus.focus(); } catch {}
         });
       }
       return tree;

@@ -31,13 +31,25 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
   const controls: AppControls = {
     setOnline,
     async setRole(role) {
-      const res = await client.action(switchRoleAction, { role });
-      client.db.runtime.set({ role: res.role });
+      const prev = client.db.runtime.get().role;
+      try {
+        const res = await client.action(switchRoleAction, { role });
+        client.db.runtime.set({ role: res.role });
+      } catch (err) {
+        client.db.runtime.set({ role: prev });
+        throw err;
+      }
     },
     async setApiDelay(delayMs) {
+      const prev = client.db.runtime.get().apiDelayMs;
       client.db.runtime.set({ apiDelayMs: delayMs });
-      const res = await client.action(setApiDelayAction, { delayMs });
-      client.db.runtime.set({ apiDelayMs: res.delayMs });
+      try {
+        const res = await client.action(setApiDelayAction, { delayMs });
+        client.db.runtime.set({ apiDelayMs: res.delayMs });
+      } catch (err) {
+        client.db.runtime.set({ apiDelayMs: prev });
+        throw err;
+      }
     },
   };
 
@@ -51,7 +63,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     }),
   );
 
-  if (import.meta.env.DEV) {
+  if (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEVTOOLS === "true") {
     void import("@doeixd/uivm/devtools").then(({ mountDevtools }) => {
       const dt = mountDevtools(client, {
         position: "bottom-right",

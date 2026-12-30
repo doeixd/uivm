@@ -1,3 +1,4 @@
+import { createEffect, createProjection, createSignal } from "solid-js";
 import { AsyncResult, type Cause } from "@doeixd/uivm/core";
 import { defineSurface } from "@doeixd/uivm/client";
 import { bindHotkeys, createDraft, createTxState, effect, h, onCleanup, row, useHead } from "@doeixd/uivm/dom";
@@ -58,6 +59,7 @@ function createIssueActions(
     delete(key: string): any;
   },
   rowTx: ReturnType<typeof createTxState>,
+  onDelete?: (id: string, tx: { readonly settled?: Promise<unknown> } | undefined) => void,
 ) {
   return {
     setDone(id: string, done: boolean) {
@@ -68,7 +70,9 @@ function createIssueActions(
       rowTx.track(writes.patch(id, { status: next, done: next === "done" }));
     },
     remove(id: string) {
-      rowTx.track(writes.delete(id));
+      const tx = writes.delete(id);
+      rowTx.track(tx);
+      onDelete?.(id, tx);
     },
   };
 }
@@ -154,12 +158,49 @@ export const IssuesPage = defineSurface(
       onError: (_err, message) => req.services.feedback.notify("error", message),
     });
 
-    const actions = createIssueActions(req.writes.issues, rowTx);
+    const actions = createIssueActions(req.writes.issues, rowTx, (id, tx) => {
+      if (req.state.ui.get().previewIssue?.id === id) {
+        req.state.ui.set({ previewIssue: null });
+      }
+      const existingPin = req.state.pins.get(id);
+      if (existingPin) {
+        req.state.pins.delete(id);
+        void tx?.settled?.then(undefined, () => {
+          if (!req.state.pins.has(id)) {
+            req.state.pins.insert(existingPin);
+          }
+        });
+      }
+    });
 
     // Reactive row lens for the explicitly focused visible issue:
     // returns `undefined` if the focused row disappears under a filter so destructive
     // shortcuts (`x`, `s`, `d`) never silently retarget the next row.
     const focusedIssue = row(req.views.issues, () => req.state.ui().focusedIssueId || undefined);
+
+    // Solid 2.0 O(1) selector projection: moving hover / j-k focus across 361 rows
+    // only updates the 2 rows losing/gaining focus instead of re-running 722 effects.
+    let prevFocusedId = "";
+    const focusedRows = createProjection<Record<string, boolean>>((draft) => {
+      const id = req.state.ui().focusedIssueId || "";
+      if (prevFocusedId && prevFocusedId !== id) {
+        delete draft[prevFocusedId];
+      }
+      if (id) {
+        draft[id] = true;
+      }
+      prevFocusedId = id;
+    }, {});
+    const isRowFocused = (id: string) => Boolean(focusedRows[id]);
+
+    let hoverPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearHoverPrefetch = () => {
+      if (hoverPrefetchTimer !== undefined) {
+        clearTimeout(hoverPrefetchTimer);
+        hoverPrefetchTimer = undefined;
+      }
+    };
+    onCleanup(clearHoverPrefetch);
 
     const focusRowById = (id: string | null) => {
       req.state.ui.set({ focusedIssueId: id ?? "" });
@@ -214,7 +255,7 @@ export const IssuesPage = defineSurface(
       });
     };
 
-    const openFocused = () => {
+    const openFocused = (): boolean => {
       const current = focusedIssue.value();
       if (current) {
         rememberPreview(current);
@@ -222,7 +263,7 @@ export const IssuesPage = defineSurface(
           projectId: current.projectId,
           issueId: current.id,
         });
-        return;
+        return true;
       }
       const firstId = req.views.issues.rows.keys()[0];
       const first = firstId ? req.views.issues.value(firstId) : undefined;
@@ -232,40 +273,67 @@ export const IssuesPage = defineSurface(
           projectId: first.projectId,
           issueId: first.id,
         });
+        return true;
       }
+      return false;
     };
 
     // Page-scoped Vim & keyboard navigation (auto-disposed on route exit!)
-    bindHotkeys({
-      j: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
-      ArrowDown: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
-      k: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
-      ArrowUp: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
-      "g g": () => {
-        const first = req.views.issues.rows.keys()[0];
-        if (first) focusRowById(first);
+    bindHotkeys(
+      {
+        j: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
+        ArrowDown: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(1) },
+        k: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
+        ArrowUp: { allowRepeat: true, repeatIntervalMs: 70, handler: () => moveFocus(-1) },
+        "g g": () => {
+          const first = req.views.issues.rows.keys()[0];
+          if (first) focusRowById(first);
+        },
+        G: () => {
+          const ids = req.views.issues.rows.keys();
+          if (ids.length > 0) focusRowById(ids[ids.length - 1]!);
+        },
+        o: () => {
+          openFocused();
+        },
+        Enter: {
+          preventDefault: false,
+          handler: (e) => {
+            if (
+              e.target instanceof Element &&
+              e.target.closest(
+                "a, button, input, select, textarea, summary, [role='button'], [role='menuitem']",
+              )
+            ) {
+              return;
+            }
+            if (openFocused()) {
+              e.preventDefault();
+            }
+          },
+        },
+        x: () => {
+          const current = focusedIssue.value();
+          if (current) actions.setDone(current.id, !current.done);
+        },
+        s: () => {
+          const current = focusedIssue.value();
+          if (current) actions.cycleStatus(current.id, current.status);
+        },
+        d: () => {
+          const current = focusedIssue.value();
+          if (current) actions.remove(current.id);
+        },
+        c: () => titleInputEl?.focus(),
+        "/": () => searchInputEl?.focus(),
       },
-      G: () => {
-        const ids = req.views.issues.rows.keys();
-        if (ids.length > 0) focusRowById(ids[ids.length - 1]!);
+      {
+        enabled: () => {
+          const u = req.state.ui();
+          return !u.paletteOpen && !u.shortcutsOpen && !u.sidebarOpen;
+        },
       },
-      o: openFocused,
-      Enter: openFocused,
-      x: () => {
-        const current = focusedIssue.value();
-        if (current) actions.setDone(current.id, !current.done);
-      },
-      s: () => {
-        const current = focusedIssue.value();
-        if (current) actions.cycleStatus(current.id, current.status);
-      },
-      d: () => {
-        const current = focusedIssue.value();
-        if (current) actions.remove(current.id);
-      },
-      c: () => titleInputEl?.focus(),
-      "/": () => searchInputEl?.focus(),
-    });
+    );
 
     const pulseAttention = () => {
       titleInputEl?.focus();
@@ -322,37 +390,191 @@ export const IssuesPage = defineSurface(
       if (titleInputEl) titleInputEl.value = "";
     };
 
-    const totalProjectIssues = () => {
+    type LoadAction = "25" | "100" | "all";
+    const [pendingLimit, setPendingLimit] = createSignal<number | null>(null);
+    const [activeLoadAction, setActiveLoadAction] = createSignal<LoadAction | null>(null);
+    const [footerNearViewport, setFooterNearViewport] = createSignal(false);
+
+    let loadMore100HoverTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearLoadMore100Hover = () => {
+      if (loadMore100HoverTimer !== undefined) {
+        clearTimeout(loadMore100HoverTimer);
+        loadMore100HoverTimer = undefined;
+      }
+    };
+    onCleanup(clearLoadMore100Hover);
+
+    const projectIssuesExpanding = (): boolean | undefined => {
+      const view = req.views.projectIssues as typeof req.views.projectIssues & {
+        readonly expanding?: () => boolean;
+      };
+      return view.expanding?.();
+    };
+
+    const knownTotalIssues = (): number | undefined => {
       const pid = req.services.router.params().projectId || "p-core";
       const stat = req.views.projectStats.values().find((s) => s.projectId === pid);
-      const fromStat = stat ? Number(stat.total) : 0;
-      return Math.max(fromStat, req.views.projectIssues.count());
+      if (!stat) return undefined;
+      return Math.max(Number(stat.total), req.views.projectIssues.count());
+    };
+
+    const hasActiveFilters = () => {
+      const f = req.state.filters();
+      return f.status !== "all" || f.priority !== "all" || Boolean(f.search.trim());
     };
 
     const isExpandingPage = () => {
-      const cov = req.views.projectIssues.coverage();
+      const runtimeExpanding = projectIssuesExpanding();
+      if (runtimeExpanding !== undefined) {
+        return runtimeExpanding;
+      }
+      const pending = pendingLimit();
+      if (pending === null) return false;
       const loaded = req.views.projectIssues.count();
-      const target = cov.targetRows ?? req.views.projectIssues.windowLimit();
-      const total = totalProjectIssues();
+      const cov = req.views.projectIssues.coverage();
       return (
-        target !== undefined &&
-        target > loaded &&
-        loaded < total &&
-        !cov.complete
+        loaded < pending &&
+        req.views.projectIssues.hasMore() &&
+        !cov.complete &&
+        !req.views.projectIssues.loading()
       );
     };
 
-    const loadMoreIssues = (delta: number) => {
+    const isButtonLoading = (action: LoadAction) =>
+      isExpandingPage() &&
+      (activeLoadAction() === action || (action === "25" && activeLoadAction() === null));
+
+    const computeLoadAllDelta = () => {
+      const loaded = req.views.projectIssues.count();
+      const baseLimit = req.views.projectIssues.windowLimit() ?? loaded;
+      const targetTotal = knownTotalIssues() ?? loaded + 100;
+      return Math.max(25, targetTotal - baseLimit);
+    };
+
+    let disposed = false;
+    onCleanup(() => {
+      disposed = true;
+    });
+
+    let lastLoadAllAttemptCount = -1;
+
+    const loadMoreIssues = (delta: number, action: LoadAction) => {
       if (delta <= 0) return;
+      clearLoadMore100Hover();
+      setActiveLoadAction(action);
+      if (projectIssuesExpanding() === undefined) {
+        const baseLimit = req.views.projectIssues.windowLimit() ?? req.views.projectIssues.count();
+        setPendingLimit(baseLimit + delta);
+      }
       req.views.projectIssues.loadMore(delta);
+    };
+
+    const triggerLoadAll = () => {
+      lastLoadAllAttemptCount = req.views.projectIssues.count();
+      loadMoreIssues(computeLoadAllDelta(), "all");
     };
 
     const prefetchMoreIssues = (delta: number) => {
       if (delta <= 0) return;
-      if (req.views.projectIssues.hasMore() || req.views.projectIssues.count() < totalProjectIssues()) {
+      if (req.views.projectIssues.hasMore()) {
         req.views.projectIssues.prefetchMore(delta);
       }
     };
+
+    let lastProjectId = req.services.router.params().projectId || "p-core";
+    createEffect(
+      () => {
+        const pid = req.services.router.params().projectId || "p-core";
+        const projectChanged = pid !== lastProjectId;
+        const target = pendingLimit();
+        const action = activeLoadAction();
+        const loading = req.views.projectIssues.loading();
+        const expanding = isExpandingPage();
+        const loaded = req.views.projectIssues.count();
+        const hasMore = req.views.projectIssues.hasMore();
+        const cov = req.views.projectIssues.coverage();
+        const runtimeExpanding = projectIssuesExpanding();
+
+        if (projectChanged) {
+          return {
+            nextProjectId: pid as string | null,
+            clearPending: target !== null,
+            clearAction: action !== null,
+            continueLoadAll: false,
+            loaded,
+          };
+        }
+
+        const clearPending =
+          target !== null &&
+          (loaded >= target || !hasMore || cov.complete || loading || runtimeExpanding === false);
+
+        const continueLoadAll =
+          action === "all" &&
+          !loading &&
+          !expanding &&
+          hasMore &&
+          loaded > lastLoadAllAttemptCount;
+
+        const clearAction = action !== null && !expanding && !continueLoadAll;
+
+        return {
+          nextProjectId: null as string | null,
+          clearPending,
+          clearAction,
+          continueLoadAll,
+          loaded,
+        };
+      },
+      ({ nextProjectId, clearPending, clearAction, continueLoadAll, loaded }) => {
+        if (nextProjectId !== null) {
+          lastProjectId = nextProjectId;
+          lastLoadAllAttemptCount = -1;
+          clearLoadMore100Hover();
+        }
+        if (clearPending) {
+          setPendingLimit(null);
+        }
+        if (continueLoadAll) {
+          lastLoadAllAttemptCount = loaded;
+          queueMicrotask(() => {
+            if (disposed) return;
+            if (
+              activeLoadAction() === "all" &&
+              !req.views.projectIssues.loading() &&
+              !isExpandingPage() &&
+              req.views.projectIssues.hasMore()
+            ) {
+              loadMoreIssues(computeLoadAllDelta(), "all");
+            }
+          });
+          return;
+        }
+        if (clearAction) {
+          lastLoadAllAttemptCount = -1;
+          setActiveLoadAction(null);
+        }
+      },
+    );
+
+    let lastIntersectionPrefetchKey: string | null = null;
+    effect(() => {
+      const pid = req.services.router.params().projectId || "p-core";
+      const near = footerNearViewport();
+      const loaded = req.views.projectIssues.count();
+      const hasMore = req.views.projectIssues.hasMore();
+      const loading = req.views.projectIssues.loading();
+      if (!near || loading || !hasMore) {
+        if (!hasMore || loading) {
+          lastIntersectionPrefetchKey = null;
+        }
+        return;
+      }
+      const key = `${pid}:${loaded}`;
+      if (lastIntersectionPrefetchKey === key) return;
+      lastIntersectionPrefetchKey = key;
+      prefetchMoreIssues(25);
+    });
 
     // On touch/mobile devices (no mouse hover), cooperatively background-warm the top 6
     // visible issues after a brief settle so tapping any visible issue opens immediately!
@@ -384,7 +606,12 @@ export const IssuesPage = defineSurface(
               h.h1(() => p().name),
               h.span({ class: "issues-count-badge", "data-issues-count": "true" }, () => {
                 const loaded = req.views.projectIssues.count();
-                const total = totalProjectIssues();
+                const total = knownTotalIssues();
+                if (total === undefined) {
+                  return req.views.projectIssues.hasMore()
+                    ? `${loaded} issues loaded`
+                    : `${loaded} ${loaded === 1 ? "issue" : "issues"}`;
+                }
                 if (total > loaded) return `${loaded} of ${total} issues`;
                 return `${total} ${total === 1 ? "issue" : "issues"}`;
               }),
@@ -506,7 +733,7 @@ export const IssuesPage = defineSurface(
               projectId: pin().projectId,
               issueId: pin().issueId,
             })),
-          }, () => `${pin().key} · ${pin().title}`),
+          }, () => `${pin().key} · ${req.views.issues.parent.value(pin().issueId)?.title ?? pin().title}`),
           h.button({
             type: "button",
             class: "btn-icon",
@@ -550,12 +777,12 @@ export const IssuesPage = defineSurface(
           const itemLens = row(req.views.issues, id);
           return {
             "data-issue-row": id,
-            "data-kb-focused": () => (req.state.ui().focusedIssueId === id ? "true" : "false"),
+            "data-kb-focused": () => (isRowFocused(id) ? "true" : "false"),
             class: () => {
               const e = itemLens.entry();
               return {
                 "issue-row": true,
-                "kb-focus": req.state.ui().focusedIssueId === id,
+                "kb-focus": isRowFocused(id),
                 done: Boolean(e && AsyncResult.isSuccess(e) && e.value.done),
                 waiting: Boolean(e?.waiting),
               };
@@ -563,10 +790,19 @@ export const IssuesPage = defineSurface(
             onPointerEnter: (pe) => {
               if (pe.pointerType !== "mouse") return;
               if (req.state.ui().focusedIssueId !== id) req.state.ui.set({ focusedIssueId: id });
-              req.services.router.prefetch("issueDetail", {
-                projectId: req.services.router.params().projectId || "p-core",
-                issueId: id,
-              });
+              clearHoverPrefetch();
+              hoverPrefetchTimer = setTimeout(() => {
+                hoverPrefetchTimer = undefined;
+                req.services.router.prefetch("issueDetail", {
+                  projectId: req.services.router.params().projectId || "p-core",
+                  issueId: id,
+                });
+              }, 45);
+              (hoverPrefetchTimer as { unref?: () => void }).unref?.();
+            },
+            onPointerLeave: (pe) => {
+              if (pe.pointerType !== "mouse") return;
+              clearHoverPrefetch();
             },
             onClick: (me) => {
               if (me.defaultPrevented || me.button !== 0) return;
@@ -692,37 +928,88 @@ export const IssuesPage = defineSurface(
         () =>
           EmptyState({
             icon: SearchIcon(16),
-            title: "No matching issues",
-            description: "No issues match your current status or search filter.",
+            title: () =>
+              req.views.projectIssues.hasMore()
+                ? `No matches in the ${req.views.projectIssues.count()} loaded issues`
+                : "No matching issues",
+            description: () =>
+              req.views.projectIssues.hasMore()
+                ? "More issues exist in this project — load more to search them or clear your filters."
+                : "No issues match your current status or search filter.",
             compact: true,
             testId: "issues-filtered-empty",
-            action: h.button({
-              type: "button",
-              class: "btn btn-sm",
-              "data-clear-filters": "true",
-              onClick: () => req.state.filters.set({ status: "all", priority: "all", search: "" }),
-            }, "Clear filters"),
+            action: [
+              h.show(
+                () => req.views.projectIssues.hasMore(),
+                () =>
+                  h.button({
+                    type: "button",
+                    class: "btn btn-primary btn-sm",
+                    "data-load-all-to-search": "true",
+                    disabled: () => isExpandingPage(),
+                    onPointerEnter: (pe) => {
+                      if (pe.pointerType === "mouse") prefetchMoreIssues(25);
+                    },
+                    onFocus: () => prefetchMoreIssues(25),
+                    onClick: () => triggerLoadAll(),
+                  },
+                    h.show(() => isButtonLoading("all"), () => SpinnerIcon(12)),
+                    h.span(() => (isButtonLoading("all") ? "Loading…" : "Load all to search")),
+                  ),
+              ),
+              h.button({
+                type: "button",
+                class: "btn btn-sm",
+                "data-clear-filters": "true",
+                onClick: () => req.state.filters.set({ status: "all", priority: "all", search: "" }),
+              }, "Clear filters"),
+            ],
           }),
       ),
 
       // Incremental live-window pagination footer (`req.views.projectIssues.loadMore(delta)`)
       h.show(
-        () => !req.views.projectIssues.loading() && totalProjectIssues() > 25,
         () =>
-          h.div({ class: "pagination-bar", "data-pagination-bar": "true" },
+          !req.views.projectIssues.loading() &&
+          (req.views.projectIssues.hasMore() || req.views.projectIssues.count() > 25),
+        () =>
+          h.div({
+            class: "pagination-bar",
+            "data-pagination-bar": "true",
+            ref: (el) => {
+              if (typeof IntersectionObserver === "undefined") return;
+              const observer = new IntersectionObserver(
+                (entries) => {
+                  setFooterNearViewport(entries.some((entry) => entry.isIntersecting));
+                },
+                { rootMargin: "200px" },
+              );
+              observer.observe(el);
+              onCleanup(() => observer.disconnect());
+            },
+          },
             h.div({ class: "pagination-info" },
               h.span(() => {
                 const loaded = req.views.projectIssues.count();
                 const visible = req.views.issues.count();
-                const total = totalProjectIssues();
-                const filtered = visible !== loaded ? ` (${visible} matching filter)` : "";
-                return `Showing ${loaded} of ${total} issues${filtered}`;
+                const total = knownTotalIssues();
+                if (hasActiveFilters()) {
+                  return total !== undefined
+                    ? `${visible} matching · ${loaded} of ${total} loaded`
+                    : `${visible} matching · ${loaded} loaded`;
+                }
+                return total !== undefined
+                  ? `${loaded} of ${total} issues`
+                  : `${loaded} issues loaded`;
               }),
             ),
             h.show(
-              () => req.views.projectIssues.hasMore() || req.views.projectIssues.count() < totalProjectIssues(),
+              () => req.views.projectIssues.hasMore(),
               () =>
-                h.div({ class: "pagination-actions" },
+                h.div({
+                  class: "pagination-actions",
+                  "aria-busy": () => (isExpandingPage() ? "true" : "false"),
+                },
                   h.button({
                     type: "button",
                     class: "btn btn-sm",
@@ -732,10 +1019,10 @@ export const IssuesPage = defineSurface(
                       if (pe.pointerType === "mouse") prefetchMoreIssues(25);
                     },
                     onFocus: () => prefetchMoreIssues(25),
-                    onClick: () => loadMoreIssues(25),
+                    onClick: () => loadMoreIssues(25, "25"),
                   },
-                    h.show(() => isExpandingPage(), () => SpinnerIcon(12)),
-                    h.span(() => (isExpandingPage() ? "Loading…" : "Load 25 more")),
+                    h.show(() => isButtonLoading("25"), () => SpinnerIcon(12)),
+                    h.span(() => (isButtonLoading("25") ? "Loading…" : "Load 25 more")),
                   ),
                   h.button({
                     type: "button",
@@ -743,28 +1030,38 @@ export const IssuesPage = defineSurface(
                     "data-load-more-100": "true",
                     disabled: () => isExpandingPage(),
                     onPointerEnter: (pe) => {
-                      if (pe.pointerType === "mouse") prefetchMoreIssues(100);
+                      if (pe.pointerType !== "mouse") return;
+                      clearLoadMore100Hover();
+                      loadMore100HoverTimer = setTimeout(() => {
+                        loadMore100HoverTimer = undefined;
+                        prefetchMoreIssues(100);
+                      }, 60);
+                      (loadMore100HoverTimer as { unref?: () => void }).unref?.();
+                    },
+                    onPointerLeave: (pe) => {
+                      if (pe.pointerType !== "mouse") return;
+                      clearLoadMore100Hover();
                     },
                     onFocus: () => prefetchMoreIssues(100),
-                    onClick: () => loadMoreIssues(100),
-                  }, "+100"),
+                    onClick: () => loadMoreIssues(100, "100"),
+                  },
+                    h.show(() => isButtonLoading("100"), () => SpinnerIcon(12)),
+                    h.span(() => (isButtonLoading("100") ? "Loading…" : "+100")),
+                  ),
                   h.button({
                     type: "button",
                     class: "btn btn-ghost btn-sm",
                     "data-load-all": "true",
                     disabled: () => isExpandingPage(),
                     onPointerEnter: (pe) => {
-                      if (pe.pointerType === "mouse") {
-                        prefetchMoreIssues(Math.max(25, totalProjectIssues() - req.views.projectIssues.count()));
-                      }
+                      if (pe.pointerType === "mouse") prefetchMoreIssues(25);
                     },
-                    onFocus: () =>
-                      prefetchMoreIssues(Math.max(25, totalProjectIssues() - req.views.projectIssues.count())),
-                    onClick: () => {
-                      const remaining = Math.max(25, totalProjectIssues() - req.views.projectIssues.count());
-                      loadMoreIssues(remaining);
-                    },
-                  }, "Load all"),
+                    onFocus: () => prefetchMoreIssues(25),
+                    onClick: () => triggerLoadAll(),
+                  },
+                    h.show(() => isButtonLoading("all"), () => SpinnerIcon(12)),
+                    h.span(() => (isButtonLoading("all") ? "Loading…" : "Load all")),
+                  ),
                 ),
               () => h.span({ class: "pagination-complete" }, "All issues loaded"),
             ),
