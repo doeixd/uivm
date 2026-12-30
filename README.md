@@ -60,27 +60,26 @@ npm install @doeixd/uivm@0.6.0 solid-js@2 @solidjs/web@2
 npm install -D vite@8 @solidjs/vite-plugin@3 typescript@5
 ```
 
-This small app runs both ends of the connection in the browser. It has two subscribers, an open-task list and a progress counter. Reloading resets the data.
+> **Using npm v0.6.0?** The example uses `createSolidHooks` from `main`. Use the [two-line v0.6.0 replacement](#npm-v060-compatibility) in `tasks.ts`. The JSX stays the same.
 
 ### Render the subscribers in JSX
 
-Create `main.tsx`. Both components use the same views. The filtered view determines which IDs appear. The original row carries the write result, so a rejected task can display its error.
+Create `main.tsx`. Both components import the same client-bound `useView` from `./tasks`. The filtered view determines which IDs appear. The original row carries the write result, so a rejected task can display its error.
 
 ```tsx
 import { For } from "solid-js";
 import { render } from "@solidjs/web";
-import { useView } from "@doeixd/uivm/solid";
-import { client, openTasks, simulateInsert, tasks } from "./tasks";
+import { client, openTasks, simulateInsert, tasks, useView } from "./tasks";
 
 function Progress() {
-  const all = useView(tasks, { client });
-  const open = useView(openTasks, { client });
+  const all = useView(tasks);
+  const open = useView(openTasks);
   return <p>{all.count() - open.count()} of {all.count()} complete</p>;
 }
 
 function TaskList() {
-  const all = useView(tasks, { client });
-  const open = useView(openTasks, { client });
+  const all = useView(tasks);
+  const open = useView(openTasks);
   return (
     <ul>
       <For each={open.allKeys()}>
@@ -118,6 +117,7 @@ Save `tasks.ts` alongside `main.tsx`. The server supplies `tasks`. The browser d
 ```ts
 import { createInMemoryTransport, defineDb, server, view } from "@doeixd/uivm/client";
 import { createServer } from "@doeixd/uivm/server";
+import { createSolidHooks } from "@doeixd/uivm/solid";
 
 interface Todo {
   id: string;
@@ -153,12 +153,22 @@ const api = createServer({
 });
 
 export const client = db.createClient({ transport: transport.client, views: [tasks] });
+export const { useView } = createSolidHooks(client);
 
 export function simulateInsert() {
   api.insert(db.tables.todos, {
     id: crypto.randomUUID(), title: "New server task", done: false,
   });
 }
+```
+
+#### npm v0.6.0 compatibility
+
+Replace the `createSolidHooks` import and the `useView` export in `tasks.ts` with these lines, respectively.
+
+```ts
+import { useView as useViewWithClient } from "@doeixd/uivm/solid";
+export const useView = (source: typeof tasks | typeof openTasks) => useViewWithClient<Todo>(source, { client });
 ```
 
 <details>
@@ -252,42 +262,6 @@ mount("#app", () =>
 `h.for` passes the successful row accessor to `render`. Use `h.list` with `h.matchEntry` when you need the raw entry.
 
 </details>
-
-## Bind Solid hooks once (unreleased)
-
-On `main`, export hooks next to the client in `tasks.ts`. The quick start above uses the published v0.6.0 API.
-
-```ts
-import { createSolidHooks } from "@doeixd/uivm/solid";
-
-// After creating the client
-export const { useView, useSurface, useClient } = createSolidHooks(client);
-```
-
-Components can now import the bound hooks without a provider. TypeScript infers the projected row and checks declared view parameters. `useClient()` preserves the client's concrete type, including its table methods.
-
-```tsx
-import { openTasks, tasks, useView } from "./tasks";
-
-function Progress() {
-  const all = useView(tasks);
-  const open = useView(openTasks);
-  return <p>{all.count() - open.count()} of {all.count()} complete</p>;
-}
-```
-
-If the active client can change, pass a Solid accessor directly.
-
-```ts
-const [currentClient, setClient] = createSignal(client);
-const hooks = createSolidHooks(currentClient);
-```
-
-- `hooks.useView(tasks)` keeps the same handle across switches. It drops the previous client's rows even with `keepPreviousData`. The standalone hook also accepts `useView(tasks, { client: currentClient })`.
-- Read `hooks.useClient()` inside a reactive scope or event handler to get the current client.
-- With an accessor, `const board = hooks.useSurface(surface)` returns an accessor too. Read `board().views` and `board().actions` so they follow the active client. With a fixed client, use `board.views` and `board.actions` directly.
-
-The factory leaves client disposal to your application.
 
 ## Integrate one screen
 
