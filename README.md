@@ -1,18 +1,36 @@
-# @doeixd/uivm
+# UIVM · UI View Maintenance
 
-**Write one live query across the server and browser. UIVM turns it into a subscription and keeps the result current on both sides.**
+**Build live applications in TypeScript, from database to DOM.**
 
-Solid updates the UI. TanStack DB maintains queries over collections. **UIVM uses the query itself to decide which server data the browser needs** and keeps that subscription in sync as local state changes.
+In `@doeixd/uivm`, you describe the data a screen needs. UIVM uses that description to decide what to query on the server, what to compute in the browser, and what to send over the network.
 
-The goal is to make adding a live screen as simple as defining the data it needs. Once you connect your data source and transport, you can register a view without building a new endpoint, a subscription protocol, and a client cache updater for that screen.
+The goal is to **reuse work across the whole application**. Two components can share a subscription. A route can start loading data before its components mount. A background preload can become the active view when you click. And when one title changes, the server can send one row and Solid can update one text node.
 
-[Try Pulse](https://uivm-pulse-demo.pages.dev/projects/p-core/issues) · [Quick start](#quick-start) · [Integrate one screen](#integrate-one-screen) · [Performance](#performance) · [API reference](#api-reference) · [Changelog](CHANGELOG.md)
+[Try the issue tracker](https://uivm-pulse-demo.pages.dev/projects/p-core/issues) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Performance](#performance) · [API reference](#api-reference) · [Changelog](CHANGELOG.md)
 
-## One query, two places to run it
+## What does UIVM add to Solid and TanStack DB?
 
-Imagine a **Pinned issues** sidebar. The browser owns the pins and their order. The server owns the issues. A user can pin three issues from three different projects, drag them into a new order, and see a teammate rename one.
+Suppose you’re building a **Pinned issues** sidebar. A user pins three issues from different projects. Their browser owns the pins and the display order. The server owns the issues, and teammates can edit them at any time.
 
-You could sync every issue to the browser. Or you could watch the local pins, send the IDs to the server, keep that subscription up to date, and merge incoming changes into the list. With UIVM, the join describes which issues to subscribe to.
+Solid can update the displayed titles. TanStack DB can join the two collections. **How do you keep just the right issues in the browser as the pins change?**
+
+With UIVM, the join itself tells the server which issues to follow. You don’t need a sidebar endpoint, an effect to reconcile subscriptions, or a handler to merge incoming edits.
+
+```tsx
+// In a Solid 2 component, using the bound hook from the quick start
+function PinnedIssues() {
+  const issues = useView(pinnedIssues);
+  return (
+    <ul>
+      <For each={issues.successKeys()}>
+        {id => <li>{issues.row(id).value()?.title}</li>}
+      </For>
+    </ul>
+  );
+}
+```
+
+Here’s the shared view behind that component, simplified from [Pulse](examples/fullstack-vite-plus/src/shared/views.ts).
 
 ```ts
 // Simplified from Pulse. Both sides register this view.
@@ -31,26 +49,21 @@ export const pinnedIssues = defineView({
 });
 ```
 
-UIVM reads the join and the ownership of each table to decide where the work runs.
+The [planner](packages/planner/src/plan.ts) sees that `issue.id` belongs to a server table and `pin.issueId` belongs to a local collection. That single equality gives it a plan.
 
-| What happens | What UIVM does |
-| --- | --- |
-| You pin an issue | Sends the pinned IDs as parameters to the server query. The server streams matching issues within the session’s read scope. |
-| You reorder the pins | Runs the join and sort in the browser. The order stays local. |
-| A teammate renames a pinned issue | Delivers the changed row to the browser. TanStack DB maintains the joined result and Solid updates the title. |
+| When… | Work on the server | Work in the browser |
+| --- | --- | --- |
+| You pin an issue | Update the live query using the pinned IDs, subject to the session’s read scope. | Send the IDs as parameters and join the returned issues with the pins. |
+| You drag a pin to the top | The requested IDs stay the same. | Reorder the list using the local positions. |
+| A teammate edits a title | Send the changed row to subscribed clients. | Update the title. The ordered keys can stay unchanged. |
 
-The server portion of a view is called a **cut**. UIVM manages its initial results, subsequent changes, and subscription lifetime. Compatible views can share a cut. You still own authorization, persistence, and getting external database changes into the server.
+This is **incremental view maintenance**. Keep a result around and update the parts affected by each change. UIVM carries that idea across the network and into rendering. A change to a sort key or a join can still affect many rows.
 
-[See the Pulse view](examples/fullstack-vite-plus/src/shared/views.ts) · [See the collection integration test](packages/planner/test/native-collections.test.ts)
-
-## When to use UIVM
-
-- **You already use Solid and TanStack DB.** If your collections already sync exactly the rows you need, keep that setup. UIVM helps when you’re writing custom sync logic for each new screen.
-- **You use TanStack Query or Start.** Keep request-based data in your existing loaders and queries. Try UIVM on one screen where other users’ edits or changing local selections need to update a live result. There’s no dedicated Start adapter yet.
+**Try UIVM** when each new screen means writing more code to coordinate server queries, local state, and live updates. If your existing collections already sync everything you need, or a request and an occasional refetch are enough, you may already have a simpler solution.
 
 ## Quick start
 
-This example runs an in-memory server in the browser so you can try a live subscription, a rejected write, and a server update without setting up a backend.
+Build a task list and a progress counter that share one live source. Complete a task and both components update. The same path handles a server insert or a rejected edit. An in-memory server runs in the browser for this example, so reloading resets the data.
 
 In an existing Solid 2 JSX app, install `@doeixd/uivm`. To run this example from scratch, start in an empty directory with Node.js 24 or later.
 
@@ -64,7 +77,7 @@ npm install -D vite@8 @solidjs/vite-plugin@3 typescript@5
 
 ### Render the subscribers in JSX
 
-Create `main.tsx`. Both components import the same client-bound `useView` from `./tasks`. The filtered view determines which IDs appear. The original row carries the write result, so a rejected task can display its error.
+Create `main.tsx`. The hook in `./tasks` already knows which client to use. The list reads IDs from the filtered view and write status from the original rows.
 
 ```tsx
 import { For } from "solid-js";
@@ -162,7 +175,7 @@ export function simulateInsert() {
 }
 ```
 
-#### npm v0.6.0 compatibility
+### npm v0.6.0 compatibility
 
 Replace the `createSolidHooks` import and the `useView` export in `tasks.ts` with these lines, respectively.
 
@@ -263,11 +276,62 @@ mount("#app", () =>
 
 </details>
 
+## How it works
+
+A **view** describes a result that can change over time. A **cut** is the part UIVM maintains on the server. Mounting a view tells the client that someone needs the result. The client can reuse an existing subscription or open a new one.
+
+```text
+Server collections ──► live server query
+                              │             ▲
+                  initial rows and changes  │ parameters
+                              ▼             │
+Browser collections ──► local joins and filters
+                              │
+                       keyed row values
+                              ▼
+                          Solid UI
+```
+
+### From one view to a screen
+
+[Pulse](examples/fullstack-vite-plus/README.md) is an issue tracker with a project list, detail pages, and a sidebar. Its [view definitions](examples/fullstack-vite-plus/src/shared/views.ts) show how different parts of a screen can use different strategies.
+
+| What the UI needs | How Pulse gets it |
+| --- | --- |
+| The newest issues | `projectIssuesView` requests a window of 25 issues for the active project. The client can expand the window with `loadMore(25)`. |
+| A comment count on every row | `issueCommentCountsView` groups comments on the server. The browser combines the counts with the issue list. The list can show badges without downloading comment bodies. |
+| Search as you type | `filteredIssuesView` filters loaded rows in the browser. Searching the entire project requires loading the remaining rows or moving the search to the server. |
+| Sidebar counts and a workspace total | `projectStatsView` supplies per-project counts. The browser derives the total from that same result. |
+
+A **fragment** lets components reuse a selection of fields or a nested relation. A **surface** groups a screen’s views, local state, actions, and services. A route can declare those requirements before rendering, so the router can start loading data without waiting for nested components to mount. [Explore fragments and surfaces](skills/uivm/references/queries-fragments-surfaces.md).
+
+### When the user navigates
+
+A route change gives the runtime information about which work matters next. The [preload scheduler](packages/planner/src/scheduler.ts) can pause background work for foreground requests, promote a preload already in flight, and cancel obsolete work. A client can also **park** a view, keeping its subscription live for a bounded time so a return visit can reuse it.
+
+Try this in [Pulse](https://uivm-pulse-demo.pages.dev/projects/p-core/issues). Set **API Delay → 2s**, open an issue, press **j** or **k** to step through the list, then **u** to return. Inspect live queries and scheduled work in DevTools. [Pulse decides which issues to preload](examples/fullstack-vite-plus/src/client/issue-warming.ts). Parked views still use memory and server resources, so the [router](examples/fullstack-vite-plus/src/client/router-browser.ts) limits their lifetime and count.
+
+### When the user edits a row
+
+An optimistic write can update the UI before the server responds. UIVM tracks pending work and reconciles the result with the server response. If the server rejects an edit, the row can retain its previous value and expose the error. The quick start uses `allKeys()` so failed rows stay visible. Use `successKeys()` when you only want successful entries.
+
+For workflows that span multiple rows, use transactions, typed commands, and submission tracking. The [SQLite example](examples/sqlite-drizzle/run.mjs) exercises batched writes, and the [Todo example](examples/todo-app/run.mjs) demonstrates rollback.
+
+### What the optional compiler can see
+
+At runtime, UIVM can plan a single view from its query and table ownership. At build time, the [Solid compiler](packages/solid-compiler/src/field-demand.ts) can also inspect which fields components read. The [whole-app optimizer](packages/planner/src/optimizer.ts) traces those requirements back through derived views to their sources.
+
+For example, a list and a counter may use different views of the same issues. With compatible plans, the optimizer can combine their subscriptions, retain the columns needed for keys, filters, and ordering, and omit unused fields and nested relations. If a dynamic property read makes the required fields uncertain, it keeps a wider selection.
+
+This requires generating plans and supplying them to the runtime. Ordinary `useView` calls work without the compiler. See the [Vite integration](packages/uivm/src/vite.ts) and [optimizer tests](packages/planner/test/whole-app-optimizer.test.ts) for the setup and cases where merging is unsafe.
+
 ## Integrate one screen
+
+Keep your existing Solid 2 components, router, and JSX toolchain. UIVM’s router, Vite plugin, and compiler are optional. If you use TanStack Start, begin with a browser-only component. There’s no dedicated Start adapter yet.
 
 1. **Share the schema and named views.** Put `defineDb` and `view` in a module both environments can import. [Pulse tables](examples/fullstack-vite-plus/src/shared/tables.ts) and [views](examples/fullstack-vite-plus/src/shared/views.ts) show how to combine server records with browser-owned state.
 2. **Connect a server.** Register the views and supply a data source. The [SSE example](examples/sse-server) separates the event stream from control requests. [Pulse’s Node runtime](examples/fullstack-vite-plus/src/server/runtime.ts) adds SQLite, actions, and server rendering.
-3. **Connect the browser.** Replace the in-memory transport with [a browser client](examples/fullstack-vite-plus/src/client/main.ts). Pass `{ client }` to `useView` or share one client through [`UivmProvider`](examples/solid-router-starter/src/app.tsx). You can use your existing JSX toolchain without adopting UIVM’s router, compiler, or Vite plugin.
+3. **Connect the browser.** Replace the in-memory transport with [a browser client](examples/fullstack-vite-plus/src/client/main.ts). Export a bound hook as in the quick start, pass `{ client }` to `useView`, or use [`UivmProvider`](examples/solid-router-starter/src/app.tsx).
 4. **Choose one owner for each result.** Leave unrelated TanStack Query requests in place. If a UIVM write affects data still served by a Query cache or Start loader, refresh that data explicitly.
 
 ### Data sources and writes
@@ -282,9 +346,10 @@ mount("#app", () =>
 - **Rows** — use `scope` to restrict reads. Scoped subscriptions are isolated by default. Set `scopeKey` only when sessions sharing a key have identical read permissions.
 - **Columns** — keep private fields out of client-facing sources. The default wire projection is `full`. Selecting fewer fields in a query or hiding them in JSX does not guarantee they stay on the server.
 
-**What if two people edit the same row?** Configure `versionColumn` to detect stale writes and handle `IvmConflictError`. In JSX, use `row(id).waiting()` for pending edits and `row(id).error()` for failures. A failed entry can retain its previous value. `allKeys()` includes failed entries, while `successKeys()` excludes them.
+**What if two people edit the same row?** Configure `versionColumn` to detect stale writes and handle `IvmConflictError`. Use `row(id).waiting()` for pending edits and `row(id).error()` for failures.
 
-### Subscriptions, recovery, and rendering
+<details>
+<summary>Subscription lifetime, memory, recovery, and SSR</summary>
 
 | Question | Behavior |
 | --- | --- |
@@ -294,30 +359,24 @@ mount("#app", () =>
 | Can I use SSR? | Dehydrate confirmed data on the server and hydrate it in the browser. See the [Todo example](examples/todo-app/run.mjs). The quick start above is browser-only. |
 | Do I need to learn Effect? | The runtime uses Effect internally. The JSX example uses plain TypeScript callbacks. The [Effect Socket, Worker, and RPC adapters](packages/planner/test/effect-transports-and-rpc.test.ts) are optional. |
 
+</details>
+
 ## Performance
 
-### What work can be skipped?
-
-- **Rendering.** Reading `row(id)` creates a reactive cell for that key. When only a value changes, the ordered success keys can retain their identity. Reading a whole `rows()` array instead gives a component a broader dependency.
-- **Data transfer.** The optional [query optimizer](packages/planner/test/whole-app-optimizer.test.ts) can prune unused columns and merge compatible subscriptions. In the benchmark below, the optimized pair of views used one subscription and 90 KB for initial results, compared with two subscriptions and 658.9 KB.
-- **Navigation.** Use `loadMore(25)` to expand a page or `prefetchMore(25)` to prepare rows before revealing them. [Pulse](examples/fullstack-vite-plus/src/client/issue-warming.ts) prioritizes likely destinations and cancels obsolete work. Try **API Delay → 2s**, open an issue, press **j** or **k** to step through the list, then **u** to return.
-
-### Measurements
-
-These results come from one local run of [`npm run bench`](scripts/bench.mjs) on Node.js 26.5.0. Mutation timings measure a server update through delivery of a client row delta in memory. They exclude browser painting and network latency.
+The useful questions are how many rows changed, how much data crossed the network, and whether the client could reuse earlier work.
 
 | Scenario | Observed result |
 | --- | --- |
-| One row updated in a 1,000-row view, mean of 50 | 0.97 ms |
-| One row updated in a 10,000-row view, mean of 50 | 0.95 ms |
-| One update compared with refetching 10,000 rows | 625 B vs. 1,301 KB |
-| Change parameters on a 2,000-row query returning 25 rows, mean of 20 | 15.29 ms, no query rebuilds |
-| Expand a live window from 25 to 50 rows | 10.85 ms |
-| Reuse a parked view on back navigation | 0.63 ms, no additional server subscriptions |
+| Update one row in a 10,000-row view | 625 B for the change, compared with 1,301 KB for a full refetch |
+| Get five group counts from 10,000 rows | 1,158 B for the server aggregate, compared with 891 KB for the rows |
+| Open two compatible views with the optional optimizer | 1 subscription and 90.0 KB, down from 2 subscriptions and 658.9 KB |
+| Serialize those views for SSR | 31.3 KB with optimization, down from 380.7 KB |
+| Change query parameters 20 times on a 2,000-row source with a 25-row window | 5.36 ms on average, no query rebuilds |
+| Return to a parked view | 0.34 ms, no additional subscription |
 
-The two mutation cases reported zero full scans. Results depend on the query, indexes, number of affected rows, and hardware. The benchmark also covers grouped queries, initial DOM rendering, SSR, and the whole-app optimizer.
+These are results from one local run of [`npm run bench`](scripts/bench.mjs) on Node.js 26.5.0 using an in-memory transport. Timings exclude network latency and browser painting. Query shape, indexes, row size, and the number of affected records all matter.
 
-The Vite 8.4.6 production build of the JSX example above produced about 221 KB of gzipped JavaScript, including Solid, the client, and the in-browser server. For individual package measurements, run `npm run size` from the repository root.
+For fine-grained rendering, iterate over keys and read `row(id).value()` inside each item. Reading `rows()` subscribes the consumer to the whole array. To inspect what changed, use the [DevTools element picker and trace recorder](skills/uivm/references/dom-and-devtools.md).
 
 ## Run the examples
 
@@ -357,7 +416,13 @@ The [Solid Router JSX source](examples/solid-router-starter/src/app.tsx) is desi
 
 ## API reference
 
-Start with `@doeixd/uivm/client`, `@doeixd/uivm/server`, and `@doeixd/uivm/solid`. For transport options, see the [WebSocket and MessagePort examples](packages/planner/test/transports-protocol-binary.test.ts) and [Cloudflare Worker](examples/fullstack-vite-plus/cloudflare/worker.ts).
+| If you’re building… | Start with… |
+| --- | --- |
+| A live Solid screen | [Views, queries, and local state](skills/uivm/references/queries-fragments-surfaces.md) and the [Solid adapter](packages/dom/src/solid.ts) |
+| A server-rendered app | [Shared routes](examples/fullstack-vite-plus/src/shared/routes.ts), [SSR](examples/fullstack-vite-plus/src/server/runtime.ts), and [browser hydration](examples/fullstack-vite-plus/src/client/main.ts) |
+| An app that works through disconnects | [Offline queues and multi-tab sync](packages/planner/src/sync.ts) and [transport middleware](packages/planner/test/pipeline.test.ts) |
+| A custom transport or deployment | [WebSocket and MessagePort examples](packages/planner/test/transports-protocol-binary.test.ts), [Effect adapters](packages/planner/test/effect-transports-and-rpc.test.ts), and [Cloudflare Worker](examples/fullstack-vite-plus/cloudflare/worker.ts) |
+| Tests for concurrent edits | [Multi-client test harness](packages/planner/src/multi-client-testing.ts) and [server concurrency tests](packages/planner/test/server-concurrency-and-promotion.test.ts) |
 
 <details>
 <summary>All 26 package entry points in v0.6.0</summary>
