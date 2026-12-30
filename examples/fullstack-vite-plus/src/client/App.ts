@@ -13,10 +13,13 @@ import {
   CheckCircleIcon,
   CloseIcon,
   CommandIcon,
+  IssuesIcon,
+  MenuIcon,
   MoonIcon,
   OverviewGridIcon,
   PulseMarkIcon,
   SearchIcon,
+  SettingsIcon,
   SunIcon,
   WifiIcon,
   WifiOffIcon,
@@ -103,6 +106,8 @@ export function createPulseApp(
     clearThemeSwitchRafs();
     root.classList.add("theme-switching");
     root.dataset.theme = next;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) themeMeta.setAttribute("content", next === "light" ? "#ffffff" : "#0a0a0a");
     // Commit updated CSS custom properties synchronously with transitions disabled
     void root.offsetWidth;
     if (typeof requestAnimationFrame === "function") {
@@ -138,8 +143,28 @@ export function createPulseApp(
     client.tx.insert(toasts, { kind, message });
   };
 
+  const closeSidebar = () => {
+    if (uiState.get().sidebarOpen) uiState.set({ sidebarOpen: false });
+  };
+  const toggleSidebar = () => {
+    uiState.update((prev) => ({ ...prev, sidebarOpen: !prev.sidebarOpen }));
+  };
+
+  // Auto-close mobile drawer whenever the route changes
+  effect(() => {
+    router.current();
+    closeSidebar();
+  });
+
+  // Lock body scroll while mobile drawer is open
+  effect(() => {
+    if (typeof document === "undefined") return;
+    document.body.classList.toggle("drawer-open", uiState().sidebarOpen);
+  });
+
   const openPalette = () => {
     uiState.set({
+      sidebarOpen: false,
       shortcutsOpen: false,
       paletteQuery: "",
       paletteIndex: 0,
@@ -296,6 +321,10 @@ export function createPulseApp(
         allowInInputs: true,
         preventDefault: false,
         handler: () => {
+          if (uiState.get().sidebarOpen) {
+            closeSidebar();
+            return;
+          }
           if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
             const tag = document.activeElement.tagName;
             if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
@@ -334,7 +363,12 @@ export function createPulseApp(
   onCleanup(() => {
     sidebarProjects.dispose();
     toastsStream.dispose?.();
+    if (typeof document !== "undefined") {
+      document.body.classList.remove("drawer-open");
+    }
   });
+
+  const activeProjectId = () => router.params().projectId || "p-core";
 
   return h.div(
     { class: "shell" },
@@ -350,9 +384,96 @@ export function createPulseApp(
       h.div({ class: "top-progress-bar" }),
     ),
 
-    // Persistent left sidebar
+    // Native-style sticky mobile top bar (hidden on desktop > 768px)
+    h.header(
+      { class: "mobile-topbar" },
+      h.div(
+        { class: "mobile-topbar-left" },
+        h.button(
+          {
+            type: "button",
+            class: "mobile-icon-btn",
+            "aria-label": "Open navigation menu",
+            "aria-expanded": () => (uiState().sidebarOpen ? "true" : "false"),
+            "data-mobile-menu-toggle": "true",
+            onClick: toggleSidebar,
+          },
+          MenuIcon(18),
+        ),
+        h.a(
+          { class: "mobile-brand", attrs: routerLink(router, "overview") },
+          h.span({ class: "brand-mark" }, PulseMarkIcon(12)),
+          h.span("Pulse"),
+        ),
+      ),
+      h.div(
+        { class: "mobile-topbar-right" },
+        h.span(
+          {
+            class: () => ({
+              "mobile-status-pill": true,
+              offline: !client.status().online,
+              delayed: client.status().online && runtimeState().apiDelayMs > 0,
+            }),
+          },
+          h.span({
+            class: () => ({
+              "status-dot": true,
+              online: client.status().online,
+              offline: !client.status().online,
+            }),
+          }),
+          h.span(() => {
+            const st = client.status();
+            const delay = runtimeState().apiDelayMs;
+            if (!st.online) return "Offline";
+            if (st.pendingMutations > 0) return `Saving`;
+            if (delay > 0) return `+${delay}ms`;
+            return "Live";
+          }),
+        ),
+        h.button(
+          {
+            type: "button",
+            class: "mobile-icon-btn",
+            "aria-label": "Open command palette",
+            onClick: openPalette,
+          },
+          SearchIcon(16),
+        ),
+        h.button(
+          {
+            type: "button",
+            class: "mobile-icon-btn",
+            "aria-label": "Toggle theme",
+            onClick: toggleTheme,
+          },
+          () => (themeState().mode === "dark" ? SunIcon(16) : MoonIcon(16)),
+        ),
+      ),
+    ),
+
+    // Mobile drawer backdrop scrim
+    h.div({
+      class: () => ({
+        "mobile-drawer-backdrop": true,
+        open: uiState().sidebarOpen,
+      }),
+      "aria-hidden": () => (uiState().sidebarOpen ? "false" : "true"),
+      onClick: closeSidebar,
+    }),
+
+    // Persistent left sidebar (slides in as a native drawer on mobile <= 768px)
     h.aside(
-      { class: "sidebar" },
+      {
+        class: () => ({
+          sidebar: true,
+          open: uiState().sidebarOpen,
+        }),
+        onClick: (e) => {
+          if ((e.target as Element | null)?.closest("a")) closeSidebar();
+        },
+      },
       h.div(
         { class: "sidebar-header" },
         h.a(
@@ -360,6 +481,15 @@ export function createPulseApp(
           h.span({ class: "brand-mark" }, PulseMarkIcon(13)),
           h.span("Pulse"),
           h.span({ class: "brand-tag" }, "uivm"),
+        ),
+        h.button(
+          {
+            type: "button",
+            class: "mobile-icon-btn sidebar-close-btn",
+            "aria-label": "Close navigation menu",
+            onClick: closeSidebar,
+          },
+          CloseIcon(16),
         ),
       ),
 
@@ -515,6 +645,59 @@ export function createPulseApp(
 
     // Main content column hosting declarative nested router outlet
     h.main({ class: "main" }, outlet.el),
+
+    // Native-style mobile bottom tab bar (hidden on desktop > 768px)
+    h.nav(
+      { class: "mobile-tabbar", "aria-label": "Primary mobile navigation" },
+      h.a(
+        {
+          class: "mobile-tab",
+          attrs: routerLink(router, "overview", undefined, undefined, { activeClass: "active" }),
+        },
+        OverviewGridIcon(18),
+        h.span("Overview"),
+      ),
+      h.a(
+        {
+          class: "mobile-tab",
+          attrs: routerLink(
+            router,
+            "issues",
+            () => ({ projectId: activeProjectId() }),
+            undefined,
+            { activeClass: "active", activeIds: ["projectIndex", "issues", "issueDetail"] },
+          ),
+        },
+        IssuesIcon(18),
+        h.span("Issues"),
+      ),
+      h.a(
+        {
+          class: "mobile-tab",
+          attrs: routerLink(
+            router,
+            "settings",
+            () => ({ projectId: activeProjectId() }),
+            undefined,
+            { activeClass: "active" },
+          ),
+        },
+        SettingsIcon(18),
+        h.span("Settings"),
+      ),
+      h.button(
+        {
+          type: "button",
+          class: () => ({
+            "mobile-tab": true,
+            active: uiState().sidebarOpen,
+          }),
+          onClick: toggleSidebar,
+        },
+        MenuIcon(18),
+        h.span("Projects"),
+      ),
+    ),
 
     // Command Palette Modal (Cmd/Ctrl + K) via accessible `h.dialog`
     h.dialog({

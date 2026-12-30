@@ -129,6 +129,13 @@ export function CloseIcon(size = 14) {
   ]);
 }
 
+/** Minimal 3-bar hamburger menu icon for mobile drawer */
+export function MenuIcon(size = 16) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M2.5 4.25h11M2.5 8h11M2.5 11.75h11")]),
+  ]);
+}
+
 /** Minimal trash / delete icon */
 export function TrashIcon(size = 13) {
   return h.svg(svgBase(size), [

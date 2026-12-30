@@ -132,7 +132,7 @@ export interface RuntimeState {
 
 export const runtime = localSingleton<RuntimeState>("runtime", { role: "admin", apiDelayMs: 0 });
 
-/** Local application UI state (keyboard focus cursor, Vim chord, overlays) stored in UIVM. */
+/** Local application UI state (keyboard focus cursor, Vim chord, overlays, mobile drawer) stored in UIVM. */
 export interface UiState {
   focusedIssueId: string;
   chord: string;
@@ -140,6 +140,7 @@ export interface UiState {
   paletteQuery: string;
   paletteIndex: number;
   shortcutsOpen: boolean;
+  sidebarOpen: boolean;
 }
 
 export const ui = localSingleton<UiState>("ui", {
@@ -149,6 +150,7 @@ export const ui = localSingleton<UiState>("ui", {
   paletteQuery: "",
   paletteIndex: 0,
   shortcutsOpen: false,
+  sidebarOpen: false,
 });
 
 let toastSeq = 0;
