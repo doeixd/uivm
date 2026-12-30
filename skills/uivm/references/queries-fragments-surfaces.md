@@ -282,7 +282,7 @@ const visibleOnlyDone = view({
 Attach typed entity relationships, lazy zero-I/O query specs, `relCount` grouped child aggregates, bidirectional cursor windows, composed `.with(...)` actions, and fine-grained field-level pending/error/conflict tracking directly onto `defineDb(...)`:
 
 ```ts
-import { defineDb, relCount, mask, createCursorWindow } from "@doeixd/uivm/client";
+import { defineDb, relCount, mask, createCursorWindow, resolveCursorOrderClauses, sliceRowsByCursor } from "@doeixd/uivm/client";
 
 const appDb = defineDb({ projects, issues, comments, filters }).relations(({ one, many }) => ({
   projects: { issues: many("issues", { local: "id", foreign: "projectId" }) },
@@ -299,14 +299,22 @@ const issueListSpec = (projectId: string) =>
   appDb.q.issues.byProject(projectId).as(IssueCard).orderBy("id", "asc").limit(100);
 
 // Mask wider rows down to a component projection (zero-copy by default; `{ strict: true }` copies declared fields):
-const cardRow = mask(IssueSummary, widerIssueRow);
+const cardRow = mask(widerIssueRow, IssueSummary);
 
-// Bidirectional bounded cursor window (keyset pagination with cursor token binding validation):
-const window = createCursorWindow(allIssues, {
-  pageSize: 25,
-  orderBy: [{ field: "createdAt", direction: "desc" }, { field: "id", direction: "asc" }],
+// Keep two pages in memory. Replace the in-memory fetcher with your page source.
+const rows = [{ id: "1" }, { id: "2" }, { id: "3" }];
+const paginate = { size: 1, cursor: ["id"], direction: "both", retainPages: 2 } as const;
+const orderBy = [["id", "asc"]] as const;
+const order = resolveCursorOrderClauses(paginate, orderBy);
+const pages = createCursorWindow<{ id: string }>({
+  paginate, orderBy, binding: { sourceId: "todos", filter: { projectId: "p1" } },
+  fetchPage: request => sliceRowsByCursor(rows, order, request),
 });
-// window.items(), window.hasNext(), window.hasPrev(), window.nextPage(), window.prevPage(), window.reset()
+await pages.ready();
+await pages.loadNext();
+await pages.loadNext();
+if (pages.hasPrevious()) await pages.loadPrevious();
+
 
 // Composed commands with .with(bound) + fine-grained field tracking:
 const commands = appDb.actions(({ a, command }) => ({
@@ -317,7 +325,7 @@ const commands = appDb.actions(({ a, command }) => ({
 }));
 const client = appDb.withActions(commands).createClient({ transport, views });
 client.a.issues.complete({ id: "i-1" });
-client.pending.field(appDb.tables.issues, "i-1", "title"); // reactive LiveValue<boolean>
+client.pending.field(appDb.tables.issues, "i-1", "title"); // boolean, read inside a reactive scope
 client.submissions.latest("issues.rename", { id: "i-1" }); // reactive phase/error/conflict receipt
 ```
 
@@ -337,7 +345,7 @@ const pulse = fromDrizzle({ projects: projectsTable, issues: issuesTable, commen
 });
 const quickCreate = pulse.form("issues", { name: "issue", mode: "create", fields: { title: true, priority: true }, context: ["projectId"], reset: { title: "" } });
 const issueFilters = pulse.filters("issues", { search: { fields: ["title"], urlKey: "q" }, status: { all: true }, priority: { all: true } });
-const issueGrid = pulse.grid("issues", { columns: ["key", "title", "status", "priority"] });
+const issueGrid = pulse.grid("issues", { columns: { key: true, title: true, status: true, priority: true } });
 const tanstackCols = toTanStackColumns(issueGrid);
 
 // Headless resource composer (deletes stay disabled unless `policies: { allowDelete: true }`):

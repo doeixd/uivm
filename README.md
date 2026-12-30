@@ -4,7 +4,7 @@
 
 [**Live demo · Pulse Issue Tracker**](https://uivm-pulse-demo.pages.dev/projects/p-core/issues) starts with 361 issues from the SolidJS 2.0 project. Set **API Delay** to **500ms** or **2s**, open an issue, and use **j** and **k** to step through the list. Watch the subscriptions in UIVM DevTools. [Try offline replay and permission-based rollback locally](examples/fullstack-vite-plus/README.md#try-writes-and-recovery).
 
-[Quick start](#quick-start) · [Capabilities](#capabilities) · [How it works](#how-it-works) · [Performance](#performance) · [API reference](#api-reference) · [Changelog](CHANGELOG.md)
+[Quick start](#quick-start) · [Capabilities](#capabilities) · [Feature cookbook](#feature-cookbook) · [How it works](#how-it-works) · [Performance](#performance) · [API reference](#api-reference) · [Changelog](CHANGELOG.md)
 
 With `@doeixd/uivm`, you describe the result a screen needs in TypeScript. The planner decides which work belongs on the server and which belongs in the browser. TanStack DB maintains the relational result, Solid 2 updates the DOM, and Effect represents what’s known about each row while work is pending or fails.
 
@@ -329,6 +329,8 @@ The typed [`DeltaFrame` protocol](packages/core/src/index.ts) identifies which c
 
 ## Capabilities
 
+For schema design, templates, Drizzle, SSR, and production patterns, jump to the [feature cookbook](#feature-cookbook).
+
 Try these changes independently against the [quick start](#quick-start). Each starts with the same two files, `tasks.ts` and `main.tsx`.
 
 [Counts](#show-1-of-2-without-a-second-request) · [Loading](#keep-the-list-visible-during-a-refresh) · [Transactions](#commit-two-edits-together) · [Pagination](#load-another-page-on-demand) · [Navigation](#preload-a-project-on-intent) · [Offline](#queue-an-edit-and-replay-it) · [DevTools](#see-what-work-an-edit-triggers)
@@ -528,6 +530,1020 @@ The [Solid compiler](packages/solid-compiler/src/field-demand.ts) inspects which
 Enable `optimizer: true` in the [Vite plugin](packages/uivm/src/vite.ts) to generate `virtual:uivm/plans`. Supply the appropriate `compiledPlans` to the server and client. The [optimizer tests](packages/planner/test/whole-app-optimizer.test.ts) show how to compare results and subscription counts with and without those plans.
 
 The optional JSX compiler also supports [keyed list transformations, static templates, SSR, and hydration](packages/solid-compiler/test/solid-compiler.test.ts). Ordinary `useView` calls work with the standard Solid toolchain.
+
+</details>
+
+## Feature cookbook
+
+Start with the [task list](#quick-start). Open a recipe for the feature you need. Reuse named definitions when a recipe builds on an earlier one. Names such as `db`, `client`, `Todo`, and `projectTodos` refer to the quick start. Server, browser, and build examples belong in separate modules. Application-specific inputs are identified before each snippet.
+
+[Data](#data-and-queries) · [Solid JSX](#solid-jsx) · [Plain TypeScript](#plain-typescript-and-templates) · [Navigation](#routing-and-navigation) · [Forms and storage](#forms-and-storage) · [Server](#serving-the-app) · [Build tools](#build-tools-and-devtools) · [Writes and testing](#writes-and-testing)
+
+### Data and queries
+
+<details>
+<summary>Keep three recent notices, remember a theme, and reuse a TanStack DB collection</summary>
+
+Use this schema in place of the quick-start schema. The browser drops old notices, shares the theme across sessions on this device, and clears the draft on session reset.
+
+```ts
+import {
+  DbClient, collectionOptions, defineDb, expireAfter, local, localOnlyCollectionOptions,
+  persistent, retainLast, server, singleton,
+} from "@doeixd/uivm/client";
+
+const pins = collectionOptions("tasks:pins", () =>
+  localOnlyCollectionOptions<{ todoId: string }>({
+    id: "tasks:pins", getKey: pin => pin.todoId,
+  }),
+);
+
+const db = defineDb({
+  todos: server<Todo>({ key: "id" }),
+  filters: singleton({ openOnly: false }),
+  notices: local<{ id: string; text: string }>({
+    key: "id", policies: [retainLast(3), expireAfter(5000)],
+  }),
+  theme: persistent({ dark: false }, { key: "theme", scope: "device" }),
+  draft: persistent({ title: "" }, { key: "draft", scope: "session" }),
+  pins,
+});
+```
+
+Omit `dbClient` for a client-owned collection registry. To reuse an existing registry, pass it in. Here both callers see the same collection.
+
+```ts
+const registry = new DbClient();
+const client = db.createClient({ transport: transport.client, views: [], dbClient: registry });
+client.db.pins.insert({ todoId: "2" });
+console.log(registry.collection(pins).get("2")?.todoId); // "2"
+```
+
+You can also pass an existing native collection directly as `pins: registry.collection(pins)`. Prefer descriptors in shared SSR modules so each request can create its own state. [Collection ownership tests](packages/planner/test/native-collections.test.ts)
+
+</details>
+
+<details>
+<summary>Reuse one parameterized query for a read-only list and a completion KPI</summary>
+
+The [project query](#2-choose-what-crosses-the-network) declares `param.string("p1")` and compares `todo.projectId` with the typed expression `p.projectId`. Here the list and counter both consume that view. Write edits to the underlying table.
+
+```ts
+import { defineDerivedValue, defineDerivedView, defineView } from "@doeixd/uivm/client";
+
+const titles = defineView({
+  name: "titles",
+  tables: { tasks: projectTodos },
+  query: (q, t) => q.from({ task: t.tasks })
+    .select(({ task }) => ({ id: task.id, title: task.title })),
+});
+
+const open = defineDerivedView({
+  name: "open", from: projectTodos, filter: task => !task.done,
+});
+const completed = defineDerivedValue({
+  name: "completed", from: { tasks: projectTodos },
+  compute: ({ tasks }) => tasks.filter(task => task.done).length,
+});
+```
+
+For Project 1, completing **Review the PR** leaves two titles, one open row, and a completed count of one. To render these together, see the surface example below.
+
+</details>
+
+<details>
+<summary>Add a comment badge without loading each comment body</summary>
+
+Define the relationship once. A query specification describes the result without opening a subscription. `relCount` requests a grouped count. `mask` narrows an existing row for a smaller component.
+
+```ts
+import { defineDb, mask, relCount, server } from "@doeixd/uivm/client";
+
+const db = defineDb({
+  todos: server<Todo>({ key: "id" }),
+  comments: server<{ id: string; todoId: string; body: string }>({ key: "id" }),
+}).relations(({ many }) => ({
+  todos: { comments: many("comments", { local: "id", foreign: "todoId" }) },
+}));
+
+const label = db.projection("todos", { id: true, title: true });
+const card = label.extend({ commentCount: relCount("comments") });
+const page = db.q.todos.where({ projectId: "p1" }).as(card).orderBy("id", "asc").limit(25);
+const wider = { id: "2", title: "Review the PR", commentCount: 3 };
+const heading = mask(wider, label);
+```
+
+`heading` exposes `id` and `title` in TypeScript. Enforce permissions at the server. [Projection and aggregate tests](packages/planner/test/schema-queries-and-aggregates.test.ts)
+
+</details>
+
+<details>
+<summary>Move forward and backward while keeping only two pages</summary>
+
+Use [`loadMore`](#load-another-page-on-demand) for an expanding list. For bounded history, pass a page reader to `createCursorWindow`. This example uses a local array so you can see the cursor behavior without a database.
+
+```ts
+import { createCursorWindow, resolveCursorOrderClauses, sliceRowsByCursor } from "@doeixd/uivm/client";
+
+const rows = [{ id: "1" }, { id: "2" }, { id: "3" }];
+const paginate = { size: 1, cursor: ["id"], direction: "both", retainPages: 2 } as const;
+const orderBy = [["id", "asc"]] as const;
+const order = resolveCursorOrderClauses(paginate, orderBy);
+const pages = createCursorWindow<{ id: string }>({
+  paginate, orderBy, binding: { sourceId: "todos", filter: { projectId: "p1" } },
+  fetchPage: request => sliceRowsByCursor(rows, order, request),
+});
+await pages.ready();
+await pages.loadNext();
+await pages.loadNext();
+if (pages.hasPrevious()) await pages.loadPrevious();
+```
+
+For a remote reader, keep the ordering stable and bind cursors to the filter and permission scope.
+
+</details>
+
+### Solid JSX
+
+<details>
+<summary>Share a client through context and retry a failed load</summary>
+
+Use this alternative when the parent chooses the client. The standalone hooks below come from the adapter. The quick start imports its bound hook from `./tasks`.
+
+```tsx
+import { For } from "solid-js";
+import { UivmProvider, useClient, useView } from "@doeixd/uivm/solid";
+import { client, projectTodos } from "./tasks";
+
+function Board() {
+  const current = useClient<typeof client>();
+  const list = useView(projectTodos);
+  return <>
+    <p>{list.refreshing() ? "Refreshing…" : list.waiting() ? "Saving…" : ""}</p>
+    {list.error() ? <button onClick={() => list.retry()}>Retry</button> : null}
+    {list.ready() && <For each={list.successKeys()}>{id => {
+      const task = list.row(id);
+      return <button onClick={() => current.db.todos.patch(id, { done: true })}>
+        {task.value()?.title}
+      </button>;
+    }}</For>}
+  </>;
+}
+
+export const App = () => <UivmProvider client={client}><Board /></UivmProvider>;
+```
+
+Two calls with the same client, view, and parameters can share one mount. Removing one subscriber leaves the other active. Read `list.rows()` when you need the whole successful array, for example `list.rows().map(task => task.title).join(", ")` for a clipboard action.
+
+</details>
+
+<details>
+<summary>Give a component a list, a KPI, and a write handle together</summary>
+
+Use `open` and `completed` from the derived-view recipe. A JSX component can consume a surface’s data without invoking its renderer.
+
+```tsx
+import { defineSurface } from "@doeixd/uivm/client";
+import { createSolidHooks } from "@doeixd/uivm/solid";
+
+const board = defineSurface({
+  views: { open }, values: { completed }, writes: { todos: db.tables.todos },
+}, () => null);
+
+const { useSurface } = createSolidHooks(client);
+function Summary() {
+  const { views, values } = useSurface(board);
+  return <p>{views.open.count()} open · {values.completed()} complete</p>;
+}
+```
+
+For a switchable client, bind `createSolidHooks(currentClient)` to a Solid accessor. Read the resulting surface through `boardHandle().views` and `boardHandle().actions` so they follow the current client. [Client switching](skills/uivm/references/dom-and-devtools.md#when-the-active-client-changes-v070)
+
+</details>
+
+### Plain TypeScript and templates
+
+<details>
+<summary>Render loading placeholders, a keyed list, and an editor with h</summary>
+
+Inside a mounted `h` component, use `row` to watch a task outside the list. `h.for` gives you a successful value accessor. `h.repeat` produces a fixed number of placeholders.
+
+```ts
+import { h, row, onCleanup } from "@doeixd/uivm/dom";
+
+const list = client.mount(projectTodos);
+const selected = row(list, "2");
+onCleanup(() => { selected.dispose(); list.dispose(); });
+
+const pane = h.section(
+  h.show(() => list.loading.get(), () => h.repeat(3, () => h.p("Loading…"))),
+  h.for(list, {
+    tag: "ul", itemTag: "li",
+    render: task => h.span(() => task().title),
+  }),
+  h.show(() => selected.value(), task => h.strong(() => task().title)),
+  h.button({ class: "btn", onClick: () => client.db.todos.patch("2", { done: true }) }, "Save"),
+);
+```
+
+Use `h.switch` for a string union and `h.matchTag` for a tagged payload. Change `mode` with `setMode({ _tag: "Edit", title: "Ship" })`.
+
+```ts
+import { createSignal } from "solid-js";
+
+type Mode = { _tag: "Read" } | { _tag: "Edit"; title: string };
+const [mode, setMode] = createSignal<Mode>({ _tag: "Read" });
+const heading = h.switch(() => mode()._tag, {
+  Read: () => h.h2("Tasks"), Edit: () => h.h2("Rename"),
+});
+const body = h.matchTag(mode, {
+  Read: () => pane,
+  Edit: edit => h.input({ value: () => edit().title }),
+});
+```
+
+</details>
+
+<details>
+<summary>Define reusable components and surfaces with function or class syntax</summary>
+
+The Effect-style companions produce the same kinds of definitions as the function APIs. For example, `Component.make` and `defineComponent` both take a builder and props.
+
+```ts
+import {
+  Component, createDevtoolsRecorder, defineComponent, h, withDevtools, type Html,
+} from "@doeixd/uivm/dom";
+import { Action, Fragment, Surface, View } from "@doeixd/uivm/client";
+import { Schema } from "@doeixd/uivm/core";
+
+const Label = Component.make("Label", (b, p: { text: string }) => b.span(p.text));
+class Badge extends Component.Class<{ count: number }>("Badge") {
+  render(b: Html, p: typeof this.Props) { return b.strong(String(p.count)); }
+}
+const Header = defineComponent("Header", (b, _props: {}) => b.h1("Tasks"));
+const recorder = createDevtoolsRecorder();
+const tracedHeader = Header.with(withDevtools(h, recorder), {});
+
+const fields = Fragment.make(db.tables.todos, { id: true, title: true });
+const unfinished = View.make("unfinished", {
+  from: projectTodos, filter: task => !task.done,
+});
+const archive = Action.make({
+  name: "archive", input: Schema.Struct({ id: Schema.String }), output: Schema.Boolean,
+});
+class Inbox extends Surface.Class("Inbox", { views: { unfinished } }) {
+  render(req: typeof this.Request) {
+    return h.p(() => String(req.views.unfinished.count()));
+  }
+}
+const Empty = Surface.make({}, () => h.p("No tasks"));
+```
+
+Call `Header({})` when tracing is unnecessary. [Companion examples](packages/planner/test/effect-style-aliases.test.ts) · [Component type tests](packages/dom/test/h-type-inference.test.ts)
+
+</details>
+
+<details>
+<summary>Compile a reusable template, render HTML on the server, and hydrate in place</summary>
+
+Declare the template once at module scope. Static markup is hoisted. The DOM renderer clones the template, walks it to locate bindings, and delegates supported events. Slots mark where dynamic children belong.
+
+```ts
+import { h, Template } from "@doeixd/uivm/dom";
+
+const Tag = h.template<{ name: string }>("Tag", (t, slot) =>
+  t.span(slot.text(p => p.name)),
+);
+const Card = Template.make<{ tags: () => string[]; save: () => void }>("Card", (t, slot) =>
+  t.article(
+    slot.child(() => h.h2("Review the PR")),
+    slot.show(p => p.tags().length > 0, () => h.p("Labels")),
+    t.ul(slot.for(p => p.tags(), { render: (name: string) => h.li(Tag({ name })) })),
+    t.button([slot.on("click", p => p.save())], ["Save"]),
+  ),
+);
+```
+
+On the **server**, put the returned HTML inside `#app`. Eligible templates use the string renderer without constructing DOM nodes.
+
+```ts
+import { renderToHtml } from "@doeixd/uivm/ssr";
+const html = renderToHtml(() => Card({ tags: () => ["review"], save: () => {} }));
+```
+
+In the **browser**, use the same initial data and supply the real save handler.
+
+```ts
+import { hydrate } from "@doeixd/uivm/dom";
+const app = hydrate("#app", () => Card({
+  tags: () => ["review"], save: () => client.db.todos.patch("2", { done: true }),
+}));
+```
+
+[Template rendering and hydration tests](packages/dom/test/template-engine-v2.test.ts)
+
+</details>
+
+<details>
+<summary>Wire up drafts, field edits, dialogs, keyboard shortcuts, and async boundaries</summary>
+
+Add `draft: singleton({ title: "" })` to the task schema. Run these bindings inside a Solid owner. The draft is local. The second input commits the selected row’s title.
+
+```ts
+import { createSignal } from "solid-js";
+import { bindHotkeys, createDraft, createTxState, h, useHead } from "@doeixd/uivm/dom";
+
+const draft = createDraft(client.db.draft);
+const tx = createTxState();
+const [editing, setEditing] = createSignal(false);
+useHead({ title: "Project tasks" });
+bindHotkeys({ "Mod+K": () => setEditing(true) });
+const editor = h.dialog({
+  open: editing, onClose: () => setEditing(false), ariaLabel: "Edit task",
+  content: () => h.div(
+    h.input(draft.field("title")),
+    h.show(() => selected.value(), task =>
+      h.input(tx.field(client.db.todos, task, "title", { trim: true }))),
+  ),
+});
+```
+
+Use the `selected` lens from the list recipe. For an async detail panel, read `createAsyncView` inside a Solid loading boundary. `h.catchError` gives the plain TypeScript renderer a reset button.
+
+```ts
+import { createAsyncView } from "@doeixd/uivm/dom";
+
+const first = createAsyncView(list);
+const detail = h.catchError(
+  () => h.h2(() => first().title),
+  ({ reset }) => h.button({ onClick: reset }, "Retry"),
+);
+```
+
+In JSX, the same accessor works with Solid 2’s `Loading` and `Errored` components.
+
+```tsx
+import { Errored, Loading } from "solid-js";
+const panel = <Errored fallback={() => <p>Could not open task</p>}>
+  <Loading fallback={<p>Loading…</p>}>{first().title}</Loading>
+</Errored>;
+```
+
+</details>
+
+### Routing and navigation
+
+<details>
+<summary>Use one route contract in Solid Router and on the server</summary>
+
+The fragment binds the URL parameter to the query. The route also prepares a likely next project. Put these definitions beside the shared views.
+
+```ts
+import { defineContractRouter, route, routeFragment, routeView } from "@doeixd/uivm/router";
+
+const tasksForProject = routeFragment(({ params }) => ({
+  tasks: routeView(projectTodos, { projectId: params.projectId }),
+}));
+const tasksRoute = route("/projects/:projectId/tasks")
+  .id("tasks")
+  .use(tasksForProject)
+  .prefetch(({ params }) => params.projectId === "p1"
+    ? [{ view: projectTodos, params: { projectId: "p2" }, priority: "background" }]
+    : []);
+const routes = defineContractRouter({ routes: [tasksRoute], defaultParams: { projectId: "p1" } });
+```
+
+In a Solid Router app, pass the result of `bridge.route` to your route list. [The starter](examples/solid-router-starter/src/app.tsx) wires route changes to `bridge.sync`.
+
+```tsx
+import { createSolidRouterBridge } from "@doeixd/uivm/solid-router";
+
+const bridge = createSolidRouterBridge(() => client, { routeTable: routes.routerDef.routeTable });
+function TasksPage() {
+  const tasks = bridge.useView(projectTodos);
+  return <h1>{tasks.count()} tasks</h1>;
+}
+const routeConfig = bridge.route({ contract: tasksRoute, component: TasksPage });
+```
+
+</details>
+
+<details>
+<summary>Share a route tree, run independent loads together, and lazy-load the page</summary>
+
+For the built-in router, put data requirements on the shared route. Supply your app’s `signedIn`, `loadProject`, and `loadMembers` functions. A missing project returns a 404. A signed-out visitor goes to the login route.
+
+```ts
+import { defineRoute, defineRouter, notFound, redirect } from "@doeixd/uivm/router";
+
+const routerDef = defineRouter({
+  routes: [
+    defineRoute({ id: "login", path: "/login" }),
+    defineRoute({
+      id: "tasks", path: "/projects/:projectId/tasks", views: [projectTodos],
+      beforeEnter: () => signedIn() ? undefined : redirect("/login"),
+      loader: async ({ params }) => {
+        const [project, members] = await Promise.all([
+          loadProject(params.projectId), loadMembers(params.projectId),
+        ]);
+        return project ? { project, members } : notFound();
+      },
+    }),
+  ] as const,
+  defaultParams: { projectId: "p1" },
+});
+```
+
+Attach UI in the browser. Here `TasksPage` exports a default surface. A router link can start loading the destination on hover or focus.
+
+```ts
+import { createBrowserClient } from "@doeixd/uivm/client";
+import { routerLink, routerOutlet } from "@doeixd/uivm/router";
+
+const screens = routerDef.withSurfaces({ tasks: () => import("./TasksPage.js") });
+const browser = createBrowserClient(db, { router: screens, basePath: "/api/uivm" });
+const router = browser.router!;
+const attrs = routerLink(router, "tasks", { projectId: "p2" }); // h.a({ attrs }, "Next project")
+const outlet = routerOutlet(router, {
+  transition: {
+    holdMs: 120, indicatorDelayMs: 150, minimumIndicatorMs: 250,
+    minimumSkeletonMs: 200, waitFor: ["projectTodos"],
+  },
+});
+const showingProgress = () => outlet.transition().indicatorVisible;
+```
+
+For a custom outlet, manage the minimum visible time only after a skeleton appears. The built-in outlet already coordinates transitions.
+
+```ts
+import { createManagedSkeleton, createTransitionCoordinator } from "@doeixd/uivm/router";
+const transitions = createTransitionCoordinator({ maxHistory: 50 });
+const skeleton = createManagedSkeleton(200);
+skeleton.show();     // the placeholder is now visible
+skeleton.complete(); // content arrived, respect the remaining minimum
+```
+
+</details>
+
+<details>
+<summary>Give a click priority over background preloads</summary>
+
+On the server, reserve capacity for interactive work by bounding background queries.
+
+```ts
+import { createServer } from "@doeixd/uivm/server";
+const api = createServer({
+  tables: db, views: [projectTodos],
+  scheduler: {
+    maxBackgroundQueries: 4, maxBackgroundQueriesPerClient: 1,
+    maxBackgroundBytesPerSecond: 256_000,
+    advertisedCapabilities: ["scheduledWindowsV1"],
+  },
+});
+```
+
+On the client, use a windowed view with a stable order and limit. Expand in chunks when supported. Choose `fallback: "eager"` if the peer lacks scheduled windows.
+
+```ts
+const warm = client.preload(projectTodos, { projectId: ["p2"] }, {
+  priority: "background", strategy: "expand", chunkSize: 25,
+  maxRows: 100, fallback: "eager",
+});
+// When the user opens Project 2, a matching foreground mount can adopt the work.
+const active = client.mount(projectTodos, { params: { projectId: "p2" } });
+warm.cancel(); // release speculative interest after adoption
+// On leaving the page, keep this mount live for at most 15 seconds.
+client.park(active, { ttlMs: 15_000, maxParked: 4 });
+```
+
+Use `critical` for urgent work, `user-visible` for the current screen, `background` for likely destinations, and `idle` for low-value guesses. Watch promotion and transition timing in the Scheduler and Navigation panels. [Scheduler examples](packages/planner/test/priority-preload-scheduler.test.ts)
+
+</details>
+
+### Forms and storage
+
+<details>
+<summary>Derive an editor, a URL filter, and a grid from one Drizzle table</summary>
+
+This standalone example uses `drizzle-orm/sqlite-core`. Start with the fields the app can read, create, edit, and filter. Keep unlisted fields private. The model describes the table without opening a database connection.
+
+```ts
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import {
+  compileDrizzleArtifacts, createFilters, createForm, defineResource,
+  fromDrizzle, toTanStackColumns,
+} from "@doeixd/uivm/drizzle";
+import { createMemoryUrlAdapter } from "@doeixd/uivm/client";
+
+const notes = sqliteTable("notes", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+});
+const model = fromDrizzle({ notes }).configure({
+  entities: {
+    notes: {
+      defaultId: () => crypto.randomUUID(),
+      fields: { title: { trim: true, minLength: 3 } },
+      publish: { read: ["id", "title"], create: ["title"], patch: ["title"], filter: ["title"] },
+    },
+  },
+});
+
+const createNote = model.form("notes", {
+  name: "note", mode: "create", fields: { title: true },
+});
+const search = model.filters("notes", { search: { fields: ["title"], urlKey: "q" } });
+const grid = model.grid("notes", { columns: { title: true } });
+const columns = toTanStackColumns(grid);
+const resource = defineResource(model.tables.notes, {
+  list: { grid, filters: search }, create: createNote,
+});
+const artifacts = compileDrizzleArtifacts(model);
+
+// Reuse the same rules in a lazy collection and in form validation.
+const notesDescriptor = model.collections.notes;
+const schema = model.schemas.notes.create;
+console.log(schema.validate({ title: "ab" }).ok); // false
+const standardResult = await schema["~standard"].validate({ title: "Release" });
+const effectSchema = schema.effectSchema;
+```
+
+Try the URL codec before connecting a router.
+
+```ts
+const urlAdapter = createMemoryUrlAdapter("/notes");
+const filters = createFilters(search, { syncUrl: true, urlAdapter });
+filters.search.set("release");
+console.log(urlAdapter.getUrl()); // /notes?q=release
+```
+
+Supply a submit callback that writes through your app’s client. The same form definition supports both renderers.
+
+```tsx
+import { createSolidForm } from "@doeixd/uivm/solid";
+
+function NoteEditor(props: { save: (title: string) => Promise<void> }) {
+  const headless = createForm(createNote, { submit: ({ input }) => props.save(input.title) });
+  const form = createSolidForm(headless, { owned: true });
+  return <form {...form.props()} method="post">
+    <input {...form.fields.title.props()} />
+    <button type="submit">Save</button>
+  </form>;
+}
+```
+
+```ts
+import { h } from "@doeixd/uivm/dom";
+
+function notePanel(save: (title: string) => Promise<void>) {
+  const form = createForm(createNote, { submit: ({ input }) => save(input.title) });
+  return h.section(h.filterBar(filters), h.formFor(form, { submitLabel: "Save" }));
+}
+```
+
+[Drizzle model, lazy collection, and form examples](packages/planner/test/drizzle-derivation.test.ts)
+
+</details>
+
+<details>
+<summary>Save a note with JavaScript disabled and redirect after success</summary>
+
+Use the model above on the server. In Node, choose SQLite for a synchronous database handle. For an existing Drizzle connection, the second snippet shows the alternative adapter.
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { createSqlitePersistence } from "@doeixd/uivm/drizzle";
+import { createFormHandler, createServer } from "@doeixd/uivm/server";
+
+const sqlite = new DatabaseSync("notes.db");
+const persistence = createSqlitePersistence(sqlite, { notes }, { autoMigrate: true });
+const server = createServer({ tables: [model.tables.notes], views: [], persistence });
+const forms = createFormHandler(server, {
+  basePath: "/api/uivm/form",
+  forms: { note: { table: model.tables.notes, redirectTo: "/notes" } },
+});
+```
+
+```ts
+import { eq } from "drizzle-orm";
+import { createDrizzlePersistence } from "@doeixd/uivm/drizzle";
+const adapter = createDrizzlePersistence(drizzleDb, { notes }, { eq });
+```
+
+In your request handler, call `forms.handle(request)` when `forms.matches(request)`. For an HTML form post, success redirects to `/notes` with HTTP 303. Validate and authorize writes on the server. [Runnable form endpoint](examples/sse-server/server.mjs)
+
+```html
+<form action="/api/uivm/form/note" method="post">
+  <input name="title" required minlength="3">
+  <button>Save note</button>
+</form>
+```
+
+</details>
+
+### Serving the app
+
+<details>
+<summary>Serve the same live API on a Web Request runtime or Node, then hydrate SSR data</summary>
+
+Share the task schema and views. Use `createUivmHandler` for a Web Request handler. In Node, choose middleware for an existing server or start a standalone server.
+
+```ts
+import { createServer, createUivmHandler, toNodeHandler } from "@doeixd/uivm/server";
+
+const server = createServer({ tables: db, views: [projectTodos] });
+const handler = createUivmHandler({ server, basePath: "/api/uivm" });
+const middleware = toNodeHandler(handler);
+```
+
+For standalone Node with SSR, reuse `screens` from the shared route tree. Supply your application shell in `renderApp`. The static directory contains the [HTML template](examples/fullstack-vite-plus/index.html) and browser assets.
+
+```ts
+import { startNodeServer } from "@doeixd/uivm/node";
+import { createSsrRenderer } from "@doeixd/uivm/ssr";
+import { routerOutlet } from "@doeixd/uivm/router";
+
+const ssr = createSsrRenderer({
+  db, router: screens,
+  renderApp: ({ router }) => routerOutlet(router).el,
+});
+const running = await startNodeServer({ handler, ssr, staticDir: "./dist/client", port: 3000 });
+```
+
+In the browser, `createBrowserClient` hydrates the window snapshot by default. If you already construct your own client, hydrate it once before mounting.
+
+```ts
+import { hydrateFromWindow } from "@doeixd/uivm/client";
+const payload = hydrateFromWindow(client);
+```
+
+[Pulse server runtime](examples/fullstack-vite-plus/src/server/runtime.ts) · [Browser bootstrap](examples/fullstack-vite-plus/src/client/main.ts)
+
+</details>
+
+### Build tools and DevTools
+
+<details>
+<summary>Compile JSX and h templates with Vite, then inspect a single transformation</summary>
+
+Choose one Solid integration for a Vite project. `"standalone"` sets browser resolution for the built-in renderer. `"integrated"` works alongside `@solidjs/vite-plugin`. `"uivm"` uses the UIVM compiler.
+
+```ts
+import { uivmVitePlugin } from "@doeixd/uivm/vite";
+
+export default {
+  plugins: [uivmVitePlugin({
+    solid: "uivm", aotTemplates: true, optimizer: true,
+    devServer: { entry: "/src/server/dev-entry.ts", drainTimeoutMs: 2000 },
+    diagnostics: { UIVM103: "error" },
+  })],
+};
+```
+
+`UIVM103` flags client imports of server modules. The plugin can preserve warm subscriptions across compatible UI edits. Use `virtual:uivm/devtools` for the development integration that becomes a no-op in production.
+
+For a build script, pass the source text of a component as `source`. Inspect the generated code and diagnostics for each target.
+
+```ts
+import { compileSolidModule } from "@doeixd/uivm/solid-compiler";
+
+for (const generate of ["dom", "ssr", "hydrate"] as const) {
+  const result = compileSolidModule(source, {
+    filename: "Tasks.tsx", generate, uivmPasses: true, aotTemplates: true,
+  });
+  console.log(generate, result.code, result.diagnostics);
+}
+```
+
+For an eligible list, the keyed transformation is equivalent to changing the reads below. Static `h` subtrees can also be hoisted into templates at build time.
+
+```tsx
+const before = <For each={list.rows()}>{task => <li>{task.title}</li>}</For>;
+const after = <For each={list.successKeys()}>{id =>
+  <li>{list.row(id).value()?.title}</li>
+}</For>;
+```
+
+| Diagnostic | Example to inspect |
+| --- | --- |
+| `UIVM401` | The component reads `task.body` but the known view projects only `id` and `title`. |
+| `UIVM402` | The list renders data without checking `error()` or an enclosing error boundary. |
+| `UIVM403` | A top-level `const rows = list.rows()` takes a snapshot outside a tracked scope. |
+
+[Compiler input and output tests](packages/solid-compiler/test/solid-compiler.test.ts)
+
+</details>
+
+<details>
+<summary>Track a field from component code to a server query plan</summary>
+
+Run this at build time. Supply `files`, a map of absolute source paths to file contents, including the shared entry and JSX components. Use the same names as your app’s declarations. No live database is needed.
+
+```ts
+import { compileSolidApp } from "@doeixd/uivm/solid-compiler";
+import {
+  analyzeApplication, compileApplication, diffGraphs, explainRoute, explainView,
+  optimizeApplication, profileTrace, runUivmCli,
+} from "@doeixd/uivm/compiler";
+
+const entry = "/app/src/uivm.app.ts";
+const rootDir = "/app";
+const graph = analyzeApplication({ entry, rootDir, files });
+console.log(explainView(graph, "projectTodos"), explainRoute(graph, "tasks"));
+
+const build = compileSolidApp({ entry, rootDir, files });
+console.log(build.fieldDemands, build.optimization.bundle.views.projectTodos);
+const clientBuild = compileApplication(graph, { target: "client", optimize: true });
+const report = runUivmCli(["explain", "projectTodos", "--json"], { entry, files, cwd: rootDir });
+console.log(report.stdout);
+```
+
+To compare revisions, pass the previous checkout’s source map as `previousFiles`. Pass a redacted DevTools export as `traceBundle` to include measured usage.
+
+```ts
+const previous = analyzeApplication({ entry, rootDir, files: previousFiles });
+console.log(diffGraphs(previous, graph));
+const optimized = optimizeApplication({
+  graph, externalDemands: build.fieldDemands, trace: profileTrace(traceBundle),
+});
+console.log(optimized.explainOptimizedView("projectTodos"));
+```
+
+| Optimizer pass | What to look for in a task app |
+| --- | --- |
+| Field demand | Omit unused bodies from the wire and supported SQL subset loads. Retain keys and fields used for ordering, filtering, and permissions where needed. |
+| Nested relations | Remove an unread `include`. Look for a `relCount` rewrite when the only read is the child count. |
+| Shared queries | Merge compatible list and summary subscriptions. Different permission scopes must stay isolated. |
+| Predicate placement | Move eligible static predicates to the server. Keep interactive browser filters local. |
+| Profile guidance | Compare observed traffic with static estimates before changing limits or splitting frequently updated fields. |
+
+With Vite, import the generated module separately in each build. The client target strips server-only plan data. Pass `compiledPlans` to `createServer` in the server entry and to `db.createClient` in the browser entry.
+
+```ts
+import compiledPlans from "virtual:uivm/plans";
+const options = { views: [projectTodos], compiledPlans };
+// Server entry
+const api = createServer({ ...options, tables: db });
+// Browser entry
+const client = db.createClient({ ...options, transport: transport.client });
+```
+
+[Diagnostic examples from UIVM101 through UIVM301](skills/uivm/references/transports-security-persistence.md) · [Optimizer tests](packages/planner/test/whole-app-optimizer.test.ts)
+
+</details>
+
+<details>
+<summary>Inspect a disappearing row and export a redacted trace</summary>
+
+Start profiling, perform a filter change, then stop. Inspect the Scheduler lane for overlapping work. If you have a router outlet, use `mountDevtools(client, { outlet })` to include Navigation events. For a custom renderer, associate a real row element with its key so the Element Picker can trace it back to a view.
+
+```ts
+import {
+  explainClientState, inspectDomNode, mountDevtools, redactTraceValue, registerDomAttribution,
+} from "@doeixd/uivm/devtools";
+
+const tools = mountDevtools(client);
+const node = document.querySelector("li")!;
+registerDomAttribution(node, { component: "TaskRow", view: "projectTodos", table: "todos", key: "1" });
+console.log(inspectDomNode(node));
+tools.recorder.startProfiling();
+```
+
+Run this after reproducing the problem. The recorder uses versioned TraceEvent data. Review redacted exports before sharing.
+
+```ts
+tools.recorder.stopProfiling();
+const traceBundle = tools.exportTrace();
+const { events } = tools.recorder.getEventsSince(0);
+const why = explainClientState(client.inspect(), events, {
+  kind: "row-disappeared", table: "todos", key: "2",
+});
+console.log(redactTraceValue(why));
+tools.unmount();
+```
+
+[Trace protocol and WeakMap attribution](skills/uivm/references/dom-and-devtools.md)
+
+</details>
+
+<details>
+<summary>Drain in-flight requests when a development server reloads</summary>
+
+The Vite plugin normally owns the runtime manager. For a custom integration, pass the Vite server as `vite`. Keep the lease until the response completes, including a streamed body. Here `serveRequest` is the host’s async middleware runner.
+
+```ts
+import { createDevRuntimeManager } from "@doeixd/uivm/vite";
+
+const manager = createDevRuntimeManager({ entry: "/src/server/dev-entry.ts", drainTimeoutMs: 2000 });
+const lease = await manager.acquireLease(vite);
+try {
+  await serveRequest(lease.middleware);
+} finally {
+  lease.release();
+}
+await manager.invalidate("server code changed"); // on HMR
+await manager.close();                          // on shutdown
+```
+
+Retiring generations stop accepting leases. The manager drains requests up to the configured timeout and calls the entry’s `dispose()` or falls back to `handler.close()`. [SSE and reload lifecycle tests](packages/uivm/test/vite-hmr-lifecycle.test.ts)
+
+</details>
+
+### Writes and testing
+
+<details>
+<summary>Share a command between a button and a shortcut, then track the affected field</summary>
+
+Put the reusable operation on the schema. Both triggers call `client.a.todos.complete`. The button can read a field’s pending state independently of other writes.
+
+```ts
+import { defineCommands } from "@doeixd/uivm/client";
+
+const commands = defineCommands(db, ({ a }) => ({
+  todos: { complete: a.todos.patch.with({ changes: { done: true } }) },
+}));
+const client = db.withActions(commands).createClient({
+  transport: transport.client, views: [projectTodos],
+});
+const finish = () => client.a.todos.complete({ id: "2" });
+const saving = () => client.pending.field(db.tables.todos, "2", "done");
+const receipt = () => client.submissions.latest("todos.complete", { id: "2" });
+```
+
+For a privileged operation, share a typed contract and keep the implementation on the server. Here `mayArchive` checks the trusted session against the requested record and `archiveTask` performs the write.
+
+```ts
+import { Schema } from "@doeixd/uivm/core";
+import { defineAction } from "@doeixd/uivm/client";
+
+const archive = defineAction<{ id: string }, boolean>({
+  name: "archive", input: Schema.Struct({ id: Schema.String }), output: Schema.Boolean,
+});
+```
+
+```ts
+import { createServer, implementAction } from "@doeixd/uivm/server";
+
+const handler = implementAction(archive, {
+  authorize: ({ session, input }) => mayArchive(session, input.id),
+  handler: ({ input }) => archiveTask(input.id),
+});
+const api = createServer({ tables: db, views: [projectTodos], actions: [handler] });
+```
+
+In the browser call `client.action(archive, { id: "2" })`. [Command and submission tests](packages/planner/test/commands-tracking-and-routes.test.ts)
+
+</details>
+
+<details>
+<summary>Isolate tenants, detect stale edits, and distribute changes across server processes</summary>
+
+For a tenant-owned table, give each row a version. This example assumes a trusted session with a tenant ID and identical read permissions for every member of that tenant. `mayWrite` must check access to the existing record and any proposed owner.
+
+```ts
+import { defineDb, server } from "@doeixd/uivm/client";
+import { createServer } from "@doeixd/uivm/server";
+
+type RecordRow = Todo & { tenantId: string; version: number };
+const tenantOf = (session: unknown) => {
+  const id = (session as { tenantId?: unknown } | null)?.tenantId;
+  if (typeof id !== "string" || !id) throw new Error("Missing tenant");
+  return id;
+};
+const scoped = defineDb({
+  todos: server<RecordRow>({
+    key: "id", versionColumn: "version",
+    scope: ({ session }) => row => row.tenantId === tenantOf(session),
+    authorize: ({ session, key, op, row }) => mayWrite(session, key, op, row),
+  }),
+});
+const api = createServer({
+  tables: scoped, views: scopedViews, scopeKey: tenantOf,
+});
+```
+
+Build `scopedViews` from `scoped.tables.todos`. Compatible cuts can share a reference-counted server query within a scope. Omit `scopeKey` to keep scoped subscriptions isolated when permissions vary. Use a client created with `scoped.createClient` below. Handle a stale edit before offering a retry.
+
+```ts
+import { isIvmConflictError } from "@doeixd/uivm/core";
+
+try {
+  await client.db.todos.patch("2", { title: "Publish the release" }).settled;
+} catch (error) {
+  if (!isIvmConflictError(error)) throw error;
+  console.log("Reload and compare changes", error.expectedVersion);
+}
+```
+
+For multiple server processes, supply your connected database or messaging clients. Choose one adapter as `pubsub` in `createServer` and set a distinct `nodeId` per process.
+
+```ts
+import { createPostgresPubSub, createRedisPubSub } from "@doeixd/uivm/server";
+const postgres = createPostgresPubSub(pgClient);
+const redis = createRedisPubSub(publisher, subscriber);
+```
+
+[Version conflicts and rollback](packages/planner/test/production-primitives.test.ts) · [Pub/sub and persistence](packages/planner/test/production-features.test.ts)
+
+</details>
+
+<details>
+<summary>Share a filter across tabs, announce presence, and undo a rename</summary>
+
+For same-origin tabs, declare `filters: singleton({ openOnly: false }, { broadcast: true })` in the schema. Use a channel unique to the active account. For presence across connected clients, join a room.
+
+```ts
+import { createUndoHistory } from "@doeixd/uivm/client";
+
+const client = db.createClient({
+  transport: transport.client, views: [projectTodos], broadcast: "tasks:user-42",
+});
+client.db.filters.set({ openOnly: true });
+const room = client.presence("todo:2", { user: "Ada", editing: false });
+room.set({ editing: true });
+```
+
+Use the current row as the undo snapshot. On leaving the editor, leave the room. On sign-out, reset the session and dispose any account-specific resources.
+
+```ts
+const history = createUndoHistory(client, { maxDepth: 20 });
+const tasks = client.mount(projectTodos);
+// In the rename handler, after the first result arrives
+const before = tasks.values().find(task => task.id === "2");
+if (before) {
+  await history.patch(db.tables.todos, "2", before, { title: "Ship it" }).settled;
+  await history.undo()?.settled;
+}
+tasks.dispose();
+room.leave();
+client.resetSession({ clearLocal: true });
+```
+
+</details>
+
+<details>
+<summary>Test a parameter switch, an offline queue, and two competing clients</summary>
+
+Run these in an async test using the task schema and project view. The memory harness lets you wait for messages without adding sleeps.
+
+```ts
+import { createMemoryHarness, createMultiClientTestApp, createTestApp } from "@doeixd/uivm/testing";
+
+const initialData = { todos: [
+  { id: "2", projectId: "p1", title: "Review", done: false },
+  { id: "3", projectId: "p2", title: "Ship", done: false },
+] };
+const options = { tables: db, views: [projectTodos], initialData };
+const test = createMemoryHarness(options);
+const mounted = test.client.mount(projectTodos, { params: { projectId: "p1" } });
+await test.flush();
+const builds = test.server.stats().arrangementBuilds;
+const projectKey = projectTodos.plan.params.find(p => p.column === "projectId")!.key;
+mounted.updateParams({ [projectKey]: ["p2"] });
+await test.flush();
+console.log(mounted.values().map(task => task.title)); // ["Ship"]
+console.log(test.server.stats().arrangementBuilds - builds); // 0 for this query
+mounted.dispose();
+await test.dispose();
+```
+
+Use `createTestApp` to toggle connectivity. The two writes queue in order while offline.
+
+```ts
+const app = createTestApp(options);
+const list = app.client.mount(projectTodos);
+await app.flush();
+app.setOnline(false);
+const first = app.client.tx.patch(db.tables.todos, "2", { done: true });
+const second = app.client.tx.patch(db.tables.todos, "2", { done: false });
+console.log(app.offline.queuedCount()); // 2
+app.setOnline(true);
+await Promise.all([first.settled, second.settled]);
+await app.flush();
+list.dispose();
+await app.dispose({ assertClean: true });
+```
+
+To reproduce a race, hold Alice’s edit, let Bob submit his, then release Alice’s write. Add a `versionColumn` and handle the conflict to test a stale editor.
+
+```ts
+const team = createMultiClientTestApp({ db, views: [projectTodos], initialData });
+const alice = team.client("alice");
+const bob = team.client("bob");
+const a = alice.client.mount(projectTodos);
+const b = bob.client.mount(projectTodos);
+await team.settle();
+alice.network.delayMutations();
+const delayed = alice.db.todos.patch("2", { title: "Alice" });
+await bob.db.todos.patch("2", { title: "Bob" }).settled;
+alice.network.releaseMutations(1);
+await delayed.settled;
+await team.settle();
+console.log(a.values(), b.values());
+a.dispose();
+b.dispose();
+await team.dispose({ assertClean: true });
+```
 
 </details>
 

@@ -228,7 +228,7 @@ import {
 } from "@doeixd/uivm/router";
 
 // Reusable staged fragment (supports DAG dependencies & abortable resolution):
-const ProjectHeaderFragment = routeFragment("projectHeader", ({ params }) => ({
+const ProjectHeaderFragment = routeFragment(({ params }) => ({
   project: routeView(activeProjectView).withParams({ projectId: params.projectId }).required(),
 }));
 
@@ -256,9 +256,10 @@ export const IssuesPageContract = IssuesRoute.withSurface(({ views, state, actio
 );
 
 // Compile contracts directly into a standard UIVM RouterDefinition:
-export const contractRouterDef = defineContractRouter([IssuesPageContract], {
+export const contractRouterDef = defineContractRouter({
+  routes: [IssuesPageContract],
   queryTables: [filtersUrl],
-});
+}).routerDef;
 ```
 
 - **View requirement modifiers (`routeView(v)`):**

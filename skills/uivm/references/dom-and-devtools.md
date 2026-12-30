@@ -341,7 +341,7 @@ const form = createSolidForm(quickCreateForm, {
   context: { projectId: () => "p-core" },
   submit: ({ input }) => client.db.issues.insert(input),
 });
-// <form {...form.props()}><input {...form.context.projectId.props()} /><input {...form.fields.title.props()} /></form>
+// <form {...form.props()} method="post"><input {...form.context.projectId.props()} /><input {...form.fields.title.props()} /></form>
 ```
 
 ### Custom Solid 2 Compiler Frontend (`@doeixd/uivm/solid-compiler`)
