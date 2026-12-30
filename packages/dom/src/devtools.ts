@@ -332,8 +332,9 @@ const CSS = `
 .uvdt-list{overflow:hidden}
 .uvdt-card,.uvdt-ev{border-bottom:1px solid var(--bd)}
 .uvdt-card:last-child,.uvdt-ev:last-child{border-bottom:none}
-.uvdt-ch{display:flex;flex-direction:column;gap:3px;padding:8px 10px;cursor:pointer;user-select:none}
-.uvdt-ch:hover,.uvdt-ev:hover{background:var(--hv)}
+.uvdt-ch{display:flex;flex-direction:column;gap:3px;padding:8px 10px;cursor:pointer;user-select:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.uvdt-ch:active,.uvdt-ev:active,.uvdt-tr:active{background:var(--hv)}
+@media(hover:hover){.uvdt-ch:hover,.uvdt-ev:hover,.uvdt-tr:hover{background:var(--hv)}}
 .uvdt-top{gap:10px}
 .uvdt-name{font-weight:500;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .uvdt-chev{color:var(--dm);font-size:10px;width:10px;flex:none}
@@ -351,13 +352,15 @@ const CSS = `
 .uvdt-seg-btn{color:var(--mu);border:none;border-radius:4px;padding:2px 8px}
 .uvdt-seg-btn:hover{color:var(--st)}
 .uvdt-seg-btn.on{background:var(--hv);color:var(--st);font-weight:500}
-.uvdt-ev{padding:6px 8px;cursor:pointer}
+.uvdt-ev{padding:6px 8px;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 .uvdt-ev-row{display:flex;align-items:baseline;gap:8px}
 .uvdt-ev-type{font-weight:500;flex:none}
 .uvdt-tbl{width:100%;border-collapse:collapse}
 .uvdt-tbl th,.uvdt-tbl td{padding:5px 7px;text-align:left;border-bottom:1px solid var(--bd);vertical-align:top}
 .uvdt-tbl th{font-weight:500;color:var(--dm);background:var(--sf)}
 .uvdt-tbl tr:last-child td{border-bottom:none}
+.uvdt-tr{cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.uvdt-tr-exp td{padding:8px 10px;background:var(--bg)}
 .uvdt-empty{text-align:center;padding:20px 8px}
 @media(max-width:640px){
 [data-uivm-devtools][data-open="true"]{left:0!important;right:0!important;top:auto!important;bottom:0!important;width:100vw}
@@ -675,6 +678,9 @@ export function mountDevtools(
   let viewSearch = "";
   let eventFilter: EventFilter = "all";
   const expanded = new Set<string>();
+  let pointerDownInBody = false;
+  let deferredPaneSync = false;
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let unmounted = false;
 
@@ -904,6 +910,32 @@ export function mountDevtools(
   let eventsContainerEl: HTMLElement | null = null;
   const eventsPane = div("", [eventsBar, eventsListEl]);
   const bodyEl = div("uvdt-body", [cutsPane, schedulerPane, statePane, eventsPane]);
+  const flushDeferredPane = () => {
+    pointerDownInBody = false;
+    if (releaseTimer) {
+      clearTimeout(releaseTimer);
+      releaseTimer = undefined;
+    }
+    if (deferredPaneSync) {
+      deferredPaneSync = false;
+      renderActivePane(false);
+    }
+  };
+  const onBodyPointerDown = () => {
+    pointerDownInBody = true;
+    if (releaseTimer) {
+      clearTimeout(releaseTimer);
+      releaseTimer = undefined;
+    }
+  };
+  const onBodyPointerEnd = () => {
+    if (!pointerDownInBody) return;
+    if (releaseTimer) clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(flushDeferredPane, 80);
+    (releaseTimer as { unref?: () => void }).unref?.();
+  };
+  bodyEl.addEventListener("pointerdown", onBodyPointerDown);
+  bodyEl.addEventListener("click", flushDeferredPane);
   const inspectorCardEl = div("", undefined, { style: "display:none" });
 
   function renderInspectorCard(): void {
@@ -1232,7 +1264,7 @@ export function mountDevtools(
                 sp("uvdt-dim", `root=${cut.plan.root}`),
                 ...paramPairs.map(([k, v]) => sp("", [sp("uvdt-dim", `${k}:`), v])),
               ]),
-            ], { onClick: () => toggleExpanded(cardKey) }),
+            ], { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(cardKey) }),
             isExp &&
               div("uvdt-exp", [
                 div("uvdt-grid", [
@@ -1271,7 +1303,7 @@ export function mountDevtools(
                 sp("uvdt-dim", `from ${d.sources.join(", ") || "local"}`),
                 d.kind === "value" && sample !== undefined && sp("uvdt-mono", compactValue(sample, 48)),
               ]),
-            ], { onClick: () => toggleExpanded(cardKey) }),
+            ], { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(cardKey) }),
             isExp &&
               div("uvdt-exp", sample !== undefined ? renderDataBlock(d.kind === "value" ? "Current value" : "Derived rows", sample) : div("uvdt-dim", "No sample available.")),
           ], { "data-uivm-derived": d.name }),
@@ -1322,7 +1354,19 @@ export function mountDevtools(
     } else {
       const list = div("uvdt-list");
       for (const m of s.pendingMutations) {
-        append(list, div("uvdt-card", div("uvdt-ch", div("uvdt-row uvdt-mono", [sp("uvdt-warn", m.op), sp("", `#${m.clientSeq} ${m.table}:${m.key}`)]))));
+        const mutKey = `mut:${m.clientSeq}`;
+        const isExp = expanded.has(mutKey);
+        append(
+          list,
+          div("uvdt-card", [
+            div("uvdt-ch", div("uvdt-row uvdt-mono", [
+              sp("uvdt-chev", isExp ? "▾" : "▸"),
+              sp("uvdt-warn", m.op),
+              sp("", `#${m.clientSeq} ${m.table}:${m.key}`),
+            ]), { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(mutKey) }),
+            isExp && div("uvdt-exp", renderDataBlock("Mutation", m)),
+          ]),
+        );
       }
       append(frag, list);
     }
@@ -1352,7 +1396,7 @@ export function mountDevtools(
                 traits && sp("uvdt-sub-r uvdt-mono", traits),
               ]),
               kvEntries.length > 0 && div("uvdt-sub uvdt-mono", kvEntries.map(([k, v]) => sp("", [sp("uvdt-dim", `${k}:`), " ", compactValue(v, 24)]))),
-            ], { onClick: () => toggleExpanded(cardKey) }),
+            ], { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(cardKey) }),
             isExp &&
               div("uvdt-exp", [
                 (t.sourceId || t.ownership || t.readiness) &&
@@ -1385,7 +1429,7 @@ export function mountDevtools(
         sp("uvdt-muted", summarizeEvent(item.event)),
       ]),
       isExp && div("", renderDataBlock("Event payload", item.event), { style: "margin-top:6px" }),
-    ], { "data-uivm-event": item.event.type, onClick: () => toggleExpanded(evKey) });
+    ], { "data-uivm-event": item.event.type, role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(evKey) });
   }
 
   function updateErrorFilterLabel(): void {
@@ -1475,16 +1519,24 @@ export function mountDevtools(
         const tgt = js.targetRows ?? j.requestedLimit;
         const reqP = j.priority ?? j.requestedPriority;
         const expl = [j.explanation, j.promotionReason && `promoted:${j.promotionReason}`, js.reason && `reason:${js.reason}`, js.bytes !== undefined && fmtBytes(js.bytes), redactParamLabel(j.params, j.paramsRedacted)].filter(Boolean).join(" · ");
+        const jobKey = `job:${j.id}`;
+        const isExp = expanded.has(jobKey);
         append(
           tbody,
-          el("tr", { "data-uivm-scheduler-job": j.id }, [
-            el("td", { class: "uvdt-name uvdt-mono" }, j.view),
+          el("tr", { class: "uvdt-tr", "data-uivm-scheduler-job": j.id, role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(jobKey) }, [
+            el("td", { class: "uvdt-name uvdt-mono" }, `${isExp ? "▾" : "▸"} ${j.view}`),
             el("td", { class: "uvdt-mono uvdt-muted" }, reqP && reqP !== j.effectivePriority ? `${j.effectivePriority} (←${reqP})` : j.effectivePriority),
             el("td", { class: "uvdt-mono" }, tgt !== undefined ? `${conf}/${tgt}` : String(conf)),
             el("td", { class: `uvdt-mono ${schedTone(st)}` }, st[0]!.toUpperCase() + st.slice(1)),
             el("td", { class: "uvdt-muted" }, expl || "—"),
           ]),
         );
+        if (isExp) {
+          append(
+            tbody,
+            el("tr", { class: "uvdt-tr-exp" }, el("td", { colspan: "5" }, renderDataBlock("Job details", j))),
+          );
+        }
       }
       append(
         frag,
@@ -1518,16 +1570,24 @@ export function mountDevtools(
           redactParamLabel(n.params),
         ].filter(Boolean).join(" · ");
         const deps = [reqD.length && `req:[${reqD.join(",")}]`, defD.length && `def:[${defD.join(",")}]`].filter(Boolean).join(" · ");
+        const navKey = `nav:${n.navigationId}`;
+        const isExp = expanded.has(navKey);
         append(
           list,
-          div("uvdt-card", div("uvdt-ch", [
-            div("uvdt-top", [
-              sp("uvdt-name uvdt-mono", `#${n.navigationId} ${n.displayedRoute ?? n.from ?? "(none)"} → ${n.requestedRoute ?? n.to ?? "(unknown)"}`),
-              sp(`uvdt-sub-r uvdt-mono ${schedTone(st)}`, st),
-            ]),
-            div("uvdt-sub uvdt-mono", meta || n.phase),
-            deps && div("uvdt-sub uvdt-mono", deps),
-          ]), { "data-uivm-nav-entry": String(n.navigationId) }),
+          div("uvdt-card", [
+            div("uvdt-ch", [
+              div("uvdt-top", [
+                div("uvdt-row", [
+                  sp("uvdt-chev", isExp ? "▾" : "▸"),
+                  sp("uvdt-name uvdt-mono", `#${n.navigationId} ${n.displayedRoute ?? n.from ?? "(none)"} → ${n.requestedRoute ?? n.to ?? "(unknown)"}`),
+                ]),
+                sp(`uvdt-sub-r uvdt-mono ${schedTone(st)}`, st),
+              ]),
+              div("uvdt-sub uvdt-mono", meta || n.phase),
+              deps && div("uvdt-sub uvdt-mono", deps),
+            ], { role: "button", "aria-expanded": isExp ? "true" : "false", onClick: () => toggleExpanded(navKey) }),
+            isExp && div("uvdt-exp", renderDataBlock("Transition details", n)),
+          ], { "data-uivm-nav-entry": String(n.navigationId) }),
         );
       }
       append(frag, list);
@@ -1539,6 +1599,10 @@ export function mountDevtools(
 
   function renderActivePane(force = false): void {
     if (!open) return;
+    if (!force && pointerDownInBody) {
+      deferredPaneSync = true;
+      return;
+    }
     if (tab === "events") {
       if (force) renderEventsList();
       return;
@@ -1635,6 +1699,8 @@ export function mountDevtools(
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", onResize);
+    window.addEventListener("pointerup", onBodyPointerEnd);
+    window.addEventListener("pointercancel", onBodyPointerEnd);
   }
 
   let unsubEvents: (() => void) | undefined;
@@ -1710,7 +1776,13 @@ export function mountDevtools(
       setPolling(false);
       setPickerActive(false);
       activeDragCleanup?.();
+      if (releaseTimer) {
+        clearTimeout(releaseTimer);
+        releaseTimer = undefined;
+      }
       if (typeof window !== "undefined") {
+        window.removeEventListener("pointerup", onBodyPointerEnd);
+        window.removeEventListener("pointercancel", onBodyPointerEnd);
         if (onKeyDown) {
           window.removeEventListener("keydown", onKeyDown);
           onKeyDown = undefined;

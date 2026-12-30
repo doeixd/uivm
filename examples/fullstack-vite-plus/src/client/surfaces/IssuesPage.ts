@@ -490,7 +490,8 @@ export const IssuesPage = defineSurface(
                 waiting: Boolean(e?.waiting),
               };
             },
-            onMouseEnter: () => {
+            onPointerEnter: (pe) => {
+              if (pe.pointerType !== "mouse") return;
               if (req.state.ui().focusedIssueId !== id) req.state.ui.set({ focusedIssueId: id });
               req.services.router.prefetch("issueDetail", {
                 projectId: req.services.router.params().projectId || "p-core",
@@ -499,7 +500,10 @@ export const IssuesPage = defineSurface(
             },
             onClick: (me) => {
               if (me.defaultPrevented || me.button !== 0) return;
-              const target = me.target as Element | null;
+              const target =
+                me.target instanceof Element
+                  ? me.target
+                  : (me.target as Node | null)?.parentElement ?? null;
               if (target?.closest("a, button, input, select, textarea, label")) return;
               if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
               const cur = itemLens.value();

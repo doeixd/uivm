@@ -766,7 +766,10 @@ export function createPulseApp(
                         "palette-item": true,
                         active: uiState().paletteIndex === idx(),
                       }),
-                      onMouseEnter: () => uiState.set({ paletteIndex: idx() }),
+                      onPointerEnter: (pe) => {
+                        if (pe.pointerType !== "mouse") return;
+                        uiState.set({ paletteIndex: idx() });
+                      },
                       onClick: () => {
                         uiState.set({ paletteOpen: false });
                         cmd().run();
