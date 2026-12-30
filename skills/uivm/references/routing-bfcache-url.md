@@ -2,7 +2,7 @@
 
 ## Choose an integration
 
-- **Existing Solid Router app:** start with the bridge in section 4. Use its hooks for route parameters and intent preloading. `createSolidHooks` in the router-free adapter on main binds a client but does not synchronize a URL.
+- **Existing Solid Router app:** start with the bridge in section 4. Use its hooks for route parameters and intent preloading. `createSolidHooks` in the router-free adapter in v0.7.0 binds a client but does not synchronize a URL.
 - **Built-in UIVM router:** define the route tree once. Declare independent view requirements up front to avoid waiting for child components. Attach browser surfaces separately from server data loading.
 - **No router integration:** pass reactive parameters to `useView` or `client.mount`. Use URL state only for values that should survive navigation or sharing a link.
 

@@ -26,10 +26,10 @@ Read the relevant section first. The export index is large, so search for the ex
 
 ## Check the version before writing code
 
-The references follow the repository. Resolve imports against the installed declarations. The published npm v0.6.0 and workspace builds can have the same package version with different APIs.
+The references follow the repository. Resolve imports against the installed declarations. The bound hook factory and client accessors were introduced in v0.7.0.
 
 - **npm v0.6.0** supports `useView(view, { client })` and `UivmProvider`. Use a local wrapper when a component should import a pre-bound hook.
-- **Workspace with `createSolidHooks`** supports `export const { useView, useSurface, useClient } = createSolidHooks(client)` from an app module. Import the factory from `@doeixd/uivm/solid`. A client accessor changes the return type of the bound `useSurface`. See the Solid guide before switching clients.
+- **v0.7.0** supports `export const { useView, useSurface, useClient } = createSolidHooks(client)` from an app module. Import the factory from `@doeixd/uivm/solid`. A client accessor changes the return type of the bound `useSurface`. See the Solid guide before switching clients.
 - Prefer narrow imports. Put shared schema and views in `@doeixd/uivm/client` consumers. Keep server setup, persistence and secrets out of browser modules. An in-memory demo can deliberately run both sides together.
 
 ## Build one live screen

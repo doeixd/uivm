@@ -67,7 +67,7 @@ A title edit leaves the pin order intact. A change to a sort key or a join can a
 Build the same interaction with two files in a Solid 2 app. The demo runs both sides in memory, so you can test a rejected edit without setting up a database. Reloading resets the data.
 
 ```sh
-npm install @doeixd/uivm@0.6.0
+npm install @doeixd/uivm@0.7.0
 ```
 
 <details>
@@ -77,7 +77,7 @@ In an empty directory with Node.js 24 or later, run these commands and add the t
 
 ```sh
 npm init -y
-npm install @doeixd/uivm@0.6.0 solid-js@2 @solidjs/web@2
+npm install @doeixd/uivm@0.7.0 solid-js@2 @solidjs/web@2
 npm install -D vite@8 @solidjs/vite-plugin@3 typescript@5
 ```
 
@@ -194,20 +194,7 @@ export const client = db.createClient({
 });
 ```
 
-Finish `tasks.ts` by exporting a hook bound to this client. **Choose one** based on your version.
-
-**npm v0.6.0** uses a small wrapper around the standalone hook.
-
-```ts
-import { useView as useClientView, type UseViewOptions } from "@doeixd/uivm/solid";
-
-export const useView = (
-  source: typeof projectTodos | typeof filteredTodos,
-  options?: Omit<UseViewOptions, "client">,
-) => useClientView<Todo>(source, { ...options, client });
-```
-
-**On `main`** the factory infers the row type and binds the client for you.
+Finish `tasks.ts` by exporting a hook bound to this client. The factory infers the selected fields and checks declared view parameters. Components can import `useView` directly without a provider.
 
 ```ts
 import { createSolidHooks } from "@doeixd/uivm/solid";
@@ -305,13 +292,6 @@ Run `npx vite` and open the URL it prints.
 | Open **Project 2** | The same component now shows **Ship the release**. |
 
 Keep the in-memory server in the browser only for this demo. [Connect a real server](#integrate-one-screen) before deploying.
-
-<details>
-<summary>Solid development warning in v0.6.0</summary>
-
-With Solid 2.0.6, the adapter’s initial check for an existing reactive bridge can log `STRICT_READ_UNTRACKED`. The interactions above work with that warning. The adapter on `main` checks for a bridge without making an untracked read. Check the source of any additional warnings in your own components.
-
-</details>
 
 ## How it works
 
@@ -440,7 +420,7 @@ Keep your existing Solid 2 components, router, and JSX toolchain. UIVM’s route
 
 ### Data sources and writes
 
-**Can I reuse an existing TanStack DB collection?** Yes. On the server, pass `collections` to `createServer`, keyed by table name. On the client, you can supply a `dbClient` or override collections by source ID or alias. The v0.6.0 planner depends on `@tanstack/db@1.0.0-rc.1.10`. Check compatibility with your installed version. See [server collection tests](https://github.com/doeixd/uivm/blob/main/packages/planner/test/external-collections.test.ts) and [client collection tests](https://github.com/doeixd/uivm/blob/main/packages/planner/test/native-collections.test.ts).
+**Can I reuse an existing TanStack DB collection?** Yes. On the server, pass `collections` to `createServer`, keyed by table name. On the client, you can supply a `dbClient` or override collections by source ID or alias. The v0.7.0 planner depends on `@tanstack/db@1.0.0-rc.1.10`. Check compatibility with your installed version. See [server collection tests](https://github.com/doeixd/uivm/blob/main/packages/planner/test/external-collections.test.ts) and [client collection tests](https://github.com/doeixd/uivm/blob/main/packages/planner/test/native-collections.test.ts).
 
 **Will a background job’s SQL update appear automatically?** Only if that change reaches the running server. A persistence adapter alone does not watch arbitrary SQL writes. Route changes through UIVM or connect a synced collection that emits external changes. For example, [Pulse](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/db/sqlite.ts) uses SQLite for durable storage. The server maintains live query state in memory and can load subsets through a configured `loadSubset` adapter.
 
@@ -519,7 +499,7 @@ The [Solid Router JSX source](https://github.com/doeixd/uivm/blob/main/examples/
 Start with `@doeixd/uivm/client` for data, `@doeixd/uivm/server` for server work, and `@doeixd/uivm/solid` for JSX or `@doeixd/uivm/dom` for plain TypeScript. Import additional modules as you need them.
 
 <details>
-<summary>All 26 package entry points in v0.6.0</summary>
+<summary>All 26 package entry points in v0.7.0</summary>
 
 | Import | Purpose |
 | --- | --- |

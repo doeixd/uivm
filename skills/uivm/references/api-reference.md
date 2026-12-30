@@ -1217,7 +1217,7 @@ Solid 2 providers, `useView`, `useSurface`, and forms.
 |---|---|---|
 | `SolidClientSource` | **TypeAlias** | A fixed client or a Solid accessor returning the current client. |
 | `SolidHooks` | **Interface** | Bound hooks. A reactive client makes useSurface return an accessor. |
-| `createSolidHooks` | **Function** | On main, bind useClient, useView and useSurface to a client or accessor. See the [Solid guide](dom-and-devtools.md). |
+| `createSolidHooks` | **Function** | Since v0.7.0, bind useClient, useView and useSurface to a client or accessor. See the [Solid guide](dom-and-devtools.md). |
 | `resetSolidFormIdScope` | **Variable** | `resetSolidFormIdScope: () => void` |
 
 ## `@doeixd/uivm/solid-router`

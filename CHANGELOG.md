@@ -2,10 +2,18 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-30
+
+### Solid 2
 
 - Added `createSolidHooks(client)` and `createSolidHooks(accessor)` to `@doeixd/uivm/solid` with typed view parameters, projected rows, and client methods. Standalone `useView` also accepts a client accessor.
 - Removed the temporary subscription that triggered a Solid development warning during bridge detection.
+- Switching clients keeps the view handle and clears retained rows and pending refreshes. With a client accessor, bound `useSurface` returns an accessor so actions follow the current client.
+
+### Documentation and demo
+
+- Updated the JSX and plain TypeScript quick starts, the agent skill, and the API reference for all 26 entry points. Added checks for documented exports and imports.
+- Improved Pulse’s issue navigation controls, avatar alignment, and Properties loading layout.
 
 ## [0.6.0] - 2026-12-30
 

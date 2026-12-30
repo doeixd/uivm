@@ -241,9 +241,9 @@ All UIVM handles are **auto-tracked natively** inside `@doeixd/uivm/dom` reactiv
 
 ### Choose how to supply the client
 
-On **npm v0.6.0**, pass a concrete client in `useView(view, { client })` or in `UivmProvider`. To share a typed hook without a provider, wrap the standalone hook in your app’s client module. The [quick start](https://github.com/doeixd/uivm#quick-start) shows both versions.
+On **npm v0.6.0**, pass a concrete client in `useView(view, { client })` or in `UivmProvider`. To share a typed hook without a provider, wrap the standalone hook in your app’s client module. Upgrade to v0.7.0 to follow the [quick start](https://github.com/doeixd/uivm#quick-start) directly.
 
-On **main**, first check that the installed declarations export `createSolidHooks`. Bind once in the module that creates the client. Create server-rendered clients per request. The factory borrows its client and opens no subscriptions until a view or surface is used.
+In **v0.7.0**, use `createSolidHooks` to bind once in the module that creates the client. Create server-rendered clients per request. The factory borrows its client and opens no subscriptions until a view or surface is used.
 
 ```ts
 // tasks.ts, after constructing client
@@ -267,7 +267,7 @@ export function Tasks(props: { projectId: string }) {
 
 Use a typed view definition to infer the selected columns and check declared parameters. A string name alone gives the bound hook no row schema. The bound hooks supply their own client. Use a standalone hook for a different client.
 
-### When the active client changes (main)
+### When the active client changes (v0.7.0)
 
 Pass the accessor itself, as in `createSolidHooks(currentClient)`. Calling `currentClient()` before binding captures a snapshot.
 
@@ -277,7 +277,7 @@ Pass the accessor itself, as in `createSolidHooks(currentClient)`. Calling `curr
 | `hooks.useClient()` | Returns the concrete client. | Read in an event handler or tracked computation to get the current client. |
 | `const board = hooks.useSurface(surface)` | Read `board.views` and `board.actions`. | Read `board().views` and `board().actions` inside a reactive scope. Avoid retaining old actions across switches. |
 
-Standalone `useView(view, { client: currentClient })` also supports an accessor on main. Standalone `useSurface` still takes a concrete client. Client switching does not dispose application-owned clients.
+Standalone `useView(view, { client: currentClient })` also supports an accessor in v0.7.0. Standalone `useSurface` still takes a concrete client. Client switching does not dispose application-owned clients.
 
 ### Provider and standalone hooks
 
