@@ -79,6 +79,16 @@ The server sends an initial result and subsequent changes over Server-Sent Event
 - **Reuse known values.** [Issue detail](src/client/surfaces/IssueDetailPage.ts) borrows confirmed title and property fields from a compatible list or sibling index while the full detail request runs. The skeleton, preview, and editable panel share five rows. The controls become editable when live data arrives.
 - **Avoid work outside the viewport.** Loaded issue titles remain searchable while heavier row controls mount near the viewport. [Control batching](src/client/control-fetch.ts) combines compatible subscriptions and priority updates into fewer requests.
 
+### Compare navigation policies in Chrome
+
+From this example directory, run `npx playwright install chromium` once and then `npm run bench:navigation`. The [benchmark](bench-navigation.mjs) builds a separate production bundle, starts a loopback server with in-memory SQLite and rotates through four modes with a fresh browser context for each click. `off` disables both list/detail policies, `reuse` enables previews, `warm` enables intent-based preloading and `both` uses the normal Pulse policy. Route code prefetch remains enabled throughout.
+
+By default each mode gets five runs, 500 ms of API delay and a 120 ms hover over the first issue after live list confirmation. Set `ROUNDS`, `DELAY` (0–2000 ms), `DWELL` (ms) or `CHANNEL` (e.g. `chrome`) in the environment to change those defaults. Set `EARLY=1` to allow clicks before live confirmation. A server-rendered row alone cannot supply a confirmed preview.
+
+- `header`, `edit` and `comments` measure milliseconds from click to the first animation frame with the matching visible title, editable title and enabled comment input. `peakCuts` samples active client subscriptions through readiness.
+- `sseBytes` counts decoded SSE message data from page load through one API delay plus 300 ms after readiness. `afterListBytes` starts just before the hover. Both include speculation and exclude HTTP framing, scripts and HTML.
+- Use more rounds for tail latency. With five runs, the reported p95 is the maximum.
+
 ## Find the code
 
 | Start here | Follow the implementation |

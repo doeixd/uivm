@@ -267,6 +267,16 @@ export function bindListDetail<
   let source = canonicalKey(list.params());
   let timer: ReturnType<typeof setTimeout> | undefined;
   let windowLease: PreloadHandle | undefined;
+  let stopWaiting: (() => void) | undefined;
+  let confirmationQueued = false;
+  function checkConfirmation() {
+    confirmationQueued = false;
+    if (stopWaiting && list.coverage().complete) reconcile();
+  }
+  function stopWaitingForList() {
+    stopWaiting?.();
+    stopWaiting = undefined;
+  }
   let prefetchedAt: number | undefined;
   let blocked: string | undefined;
 
@@ -274,6 +284,7 @@ export function bindListDetail<
     cachedOrder = undefined;
     watched.clear();
     clearTimeout(timer);
+    stopWaitingForList();
     windowLease?.cancel(reason);
     windowLease = undefined;
     prefetchedAt = undefined;
@@ -318,7 +329,27 @@ export function bindListDetail<
       if (signal && !sequence?.positions.has(signal.id)) delete intents[type];
     }
     const activeIndex = active === undefined ? -1 : sequence?.positions.get(active) ?? -1;
-    const decision = evaluateWarmPolicy(policy, { order: ids, now, active, activeIndex, direction, visible, intents, blockedUntil, listSince });
+    // Hydrated rows may be visible before the server confirms their window.
+    // Start the idle interval at confirmation so a quick detail click does
+    // not queue a second list page alongside the foreground request.
+    if (policy.list?.window && !windowLease && list.windowLimit() !== undefined) {
+      if (!list.coverage().complete) {
+        stopWaiting ??= client.subscribeEvents(event => {
+          // A merged list's logical ID can differ from the physical frame ID.
+          // Check once after application, even for zero-delta SSR confirmation.
+          if (event.type !== "cut:frame" || confirmationQueued) return;
+          confirmationQueued = true;
+          queueMicrotask(checkConfirmation);
+        });
+      } else if (stopWaiting) {
+        stopWaitingForList();
+        listSince = Math.max(now, blockedUntil);
+      }
+    }
+    const decision = evaluateWarmPolicy(policy, {
+      order: ids, now, active, activeIndex, direction, visible, intents, blockedUntil,
+      listSince: stopWaiting ? undefined : listSince,
+    });
     if (decision.wakeAt !== undefined) timer = setTimeout(reconcile, decision.wakeAt - now);
     if (now < blockedUntil) {
       blocked = "cooldown";

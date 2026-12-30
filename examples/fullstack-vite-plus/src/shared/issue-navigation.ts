@@ -1,6 +1,10 @@
 import { defineListDetail, defineWarmPolicy, type PreviewOf } from "@doeixd/uivm/client";
 import { issueDetailView, projectIssueIndexView, projectIssuesView } from "./views.js";
 
+// Only the dedicated comparison build reads these switches.
+const comparison = import.meta.env?.MODE === "benchmark" && typeof window !== "undefined"
+  ? sessionStorage.getItem("pulse:comparison") : null;
+const warm = comparison !== "off" && comparison !== "reuse";
 const detail = {
   hover: { dwellMs: 50 },
   focus: true,
@@ -13,13 +17,13 @@ const common = {
   params: (issue: { id: string; projectId: string }) => ({
     projectId: issue.projectId, issueId: issue.id,
   }),
-  preview: "auto",
+  preview: comparison === "off" || comparison === "warm" ? false : "auto",
 } as const;
 
 // The visible list stays paginated. Only the lean rows are warmed in bulk.
 export const issueNavigation = defineListDetail({
   ...common, list: projectIssuesView,
-  warm: defineWarmPolicy({
+  warm: warm && defineWarmPolicy({
     detail, budget,
     list: { window: { settleMs: 280, chunkSize: 75, maxRows: 400 } },
   }),
@@ -27,6 +31,6 @@ export const issueNavigation = defineListDetail({
 
 // Once on detail, the live sibling index supplies the same header projection.
 export const siblingNavigation = defineListDetail({
-  ...common, list: projectIssueIndexView, warm: defineWarmPolicy({ detail, budget }),
+  ...common, list: projectIssueIndexView, warm: warm && defineWarmPolicy({ detail, budget }),
 });
 export type IssuePreview = PreviewOf<typeof issueNavigation>;

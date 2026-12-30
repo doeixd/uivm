@@ -20,7 +20,7 @@ const policy = defineWarmPolicy({
 const order = ["a", "b", "c", "d", "e", "f"];
 const unsub = vi.fn();
 
-function setup(warm: WarmPolicy | false = policy) {
+function setup(warm: WarmPolicy | false = policy, confirmed = true) {
   let ids = order;
   let online = true;
   let projectId = "p1";
@@ -43,13 +43,21 @@ function setup(warm: WarmPolicy | false = policy) {
   };
   const preload = vi.fn(makeHandle);
   const clearPreviews = vi.fn();
+  let frame: ((cutId: string) => void) | undefined;
+  const stopWaiting = vi.fn(() => { frame = undefined; });
   const client = {
+    subscribeEvents(listener: (event: { type: string; cutId: string }) => void) {
+      frame = cutId => listener({ type: "cut:frame", cutId });
+      return stopWaiting;
+    },
     status: createLiveValue(() => ({ online }), cb => { connection.add(cb); return () => connection.delete(cb); }),
     hasForegroundCut: () => false, preload, clearPreviews,
   } as unknown as IvmClient;
   const prefetchMore = vi.fn();
   const warmWindow = vi.fn(makeHandle);
+  const coverage = vi.fn(() => ({ complete: confirmed }));
   const list = {
+    cutId: "list", coverage,
     value: (id: string) => ids.includes(id) ? { id, projectId } : undefined,
     params: () => ({ projectId: [projectId] }),
     rows: { subscribe(cb: () => void) { invalidate = cb; return unsub; } },
@@ -66,6 +74,8 @@ function setup(warm: WarmPolicy | false = policy) {
     list, order: () => ids, router, route: "detail", query: () => ({ search: "test" }),
   }, handoff);
   return {
+    stopWaiting, coverage, unrelatedFrame() { frame?.("other"); },
+    confirm(cutId = "list") { frame?.(cutId); confirmed = true; },
     nav: bind(), bind, preload, handles, clearPreviews, prefetchMore, warmWindow, router, handoff, release,
     reorder(next: string[]) { ids = next; invalidate(); },
     changeProject() { projectId = "p2"; invalidate(); },
@@ -175,6 +185,35 @@ describe("list/detail policy", () => {
     expect(release).toHaveBeenCalledOnce();
     expect(preload).not.toHaveBeenCalled();
     nav.dispose();
+  });
+
+  it("starts list settlement after confirmation, even without row changes", async () => {
+    const warm = { list: { window: { settleMs: 280, maxRows: 400, chunkSize: 75 } } };
+    const env = setup(warm, false);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(env.warmWindow).not.toHaveBeenCalled();
+    env.coverage.mockClear();
+    env.unrelatedFrame();
+    env.unrelatedFrame();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(env.coverage).toHaveBeenCalledOnce();
+    expect(env.warmWindow).not.toHaveBeenCalled();
+    env.confirm("merged-physical-cut");
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(279);
+    expect(env.stopWaiting).toHaveBeenCalledOnce();
+    expect(env.warmWindow).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(env.warmWindow).toHaveBeenCalledOnce();
+    env.nav.dispose();
+
+    const leaving = setup(warm, false);
+    leaving.confirm();
+    leaving.nav.dispose();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(leaving.stopWaiting).toHaveBeenCalledOnce();
+    expect(leaving.warmWindow).not.toHaveBeenCalled();
   });
 
   it("uses hidden list warming, deduplicates near-end interest and refuses uncapped bulk", async () => {

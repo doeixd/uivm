@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vp dev",
     "build": "vp build",
+    "bench:navigation": "vp build --mode benchmark --outDir node_modules/.pulse-bench && node --conditions=browser --import tsx bench-navigation.mjs",
     "preview": "vp preview",
     "start": "node --conditions=browser src/server/prod.ts",
     "check": "vp check",
@@ -24,6 +25,8 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "happy-dom": "^20.0.0",
+    "playwright": "^1.61.1",
+    "tsx": "^4.22.4",
     "typescript": "^5.9.0",
     "vite-plus": "^1.11.1"
   }

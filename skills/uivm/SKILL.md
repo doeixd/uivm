@@ -29,6 +29,7 @@ Read the relevant section first. The export index is large, so search for the ex
 The references follow the repository. Resolve imports against the installed declarations. The bound hook factory and client accessors were introduced in v0.7.0.
 
 - **npm v0.6.0** supports `useView(view, { client })` and `UivmProvider`. Use a local wrapper when a component should import a pre-bound hook.
+- **v0.8.0** adds confirmed detail previews, list warming policies, and keyed derived views. See [queries and navigation](references/queries-fragments-surfaces.md).
 - **v0.7.0** supports `export const { useView, useSurface, useClient } = createSolidHooks(client)` from an app module. Import the factory from `@doeixd/uivm/solid`. A client accessor changes the return type of the bound `useSurface`. See the Solid guide before switching clients.
 - Prefer narrow imports. Put shared schema and views in `@doeixd/uivm/client` consumers. Keep server setup, persistence and secrets out of browser modules. An in-memory demo can deliberately run both sides together.
 

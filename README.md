@@ -67,7 +67,7 @@ A title edit leaves the pin order intact. A change to a sort key or a join can a
 Build the same interaction with two files in a Solid 2 app. The demo runs both sides in memory, so you can test a rejected edit without setting up a database. Reloading resets the data.
 
 ```sh
-npm install @doeixd/uivm@0.7.0
+npm install @doeixd/uivm@0.8.0
 ```
 
 <details>
@@ -77,7 +77,7 @@ In an empty directory with Node.js 24 or later, run these commands and add the t
 
 ```sh
 npm init -y
-npm install @doeixd/uivm@0.7.0 solid-js@2 @solidjs/web@2
+npm install @doeixd/uivm@0.8.0 solid-js@2 @solidjs/web@2
 npm install -D vite@8 @solidjs/vite-plugin@3 typescript@5
 ```
 
@@ -687,7 +687,7 @@ For a remote reader, keep the ordering stable and bind cursors to the filter and
 ### Solid JSX
 
 <details>
-<summary>Show a confirmed title immediately while the detail loads (on main)</summary>
+<summary>Show a confirmed title immediately while the detail loads</summary>
 
 Open a dialog from an already mounted list. Add `description: string` to `Todo` and to the seed rows. Keep the list projection lean. Register `todoDetail` alongside `projectTodos` on both client and server.
 
@@ -1646,7 +1646,7 @@ Keep your existing Solid 2 components, router, and JSX toolchain. UIVM’s route
 
 ### Data sources and writes
 
-**Can I reuse an existing TanStack DB collection?** Yes. On the server, pass `collections` to `createServer`, keyed by table name. On the client, you can supply a `dbClient` or override collections by source ID or alias. The v0.7.0 planner depends on `@tanstack/db@1.0.0-rc.1.10`. Check compatibility with your installed version. See [server collection tests](packages/planner/test/external-collections.test.ts) and [client collection tests](packages/planner/test/native-collections.test.ts).
+**Can I reuse an existing TanStack DB collection?** Yes. On the server, pass `collections` to `createServer`, keyed by table name. On the client, you can supply a `dbClient` or override collections by source ID or alias. The v0.8.0 planner depends on `@tanstack/db@1.0.0-rc.1.10`. Check compatibility with your installed version. See [server collection tests](packages/planner/test/external-collections.test.ts) and [client collection tests](packages/planner/test/native-collections.test.ts).
 
 **Will a background job’s SQL update appear automatically?** Only if that change reaches the running server. A persistence adapter alone does not watch arbitrary SQL writes. Route changes through UIVM or connect a synced collection that emits external changes. For example, [Pulse](examples/fullstack-vite-plus/src/db/sqlite.ts) uses SQLite for durable storage. The server maintains live query state in memory and can load subsets through a configured `loadSubset` adapter.
 
@@ -1725,7 +1725,7 @@ The [Solid Router JSX source](examples/solid-router-starter/src/app.tsx) is desi
 Start with `@doeixd/uivm/client` for data, `@doeixd/uivm/server` for server work, and `@doeixd/uivm/solid` for JSX or `@doeixd/uivm/dom` for plain TypeScript. Import additional modules as you need them.
 
 <details>
-<summary>All 26 package entry points in v0.7.0</summary>
+<summary>All 26 package entry points in v0.8.0</summary>
 
 | Import | Purpose |
 | --- | --- |

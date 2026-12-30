@@ -106,7 +106,7 @@ type DeltaFrame = {
 
 ### Optional projection reuse
 
-On main after 0.7.0, import `createProjectionReuse` from `@doeixd/uivm/protocol`. Pass `projectionReuse: createProjectionReuse([navigation])` to both `createServer` and `db.createClient`. Register the same `defineListDetail` relationships on each side. Leave it off for short labels or frequently changing sources. Full responses remain the default.
+Since v0.8.0, import `createProjectionReuse` from `@doeixd/uivm/protocol`. Pass `projectionReuse: createProjectionReuse([navigation])` to both `createServer` and `db.createClient`. Register the same `defineListDetail` relationships on each side. Leave it off for short labels or frequently changing sources. Full responses remain the default.
 
 1. The client offers `projectionReuse: {}` on a source subscription. A participating server issues a fresh `projectionRevision` on each source frame. No token means no reuse. A revision belongs to a single source cut, and a later server write can invalidate it even if that row did not change.
 2. A matching confirmed source allows a target subscribe to carry `projectionReuse: { source, revision, key }`. Only direct, shared strings at least 256 UTF-16 code units long are candidates. The client sends no field values. It skips pending rows. The server validates the connection, client, cut, revision, server watermark and target snapshot. Scoped and compiled cuts use normal delivery. Peers or adapters that drop the optional offer fall back to full frames.

@@ -129,6 +129,28 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
       }),
     );
 
+    if (import.meta.env.MODE === "benchmark") {
+      const listReady = () => client.inspect().activeCuts.some(cut =>
+        cut.view === "projectIssues" && cut.freshness === "live" && !cut.error && cut.confirmedRows > 0);
+      let confirmed = listReady();
+      if (!confirmed) {
+        const stop = client.subscribeEvents(event => {
+          // Frame events precede reconciliation. A stale or failed frame
+          // must not start the benchmark against an SSR-only list.
+          if (event.type === "cut:frame" && event.view === "projectIssues") {
+            queueMicrotask(() => {
+              if (!listReady()) return;
+              confirmed = true;
+              stop();
+            });
+          }
+        });
+      }
+      Object.assign(window, {
+        pulseCuts: () => client.activeCuts(),
+        pulseConfirmed: () => confirmed,
+      });
+    }
     if (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEVTOOLS === "true") {
       void import("@doeixd/uivm/devtools").then(({ mountDevtools }) => {
         if (disposed) return;
