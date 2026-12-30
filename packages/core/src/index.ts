@@ -242,6 +242,11 @@ export interface LiveValue<T> extends LiveSubscribable<T> {
 
 let activeReactiveBridge: ReactiveBridge | undefined;
 
+/** Check for a registered bridge without creating a temporary reactive subscription. */
+export function hasReactiveBridge(): boolean {
+  return activeReactiveBridge !== undefined;
+}
+
 /** Registers the DOM reactivity bridge (called once by `@doeixd/uivm/dom`). */
 export function setReactiveBridge(bridge: ReactiveBridge | undefined): void {
   activeReactiveBridge = bridge;

@@ -6,7 +6,7 @@
  * `@doeixd/uivm-core` using structural contracts.
  *
  * Exports:
- * - `UivmProvider`, `UivmClientContext`, `useClient`
+ * - `createSolidHooks`, `UivmProvider`, `UivmClientContext`, `useClient`
  * - `useView`, `adaptMountedView` (incremental keyed cells + lazy `rows()`/`entries()` + ref-counted shared mount pool)
  * - `useSurface` (data-only `Surface` / `RouteContract` resolution without invoking any `h` renderer)
  * - `createSolidForm` (JSX-native spread props adapter for `HeadlessForm` / `ModelFormDef`)
@@ -35,7 +35,7 @@ import {
   Option,
   isIvmValidationError,
   setReactiveBridge,
-  trackLiveValue,
+  hasReactiveBridge,
   type Delta,
   type Entry,
   type LiveSubscribable,
@@ -160,7 +160,6 @@ interface BridgeEntry {
   dispose: (() => void) | undefined;
 }
 
-let solidBridgeChecked = false;
 let sharedBridgeOwner: Owner | null = null;
 const solidBridgeValues = new WeakMap<object, BridgeEntry>();
 const solidBridgeStreams = new WeakMap<object, BridgeEntry>();
@@ -195,12 +194,7 @@ function retainBridgeEntry(
  * bridge is active yet (preserves `@doeixd/uivm/dom`'s bridge if already loaded).
  */
 export function ensureSolidReactiveBridge(): void {
-  if (solidBridgeChecked) return;
-  solidBridgeChecked = true;
-  let alreadyBridged = false;
-  const probe: LiveSubscribable<number> = { get: () => 1, subscribe: () => ((alreadyBridged = true), () => {}) };
-  runNull(() => createRoot((d) => (createMemo(() => trackLiveValue(probe))(), d))());
-  if (alreadyBridged) return;
+  if (hasReactiveBridge()) return;
 
   const getEntry = (m: WeakMap<object, BridgeEntry>, k: object): BridgeEntry => {
     let e = m.get(k);
@@ -428,11 +422,6 @@ interface InternalRowCell<Row> {
   owners?: WeakSet<Owner>;
 }
 
-interface FailureRecord {
-  readonly error: unknown;
-  readonly hasPreviousSuccess: boolean;
-}
-
 function hasUsableEntryValue<Row>(entry: Entry<Row, unknown> | undefined): boolean {
   if (!entry) return false;
   if (AsyncResult.isSuccess(entry)) return true;
@@ -449,15 +438,11 @@ function unwrapUsableEntryValue<Row>(entry: Entry<Row, unknown> | undefined): Ro
 }
 
 function entryParts<Row>(entry: Entry<Row, unknown> | undefined) {
-  if (!entry) return { value: undefined, waiting: false, error: undefined, isSuccess: false, hasUsableValue: false, isInitial: false, failure: undefined as FailureRecord | undefined };
-  const waiting = Boolean(entry.waiting);
-  if (AsyncResult.isSuccess(entry)) return { value: entry.value, waiting, error: undefined, isSuccess: true, hasUsableValue: true, isInitial: false, failure: undefined };
-  if (AsyncResult.isFailure(entry)) {
-    const error = unwrapCauseError(entry.cause as Cause.Cause<unknown>);
-    const hasPrev = Option.isSome(entry.previousSuccess);
-    return { value: hasPrev ? entry.previousSuccess.value.value : undefined, waiting, error, isSuccess: false, hasUsableValue: hasPrev, isInitial: false, failure: { error, hasPreviousSuccess: hasPrev } };
-  }
-  return { value: undefined, waiting, error: undefined, isSuccess: false, hasUsableValue: false, isInitial: true, failure: undefined };
+  return {
+    value: unwrapUsableEntryValue(entry),
+    waiting: Boolean(entry?.waiting),
+    error: entry && AsyncResult.isFailure(entry) ? unwrapCauseError(entry.cause) : undefined,
+  };
 }
 
 interface IncrementalViewStore<Row> {
@@ -506,7 +491,7 @@ function createIncrementalViewStore<Row>(
         : undefined;
     const waitingKeySet = new Set<string>();
     const initialKeySet = new Set<string>();
-    const failureKeyMap = new Map<string, FailureRecord>();
+    const failureKeyMap = new Map<string, unknown>();
     let successCount = 0;
     let recoverableFailureCount = 0;
 
@@ -516,19 +501,27 @@ function createIncrementalViewStore<Row>(
       typeof mounted.rows.orderVersion === "function" ? mounted.rows.orderVersion() : undefined;
 
   const updateKeyAccounting = (key: string, prev: Entry<Row, unknown> | undefined, next: Entry<Row, unknown> | undefined) => {
-    const pp = entryParts(prev), np = entryParts(next);
-    if (pp.isSuccess) successCount--;
-    if (pp.isInitial) initialKeySet.delete(key);
-    if (pp.waiting) waitingKeySet.delete(key);
-    if (pp.failure) (pp.failure.hasPreviousSuccess && recoverableFailureCount--, failureKeyMap.delete(key));
+    if (prev?._tag === "Success") successCount--;
+    if (prev?._tag === "Initial") initialKeySet.delete(key);
+    if (prev?.waiting) waitingKeySet.delete(key);
+    if (prev?._tag === "Failure") {
+      if (Option.isSome(prev.previousSuccess)) recoverableFailureCount--;
+      failureKeyMap.delete(key);
+    }
     if (next) {
       entriesByKey.set(key, next);
-      if (np.isSuccess) successCount++;
-      if (np.isInitial) initialKeySet.add(key);
-      if (np.waiting) waitingKeySet.add(key);
-      if (np.failure) (np.failure.hasPreviousSuccess && recoverableFailureCount++, failureKeyMap.set(key, np.failure));
+      if (next._tag === "Success") successCount++;
+      if (next._tag === "Initial") initialKeySet.add(key);
+      if (next.waiting) waitingKeySet.add(key);
+      if (next._tag === "Failure") {
+        if (Option.isSome(next.previousSuccess)) recoverableFailureCount++;
+        failureKeyMap.set(key, unwrapCauseError(next.cause));
+      }
     } else entriesByKey.delete(key);
-    return { membershipChanged: (prev !== undefined) !== (next !== undefined), successMembershipChanged: pp.hasUsableValue !== np.hasUsableValue };
+    return {
+      membershipChanged: (prev !== undefined) !== (next !== undefined),
+      successMembershipChanged: hasUsableEntryValue(prev) !== hasUsableEntryValue(next),
+    };
   };
 
     // Initial snapshot load
@@ -544,9 +537,7 @@ function createIncrementalViewStore<Row>(
 
     const computeError = (): unknown => {
       if (mountError !== undefined) return mountError;
-      if (failureKeyMap.size === 0) return undefined;
-      const first = failureKeyMap.values().next().value;
-      return first?.error;
+      return failureKeyMap.size ? failureKeyMap.values().next().value : undefined;
     };
 
     const computeReady = (isLoading: boolean): boolean => {
@@ -915,9 +906,11 @@ const createErroredMountedStub = <Row,>(name: string): SolidMountedViewLike<Row>
 // 3. `useView(viewOrSpec, options?)` & `adaptMountedView(mounted)`
 // ---------------------------------------------------------------------------
 
+export type SolidClientSource<C extends SolidUivmClientLike = SolidUivmClientLike> = C | Accessor<C>;
+
 export interface UseViewOptions {
   /** Explicit client override (defaults to `<UivmProvider>` context via `useClient()`). */
-  readonly client?: SolidUivmClientLike;
+  readonly client?: SolidClientSource;
   /** Reactive or static view parameters (e.g., `params: () => ({ projectId: props.projectId })`). */
   readonly params?: Readonly<Record<string, unknown>> | (() => Readonly<Record<string, unknown>>);
   /** Keep unmounted cuts warm in live BFCache for this many ms. Defaults to `30_000`. Set `0` to dispose immediately. */
@@ -1084,7 +1077,8 @@ export function useView<Row = any>(
   viewOrSpec: SolidViewSpecLike<Row>,
   options: UseViewOptions = {},
 ): SolidViewHandle<Row> {
-  const client = useClient(options.client);
+  const source = options.client;
+  let client = useClient(typeof source === "function" ? untrack(source) : source);
   const { view, viewName, baseParams } = unwrapViewSpec(viewOrSpec);
   const parkMs = options.parkMs ?? 30_000;
   const maxParked = options.maxParked ?? 12;
@@ -1275,12 +1269,22 @@ export function useView<Row = any>(
     scheduleFlush();
   };
 
-  if (hasReactiveParams) {
+  if (typeof source === "function" || hasReactiveParams) {
     createEffect(
-      () => canonicalizeParams(readParamsObject()),
+      () => ({ client: typeof source === "function" ? source() : client, ...canonicalizeParams(readParamsObject()) }),
       (next) => {
-        if (disposed || sameCanonical(next, currentParamsKey, currentParamsObj, currentParamsCanonicalizable)) return;
-        rebindToParams(next.params, next.key, next.canonicalizable, { preservePrevious: keepPreviousData });
+        if (disposed) return;
+        const changed = next.client !== client;
+        if (!changed && sameCanonical(next, currentParamsKey, currentParamsObj, currentParamsCanonicalizable)) return;
+        // Client changes cross an ownership boundary, even when the parameters match.
+        if (changed) {
+          client = next.client;
+          hasEverSettled = false;
+        }
+        rebindToParams(next.params, next.key, next.canonicalizable, {
+          preservePrevious: !changed && keepPreviousData,
+          forceDisposeOld: changed,
+        });
       },
     );
   }
@@ -1472,6 +1476,62 @@ type InferSurfaceReqField<S, K extends string> = S extends { resolve(...a: any[]
     : Record<string, any>
   : Record<string, any>;
 
+// Read the planner's parameter schema structurally so the Solid entry stays router-free.
+type ViewParamsOf<V> =
+  V extends { readonly view: infer D } ? ViewParamsOf<D> :
+  V extends { toViewDef(): infer D } ? ViewParamsOf<D> :
+  V extends { readonly tables: { readonly $params: { readonly __ivmSingleton: { readonly initial: infer P } } } }
+    ? { readonly [K in keyof P]?: P[K] | Accessor<P[K]> }
+    : Readonly<Record<string, unknown>>;
+
+type BoundViewOptions<V> = Omit<UseViewOptions, "client" | "params"> & {
+  readonly client?: never;
+  readonly params?: ViewParamsOf<V> | Accessor<ViewParamsOf<V>>;
+};
+
+type SurfaceFor<S, P> = SolidSurfaceHandle<
+  InferSurfaceViews<S>,
+  InferSurfaceReqField<S, "values">,
+  InferSurfaceReqField<S, "writes">,
+  InferSurfaceReqField<S, "state">,
+  InferSurfaceReqField<S, "collections">,
+  InferSurfaceReqField<S, "actions">,
+  P
+>;
+
+export interface SolidHooks<C extends SolidUivmClientLike, Reactive extends boolean = false> {
+  /** Read inside a tracked scope or event handler to get the current client. */
+  useClient(): C;
+  useView<V extends SolidViewSpecLike>(
+    view: V,
+    options?: BoundViewOptions<NoInfer<V>>,
+  ): SolidViewHandle<V extends string ? unknown : SolidViewRowOf<V>>;
+  /** A changing client returns an accessor so writes and actions follow client ownership. */
+  useSurface<S extends DataSurfaceLike | DataRouteContractLike, P = Readonly<Record<string, unknown>>>(
+    surface: S,
+    options?: Omit<UseSurfaceOptions<P>, "client"> & { readonly client?: never },
+  ): Reactive extends true ? Accessor<SurfaceFor<S, P>> : SurfaceFor<S, P>;
+}
+
+/** Bind hooks without mounting anything or taking ownership of the client. */
+export function createSolidHooks<C extends SolidUivmClientLike>(source: Accessor<C>): SolidHooks<C, true>;
+export function createSolidHooks<C extends SolidUivmClientLike>(source: C): SolidHooks<C>;
+export function createSolidHooks<C extends SolidUivmClientLike>(source: SolidClientSource<C>): SolidHooks<C, boolean>;
+export function createSolidHooks<C extends SolidUivmClientLike>(source: SolidClientSource<C>): SolidHooks<C, boolean> {
+  return {
+    useClient: () => useClient(typeof source === "function" ? source() : source),
+    useView: (view: SolidViewSpecLike, options?: UseViewOptions) => useView(view, { ...options, client: source }),
+    useSurface: (surface, options) => {
+      const mount = (client: C) => useSurface(surface, { ...options, client });
+      if (typeof source !== "function") return mount(source);
+      return createMemo(() => {
+        const client = source();
+        return untrack(() => mount(client));
+      });
+    },
+  };
+}
+
 /**
  * Resolves a **data-only** `Surface` or `RouteContract` via `client` without
  * EVER invoking any `h` renderer (`surface.render` / `contract.surface` is never called!).
@@ -1486,15 +1546,7 @@ export function useSurface<
 >(
   surface: TSurface,
   options?: UseSurfaceOptions<TParams>,
-): SolidSurfaceHandle<
-  InferSurfaceViews<TSurface>,
-  InferSurfaceReqField<TSurface, "values">,
-  InferSurfaceReqField<TSurface, "writes">,
-  InferSurfaceReqField<TSurface, "state">,
-  InferSurfaceReqField<TSurface, "collections">,
-  InferSurfaceReqField<TSurface, "actions">,
-  TParams
->;
+): SurfaceFor<TSurface, TParams>;
 export function useSurface<
   TParams = Readonly<Record<string, unknown>>,
 >(

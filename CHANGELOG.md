@@ -2,6 +2,11 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [Unreleased]
+
+- Added `createSolidHooks(client)` and `createSolidHooks(accessor)` to `@doeixd/uivm/solid` with typed view parameters, projected rows, and client methods. Standalone `useView` also accepts a client accessor.
+- Removed the temporary subscription that triggered a Solid development warning during bridge detection.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

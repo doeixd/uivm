@@ -45,6 +45,7 @@ import {
   UivmProvider,
   adaptMountedView,
   createSolidForm,
+  createSolidHooks,
   useClient,
   useSurface,
   useView,
@@ -1468,6 +1469,44 @@ describe("@doeixd/uivm/solid — hardening & edge cases", () => {
 
     dispose();
     expect(ctrlC.disposeCount).toBe(1);
+  });
+
+  it("drops retained rows and cancels pending work when the client changes", () => {
+    const first = makeControlledMockView([["x", AsyncResult.success("first")]]);
+    const pending = makeControlledMockView<string>([], true);
+    const next = makeControlledMockView<string>([], true);
+    const a = { mount: vi.fn().mockReturnValueOnce(first.mounted).mockReturnValueOnce(pending.mounted) };
+    const b = { mount: vi.fn().mockReturnValue(next.mounted) };
+    const [current, change] = createSignal(a);
+    const [project, select] = createSignal("one");
+    const hooks = createSolidHooks(current);
+    const { list, stop } = createRoot(stop => ({
+      list: hooks.useView("tasks", { params: { project }, keepPreviousData: true, parkMs: 5000 }),
+      stop,
+    }));
+    flush();
+    const row = list.row("x");
+    select("two");
+    flush();
+    expect(list.refreshing()).toBe(true);
+    expect(row.value()).toBe("first");
+    change(b);
+    flush();
+    expect(first.disposeCount).toBe(1);
+    expect(pending.disposeCount).toBe(1);
+    expect(row.value()).toBeUndefined();
+    expect(list.refreshing()).toBe(false);
+    pending.setEntry("x", AsyncResult.success("stale"));
+    pending.setLoading(false);
+    flush();
+    expect(row.value()).toBeUndefined();
+    next.setEntry("x", AsyncResult.success("next"));
+    next.setLoading(false);
+    flush();
+    expect(row.value()).toBe("next");
+    list.dispose({ parkMs: 0 });
+    stop();
+    expect(next.disposeCount).toBe(1);
   });
 
   it("keepPreviousData: true preserves previous rows while refreshing() is true and transitions cleanly on both settle and error", () => {
