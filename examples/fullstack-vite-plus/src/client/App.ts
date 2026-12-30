@@ -28,7 +28,7 @@ import {
   WifiOffIcon,
 } from "./icons.js";
 
-const SOURCE_URL = "https://github.com/doeixd/uivm";
+const SOURCE_URL = "https://github.com/doeixd/uivm/tree/main/examples/fullstack-vite-plus";
 
 interface PaletteCommand {
   readonly id: string;
@@ -281,7 +281,7 @@ export function createPulseApp(
       },
       {
         id: "open-source",
-        label: "View Source on GitHub (doeixd/uivm)",
+        label: "View Demo Source on GitHub",
         group: "Help",
         run: () => {
           if (typeof window !== "undefined") window.open(SOURCE_URL, "_blank", "noopener,noreferrer");
@@ -481,8 +481,8 @@ export function createPulseApp(
             target: "_blank",
             rel: "noopener noreferrer",
             class: "mobile-icon-btn",
-            "aria-label": "View source on GitHub",
-            title: "View source on GitHub",
+            "aria-label": "View demo source on GitHub",
+            title: "View demo source on GitHub",
           },
           GitHubIcon(15),
         ),
@@ -700,9 +700,9 @@ export function createPulseApp(
             rel: "noopener noreferrer",
             class: "sidebar-source-link",
             "data-source-link": "true",
-            title: "View @doeixd/uivm source on GitHub",
+            title: "View Pulse demo source on GitHub",
           },
-          h.span({ class: "sidebar-source-left" }, GitHubIcon(13), h.span("doeixd/uivm")),
+          h.span({ class: "sidebar-source-left" }, GitHubIcon(13), h.span("Demo Source")),
           ArrowUpRightIcon(12),
         ),
       ),
