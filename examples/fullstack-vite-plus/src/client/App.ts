@@ -10,20 +10,25 @@ import {
 } from "./services.js";
 import {
   AlertCircleIcon,
+  ArrowUpRightIcon,
   CheckCircleIcon,
   CloseIcon,
   CommandIcon,
+  GitHubIcon,
   IssuesIcon,
   MenuIcon,
   MoonIcon,
   OverviewGridIcon,
   PulseMarkIcon,
+  RotateCcwIcon,
   SearchIcon,
   SettingsIcon,
   SunIcon,
   WifiIcon,
   WifiOffIcon,
 } from "./icons.js";
+
+const SOURCE_URL = "https://github.com/doeixd/uivm";
 
 interface PaletteCommand {
   readonly id: string;
@@ -189,6 +194,12 @@ export function createPulseApp(
     }
   };
 
+  const clearCache = () => {
+    client.resetSession();
+    void router.invalidateLoader();
+    notify("info", "Cache cleared — preloads & mirrors evicted");
+  };
+
   const buildCommands = (): PaletteCommand[] => {
     const mode = themeState().mode;
     const online = client.status().online;
@@ -245,13 +256,19 @@ export function createPulseApp(
         label:
           apiDelayMs > 0
             ? `Disable Artificial API Delay (currently +${apiDelayMs}ms)`
-            : "Enable Artificial API Delay (+400ms)",
+            : "Enable Artificial API Delay (+500ms)",
         group: "Runtime",
         run: () => {
-          const next = apiDelayMs > 0 ? 0 : 400;
+          const next = apiDelayMs > 0 ? 0 : 500;
           setDelay(next);
           notify("info", next > 0 ? `API delay enabled (+${next}ms)` : "API delay disabled (0ms)");
         },
+      },
+      {
+        id: "clear-cache",
+        label: "Clear Client Cache (Evict Preloads & Mirrors)",
+        group: "Runtime",
+        run: () => clearCache(),
       },
       {
         id: "toggle-role",
@@ -260,6 +277,14 @@ export function createPulseApp(
         run: () => {
           const next = runtimeState().role === "admin" ? "member" : "admin";
           void controls.setRole(next).then(() => notify("info", `RBAC role set to ${next}`));
+        },
+      },
+      {
+        id: "open-source",
+        label: "View Source on GitHub (doeixd/uivm)",
+        group: "Help",
+        run: () => {
+          if (typeof window !== "undefined") window.open(SOURCE_URL, "_blank", "noopener,noreferrer");
         },
       },
       {
@@ -428,7 +453,7 @@ export function createPulseApp(
             const delay = runtimeState().apiDelayMs;
             if (!st.online) return "Offline";
             if (st.pendingMutations > 0) return `Saving`;
-            if (delay > 0) return `+${delay}ms`;
+            if (delay > 0) return delay >= 1000 && delay % 1000 === 0 ? `+${delay / 1000}s` : `+${delay}ms`;
             return "Live";
           }),
         ),
@@ -449,6 +474,17 @@ export function createPulseApp(
             onClick: toggleTheme,
           },
           () => (themeState().mode === "dark" ? SunIcon(16) : MoonIcon(16)),
+        ),
+        h.a(
+          {
+            href: SOURCE_URL,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            class: "mobile-icon-btn",
+            "aria-label": "View source on GitHub",
+            title: "View source on GitHub",
+          },
+          GitHubIcon(15),
         ),
       ),
     ),
@@ -565,7 +601,9 @@ export function createPulseApp(
                 const delay = runtimeState().apiDelayMs;
                 if (!st.online) return `Offline · ${st.queuedMutations}`;
                 if (st.pendingMutations > 0) return `Saving · ${st.pendingMutations}`;
-                if (delay > 0) return `Live · +${delay}ms`;
+                if (delay > 0) {
+                  return `Live · +${delay >= 1000 && delay % 1000 === 0 ? `${delay / 1000}s` : `${delay}ms`}`;
+                }
                 return "Live · SSE";
               },
             ),
@@ -593,8 +631,8 @@ export function createPulseApp(
             { class: "role-segmented", role: "group", "aria-label": "Artificial API delay" },
             ...([
               [0, "Off"],
-              [350, "350ms"],
-              [900, "900ms"],
+              [500, "500ms"],
+              [2000, "2s"],
             ] as const).map(([ms, label]) =>
               h.button(
                 {
@@ -609,6 +647,21 @@ export function createPulseApp(
                 label,
               ),
             ),
+          ),
+        ),
+        h.div(
+          { class: "status-row" },
+          h.span({ class: "footer-label" }, "Cache"),
+          h.button(
+            {
+              type: "button",
+              class: "theme-toggle-btn",
+              "data-clear-cache": "true",
+              title: "Evict parked preloads, hydration cache & mirror cuts",
+              onClick: clearCache,
+            },
+            RotateCcwIcon(12),
+            h.span("Clear Cache"),
           ),
         ),
         h.div(
@@ -639,6 +692,18 @@ export function createPulseApp(
               "Member",
             ),
           ),
+        ),
+        h.a(
+          {
+            href: SOURCE_URL,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            class: "sidebar-source-link",
+            "data-source-link": "true",
+            title: "View @doeixd/uivm source on GitHub",
+          },
+          h.span({ class: "sidebar-source-left" }, GitHubIcon(13), h.span("doeixd/uivm")),
+          ArrowUpRightIcon(12),
         ),
       ),
     ),

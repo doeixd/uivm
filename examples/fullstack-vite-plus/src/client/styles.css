@@ -2100,6 +2100,43 @@ h1:focus,
   background: var(--bg-btn-hover);
 }
 
+.sidebar-source-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  color: var(--text-muted);
+  text-decoration: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.sidebar-source-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.sidebar-source-link:active {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+@media (hover: hover) {
+  .sidebar-source-link:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
 .create-bar.has-error,
 .input.input-invalid,
 .comment-composer.has-error {

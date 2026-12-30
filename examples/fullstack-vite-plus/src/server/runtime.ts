@@ -50,7 +50,7 @@ const NOOP_CONTROLS: AppControls = {
 const clampDelayMs = (value: unknown): number => {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.min(5000, Math.round(n));
+  return Math.min(2000, Math.round(n));
 };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));

@@ -66,7 +66,7 @@ export function bootstrapStaticDemo(): void {
       implementAction(setApiDelayAction, {
         handler: ({ input }) => {
           const n = Number(input.delayMs);
-          currentDelayMs = Number.isFinite(n) && n > 0 ? Math.min(5000, Math.round(n)) : 0;
+          currentDelayMs = Number.isFinite(n) && n > 0 ? Math.min(2000, Math.round(n)) : 0;
           return { delayMs: currentDelayMs };
         },
       }),

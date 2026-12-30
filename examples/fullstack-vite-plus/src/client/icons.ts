@@ -328,3 +328,33 @@ export function PriorityIcon(priority: () => IssuePriority, size = 14) {
     ],
   );
 }
+
+/** Counter-clockwise refresh/reset arrow for Clear Cache */
+export function RotateCcwIcon(size = 12) {
+  return h.svg(svgBase(size), [
+    h.path([h.Attr("d", "M2.75 4.25v3h3")]),
+    h.path([h.Attr("d", "M3.1 7.25a5.25 5.25 0 1 1 .95 4.5")]),
+  ]);
+}
+
+/** Minimal GitHub Octocat mark for source link */
+export function GitHubIcon(size = 13) {
+  return h.svg(
+    [
+      h.Attr("viewBox", "0 0 16 16"),
+      h.Attr("width", size),
+      h.Attr("height", size),
+      h.Attr("fill", "currentColor"),
+      h.Attr("aria-hidden", "true"),
+      h.Class("icon"),
+    ],
+    [
+      h.path([
+        h.Attr(
+          "d",
+          "M8 0.75a7.25 7.25 0 0 0-2.29 14.13c.36.07.5-.16.5-.35v-1.23c-2.02.44-2.45-.97-2.45-.97-.33-.84-.81-1.06-.81-1.06-.66-.45.05-.44.05-.44.73.05 1.11.75 1.11.75.65 1.11 1.7.79 2.12.6.07-.47.25-.79.46-.97-1.61-.18-3.31-.81-3.31-3.59 0-.79.28-1.44.75-1.95-.08-.18-.33-.92.07-1.92 0 0 .61-.2 2 .74a6.97 6.97 0 0 1 3.64 0c1.39-.94 2-.74 2-.74.4 1 .15 1.74.07 1.92.47.51.75 1.16.75 1.95 0 2.79-1.7 3.41-3.32 3.59.26.22.49.66.49 1.34v1.98c0 .19.13.42.5.35A7.25 7.25 0 0 0 8 0.75Z",
+        ),
+      ]),
+    ],
+  );
+}
