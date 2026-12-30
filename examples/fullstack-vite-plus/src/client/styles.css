@@ -1481,7 +1481,9 @@ h1:focus,
 }
 
 .stepper-pos {
-  white-space: pre;
+  box-sizing: content-box;
+  text-align: center;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
   padding: 0 6px;
   font-family: var(--font-mono);

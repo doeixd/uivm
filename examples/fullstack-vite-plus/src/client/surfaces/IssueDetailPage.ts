@@ -298,11 +298,15 @@ export const IssueDetailPage = defineSurface(
       req.services.warming.cancelIssueHover(pos.projectId, targetId);
     };
 
-    const stepperPosition = () => {
+    const stepperPosition = () => h.span({
+      class: "stepper-pos",
+      // Size for the widest possible position, then center the visible label.
+      style: () => ({ width: `${2 * String(getSiblingPosition().total).length + 3}ch` }),
+    }, () => {
       const { index, total } = getSiblingPosition();
       const current = index >= 0 ? String(index + 1) : "–";
-      return `${current.padStart(String(total).length)} / ${total}`;
-    };
+      return `${current} / ${total}`;
+    });
 
     const stepSibling = (delta: -1 | 1) => {
       const r = req.services.router.params();
@@ -506,7 +510,7 @@ export const IssueDetailPage = defineSurface(
                 },
                 ChevronLeftIcon(12),
               ),
-              h.span({ class: "stepper-pos" }, stepperPosition),
+              stepperPosition(),
               h.button(
                 {
                   type: "button",
@@ -688,7 +692,7 @@ export const IssueDetailPage = defineSurface(
                     },
                     ChevronLeftIcon(12),
                   ),
-                  h.span({ class: "stepper-pos" }, stepperPosition),
+                  stepperPosition(),
                   h.button(
                     {
                       type: "button",
