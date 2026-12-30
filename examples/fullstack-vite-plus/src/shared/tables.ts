@@ -132,9 +132,21 @@ export interface RuntimeState {
 
 export const runtime = localSingleton<RuntimeState>("runtime", { role: "admin", apiDelayMs: 0 });
 
+/** Lightweight clicked-issue summary cached in local UI state so IssueDetailPage always has the title/key immediately (even for issues #26+ or after Load More). */
+export interface IssuePreview {
+  readonly id: string;
+  readonly projectId: string;
+  readonly key: string;
+  readonly title: string;
+  readonly status: IssueStatus;
+  readonly priority: IssuePriority;
+  readonly assignee: string;
+}
+
 /** Local application UI state (keyboard focus cursor, Vim chord, overlays, mobile drawer) stored in UIVM. */
 export interface UiState {
   focusedIssueId: string;
+  previewIssue: IssuePreview | null;
   chord: string;
   paletteOpen: boolean;
   paletteQuery: string;
@@ -145,6 +157,7 @@ export interface UiState {
 
 export const ui = localSingleton<UiState>("ui", {
   focusedIssueId: "",
+  previewIssue: null,
   chord: "",
   paletteOpen: false,
   paletteQuery: "",

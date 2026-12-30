@@ -3955,6 +3955,7 @@ class ClientRuntime implements IvmClient {
                 options?.params,
               );
               if (adopted) {
+                this.seedLoadingRuntimeFromSettled(adopted);
                 physicalRuntime = adopted;
               }
               if (!physicalRuntime) {
@@ -4014,6 +4015,7 @@ class ClientRuntime implements IvmClient {
     if (!options?.cutId && !bypassCompiledPlan) {
       const adopted = this.tryAdoptCompatibleCut(view, initialParams, options?.params);
       if (adopted) {
+        this.seedLoadingRuntimeFromSettled(adopted);
         return adopted;
       }
     }
@@ -4030,21 +4032,8 @@ class ClientRuntime implements IvmClient {
     // If an identical settled live cut is already mounted on this client (e.g., during an atomic
     // `routerOutlet` surface swap where incoming `B` stages before outgoing `A` unmounts), seed
     // `runtime`'s mirrors synchronously so `B` starts immediately populated with 0 blank frames!
-    if (runtime.loading.get() && !bypassCompiledPlan) {
-      const targetKey = this.preloadKey(view.name, runtime.params());
-      for (const existing of this.mounts.values()) {
-        if (
-          existing.view.name === view.name &&
-          !existing.loading.get() &&
-          this.preloadKey(existing.view.name, existing.params()) === targetKey
-        ) {
-          const snap = existing.snapshotConfirmedTables();
-          if (Object.keys(snap).length > 0) {
-            runtime.seedFromHydration(new Map(Object.entries(snap)));
-          }
-          break;
-        }
-      }
+    if (!bypassCompiledPlan) {
+      this.seedLoadingRuntimeFromSettled(runtime);
     }
     this.foregroundCuts.add(cutId);
     if (options?.params && Object.values(options.params).some((v) => typeof v === "function")) {
@@ -4061,6 +4050,25 @@ class ClientRuntime implements IvmClient {
       fromPreload: false,
     });
     return runtime;
+  }
+
+  private seedLoadingRuntimeFromSettled(runtime: MountRuntime): void {
+    if (!runtime.loading.get()) return;
+    const targetKey = this.preloadKey(runtime.view.name, runtime.params());
+    for (const existing of this.mounts.values()) {
+      if (
+        existing !== runtime &&
+        existing.view.name === runtime.view.name &&
+        !existing.loading.get() &&
+        this.preloadKey(existing.view.name, existing.params()) === targetKey
+      ) {
+        const snap = existing.snapshotConfirmedTables();
+        if (Object.keys(snap).length > 0) {
+          runtime.seedFromHydration(new Map(Object.entries(snap)));
+        }
+        break;
+      }
+    }
   }
 
   private tryAdoptCompatibleCut(

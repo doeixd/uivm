@@ -28,6 +28,13 @@ function initialsOf(name: string): string {
   return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();
 }
 
+function syncTitleHeight(el: HTMLTextAreaElement): void {
+  el.style.height = "auto";
+  if (el.scrollHeight > 0) {
+    el.style.height = `${el.scrollHeight}px`;
+  }
+}
+
 /** Decorative, non-focusable skeleton shown while `issueDetailView` is loading after hold expiry. */
 function IssueDetailSkeleton(): HTMLElement {
   return h.div(
@@ -88,7 +95,12 @@ export const IssueDetailPage = defineSurface(
 
     const cachedSummary = () => {
       const id = pinnedIssueId();
-      return id ? req.views.siblings.parent.value(id) : undefined;
+      if (!id) return undefined;
+      const fromSiblings = req.views.siblings.parent.value(id);
+      if (fromSiblings) return fromSiblings;
+      const preview = req.state.ui().previewIssue;
+      if (preview && preview.id === id) return preview;
+      return undefined;
     };
 
     useHead(() => {
@@ -165,8 +177,24 @@ export const IssueDetailPage = defineSurface(
       if (index < 0) return;
       const targetId = ids[index + delta];
       if (!targetId) return;
-      req.state.ui.set({ focusedIssueId: targetId });
-      const hasCachedSummary = Boolean(req.views.siblings.parent.value(targetId));
+      const targetSummary = req.views.siblings.parent.value(targetId);
+      req.state.ui.set({
+        focusedIssueId: targetId,
+        ...(targetSummary
+          ? {
+              previewIssue: {
+                id: targetSummary.id,
+                projectId: targetSummary.projectId,
+                key: targetSummary.key,
+                title: targetSummary.title,
+                status: targetSummary.status,
+                priority: targetSummary.priority,
+                assignee: targetSummary.assignee,
+              },
+            }
+          : {}),
+      });
+      const hasCachedSummary = Boolean(targetSummary);
       req.services.router.navigate(
         "issueDetail",
         { projectId, issueId: targetId },
@@ -212,7 +240,7 @@ export const IssueDetailPage = defineSurface(
       },
     });
 
-    const renderCachedSummaryShell = (summary: NonNullable<ReturnType<typeof cachedSummary>>) => [
+    const renderCachedSummaryShell = (summary: () => NonNullable<ReturnType<typeof cachedSummary>>) => [
       h.div(
         { class: "breadcrumb" },
         h.a(
@@ -227,7 +255,7 @@ export const IssueDetailPage = defineSurface(
           h.span({ class: "kbd" }, "u"),
         ),
         h.span({ class: "crumb-sep" }, "/"),
-        h.span({ class: "issue-key" }, summary.key),
+        h.span({ class: "issue-key" }, () => summary().key),
         h.show(
           () => getSiblingPosition().total > 1,
           () =>
@@ -271,12 +299,15 @@ export const IssueDetailPage = defineSurface(
         { class: "detail-split" },
         h.div(
           { class: "detail-main" },
-          h.input({
-            type: "text",
+          h.textarea({
+            rows: 1,
             class: "detail-title-input",
             "data-detail-title": "true",
-            value: summary.title,
+            value: () => summary().title,
             readOnly: true,
+            ref: (el) => {
+              queueMicrotask(() => syncTitleHeight(el));
+            },
           }),
           h.div(
             {
@@ -293,9 +324,9 @@ export const IssueDetailPage = defineSurface(
           h.h3({ class: "rail-heading" }, "Properties"),
           h.div(
             { class: "prop-list" },
-            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Status"), h.span({ class: "prop-value" }, summary.status)),
-            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Priority"), h.span({ class: "prop-value" }, summary.priority)),
-            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Assignee"), h.span({ class: "prop-value" }, summary.assignee)),
+            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Status"), h.span({ class: "prop-value" }, () => summary().status)),
+            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Priority"), h.span({ class: "prop-value" }, () => summary().priority)),
+            h.div({ class: "prop-row" }, h.span({ class: "prop-label" }, "Assignee"), h.span({ class: "prop-value" }, () => summary().assignee)),
           ),
         ),
       ),
@@ -304,10 +335,12 @@ export const IssueDetailPage = defineSurface(
     return h.div(
       { class: "page" },
       h.matchOne(req.views.detail, {
-        onInitial: () => {
-          const summary = cachedSummary();
-          return summary ? renderCachedSummaryShell(summary) : IssueDetailSkeleton();
-        },
+        onInitial: () =>
+          h.show(
+            cachedSummary,
+            (summary) => renderCachedSummaryShell(summary),
+            () => IssueDetailSkeleton(),
+          ),
         onEmpty: () =>
           EmptyState({
             icon: AlertCircleIcon(16),
@@ -388,11 +421,27 @@ export const IssueDetailPage = defineSurface(
             { class: "detail-split" },
             h.div(
               { class: "detail-main" },
-              h.input({
-                type: "text",
+              h.textarea({
+                rows: 1,
                 class: "detail-title-input",
                 "data-detail-title": "true",
                 placeholder: "Issue title",
+                onKeyDown: (e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    e.currentTarget.blur();
+                  }
+                },
+                onInput: (_val, ev) => {
+                  const el = ev.currentTarget as HTMLTextAreaElement | null;
+                  if (el) syncTitleHeight(el);
+                },
+                ref: (el) => {
+                  effect(() => {
+                    void issue().title;
+                    queueMicrotask(() => syncTitleHeight(el));
+                  });
+                },
                 attrs: editTx.field(req.writes.issues, issue, "title", { trim: true }),
               }),
               h.show(

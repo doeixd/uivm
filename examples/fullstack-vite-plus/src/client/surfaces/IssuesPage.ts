@@ -191,9 +191,32 @@ export const IssuesPage = defineSurface(
       focusRowById(ids[nextIdx] ?? null);
     };
 
+    const rememberPreview = (cur: {
+      readonly id: string;
+      readonly projectId: string;
+      readonly key: string;
+      readonly title: string;
+      readonly status: IssueStatus;
+      readonly priority: IssuePriority;
+      readonly assignee: string;
+    }) => {
+      req.state.ui.set({
+        previewIssue: {
+          id: cur.id,
+          projectId: cur.projectId,
+          key: cur.key,
+          title: cur.title,
+          status: cur.status,
+          priority: cur.priority,
+          assignee: cur.assignee,
+        },
+      });
+    };
+
     const openFocused = () => {
       const current = focusedIssue.value();
       if (current) {
+        rememberPreview(current);
         req.services.router.navigate("issueDetail", {
           projectId: current.projectId,
           issueId: current.id,
@@ -203,6 +226,7 @@ export const IssuesPage = defineSurface(
       const firstId = req.views.issues.rows.keys()[0];
       const first = firstId ? req.views.issues.value(firstId) : undefined;
       if (first) {
+        rememberPreview(first);
         req.services.router.navigate("issueDetail", {
           projectId: first.projectId,
           issueId: first.id,
@@ -432,6 +456,24 @@ export const IssuesPage = defineSurface(
         itemAttrs: (pinKey) => ({ class: "pinned-chip", "data-pin-key": pinKey }),
         render: (pin) => [
           h.a({
+            onPointerDown: () => {
+              const p = pin();
+              const existing = req.views.issues.parent.value(p.issueId);
+              if (existing) rememberPreview(existing);
+              else {
+                req.state.ui.set({
+                  previewIssue: {
+                    id: p.issueId,
+                    projectId: p.projectId,
+                    key: p.key,
+                    title: p.title,
+                    status: "backlog",
+                    priority: "medium",
+                    assignee: "—",
+                  },
+                });
+              }
+            },
             attrs: routerLink(req.services.router, "issueDetail", () => ({
               projectId: pin().projectId,
               issueId: pin().issueId,
@@ -518,6 +560,7 @@ export const IssuesPage = defineSurface(
                 return;
               }
               req.state.ui.set({ focusedIssueId: id });
+              rememberPreview(cur);
               req.services.router.navigate("issueDetail", { projectId, issueId: id });
             },
           };
@@ -547,6 +590,7 @@ export const IssuesPage = defineSurface(
             h.a({
               class: "issue-title-link",
               "data-open-issue": id,
+              onPointerDown: () => rememberPreview(issue()),
               attrs: routerLink(req.services.router, "issueDetail", () => ({
                 projectId: issue().projectId,
                 issueId: id,
