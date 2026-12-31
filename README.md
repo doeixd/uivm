@@ -67,7 +67,7 @@ A title edit leaves the pin order intact. A change to a sort key or a join can a
 Build the same interaction with two files in a Solid 2 app. The demo runs both sides in memory, so you can test a rejected edit without setting up a database. Reloading resets the data.
 
 ```sh
-npm install @doeixd/uivm@0.8.0
+npm install @doeixd/uivm@0.9.0
 ```
 
 <details>
@@ -77,7 +77,7 @@ In an empty directory with Node.js 24 or later, run these commands and add the t
 
 ```sh
 npm init -y
-npm install @doeixd/uivm@0.8.0 solid-js@2 @solidjs/web@2
+npm install @doeixd/uivm@0.9.0 solid-js@2 @solidjs/web@2
 npm install -D vite@8 @solidjs/vite-plugin@3 typescript@5
 ```
 
@@ -1685,7 +1685,7 @@ Keep your existing Solid 2 components, router, and JSX toolchain. UIVM’s route
 
 ### Data sources and writes
 
-**Can I reuse an existing TanStack DB collection?** Yes. On the server, pass `collections` to `createServer`, keyed by table name. On the client, you can supply a `dbClient` or override collections by source ID or alias. The v0.8.0 planner depends on `@tanstack/db@1.0.0-rc.1.10`. Check compatibility with your installed version. See [server collection tests](packages/planner/test/external-collections.test.ts) and [client collection tests](packages/planner/test/native-collections.test.ts).
+**Can I reuse an existing TanStack DB collection?** Yes. On the server, pass `collections` to `createServer`, keyed by table name. On the client, you can supply a `dbClient` or override collections by source ID or alias. The v0.9.0 planner depends on `@tanstack/db@1.0.0-rc.1.10`. Check compatibility with your installed version. See [server collection tests](packages/planner/test/external-collections.test.ts) and [client collection tests](packages/planner/test/native-collections.test.ts).
 
 **Will a background job’s SQL update appear automatically?** Only if that change reaches the running server. A persistence adapter alone does not watch arbitrary SQL writes. Route changes through UIVM or connect a synced collection that emits external changes. For example, [Pulse](examples/fullstack-vite-plus/src/db/sqlite.ts) uses SQLite for durable storage. The server maintains live query state in memory and can load subsets through a configured `loadSubset` adapter.
 

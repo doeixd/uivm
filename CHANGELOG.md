@@ -2,6 +2,14 @@
 
 All notable changes to `@doeixd/uivm` are documented in this file.
 
+## [0.9.0] - 2026-12-31
+
+- Inspect live, partial, and cached results with `client.coverage()`. Compatible detail requests can share a batch and reuse confirmed rows during navigation.
+- Persist confirmed route changes with `persistRouteDeltas` and memory, IndexedDB, or custom storage. Use `withCollectionMirror` to mirror TanStack DB collections.
+- Pulse warms visible issues and nearby details first, then expands to the rest of the project and other projects within configured limits.
+- DevTools now lets you browse redacted records and follow queries through loading and activity.
+- Fixed hydration during parameter changes, stale previews after optimistic writes, cache cleanup on session reset, interrupted warming, and prefetch byte accounting.
+
 ## [0.8.0] - 2026-12-30
 
 - Background list expansion now waits for the first confirmed window before starting its settle timer. Pulse includes `npm run bench:navigation` to compare previews and warming in Chromium.
