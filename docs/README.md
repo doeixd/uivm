@@ -12,6 +12,7 @@ The [agent skill](../skills/uivm/SKILL.md) and application developers share thes
 | How can two users increment a counter safely? | [Atomic integer mutations](atomic-mutations.md) |
 | How does visibility control priority? | [Component demand](component-demand.md) |
 | Can a detail page reuse fields from several queries? | [Combining projections](projection-composition.md) |
+| Why did a navigation wait? | [Read decisions and timing traces](read-tracing.md) |
 | How do I limit background work? | [Navigation warming](navigation-warming.md) |
 | Which filters belong on the server? | [Queries and surfaces](../skills/uivm/references/queries-fragments-surfaces.md) |
 | How do I render, inspect, and dispose a view? | [Solid, DOM and DevTools](../skills/uivm/references/dom-and-devtools.md) |

@@ -68,6 +68,8 @@ export class CoverageIndex extends Map<string, Runtime> {
 export interface QueryCoverage<Field extends string = string, Row = Record<string, unknown>> {
   readonly state: "absent" | "loading" | "partial" | "complete" | "empty" | "failed";
   readonly source: "none" | "exact" | "batch" | "projection" | "hydration" | "composition";
+  /** An exact read may be waiting while a different source supplies a preview. */
+  readonly pendingCutId?: string;
   readonly preview?: Readonly<Partial<Row>>;
   readonly fieldSources?: Readonly<Partial<Record<Field, { readonly view: string; readonly cutId: string }>>>;
   readonly sourceView?: string;
@@ -126,18 +128,19 @@ export function seedBatch(mounts: CoverageIndex, target: Runtime) {
 }
 
 export function queryCoverage(mounts: CoverageIndex, view: View | undefined, params: Params, composition?: CompositionClient): QueryCoverage {
+  let pending: Runtime | undefined;
   const declared = view ? [...(projections.get(view.plan)?.fields.keys() ?? [])] : [];
   const report = (state: QueryCoverage["state"], source: QueryCoverage["source"], runtime?: Runtime,
     fields: readonly string[] = []): QueryCoverage => {
     const freshness = runtime?.coverage().freshness ?? "stale";
     return {
+      ...(pending && source !== "exact" && { pendingCutId: pending.cutId }),
       state, source, sourceView: runtime?.view.name, cutId: runtime?.cutId,
       fields, missing: state === "empty" ? [] : declared.filter(f => !fields.includes(f)),
       freshness, editable: state === "complete" && freshness === "live",
     };
   };
   if (!view) return report("absent", "none");
-  let pending: Runtime | undefined;
   for (const r of mounts.exact(view, params)) {
     if (r.view !== view) continue;
     const phase = r.detailPhase();
@@ -162,7 +165,7 @@ export function queryCoverage(mounts: CoverageIndex, view: View | undefined, par
   const hit = batch(mounts, view, params);
   if (hit) return report("complete", "batch", hit.source, declared);
   const composed = composition?.preview(view, params);
-  if (composed) return composed;
+  if (composed) return pending ? { ...composed, pendingCutId: pending.cutId } : composed;
   const seed = pending?.detailHydrated() && pending.one.get();
   if (seed && AsyncResult.isSuccess(seed)) return report("partial", "hydration", pending, Object.keys(seed.value));
   for (const r of composed === null ? [] : mounts.related(view)) {

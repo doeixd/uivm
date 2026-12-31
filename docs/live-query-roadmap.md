@@ -4,6 +4,8 @@
 
 A developer should be able to ask for an issue once and let UIVM decide which data to show, which work to share, and which bytes still need to cross the network. The same decisions should be visible in DevTools and reproducible under test.
 
+**First checkpoint on main.** [Passive read decisions and navigation traces](read-tracing.md) cover the initial observation work in PRs 10 and 11. The [Pulse traces](read-tracing.md#one-confirmed-hit-and-one-slow-step) compare a confirmed hit and a pending preload. The planner reports recommendations only. Window expansion, grouping, cross-layer timing and changes to dispatch remain proposed.
+
 ## Start with a failing journey
 
 On Pulse, open issue 42, hover Next, step to 43, step back, refresh, then change workspace. Run with a two-second API delay. Use a fixture that also deletes a comment, reorders two issues and revokes access while a response is in flight.

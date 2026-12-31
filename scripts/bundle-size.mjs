@@ -59,6 +59,12 @@ const targets = [
     maxGzipKb: 24.25,
   },
   {
+    name: "@doeixd/uivm/devtools (read tracer)",
+    entry: fromRoot("packages/uivm/dist/read-trace.js"),
+    external: [],
+    maxGzipKb: 1.5,
+  },
+  {
     name: "@doeixd/uivm/router (full barrel)",
     entry: fromRoot("packages/planner/dist/router.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],

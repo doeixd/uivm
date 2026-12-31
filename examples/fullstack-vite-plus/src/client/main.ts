@@ -5,7 +5,8 @@ import { createBrowserClient } from "@doeixd/uivm/client";
 import { hydrate, type MountHandle } from "@doeixd/uivm/dom";
 import { setApiDelayAction, switchRoleAction } from "../shared/actions.js";
 import { pulseDb } from "../shared/tables.js";
-import { projectIssueDetailsView } from "../shared/views.js";
+import { createReadTracer } from "@doeixd/uivm/devtools";
+import { issueDetailView, projectIssueDetailsView } from "../shared/views.js";
 import { createPulseApp, type PulseAppOutlet } from "./App.js";
 import { createIssueWarmingCoordinator, projectListConfirmed, pulseScheduler } from "./issue-warming.js";
 import { pulseBrowserRouterDef, warmInitialBrowserSurfaces } from "./router-browser.js";
@@ -115,6 +116,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
 
   let appOutlet: PulseAppOutlet | undefined;
   let appHandle: MountHandle | undefined;
+  let stopTracing: (() => void) | undefined;
   let dtDispose: (() => void) | undefined;
   let dtThemeUnsub: (() => void) | undefined;
 
@@ -130,6 +132,8 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     );
 
     if (import.meta.env.MODE === "benchmark") {
+      const traces = createReadTracer(client);
+      stopTracing = traces.dispose;
       const listReady = () => projectListConfirmed(client, router.current().params.projectId);
       let confirmed = listReady();
       if (!confirmed) {
@@ -146,6 +150,10 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
         });
       }
       Object.assign(window, {
+        pulseTrace: (issueId: string) => traces.begin(issueDetailView, {
+          projectId: router.current().params.projectId!, issueId,
+        }),
+        pulseLastTrace: () => traces.snapshot().at(-1),
         pulseCuts: () => client.activeCuts(),
         pulseConfirmed: () => confirmed,
         // Only inspect at measurement boundaries. Per-frame sampling uses pulseCuts.
@@ -202,6 +210,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     disposed = true;
     reload.dispose();
     dtThemeUnsub?.();
+    stopTracing?.();
     dtDispose?.();
     appHandle?.unmount();
     warming.dispose();

@@ -20,7 +20,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/solid-compiler](#doeixduivmsolid-compiler) | 74 | Solid JSX compilation and field demand analysis |
 | [@doeixd/uivm/drizzle](#doeixduivmdrizzle) | 133 | Drizzle tables, SQLite persistence, and `createD1Persistence` |
 | [@doeixd/uivm/rpc](#doeixduivmrpc) | 12 | `IvmRpcGroup` and `createTransportFromRpcClient` |
-| [@doeixd/uivm/devtools](#doeixduivmdevtools) | 45 | Element picker, live query inspection, and trace recording |
+| [@doeixd/uivm/devtools](#doeixduivmdevtools) | 47 | Element picker, live query inspection, and trace recording |
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
 | [@doeixd/uivm/warming](#doeixduivmwarming) | 6 | Route-aware warming and scoped batches of detail queries |
 | [@doeixd/uivm/persistence](#doeixduivmpersistence) | 18 | Collection mirrors, route snapshots, and incremental memory and IndexedDB adapters |
@@ -1977,6 +1977,8 @@ Element picker, live query inspection, and trace recording.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
+| `createReadTracer` | **function** | Track a single destination at a time with bounded session-local history and explicit visible and editable marks. |
+| `planRead` | **function** | Recommend an acquisition strategy from passive coverage without dispatching a request. |
 | `mountDevtools` | **function** · `(client: DevtoolsClientLike, options?: MountDevtoolsOptions) => DevtoolsHandle` | Mounts the zero-dep floating DevTools overlay (Views, State, Activity, Scheduler & Navigation lanes, Element Picker, Trace Profiler). |
 | `DevtoolsClientEvent` | **interface** · `{ type, cutId?, view?, params?, watermark?, deltaCount?, … (+9) }` | Structured observability/lifecycle event payload for floating devtools overlay & scheduler/navigation lane types. |
 | `DevtoolsClientLike` | **interface** · `{ inspect(), subscribeEvents?(), status? }` | Structural duck-typed interface matching `DevtoolsClient` without a hard runtime dependency. |

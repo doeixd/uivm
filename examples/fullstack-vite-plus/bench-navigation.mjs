@@ -20,9 +20,13 @@ async function measureClick(page, control) {
     const title = el.dataset.openIssue ? el.textContent.trim() : undefined;
     const previous = location.pathname;
     const result = window.sample = { peakCuts: window.pulseCuts() };
-    let start;
+    let start, trace;
     // The preview may swap its controls for live ones during hover.
-    document.addEventListener("click", () => { start = performance.now(); }, { capture: true, once: true });
+    document.addEventListener("click", event => {
+      start = performance.now();
+      const target = event.target.closest("[data-open-issue],[data-trace-target]") ?? el;
+      trace = window.pulseTrace(target.dataset.openIssue ?? target.dataset.traceTarget);
+    }, { capture: true, once: true });
     const visible = node => node?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     const editable = node => !node.readOnly && !node.matches(":disabled") && !node.closest("[inert]");
     function frame() {
@@ -36,13 +40,17 @@ async function measureClick(page, control) {
         const key = screen?.querySelector(".breadcrumb .issue-key")?.textContent.trim().toLowerCase();
         if (key === location.pathname.split("/").at(-1) && visible(header) &&
             (title === undefined || header.value.trim() === title)) {
-          result.header ??= ms;
-          if (editable(header)) result.edit ??= ms;
+          if (result.header === undefined) { result.header = ms; trace.mark("visible"); }
+          if (editable(header) && result.edit === undefined) { result.edit = ms; trace.mark("editable"); }
           const input = screen.querySelector("[data-comment-input]");
           if (visible(input) && editable(input)) result.comments ??= ms;
         }
       }
       if (result.edit === undefined || result.comments === undefined) requestAnimationFrame(frame);
+      else {
+        trace.finish();
+        result.trace = window.pulseLastTrace();
+      }
     }
     frame();
   });
@@ -142,7 +150,7 @@ function report(title, observations) {
   console.table(modes.flatMap(mode => {
     const rows = observations(samples[mode]);
     const keys = new Set(rows.flatMap(row => Object.keys(row)));
-    return [...keys].map(metric => {
+    return [...keys].filter(metric => metric !== "trace").map(metric => {
       const sorted = rows.map(row => row[metric]).filter(Number.isFinite).sort((a, b) => a - b);
       const percentile = p => sorted[Math.ceil(sorted.length * p / 100) - 1];
       return { mode, metric, n: sorted.length, p50: percentile(50), p95: percentile(95), p99: percentile(99) };

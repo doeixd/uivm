@@ -378,6 +378,9 @@ export const IssueDetailPage = defineSurface(
         type: "button",
         class: "stepper-btn",
         ...(prev ? { "data-prev-issue": "true" } : { "data-next-issue": "true" }),
+        ...(import.meta.env.MODE === "benchmark" ? {
+          "data-trace-target": () => prev ? getSiblingPosition().prevId : getSiblingPosition().nextId,
+        } : {}),
         "aria-label": prev ? "Previous issue" : "Next issue",
         title: prev ? "Previous issue (k — hold to scan)" : "Next issue (j — hold to scan)",
         disabled: () => !(prev ? getSiblingPosition().prevId : getSiblingPosition().nextId),
