@@ -1,10 +1,12 @@
 # Preparing the next screen
 
-For proposed lifecycle integration, projection composition and adaptive policies, see the [roadmap after v0.9.0](atomic-and-adaptive-roadmap.md).
+For component-owned priority and viewport tracking, see [component demand](component-demand.md).
 
 Use `client.coverage(view, params)` to inspect a destination without retaining it. A projection can populate a header. A live batch can supply a complete thread. A storage preview can be stale. The exact subscription reconciles membership and removals when its first frame arrives. `editable` describes the available data. The server authorizes writes independently.
 
 ## Share and prioritize a request
+
+When several live queries contain different fields of the same row, [combine confirmed projections](projection-composition.md) for a read-only preview and an optional smaller first frame.
 
 ```ts
 const params = { projectId: "p-core", issueId: "solid-5798" };
@@ -64,3 +66,27 @@ Pulse leaves the nearest three neighbors in each direction to its higher-priorit
 `pipeline` limits simultaneous idle requests. `targetBatchBytes` adjusts subsequent row counts from observed retained bytes per row. A single large thread or index can exceed that target. Use server query limits for strict response bounds. Inspect the Scheduler in DevTools for current priority, pause reasons, cache occupancy, and recent outcomes.
 
 See [Pulse's working binding](../examples/fullstack-vite-plus/src/client/issue-warming.ts), [its list/detail policy](../examples/fullstack-vite-plus/src/shared/issue-navigation.ts), and [incremental storage](route-persistence.md).
+
+## Tune speculative detail loading
+
+Start in observation mode. Compare the proposed number of extra rows with the fixed policy in DevTools → Loading.
+
+```ts
+const warming = bindNavigationWarming(client, {
+  routes, destinations, navigation,
+  warm: "observe",
+  sweep: {
+    maxScopes: 3, maxRows: 160, batchSize: 16, pipeline: 2,
+    maxBytes: 256 * 1024, targetBatchBytes: 32 * 1024,
+    settleMs: 1500, ttlMs: 120_000,
+  },
+})
+```
+
+Call `warming.update(match, allowedScopes)` on route changes. Read `warming.inspect()` for a passive summary. Switch `warm` to `"auto"` to apply suggestions. Omit it to keep fixed ordering. In all modes the declared route family, allowed scopes, pipeline and row limit still apply. The estimated byte limit applies if supplied, even during observation.
+
+- The policy tracks cold first-frame latency, warm visits, hover conversions, cost and adoption by distance within the session. Reusing one member credits that member once. Unused members are counted on cut disposal. Resetting the session clears observations.
+- Automatic mode reduces lookahead after repeated waste or high cost. It waits at least five seconds between learned adjustments. With enough completed samples in both distance bands it can prioritize farther rows in the current project. The closest three neighbors and the current project still come first. Limited device memory or a slow connection can restrict the sweep to one batch. Hidden tabs and data saver pause new automatic sweeps.
+- `maxBytes` reserves estimated detail payload bytes before dispatch, including in-flight batches. A response can exceed its estimate. Index reads and sidebar queries use the scheduler's separate limits. SSE measurements count UTF-8 event data before compression, excluding headers. Other transports use estimates. Use server windows for hard response limits.
+
+Pulse keeps the fixed policy by default. In the example directory, set `MODES=both,observe,auto`, `STEPS=4`, `STEP_WAIT=8000` and `DELAY=2000` before running `npm run bench:navigation`. Repeat with `DELAY=0`. Use multiple rounds before comparing latency percentiles. Four steps in a fresh session exercise the cold-start policy and cannot demonstrate a learned improvement.

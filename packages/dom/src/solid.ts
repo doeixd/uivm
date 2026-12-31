@@ -42,6 +42,7 @@ import {
   type StreamSubscribable,
   type ValidationIssue,
 } from "@doeixd/uivm-core";
+import { createViewDemand } from "./view-demand.js";
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -234,6 +235,7 @@ export function ensureSolidReactiveBridge(): void {
 // ---------------------------------------------------------------------------
 
 export interface SolidMountedViewLike<Row = any> {
+  setDemand?(end: () => void, visible?: boolean): void;
   readonly cutId?: string;
   readonly view?: {
     readonly name: string;
@@ -803,6 +805,33 @@ interface SharedMountEntry<Row> {
   parkMs: number;
   maxParked: number;
   released: boolean;
+  visibility?: Set<() => void>;
+  implicit?: () => void;
+}
+
+// A consumer without a visibility ref still owns a visible interest. Keep
+// ordinary shared hooks allocation-free until a peer opts into demand.
+function syncImplicit(entry: SharedMountEntry<any>) {
+  const count = entry.visibility?.size ?? 0;
+  if (count && count < entry.refCount && !entry.implicit) {
+    const end = () => {
+      entry.implicit = undefined;
+      entry.mounted.setDemand?.(end);
+    };
+    entry.mounted.setDemand?.(entry.implicit = end, true);
+  } else if (!count || count >= entry.refCount) entry.implicit?.();
+}
+
+function demandTarget(entry: SharedMountEntry<any>) {
+  const owners = entry.visibility ??= new Set();
+  return {
+    setDemand(end: () => void, visible?: boolean) {
+      if (visible === undefined) owners.delete(end);
+      else owners.add(end);
+      syncImplicit(entry);
+      entry.mounted.setDemand?.(end, visible);
+    },
+  };
 }
 
 const clientMountPools = new WeakMap<object, Map<string, SharedMountEntry<any>>>();
@@ -863,6 +892,7 @@ function acquireSharedMount<Row>(
     const ex = pool.get(poolKey);
     if (ex && !ex.released && ex.view === view) {
       ex.refCount++;
+      syncImplicit(ex);
       ex.parkMs = Math.max(ex.parkMs, parkMs);
       ex.maxParked = Math.max(ex.maxParked, maxParked);
       return ex as SharedMountEntry<Row>;
@@ -883,7 +913,8 @@ function acquireSharedMount<Row>(
 }
 
 function releaseSharedMount(entry: SharedMountEntry<any>, disposeOpts?: SolidViewDisposeOptions): void {
-  if (entry.released || --entry.refCount > 0) return;
+  if (entry.released) return;
+  if (--entry.refCount > 0) return syncImplicit(entry);
   entry.released = true;
   clientActiveEntries.get(entry.client)?.delete(entry);
   const pool = clientMountPools.get(entry.client);
@@ -971,6 +1002,8 @@ export function useDetail<N extends DetailBinding>(
 }
 
 export interface UseViewOptions {
+  /** Track component ownership and destination priority without starting another read. */
+  readonly demand?: "auto" | false;
   /** Opt in to client-local scalar projection reuse while loading a keyed detail. */
   readonly preview?: "auto" | DetailBinding;
   /** Explicit client override (defaults to `<UivmProvider>` context via `useClient()`). */
@@ -995,6 +1028,8 @@ export interface SolidViewStats {
 }
 
 export interface SolidViewHandle<Row> {
+  /** Optional element ref for viewport priority. Without a ref, assume visible. */
+  readonly observeVisibility: (el: Element) => void | (() => void);
   /** Ordered keys of `Success` entries ONLY. Stays reference-stable when row contents edit without changing membership/order! */
   readonly successKeys: Accessor<readonly string[]>;
   /** Ordered keys of all entries (`Initial`, `Success`, `Failure`). */
@@ -1037,6 +1072,7 @@ export function adaptMountedView<Row = any>(
   mounted: SolidMountedViewLike<Row>,
   options?: {
     readonly ownsMounted?: boolean;
+    readonly demand?: "auto" | false;
     readonly client?: SolidUivmClientLike;
     readonly parkMs?: number;
     readonly maxParked?: number;
@@ -1045,6 +1081,7 @@ export function adaptMountedView<Row = any>(
   ensureSolidReactiveBridge();
   const store = createIncrementalViewStore<Row>(mounted);
   const ownsMounted = options?.ownsMounted ?? false;
+  let demand = options?.demand === "auto" ? createViewDemand(mounted) : undefined;
   const parkMs = options?.parkMs ?? 30_000;
   const maxParked = options?.maxParked ?? 12;
   const [refreshing, setRefreshing] = createSignal(false);
@@ -1062,6 +1099,7 @@ export function adaptMountedView<Row = any>(
     if (disposed) return;
     disposed = true;
     retryGen++;
+    demand?.dispose();
     clearRetrySub();
     store.dispose();
     if (ownsMounted) parkOrDispose(options?.client, mounted, parkMs, maxParked, disposeOpts);
@@ -1070,6 +1108,9 @@ export function adaptMountedView<Row = any>(
   safeOnCleanup(() => dispose());
 
   return {
+    observeVisibility: el => {
+      if (!disposed && options?.demand !== false) return (demand ??= createViewDemand(mounted)).observeVisibility(el);
+    },
     successKeys: store.successKeys,
     allKeys: store.allKeys,
     row: store.row,
@@ -1260,6 +1301,7 @@ export function useView<Row = any>(
     catch (error) { releaseSharedMount(activeEntry, { parkMs: 0 }); throw error; }
   }
   watchActiveSettlement(activeEntry, generation);
+  let demand = options.demand === "auto" ? createViewDemand(demandTarget(activeEntry)) : undefined;
 
   const cancelPendingEntry = (parkOpts?: SolidViewDisposeOptions) => {
     pendingSettleUnsub?.();
@@ -1279,6 +1321,7 @@ export function useView<Row = any>(
   ) => {
     if (disposed) return;
     const gen = ++generation;
+    demand?.retarget();
     cancelPendingEntry({ parkMs: 0 });
     activeSettleUnsub?.();
     activeSettleUnsub = undefined;
@@ -1312,6 +1355,7 @@ export function useView<Row = any>(
     currentParamsObj = nextParams;
     currentParamsKey = nextKey;
     currentParamsCanonicalizable = nextCanonicalizable;
+    if (demand) demand.retarget(demandTarget(nextEntry));
 
     const nextIsLoading = Boolean(nextEntry.mounted.loading?.get());
 
@@ -1385,6 +1429,7 @@ export function useView<Row = any>(
     if (disposed) return;
     disposed = true;
     generation++;
+    demand?.dispose();
     activeSettleUnsub?.();
     activeSettleUnsub = undefined;
     cancelPendingEntry({ parkMs: 0 });
@@ -1408,6 +1453,9 @@ export function useView<Row = any>(
   });
 
   const handle: SolidViewHandle<Row> = {
+    observeVisibility: el => {
+      if (!disposed && options.demand !== false) return (demand ??= createViewDemand(demandTarget(pendingEntry ?? activeEntry))).observeVisibility(el);
+    },
     successKeys: fwd("successKeys"),
     allKeys: fwd("allKeys"),
     row,
@@ -1492,6 +1540,7 @@ export interface DataRouteContractLike {
 }
 
 export interface UseSurfaceOptions<TParams = Record<string, unknown>> {
+  readonly demand?: "auto" | false;
   /** Explicit client override (defaults to `<UivmProvider>` context via `useClient()`). */
   readonly client?: SolidUivmClientLike;
   /** Reactive or static route/view params. */
@@ -1630,18 +1679,19 @@ export interface SolidHooks<C extends SolidUivmClientLike, Reactive extends bool
   ): Reactive extends true ? Accessor<SurfaceFor<S, P>> : SurfaceFor<S, P>;
 }
 
+type HookDefaults = Pick<UseViewOptions, "demand">;
 /** Bind hooks without mounting anything or taking ownership of the client. */
-export function createSolidHooks<C extends SolidUivmClientLike>(source: Accessor<C>): SolidHooks<C, true>;
-export function createSolidHooks<C extends SolidUivmClientLike>(source: C): SolidHooks<C>;
-export function createSolidHooks<C extends SolidUivmClientLike>(source: SolidClientSource<C>): SolidHooks<C, boolean>;
-export function createSolidHooks<C extends SolidUivmClientLike>(source: SolidClientSource<C>): SolidHooks<C, boolean> {
+export function createSolidHooks<C extends SolidUivmClientLike>(source: Accessor<C>, defaults?: HookDefaults): SolidHooks<C, true>;
+export function createSolidHooks<C extends SolidUivmClientLike>(source: C, defaults?: HookDefaults): SolidHooks<C>;
+export function createSolidHooks<C extends SolidUivmClientLike>(source: SolidClientSource<C>, defaults?: HookDefaults): SolidHooks<C, boolean>;
+export function createSolidHooks<C extends SolidUivmClientLike>(source: SolidClientSource<C>, defaults?: HookDefaults): SolidHooks<C, boolean> {
   return {
     useClient: () => useClient(typeof source === "function" ? source() : source),
-    useDetail: (definition, options) => useDetail(definition, { ...options, client: source }),
+    useDetail: (definition, options) => useDetail(definition, { ...defaults, ...options, client: source }),
     useView: ((view: SolidViewSpecLike, options?: UseViewOptions) =>
-      useView(view, { ...options, client: source })) as SolidHooks<C>["useView"],
+      useView(view, { ...defaults, ...options, client: source })) as SolidHooks<C>["useView"],
     useSurface: (surface, options) => {
-      const mount = (client: C) => useSurface(surface, { ...options, client });
+      const mount = (client: C) => useSurface(surface, { ...defaults, ...options, client });
       if (typeof source !== "function") return mount(source);
       return createMemo(() => {
         const client = source();
@@ -1706,6 +1756,7 @@ export function useSurface<
   for (const [alias, viewDef] of viewEntries) {
     viewHandles[alias] = useView(viewDef, {
       client,
+      ...(options.demand !== undefined && { demand: options.demand }),
       ...(options.params !== undefined ? { params: options.params as any } : {}),
       parkMs,
       maxParked,
@@ -1764,7 +1815,7 @@ export function useSurface<
     // If `surface` did not expose `requires.views` statically, wrap views from `resolved.req.views`
     if (viewEntries.length === 0 && resolvedSurface.req.views) {
       for (const [alias, mountedView] of Object.entries(resolvedSurface.req.views)) {
-        viewHandles[alias] = adaptMountedView(mountedView, { ownsMounted: false });
+        viewHandles[alias] = adaptMountedView(mountedView, { ownsMounted: false, ...(options.demand !== undefined && { demand: options.demand }) });
       }
     }
 
@@ -1874,6 +1925,7 @@ export function useSurface<
             const u = unwrapViewSpec(spec);
             next[alias] = useView(u.view, {
               client, params: u.baseParams ?? resolvedParams, parkMs, maxParked,
+              ...(options.demand !== undefined && { demand: options.demand }),
               preview: spec.previewSource,
             });
           }

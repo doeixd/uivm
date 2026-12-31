@@ -17,6 +17,53 @@ const detail = view("task", {
 const nav = defineListDetail({ list, detail, params: row => ({ team: row.team, taskId: row.id }) });
 
 describe("detail sweep", () => {
+  it("reserves an estimated pass budget across pipelined requests and releases it on reset", async () => {
+    const h = grouped();
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 1, maxRows: 5, batchSize: 2, pipeline: 3, targetBatchBytes: 2000,
+      maxBytes: 1000, settleMs: 1, ttlMs: 30_000,
+    }, "auto");
+    try {
+      h.client.mount(list);
+      await h.flush();
+      const calls = vi.spyOn(h.client, "demand");
+      sweep.update("a", "a2", []);
+      await vi.waitFor(() => expect(sweep.inspect()?.transfers).toBe(1));
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(calls.mock.calls[0]?.[1]?.["__uivm_route.taskId"]).toEqual(["a1"]);
+      expect(sweep.inspect()?.reserved).toBe(0);
+      expect(h.client.inspect().warming).toEqual([sweep.inspect()]);
+      h.client.resetSession();
+      expect(sweep.inspect()).toMatchObject({ transfers: 0, reserved: 0, remainingBytes: 1000 });
+    } finally {
+      sweep.dispose();
+      expect(h.client.inspect().warming).toBeUndefined();
+      await h.dispose();
+    }
+  });
+
+  it("credits the actual batch member once even when navigating back and accounts for unused members", async () => {
+    const h = grouped();
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 1, maxRows: 2, batchSize: 2, settleMs: 1, ttlMs: 400,
+    }, "observe");
+    try {
+      h.client.mount(list);
+      await h.flush();
+      sweep.update("a", "a2", []);
+      await vi.waitFor(() => expect(sweep.inspect()?.transfers).toBe(1));
+      sweep.update("", "", []);
+      for (let i = 0; i < 2; i++) {
+        const page = h.client.mount(detail, { params: { team: "a", taskId: "a1" } });
+        expect(page.loading()).toBe(false);
+        page.dispose();
+      }
+      expect(sweep.inspect()?.buckets.adjacent).toMatchObject({ used: 1, samples: 1 });
+      await vi.waitFor(() => expect(sweep.inspect()?.buckets.adjacent).toMatchObject({ used: 1, samples: 2 }));
+      expect(JSON.stringify(sweep.inspect())).not.toContain("a1");
+    } finally { sweep.dispose(); await h.dispose(); }
+  });
+
   function grouped() {
     return createMemoryHarness({
       tables: [tasks], views: [list, detail],

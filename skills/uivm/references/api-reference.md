@@ -7,10 +7,10 @@ This index follows the built workspace on main. The root import and its subpaths
 | Import | Exports | Purpose |
 | --- | ---: | --- |
 | [@doeixd/uivm/core](#doeixduivmcore) | 62 | Delta frames, streams, async results, and domain errors |
-| [@doeixd/uivm/client](#doeixduivmclient) | 548 | Schema and views, client state, writes, data coverage, and scheduling |
+| [@doeixd/uivm/client](#doeixduivmclient) | 554 | Schema and views, client state, writes, data coverage, and scheduling |
 | [@doeixd/uivm/server](#doeixduivmserver) | 268 | Query execution, actions, HTTP handlers, and subscriptions |
 | [@doeixd/uivm/node](#doeixduivmnode) | 11 | Node server and static file helpers |
-| [@doeixd/uivm/dom](#doeixduivmdom) | 268 | Typed `h` elements, keyed lists, forms, templates, and hydration |
+| [@doeixd/uivm/dom](#doeixduivmdom) | 269 | Typed `h` elements, keyed lists, forms, templates, and hydration |
 | [@doeixd/uivm/solid](#doeixduivmsolid) | 41 | Solid 2 providers, `useView`, `useSurface`, and forms |
 | [@doeixd/uivm/solid-router](#doeixduivmsolid-router) | 31 | Solid Router integration and route contracts |
 | [@doeixd/uivm/router](#doeixduivmrouter) | 133 | Nested routes, transitions, prefetching, and history |
@@ -22,10 +22,10 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/rpc](#doeixduivmrpc) | 12 | `IvmRpcGroup` and `createTransportFromRpcClient` |
 | [@doeixd/uivm/devtools](#doeixduivmdevtools) | 45 | Element picker, live query inspection, and trace recording |
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
-| [@doeixd/uivm/warming](#doeixduivmwarming) | 4 | Route-aware warming and scoped batches of detail queries |
+| [@doeixd/uivm/warming](#doeixduivmwarming) | 6 | Route-aware warming and scoped batches of detail queries |
 | [@doeixd/uivm/persistence](#doeixduivmpersistence) | 18 | Collection mirrors, route snapshots, and incremental memory and IndexedDB adapters |
 | [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 31 | Transport observers, latency simulation, and offline behavior |
-| [@doeixd/uivm/protocol](#doeixduivmprotocol) | 59 | Packet types, message schemas, validation, and decoding |
+| [@doeixd/uivm/protocol](#doeixduivmprotocol) | 60 | Packet types, message schemas, validation, and decoding |
 | [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
 | [@doeixd/uivm/transports](#doeixduivmtransports) | 41 | SSE, WebSocket, and MessagePort clients |
 | [@doeixd/uivm/transports/server](#doeixduivmtransportsserver) | 43 | Connection hub and server transport handlers |
@@ -33,7 +33,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/effect/worker](#doeixduivmeffectworker) | 5 | Effect worker and runner adapters |
 | [@doeixd/uivm/effect/rpc](#doeixduivmeffectrpc) | 15 | `UivmRpcGroupV2`, `fromEffectRpcClient`, and server bridge |
 | [@doeixd/uivm/cloudflare](#doeixduivmcloudflare) | 7 | `createDurableObjectTransportHandler` |
-| [@doeixd/uivm](#doeixduivm) | 926 | Combined core, planner, and DOM exports |
+| [@doeixd/uivm](#doeixduivm) | 932 | Combined core, planner, and DOM exports |
 
 ## `@doeixd/uivm/core`
 
@@ -129,6 +129,12 @@ Schema and view definitions, client state, writes, and preloading.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
+| `atomic` | **object** | Declare a safe integer with atomic.integer and submit a signed delta with atomic.add. |
+| `AtomicInteger` | **interface** | Minimum, maximum, maximum step and atomic-only write policy. |
+| `AtomicTx` | **type** | Transaction handle with a stable operation ID and retry(). |
+| `AtomicChanges` | **type** | Addition operations restricted to enabled table fields. |
+| `AtomicAdd` | **interface** | One signed, nonzero integer step. |
+| `AtomicOperation` | **interface** | Inspected outcome, replay deadline and retry eligibility. |
 | `applyTableDefaults` | **function** · `<Row>(tbl: Table<Row, any, any> \| TableMeta<Row, any>, partial: Record<string, unknown>, options?: ApplyTableDefaultsOptions) =>…` | Applies a table's declarative `defaults`, `defaultId`, and `versionColumn` onto a partial row object before validation. *(also in `/server`)* |
 | `createId` | **function** · `() => string` | Generates a unique client-side ID suitable for optimistic inserts. Uses `globalThis.crypto.randomUUID()` when available, with a timestamp + random fallback. *(also in `/server`)* |
 | `defineListDetail` | **Function** | Declare a typed source and target relationship, route parameters and optional warming. |
@@ -878,6 +884,7 @@ Typed `h` elements, keyed lists, forms, templates, and hydration.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
+| `bindViewDemand` | **function** | Bind an existing mounted view to visibility. Use observeVisibility as an element ref. |
 | `ATTR_BRAND` | **const** · `unique symbol` | Internal unique symbol marker used for branding/identifying `attr brand`. |
 | `AriaDataProps` | **type** · `{ readonly [K in 'aria-${string}']?: MaybeAccessor<string \| number \| boolean \| null \| undefined> } & { readonly [K in '…` | Typed HTML/SVG element props or attribute type helper for `AriaDataProps`. |
 | `AriaRole` | **type** · `"alert" \| "alertdialog" \| "application" \| "article" \| "banner" \| "button" \| "cell" \| "checkbox" \| "columnheader" \| "combobox" \| "…` | TypeScript type alias for `AriaRole` in DOM Builder, Props & Control-Flow Types. |
@@ -1300,9 +1307,11 @@ Bind one policy in the browser app shell. Pass only authorized scope IDs and dis
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
-| `bindNavigationWarming` | **function** · `(client, policy) => { update, clear, dispose }` | Call `update(router.current(), availableScopeIds)` when the route or available scopes change. Infer shared and scoped reads from route declarations without running speculative loaders. |
+| `AdaptiveMode` | **type** | Observe proposed adjustments or apply them with auto. |
+| `AdaptiveSnapshot` | **type** | Session counters, distance buckets, decision reason and estimated sweep budget. |
+| `bindNavigationWarming` | **function** · `(client, policy) => { update, clear, dispose, inspect }` | Call `update(router.current(), availableScopeIds)` when the route or available scopes change. Infer shared and scoped reads from route declarations without running speculative loaders. |
 | `NavigationPolicy` | **interface** · `<Routes>` | The route tree, allowed `destinations`, a `defineListDetail` declaration as `navigation`, a `sweep` budget and optional route `ttlMs`. |
-| `bindDetailSweep` | **function** · `(client, definition, options) => { update, clear, dispose }` | For standalone use, call `update(scopeId, activeKey, availableScopeIds)`. Read outward through a mounted unpaginated index, then visit additional scopes. Requires string keys, a single scope and primary-key details with at most direct includes. |
+| `bindDetailSweep` | **function** · `(client, definition, options, warm?) => { update, clear, dispose, inspect }` | For standalone use, call `update(scopeId, activeKey, availableScopeIds)`. Read outward through a mounted unpaginated index, then visit additional scopes. Requires string keys, a single scope and primary-key details with at most direct includes. |
 | `DetailSweepOptions` | **interface** · `{ maxScopes, maxRows, batchSize, settleMs, ttlMs, pipeline?, targetBatchBytes? }` | Bound scopes and extra detail keys per pass. `pipeline` controls concurrent batches. `targetBatchBytes` guides batch sizing using observed bytes per row and cannot guarantee a hard byte limit. |
 
 ## `@doeixd/uivm/persistence`
@@ -2102,6 +2111,7 @@ Packet types, message schemas, validation, and decoding.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
+| `ProjectionComposition` | **interface** | One target detail and its allowed source views. |
 | `AcceptedConnection` | **Interface** | Authenticated peer metadata passed when accepting a server connection. |
 | `ActionMessageSchema` | **Variable** | `ActionMessageSchema: Schema.Struct<{ readonly type: Schema.Literal<"action">; readonly clientSeq: Schema.Finite; readonly clientId: Schema.optionalKey<…` |
 | `BaseVersionSchema` | **Variable** | `BaseVersionSchema: Schema.Union<readonly [Schema.String, Schema.Finite]>` |
@@ -2280,7 +2290,7 @@ Effect worker and runner adapters.
 
 Combined core, planner, and DOM exports.
 
-- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `DemandReason`, `QueryCoverage`
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `atomic`, `AtomicInteger`, `AtomicTx`, `AtomicChanges`, `AtomicAdd`, `AtomicOperation`, `DemandReason`, `QueryCoverage`
 
 - Shared with [@doeixd/uivm/dom](#doeixduivmdom) — `ATTR_BRAND`, `AttrDescriptor`, `AttrInput`, `AttrsInput`, `BindHotkeysOptions`, `BindInputOptions`, `BoundWriteHandleLike`, `ClassValue`, `ConflictDetails`, `DialogOptions`, `DomChild`, `DomChildren`, `DomPrimitive`, `DraftHandle`, `DraftOptions`, `DynamicPrefixedHelpers`, `ErrorBoundaryContext`, `HeadDescriptor`, `HeadLinkTag`, `HeadMetaTag`, `HotkeyBinding`, `HotkeyHandler`, `HotkeyMap`, `Html`, `HtmlTagBuilders`, `InputType`, `KeyedListOptions`, `KnownAttrHelpers`, `LiveValueLike`, `MatchEntryOptions`, `MatchErrorHandlers`, `MatchOneOptions`, `MaybeAccessor`, `MountHandle`, `ReactiveStream`, `StreamOrView`, `StyleObject`, `SurfaceLike`, `SurfaceMountHandle`, `SvgOnlyTagName`, `SvgTagBuilders`, `TagBuilder`, `TxFieldOptions`, `TxState`, `TxStateOptions`, `activeKeyedListCount`, `bindHotkeys`, `createDialog`, `createDraft`, `createTxState`, `effect`, `flush`, `h`, `isAttrDescriptor`, `mount`, `mountSurface`, `onCleanup`, `untrack`, `useHead`, `useStream`, `useValue`
 - Shared with [@doeixd/uivm/ssr](#doeixduivmssr) — `mergeHeadDescriptors`, `renderHeadToHtml`

@@ -5,6 +5,7 @@
 import { deepEquals } from "@tanstack/db";
 import {
   IvmOfflineError,
+  AsyncResult,
   decodeDeltaFrame,
   parseDeltaFrame,
   stringifyDeltaFrame,
@@ -218,6 +219,15 @@ export function createOfflineTransport(
   };
 
   const enqueue = (msg: QueuedMutationMessage, front = false) => {
+    // Atomic retries require an explicit, still-valid operation receipt. Never
+    // persist or automatically replay an uncertain operation on another session.
+    if (msg.type === "mutateBatch" && msg.ops.some(op => op.op === "atomic")) {
+      const failure = createPostFailureFrame(msg, new IvmOfflineError({
+        message: "Atomic outcome uncertain. Retry the same operation after reconnecting.",
+      }), base.lastWatermark ?? 0n);
+      if (failure) notifyAll(listeners, failure);
+      return;
+    }
     const key = mutationKey(msg.clientSeq, msg.clientId);
     if (queue.some((item) => mutationKey(item.clientSeq, item.clientId) === key)) return;
     if (queue.length >= maxQueueSize) queue.shift();
@@ -785,7 +795,18 @@ export function createBroadcastTabTransport(
           followerSeqMap.delete(delta.ackClientSeq!);
           let bucket = followerBuckets.get(mapped.tabId);
           if (!bucket) followerBuckets.set(mapped.tabId, (bucket = []));
-          bucket.push({ ...delta, ackClientSeq: mapped.followerSeq });
+          let value = delta.value;
+          if (delta.path[0] === "@atomic" && AsyncResult.isSuccess(value)) {
+            const receipt = value.value as { affected?: string[] };
+            if (Array.isArray(receipt?.affected)) {
+              const affected = receipt.affected.flatMap(id => {
+                const parsed = parsePrefixedCut(id);
+                return parsed?.tabId === mapped.tabId ? [parsed.localCutId] : [];
+              });
+              value = AsyncResult.success({ ...receipt, affected });
+            }
+          }
+          bucket.push({ ...delta, value, ackClientSeq: mapped.followerSeq });
         } else {
           leaderDeltas.push(delta);
         }

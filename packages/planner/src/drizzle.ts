@@ -174,6 +174,8 @@ export function selectColumnsForView(
  * so DB errors roll back cleanly without leaking uncommitted rows to clients.
  */
 export interface ServerPersistenceAdapter {
+  /** Optional receipt + compare-and-commit capability. Ordinary persist is insufficient. */
+  readonly atomic?: import("./atomic-store.js").AtomicStore;
   /**
    * Persist one or more mutations atomically (in a SQL transaction for `tx.batch`).
    * Optionally return a map of `${table}:${key}` -> canonical persisted row (e.g. DB defaults).
@@ -1268,8 +1270,58 @@ export function createSqlitePersistence(
     }
   };
 
+  let prepared = false;
+  const prepareReceipts = () => {
+    if (prepared) return;
+    db.exec("CREATE TABLE IF NOT EXISTS __uivm_atomic_v1 (id TEXT PRIMARY KEY, receipt TEXT NOT NULL, expires INTEGER NOT NULL)");
+    db.exec("CREATE INDEX IF NOT EXISTS __uivm_atomic_expiry ON __uivm_atomic_v1(expires)");
+    prepared = true;
+  };
+  const atomic: import("./atomic-store.js").AtomicStore = {
+    get authority() {
+      prepareReceipts();
+      db.exec("CREATE TABLE IF NOT EXISTS __uivm_authority_v1 (id INTEGER PRIMARY KEY, nonce TEXT NOT NULL)");
+      db.prepare("INSERT OR IGNORE INTO __uivm_authority_v1 (id, nonce) VALUES (1, ?)").run(crypto.randomUUID());
+      return "sqlite:" + String(db.prepare("SELECT nonce FROM __uivm_authority_v1 WHERE id = 1").all()[0]!.nonce);
+    },
+    read(table, key) {
+      const entry = resolved.get(table);
+      if (!entry) throw new Error("Missing SQLite atomic binding for " + table);
+      const row = db.prepare(entry.selectSql + " WHERE " + quoteSqlIdent(entry.pkColumn.name) + " = ?")
+        .all(toSqliteBindValue(key, entry.pkColumn))[0];
+      return row && deserializeDbRow(entry, row);
+    },
+    lookup(id) {
+      prepareReceipts();
+      const row = db.prepare("SELECT receipt FROM __uivm_atomic_v1 WHERE id = ?").all(id)[0];
+      return row && JSON.parse(String(row.receipt));
+    },
+    commit(receipt, changes) {
+      prepareReceipts();
+      let applied = false;
+      runInTransaction(() => {
+        if (atomic.lookup(receipt.id) || changes.some(c =>
+          JSON.stringify(atomic.read(c.table, c.key)) !== JSON.stringify(c.before))) return;
+        if (!receipt.rejection) for (const { table, key, row } of changes) {
+          if (!row) throw new Error("Missing atomic target");
+          applyOneOp({ table, key, row, op: "update" });
+          const actual = atomic.read(table, key);
+          if (!actual || Object.keys(row).some(k => JSON.stringify(actual[k]) !== JSON.stringify(row[k]))) {
+            throw new Error("SQLite changed a validated atomic row");
+          }
+        }
+        db.prepare("DELETE FROM __uivm_atomic_v1 WHERE expires < ?").run(Date.now());
+        db.prepare("INSERT INTO __uivm_atomic_v1 (id, receipt, expires) VALUES (?, ?, ?)")
+          .run(receipt.id, JSON.stringify(receipt), receipt.expires);
+        applied = true;
+      });
+      return applied ? "applied" : "changed";
+    },
+  };
+
   return {
     ensureTables,
+    atomic,
 
     seedIfEmpty(data) {
       const candidates: Array<{

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import * as solidJs from "solid-js";
 import * as uivmDom from "@doeixd/uivm/dom";
+import { atomic, defineDb, server, view } from "@doeixd/uivm/client";
+import { createMultiClientTestApp } from "@doeixd/uivm/testing";
+import { createSolidHooks } from "@doeixd/uivm/solid";
 import { uivmVitePlugin } from "@doeixd/uivm/vite";
 import {
   compileSolidApp,
@@ -166,6 +169,68 @@ describe("ParserAdapter (TypeScript pure-JS)", () => {
 // ============================================================================
 
 describe("Solid 2 JSX Compiler — DOM conformance", () => {
+  it("keeps a Solid counter and an h counter in sync across competing atomic clicks", async () => {
+    const db = defineDb({
+      counters: server<{ id: string; count: number }>({ key: "id" })
+        .withAtomic({ count: atomic.integer({ min: 0, maxStep: 1 }) }),
+    });
+    const counters = view("counter", {
+      from: { counters: db.tables.counters },
+      query: (q, t) => q.from({ c: t.counters }).select(({ c }) => ({ id: c.id, count: c.count })),
+    });
+    const app = createMultiClientTestApp({
+      db, views: [counters], initialData: { counters: [{ id: "global", count: 5 }] },
+    });
+    const alice = app.client("alice"), bob = app.client("bob");
+    const code = compileSolidModule(`
+      export function Counter() {
+        const row = useView(counters).row("global");
+        return <button onClick={increment}>{row.value()?.count}</button>;
+      }
+    `, { filename: "Counter.jsx", generate: "dom" }).code;
+    const { Counter } = evalCompiledModule(code, {
+      useView: createSolidHooks(alice.client).useView, counters,
+      increment: () => alice.client.tx.atomic(db.tables.counters, "global", { count: atomic.add(1) }),
+    });
+    const left = document.createElement("div"), right = document.createElement("div");
+    document.body.append(left, right);
+    const a = uivmDom.mount(left, () => Counter());
+    const page = bob.client.mount(counters);
+    const { h } = uivmDom;
+    const b = uivmDom.mount(right, () => h.for(page, {
+      tag: "div",
+      render: row => h.button({
+        onClick: () => bob.client.tx.atomic(db.tables.counters, "global", { count: atomic.add(1) }),
+      }, () => String(row().count)),
+    }));
+    const values = () => {
+      solidJs.flush();
+      return [left.textContent, right.textContent];
+    };
+    try {
+      await app.settle();
+      expect(values()).toEqual(["5", "5"]);
+      alice.network.delayMutations();
+      bob.network.delayMutations();
+      left.querySelector("button")!.click();
+      right.querySelector("button")!.click();
+      expect(values()).toEqual(["6", "6"]);
+      alice.network.releaseMutations();
+      await app.settle();
+      expect(values()).toEqual(["6", "7"]);
+      bob.network.releaseMutations();
+      await app.settle();
+      expect(values()).toEqual(["7", "7"]);
+    } finally {
+      a.unmount();
+      b.unmount();
+      page.dispose();
+      left.remove();
+      right.remove();
+      await app.dispose();
+    }
+  });
+
   it("hoists static <template>, binds reactive text/attrs/class/classList/style/props, and updates fine-grained", () => {
     const src = `
       export function Widget(props) {

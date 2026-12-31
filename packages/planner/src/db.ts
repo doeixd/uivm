@@ -11,6 +11,7 @@
  * - Server `table` -> `BoundTableHandle`
  */
 import type { Collection } from "@tanstack/db";
+import { atomic, type AtomicEnabled, type AtomicTable, type AtomicTx } from "./atomic.js";
 import type { LiveStream } from "@doeixd/uivm-core";
 import type {
   BoundCommandTree,
@@ -127,7 +128,10 @@ export type BoundDbEntry<T> = T extends NativeSource
     : T extends Table<infer Row, "local", infer InputRow>
       ? BoundLocalTableHandle<Row, InputRow>
       : T extends Table<infer Row, any, infer InputRow>
-        ? BoundTableHandle<Row, InputRow>
+        ? BoundTableHandle<Row, InputRow> & (T extends AtomicEnabled ? {
+            increment(key: string, field: T["__atomicFields"], amount?: number): AtomicTx;
+            decrement(key: string, field: T["__atomicFields"], amount?: number): AtomicTx;
+          } : {})
         : never;
 
 export type BoundDb<
@@ -186,6 +190,13 @@ export function bindTableHandle<Row extends object, InputRow extends object = Ro
     upsert: (row) => client.tx.upsert(tbl, row),
     delete: (key) => client.tx.delete(tbl, key),
   };
+  if (getTableMeta(tbl).atomic) {
+    const shift = (sign: number) => (key: string, field: string, amount = 1) => {
+      if (!Number.isSafeInteger(amount) || amount <= 0) throw new RangeError("Expected a positive integer step");
+      return client.tx.atomic(tbl as AtomicTable, key, { [field]: atomic.add(sign * amount) });
+    };
+    Object.assign(handle, { increment: shift(1), decrement: shift(-1) });
+  }
   if (getTableMeta(tbl).kind === "local") {
     Object.defineProperty(handle, "stream", {
       enumerable: true,

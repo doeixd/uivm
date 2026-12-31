@@ -65,3 +65,4 @@ export {
 } from "./codec.js";
 
 export { createProjectionReuse, type ProjectionReuse } from "../projection-wire.js";
+export type { ProjectionComposition } from "../projection-composition.js";

@@ -24,7 +24,7 @@ function setup(warm: WarmPolicy | false = policy, confirmed = true) {
   let ids = order;
   let online = true;
   let projectId = "p1";
-  const handles: Array<{ cancel: ReturnType<typeof vi.fn>; complete: () => void }> = [];
+  const handles: Array<{ cancel: ReturnType<typeof vi.fn>; setPriority: ReturnType<typeof vi.fn>; complete: () => void }> = [];
   const status = { online };
   const connection = new Set<(s: typeof status) => void>();
   let invalidate = () => {};
@@ -34,6 +34,7 @@ function setup(warm: WarmPolicy | false = policy, confirmed = true) {
     let state = "running";
     const handle = {
       id, status: () => ({ state }),
+      setPriority: vi.fn(),
       cancel: vi.fn(() => { state = "cancelled"; resolve(); }),
       complete() { state = "completed"; resolve(); },
       done,
@@ -123,6 +124,18 @@ describe("list/detail policy", () => {
     nav.intent("d", "focus");
     expect(preload).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ issueId: "d" }),
       expect.objectContaining({ priority: "user-visible" }));
+    nav.dispose();
+  });
+
+  it("changes priority in place as focus comes and goes on a visible row", async () => {
+    const { nav, preload, handles } = setup();
+    nav.visible(["a"]);
+    await vi.advanceTimersByTimeAsync(500);
+    nav.intent("a", "focus");
+    nav.cancelIntent("a", "focus");
+    expect(preload).toHaveBeenCalledOnce();
+    expect(handles[0]!.setPriority.mock.calls).toEqual([["user-visible"], ["background"]]);
+    expect(handles[0]!.cancel).not.toHaveBeenCalled();
     nav.dispose();
   });
 

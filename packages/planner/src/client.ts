@@ -144,10 +144,13 @@ import {
 import type { LocalPersistenceHandle } from "./sync.js";
 import { canonicalParams } from "./canonical-params.js";
 import { CoverageIndex, queryCoverage, seedBatch, batch as confirmedBatch, type QueryCoverage } from "./coverage.js";
+import { observers as warmObservers, payloads, type WarmObserver } from "./warming-signals.js";
 export type { QueryCoverage } from "./coverage.js";
 import type { BatchMutationOp, ClientMessage, ServerMessage, Transport } from "./transport.js";
 
 type AnyRow = Record<string, any>;
+import { AtomicOverlays } from "./atomic-overlay.js";
+import type { AtomicChanges, AtomicTable, AtomicStep, AtomicTx, AtomicWire } from "./atomic.js";
 
 export interface ActionResult<Output = unknown> {
   readonly settled: Promise<Output>;
@@ -171,6 +174,8 @@ export interface ResetSessionOptions {
 }
 
 export interface TxResult {
+  readonly operationId?: string;
+  readonly retry?: () => AtomicTx;
   readonly tx: any;
   readonly settled: Promise<void>;
   when(state: "settled" | "persisted"): Promise<any>;
@@ -184,6 +189,7 @@ export interface TxResult {
 }
 
 export interface BatchTxBuilder {
+  atomic<T extends AtomicTable>(table: T, key: string, changes: AtomicChanges<NoInfer<T>>): void;
   insert<Row extends object, InputRow extends object = Row>(
     table: Table<Row, any, InputRow>,
     row: Partial<Row> | Partial<InputRow>,
@@ -210,6 +216,7 @@ export interface BatchTxBuilder {
 }
 
 export interface ClientTx {
+  atomic<T extends AtomicTable>(table: T, key: string, changes: AtomicChanges<NoInfer<T>>): AtomicTx;
   insert<Row extends object, InputRow extends object = Row>(
     table: Table<Row, any, InputRow>,
     row: Partial<Row> | Partial<InputRow>,
@@ -309,6 +316,8 @@ export interface WarmWindowOptions {
 }
 
 export interface MountedView<RowType = unknown> {
+  /** Set this mounted consumer's visibility, or omit it to release the owner. */
+  setDemand?(owner: () => void, visible?: boolean): void;
   readonly cutId: string;
   readonly view: ViewDef<any, any>;
   readonly rows: LiveStream<RowType> & {
@@ -372,6 +381,7 @@ export type ClientDevEvent =
       readonly params: Params;
       readonly plan: CutPlan;
       readonly fromPreload: boolean;
+      readonly batchSource?: string;
     }
   | {
       readonly type: "cut:dispose";
@@ -386,6 +396,7 @@ export type ClientDevEvent =
     }
   | {
       readonly type: "cut:frame";
+      readonly payloadBytes?: number;
       readonly cutId: string;
       readonly view: string;
       readonly watermark: bigint;
@@ -393,6 +404,8 @@ export type ClientDevEvent =
     }
   | {
       readonly type: "mutation:send";
+      readonly atomicTargets?: readonly { kind: "row"; table: string; key: string; fields: string[] }[];
+      readonly operationId?: string;
       readonly clientSeq: number;
       readonly table: string;
       readonly op: "insert" | "update" | "delete";
@@ -428,6 +441,7 @@ export type ClientDevEvent =
     };
 
 export interface ClientInspectSnapshot {
+  readonly warming?: readonly ReturnType<WarmObserver["snapshot"]>[];
   readonly lastWatermark: bigint;
   readonly status: ClientStatus;
   readonly activeCuts: ReadonlyArray<{
@@ -443,10 +457,12 @@ export interface ClientInspectSnapshot {
     readonly hasMore: boolean;
     readonly freshness: "live" | "loading" | "stale";
     readonly role: "foreground" | "preload" | "parked";
+    readonly demand?: { readonly owners: number; readonly visible: number; readonly priority: Priority };
     readonly error?: string;
     readonly sampleRows?: ReadonlyArray<unknown>;
   }>;
   readonly derivedViews: ReadonlyArray<DerivedInspectSnapshot>;
+  readonly atomicOperations: readonly import("./atomic.js").AtomicOperation[];
   readonly pendingMutations: ReadonlyArray<{
     readonly clientSeq: number;
     readonly kind: "mutation" | "action";
@@ -490,7 +506,7 @@ export interface IvmClient {
   readonly tx: ClientTx;
   readonly lastWatermark: bigint;
   /** Inspect exact, batched, hydrated, or projected coverage without starting a query. */
-  coverage<V extends ViewDef<any, any>>(view: V, params?: ReactiveParamInput): QueryCoverage<Extract<keyof ViewRowOf<V>, string>>;
+  coverage<V extends ViewDef<any, any>>(view: V, params?: ReactiveParamInput): QueryCoverage<Extract<keyof ViewRowOf<V>, string>, ViewRowOf<V>>;
   coverage(view: string, params?: ReactiveParamInput): QueryCoverage;
   /** Reuse a confirmed projection while a borrowed detail mount validates membership. */
   resolveDetail<N extends ListDetailDef<any, any, any>>(definition: N, options: ResolveDetailOptions<N>): ResolvedDetail<N>;
@@ -1107,13 +1123,43 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   detailPhysical(): MountRuntime { return this.sharedPhysical?.runtime ?? this; }
 
+  #owners?: Map<() => void, boolean>;
+  #visibleOwners = 0;
+  #ownerPriority: Priority = "user-visible";
+  setDemand(owner: () => void, visible?: boolean): void {
+    if (this.#disposed) return;
+    if (this.sharedPhysical) return this.sharedPhysical.runtime.setDemand(owner, visible);
+    const previous = this.#owners?.get(owner);
+    if (previous === visible) return;
+    this.#visibleOwners += visible ? 1 : previous ? -1 : 0;
+    if (visible === undefined) this.#owners?.delete(owner);
+    else (this.#owners ??= new Map()).set(owner, visible);
+    this.#syncDemand();
+  }
+
+  #syncDemand() {
+    const next = !this.#owners?.size ? "user-visible" :
+      this.#_lVal && this.#client.navigating() ? "critical" :
+      this.#visibleOwners ? "user-visible" : "background";
+    if (next !== this.#ownerPriority) this.sendPriority(this.#ownerPriority = next);
+  }
+
+  #releaseDemand() {
+    if (!this.#owners) return;
+    for (const end of [...this.#owners.keys()]) tryCall(end);
+    this.#owners = undefined;
+    this.#visibleOwners = 0;
+    this.#ownerPriority = "user-visible";
+  }
+
   foreground() { return this.#client.hasForegroundLease(this.cutId); }
 
   hasRejections() { return this.#rejections.size > 0; }
 
   hasOverlay() {
     return this.#_pKeys.size || this.#client.pendingFor(this) ||
-      this.allMirrors().some(m => m.collection._optimisticOverlaySize());
+      this.allMirrors().some(m => m.collection._optimisticOverlaySize() ||
+        (m.meta.atomic && this.#client.atomic.hasTable(m.meta.name)));
   }
 
   detailHydrated(): boolean { return this.#_reconc && !this.#_awP; }
@@ -1290,7 +1336,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
               : (this.sideMirrors.get(meta.name) ??
                 this.includeMirrors.get(meta.name) ??
                 this.extraMirrors.get(meta.name)))?.collection);
-      if (coll) bound[key] = coll;
+      if (coll) bound[key] = client.atomic.displays.get(coll) ?? coll;
     }
 
     this.#_follow = !isolateParams;
@@ -1456,7 +1502,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         this.#projectionOffered = projectionReuse !== undefined;
         // Empty hints only negotiate source revisions. Only targets can receive
         // a complement, so avoid scanning the initial list frame for markers.
-        this.#projectionPending = projectionReuse !== undefined && "source" in projectionReuse;
+        this.#projectionPending = projectionReuse !== undefined && ("source" in projectionReuse || "parts" in projectionReuse);
         client.sendControl(
           compactObj({
             type: "subscribe" as const,
@@ -1509,7 +1555,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
         }),
       );
     };
-    return createManualCollection(meta, {
+    const source = createManualCollection(meta, {
       id,
       initialRows: useHydration ? (this.#client.getHydratedRows(meta.name) ?? []) : [],
       withSchema: false,
@@ -1517,6 +1563,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       onUpdate: handler("update"),
       onDelete: handler("delete"),
     });
+    if (meta.atomic && !this.plan.serverAggregate) this.#client.atomic.bind(this.cutId, source, id,
+      () => this.detailPhase() === "confirmed", keys => this.#refreshKeys(keys));
+    return source;
   }
 
   // ---- nested registry ----------------------------------------------------
@@ -1604,6 +1653,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   #isRootPending(key: string, resultRow?: AnyRow): boolean {
+    if (this.rootMeta.atomic && this.#client.atomic.has(this.detailPhysical().cutId, this.rootMeta.name, key)) return true;
     if (resultRow?.$hasPendingWrites === true || this.#_pKeys.has(key)) return true;
     try {
       if ((this.rootMirror.collection.get(key) as AnyRow | undefined)?.$hasPendingWrites === true) {
@@ -1996,6 +2046,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.#client.noteWatermark(frame.watermark);
     this.#client.emitEvent({
       type: "cut:frame",
+      payloadBytes: payloads.get(frame),
       cutId: this.cutId,
       view: this.view.name,
       watermark: frame.watermark,
@@ -2173,6 +2224,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   #setLoading(next: boolean): void {
     if (this.#_lVal !== next) notifySet(this.#_lLs, (this.#_lVal = next));
+    if (this.#owners?.size) this.#syncDemand();
   }
 
   #setHasMore(next: boolean): void {
@@ -2504,6 +2556,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   demoteToParked(): void {
     if (this.#disposed) return;
+    this.#releaseDemand();
     this.#client.cancelBorrowedWarm(this.cutId, "parked");
     this.#clearHolds(true);
     tryCall(this.#_pStop);
@@ -2590,6 +2643,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     const firstCause = this.#rejections.values().next().value;
     const err = firstCause !== undefined ? causeError(firstCause) : undefined;
     return compactObj({
+      demand: this.#owners?.size ? { owners: this.#owners.size, visible: this.#visibleOwners, priority: this.#ownerPriority } : undefined,
       confirmedRows: cov.confirmedRows,
       targetRows: cov.targetRows,
       expanding: (this.sharedPhysical?.runtime ?? this).#_flWin,
@@ -2650,6 +2704,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   resetForSession(): void {
     if (this.#disposed || !this.remote) return;
+    this.#releaseDemand();
     this.#client.cancelBorrowedWarm(this.cutId, "session-reset");
     this._wm = 0n;
     this.#_awP = this.#paramWaiting = false;
@@ -2857,6 +2912,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   dispose(): void {
     if (this.#disposed) return;
     if (this.#client.details.deferDispose(this)) return;
+    this.#releaseDemand();
     notifySet(this.#client.terminal, this);
     this.#disposed = true;
     if (this.#projectionOffered) this.#client.projections?.forget(this);
@@ -2929,6 +2985,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 // ---------------------------------------------------------------------------
 
 interface PendingAck {
+  readonly atomicSteps?: readonly AtomicStep[];
   resolve(value: unknown): void;
   reject(error: unknown): void;
   onReject?: (cause: Cause.Cause<unknown>) => void;
@@ -2995,6 +3052,7 @@ class ClientRuntime implements IvmClient {
   #_wm = 0n;
   readonly #_srvT = new Set<string>();
 
+  readonly atomic = new AtomicOverlays();
   readonly #_pAck = new Map<number, PendingAck>();
   readonly #_vCh = new Map<
     string,
@@ -3684,6 +3742,8 @@ class ClientRuntime implements IvmClient {
     return this.#_fg.has(cutId);
   }
 
+  navigating() { return this.#scheduler.navigating(); }
+
   warmMountedWindow(runtime: MountRuntime, options: WarmWindowOptions): PreloadHandle {
     return this.#scheduler.scheduleMountedWarm(runtime as SchedulerCutRuntime, options);
   }
@@ -3768,11 +3828,11 @@ class ClientRuntime implements IvmClient {
     return out;
   }
 
-  coverage<V extends ViewDef<any, any>>(view: V, params?: ReactiveParamInput): QueryCoverage<Extract<keyof ViewRowOf<V>, string>>;
+  coverage<V extends ViewDef<any, any>>(view: V, params?: ReactiveParamInput): QueryCoverage<Extract<keyof ViewRowOf<V>, string>, ViewRowOf<V>>;
   coverage(view: string, params?: ReactiveParamInput): QueryCoverage;
   coverage(viewOrName: ViewDef<any, any> | string, params?: ReactiveParamInput): QueryCoverage {
     const view = typeof viewOrName === "string" ? this.views.get(viewOrName) : viewOrName;
-    return queryCoverage(this.mounts, view, view ? this.normalizeViewParams(view, params) : {});
+    return queryCoverage(this.mounts, view, view ? this.normalizeViewParams(view, params) : {}, this.projections?.composition);
   }
 
   #resolveView(viewOrName: ViewDef<any, any> | string): ViewDef<any, any> {
@@ -3883,6 +3943,7 @@ class ClientRuntime implements IvmClient {
   ): MountedView<RowType> {
     const isPhysical = view.name === physicalView.name;
     let attachedPool: PhysicalPoolEntry | undefined = poolEntry;
+    let owners: Map<() => void, boolean> | undefined;
     let released = false;
     let orderVerOffset = 0;
     let paramObserverStop: (() => void) | undefined;
@@ -3941,6 +4002,10 @@ class ClientRuntime implements IvmClient {
       orderVerOffset += ((prev.rows as { orderVersion?: () => number }).orderVersion?.() ?? 0) + 1;
       unbindDelegate();
       delegate = nextRuntime;
+      if (owners) for (const [end, visible] of owners) {
+        prev.setDemand(end);
+        delegate.setDemand(end, visible);
+      }
       bindDelegate(nextRuntime);
 
       if (rowListeners.size > 0) {
@@ -4024,6 +4089,7 @@ class ClientRuntime implements IvmClient {
     const releaseHandle = (ttlMs = 0, maxParked?: number) => {
       if (released) return;
       const allowPark = !this.#disposed && ttlMs > 0;
+      if (owners) for (const end of [...owners.keys()]) tryCall(end);
       released = true;
       stopParamObserver();
       this.#_mC.delete(controller);
@@ -4071,6 +4137,12 @@ class ClientRuntime implements IvmClient {
     const expanding = lv(() => delegate.expanding(), false, expandingListeners);
 
     const handle: MountedView<RowType> = {
+      setDemand(end, visible) {
+        if (released) return;
+        if (visible === undefined) owners?.delete(end);
+        else (owners ??= new Map()).set(end, visible);
+        delegate.setDemand(end, visible);
+      },
       get cutId() {
         return delegate.cutId;
       },
@@ -4334,6 +4406,7 @@ class ClientRuntime implements IvmClient {
     if (source) this.#scheduler.useBatch(source);
     this.emitEvent({
       type: "cut:mount",
+      batchSource: source,
       cutId: runtime.cutId,
       view: runtime.view.name,
       params: runtime.params(),
@@ -4490,6 +4563,7 @@ class ClientRuntime implements IvmClient {
       }),
       pause: () => handles.forEach((h) => h.pause()),
       promote: (priority?: Priority) => handles.forEach(h => h.promote(priority)),
+      setPriority: (priority: Priority) => handles.forEach(h => h.setPriority(priority)),
       release: () => handles.forEach(h => h.release()),
       resume: () => handles.forEach((h) => h.resume()),
       cancel,
@@ -4639,6 +4713,10 @@ class ClientRuntime implements IvmClient {
 
   #makeTx(preferredRuntime?: MountRuntime): ClientTx {
     return {
+      atomic: (table, key, changes) => {
+        this.#_chkWr(table);
+        return this.#atomicTx([{ table: tableNameOf(table), key, changes: changes as AtomicStep["changes"] }]);
+      },
       insert: ((t: any, r: AnyRow) => this.#txInsert(t, r, preferredRuntime)) as ClientTx["insert"],
       update: ((t: any, k: string, fn: (r: AnyRow) => AnyRow) => this.#txUpdate(t, k, fn, preferredRuntime)) as ClientTx["update"],
       patch: ((t: any, k: string, p: Record<string, unknown>) => this.#txUpdate(t, k, (r) => ({ ...r, ...p }), preferredRuntime)) as ClientTx["patch"],
@@ -4852,6 +4930,72 @@ class ClientRuntime implements IvmClient {
       : this.#txInsert(table, prepared, preferredRuntime);
   }
 
+  #atomicTx(steps: AtomicStep[]): AtomicTx {
+    const epoch = this.#_sEp;
+    const operationId = Date.now() + ":" + crypto.randomUUID();
+    const authority = this.atomic.authority;
+    const affectedRows = new Set(steps.map(s => JSON.stringify([s.table, s.key]))).size;
+    const wire: AtomicWire = { operationId, authority: authority ?? "", steps: structuredClone(steps) };
+    let current: AtomicTx;
+    let sequence = 0;
+    const attempt = (): AtomicTx => {
+      const finish = (p: Promise<unknown>) => Object.assign(txResultFromPromise(p), { operationId, retry: attempt });
+      if (!authority || authority !== this.atomic.authority || epoch !== this.#_sEp || !this.#_tOn || this.#disposed ||
+          Date.now() - Number(operationId.slice(0, 13)) > 300_000) {
+        return finish(Promise.reject(new Error("Atomic mutation unsupported, offline, expired, or session changed")));
+      }
+      const pending = this.#_pAck.has(sequence);
+      const clientSeq = pending ? sequence : ++this.#_cSeq;
+      const msg = { type: "mutateBatch" as const, clientSeq, clientId: this.#_cid,
+        ops: [{ table: "@atomic", key: operationId, op: "atomic" as const, row: wire }] };
+      if (pending) {
+        try {
+          this.transport.send(msg);
+        } catch (error) {
+          this.#settlePending(false, clientSeq, this.#_wm, false, undefined, error);
+        }
+        return current;
+      }
+      const optimistic = sequence === 0;
+      sequence = clientSeq;
+      const timeout = setTimeout(() => {
+        this.#settlePending(false, clientSeq, this.#_wm, false, undefined,
+          new Error("Atomic outcome uncertain. Retry the same operation to resolve."));
+      }, 30_000);
+      const uncertain = () => {
+        this.atomic.record(operationId, affectedRows, "uncertain");
+        this.atomic.settle(operationId);
+      };
+      current = finish(this.#dispatchTracked(false, clientSeq, (resolve, reject) => {
+        this.atomic.record(operationId, affectedRows, "pending");
+        this.#_pAck.set(clientSeq, {
+          resolve, reject,
+          onReject: cause => {
+            const tag = (causeError(cause) as { _tag?: string })?._tag;
+            if (tag === "IvmAuthError" || tag === "IvmValidationError" || tag === "IvmNotFoundError") {
+              this.atomic.record(operationId, affectedRows, "rejected");
+              this.atomic.settle(operationId);
+            } else uncertain();
+          },
+          onSuccess: (v: any) => {
+            this.atomic.record(operationId, affectedRows, v?.outcome === "duplicate" ? "duplicate" : "applied");
+            this.atomic.settle(operationId, v?.affected);
+          },
+          table: "@atomic", op: "atomic", atomicSteps: wire.steps, key: operationId, epoch, createdAt: Date.now(),
+        });
+        if (optimistic) this.atomic.begin(operationId, wire.steps);
+        this.emitEvent({ type: "mutation:send", clientSeq, table: "@atomic", key: operationId, op: "update", operationId,
+          atomicTargets: wire.steps.map(({ table, key, changes }) => ({ kind: "row", table, key, fields: Object.keys(changes) })) });
+      }, msg, () => {
+        uncertain();
+        this.emitEvent({ type: "mutation:ack", clientSeq, table: "@atomic", op: "atomic", key: operationId,
+          ok: false, watermark: this.#_wm });
+      }).finally(() => clearTimeout(timeout)));
+      return current;
+    };
+    return attempt();
+  }
+
   #txBatch(
     fn: (tx: BatchTxBuilder) => void,
     preferredRuntime?: MountRuntime,
@@ -4863,7 +5007,12 @@ class ClientRuntime implements IvmClient {
       | { kind: "delete"; table: Table<any, any> | string; key: string };
 
     const queued: Queued[] = [];
+    const steps: AtomicStep[] = [];
     const builder: BatchTxBuilder = {
+      atomic: (table, key, changes) => {
+        this.#_chkWr(table);
+        steps.push({ table: tableNameOf(table), key, changes: changes as AtomicStep["changes"] });
+      },
       insert: ((table: any, row: AnyRow) => { queued.push({ kind: "insert", table, row }); }) as BatchTxBuilder["insert"],
       update: ((table: any, key: string, updater: (r: AnyRow) => AnyRow) => { queued.push({ kind: "update", table, key, fn: updater }); }) as BatchTxBuilder["update"],
       patch: ((table: any, key: string, partial: Record<string, unknown>) => {
@@ -4873,6 +5022,10 @@ class ClientRuntime implements IvmClient {
       delete: (table, key) => { queued.push({ kind: "delete", table, key }); },
     };
     fn(builder);
+    if (steps.length) {
+      if (queued.length) throw new Error("Mixed CRUD and atomic batches are unsupported");
+      return this.#atomicTx(steps);
+    }
     if (queued.length === 0) return txResultFromPromise(Promise.resolve());
 
     for (const item of queued) {
@@ -5193,6 +5346,7 @@ class ClientRuntime implements IvmClient {
     if (this.#disposed) return;
     // Invalidate session generation & cancel all scheduled jobs/timers/permits FIRST!
     this.#_sEp += 1;
+    this.atomic.clear(true);
     this.projections?.clear();
     this.details.reset();
     this.#scheduler.resetSession("session-reset");
@@ -5361,6 +5515,9 @@ class ClientRuntime implements IvmClient {
     if (msgType !== "frame") return;
     const frame = message.frame;
     if (frame.capabilities !== undefined) {
+      this.atomic.authority = frame.capabilities.includes("atomicAddV1")
+        ? frame.capabilities.find(c => c.startsWith("atomicAuthority:"))?.slice("atomicAuthority:".length)
+        : undefined;
       this.#scheduler.recordServerCapabilities(frame.capabilities);
     }
     if (frame.cutId === "@ack" || frame.cutId === "@action") {
@@ -5385,6 +5542,7 @@ class ClientRuntime implements IvmClient {
       return;
     }
     if (frame.cutId === "@resync") {
+      this.atomic.clear();
       this.clearPreviews();
       this.#scheduler.resetSession("resync");
       for (const key of [...this.#preloads.keys()]) {
@@ -5401,7 +5559,15 @@ class ClientRuntime implements IvmClient {
     }
     const runtime = this.mounts.get(frame.cutId);
     if (!runtime) return;
-    if (!runtime.handleFrame(frame)) return;
+    const operation = frame.clientId === this.#_cid ? frame.atomicOperationId : undefined;
+    const refresh = operation !== undefined ? this.atomic.included(operation, frame.cutId) : undefined;
+    if (operation && runtime.detailPhase() === "confirmed" && frame.watermark <= runtime.watermark) {
+      refresh?.();
+      return;
+    }
+    const applied = runtime.handleFrame(frame);
+    refresh?.();
+    if (!applied) return;
     this.#scheduler.onFrameApplied(frame.cutId, frame);
   }
 
@@ -5484,7 +5650,9 @@ class ClientRuntime implements IvmClient {
 
   pendingFor(r: MountRuntime) {
     for (const p of this.#_pAck.values()) {
-      if (p.op === "batch" || this.#runtimeMirrorFor(r, p.table)) return true;
+      if (p.op === "batch" || (p.atomicSteps
+        ? p.atomicSteps.some(s => this.#runtimeMirrorFor(r, s.table))
+        : this.#runtimeMirrorFor(r, p.table))) return true;
     }
     return false;
   }
@@ -5545,6 +5713,7 @@ class ClientRuntime implements IvmClient {
         },
       })),
       derivedViews: getClientDerivedSnapshots(this),
+      atomicOperations: this.atomic.inspect(this.#_tOn),
       pendingMutations: [
         ...this.#mapWith(this.#_pAck, (clientSeq, p) => ({ clientSeq, kind: "mutation" as const, table: p.table, op: p.op, key: p.key, createdAt: p.createdAt })),
         ...this.#mapWith(this.#_pAct, (clientSeq, a) => ({ clientSeq, kind: "action" as const, table: "@action", op: "action", key: a.action, createdAt: a.createdAt })),
@@ -5554,6 +5723,7 @@ class ClientRuntime implements IvmClient {
       preloadCount: this.#preloads.size + this.#scheduler.parkedCount,
       listDetails: this.details.inspect(),
       scheduler: this.#scheduler.inspect(),
+      warming: warmObservers.has(this) ? Array.from(warmObservers.get(this)!, o => o.snapshot()) : undefined,
     };
   }
 
@@ -5573,6 +5743,8 @@ class ClientRuntime implements IvmClient {
   #tearDownSync(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    for (const op of this.#_pAck.values()) if (op.atomicSteps) op.reject(new Error("Disposed before atomic outcome"));
+    this.atomic.clear(true);
     this.projections?.clear();
     this.details.reset(true);
     this.#scheduler.dispose();

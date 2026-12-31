@@ -1,17 +1,21 @@
 import { AsyncResult, type DeltaFrame, type Entry } from "@doeixd/uivm-core";
 import type { ListDetailDef } from "./list-detail.js";
 import { projections } from "./projection-metadata.js";
+import { CompositionClient, CompositionRules, type ProjectionComposition } from "./projection-composition.js";
 import type { ViewDef } from "./query.js";
 
 type View = ViewDef<any, any>;
 type Relationship = ListDetailDef<View, View, any>;
 type Row = Readonly<Record<string, unknown>>;
-interface Mount {
+export interface Mount {
   readonly view: View;
   readonly cutId: string;
   params(): Row;
   detailPhase(): string;
   detailEntry(key: string): Entry<any> | undefined;
+  hasOverlay(): unknown;
+  hasRejections(): boolean;
+  coverage(): { readonly freshness: string };
 }
 interface Rule {
   readonly def: Relationship;
@@ -27,6 +31,7 @@ interface Pending {
 
 /** A codec opt-in shared by matching clients and servers. State is per client. */
 export interface ProjectionReuse {
+  readonly composition?: CompositionRules;
   createClient(): ProjectionClient;
   isSource(view: View): boolean;
   compress(source: View, target: View, key: string, revision: string, baseline: Row, frame: DeltaFrame): DeltaFrame;
@@ -46,10 +51,14 @@ function read(source: Mount, rule: Rule, key: string, params: Row): Row | undefi
 class ProjectionClient {
   private sources = new Map<View, Map<Mount, string>>();
   private pending = new WeakMap<Mount, Pending>();
-  constructor(private readonly rules: readonly Rule[]) {}
+  readonly composition?: CompositionClient;
+  constructor(private readonly rules: readonly Rule[], composition?: CompositionRules) {
+    if (composition) this.composition = new CompositionClient(composition);
+  }
 
   request(target: Mount) {
-    if (this.rules.some(r => r.def.list === target.view)) return {};
+    if (this.composition?.rules.sources.has(target.view) || this.rules.some(r => r.def.list === target.view)) return {};
+    if (this.composition?.rules.targets.has(target.view)) return this.composition.request(target);
     for (const rule of this.rules) {
       if (rule.def.detail !== target.view) continue;
       const sources = this.sources.get(rule.def.list);
@@ -67,6 +76,8 @@ class ProjectionClient {
   }
 
   confirmed(mount: Mount, frame: DeltaFrame) {
+    this.composition?.confirmed(mount, frame);
+    if (!this.rules.some(r => r.def.list === mount.view)) return;
     const revision = frame.projectionRevision;
     if (!revision) {
       this.sources.get(mount.view)?.delete(mount);
@@ -85,6 +96,7 @@ class ProjectionClient {
     // CutSession emits the root before any included children. Do not walk a
     // whole thread to detect an ordinary full response.
     const marker = frame.deltas[0];
+    if (this.composition?.rules.targets.has(target.view)) return this.composition.restore(target, frame);
     if (!marker || marker.path.length < 4 || marker.path[1] !== "@reuse") return frame;
     const source = hint?.source.deref();
     if (!hint || !source || this.sources.get(source.view)?.get(source) !== hint.revision ||
@@ -107,17 +119,21 @@ class ProjectionClient {
   }
 
   forget(mount: Mount) {
+    this.composition?.forget(mount);
     this.sources.get(mount.view)?.delete(mount);
     this.pending.delete(mount);
   }
   clear() {
+    this.composition?.clear();
     this.sources.clear();
     this.pending = new WeakMap();
   }
 }
 
 /** Negotiate only explicitly registered, proven list/detail relationships. */
-export function createProjectionReuse(definitions: readonly Relationship[]): ProjectionReuse {
+export function createProjectionReuse(definitions: readonly Relationship[], options?: {
+  readonly compose?: readonly ProjectionComposition[];
+}): ProjectionReuse {
   const rules: Rule[] = [];
   for (const def of definitions) {
     if (def.projection.reason) continue;
@@ -133,9 +149,11 @@ export function createProjectionReuse(definitions: readonly Relationship[]): Pro
       a.fields.get(f) === f && b.fields.get(f) === f);
     if (fields.length) rules.push({ def, fields });
   }
+  const composition = options?.compose?.length ? new CompositionRules(options.compose) : undefined;
   return {
-    createClient: () => new ProjectionClient(rules),
-    isSource: view => rules.some(r => r.def.list === view),
+    composition,
+    createClient: () => new ProjectionClient(rules, composition),
+    isSource: view => composition?.sources.has(view) || rules.some(r => r.def.list === view),
     compress(source, target, key, revision, baseline, frame) {
       const rule = rules.find(r => r.def.list === source && r.def.detail === target);
       if (!rule) return frame;

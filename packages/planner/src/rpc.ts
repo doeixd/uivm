@@ -56,7 +56,7 @@ export const MutateRpc = Rpc.make("uivm.mutate", {
 
 const BatchOpSchema = Schema.Struct({
   table: Schema.String,
-  op: Schema.Literals(["insert", "update", "delete"]),
+  op: Schema.Literals(["insert", "update", "delete", "atomic"]),
   key: Schema.String,
   row: Schema.optionalKey(Schema.Unknown),
 });

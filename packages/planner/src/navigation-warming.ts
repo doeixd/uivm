@@ -11,6 +11,8 @@ export interface NavigationPolicy<Routes extends readonly Route[]> {
   destinations: readonly RouteIdOf<Routes>[];
   navigation: ListDetailDef;
   sweep: DetailSweepOptions;
+  /** Omit for the fixed policy. Observe records decisions without applying them. */
+  warm?: "auto" | "observe";
   ttlMs?: number;
 }
 
@@ -40,7 +42,7 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
     }
   }
   visit(policy.routes);
-  const sweep = policy.navigation.warm !== false && bindDetailSweep(client, policy.navigation, policy.sweep);
+  const sweep = policy.navigation.warm !== false && bindDetailSweep(client, policy.navigation, policy.sweep, policy.warm);
   const jobs = new Map<string, { handle: PreloadHandle; priority: "idle" | "background" }>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
@@ -106,6 +108,7 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
     jobs.clear();
   }
   return {
+    inspect: () => sweep ? sweep.inspect() : undefined,
     update,
     clear({ cooldownMs }: { cooldownMs: number }) {
       if (disposed) return;

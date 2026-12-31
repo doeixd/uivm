@@ -5,6 +5,7 @@ import { issueDetailView, projectIssueIndexView, projectIssuesView } from "./vie
 const comparison = import.meta.env?.MODE === "benchmark" && typeof window !== "undefined"
   ? sessionStorage.getItem("pulse:comparison") : null;
 const warm = comparison !== "off" && comparison !== "reuse";
+export const sweepMode = comparison === "auto" ? "auto" : comparison === "observe" ? "observe" : undefined;
 const detail = {
   hover: { dwellMs: 50 },
   focus: true,

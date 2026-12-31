@@ -59,6 +59,7 @@ for (const section of sections) {
 
 // Check named imports even in partial snippets that rely on surrounding app code.
 const docs = ["README.md", "docs/README.md", "examples/fullstack-vite-plus/README.md", "examples/solid-router-starter/README.md", "skills/uivm/SKILL.md",
+  "docs/atomic-mutations.md", "docs/component-demand.md", "docs/projection-composition.md", "docs/navigation-warming.md",
   ...fs.readdirSync(dir).filter(file => file.endsWith(".md")).map(file => dir + "/" + file),
   ...fs.readdirSync("packages").map(name => "packages/" + name + "/README.md"),
 ];

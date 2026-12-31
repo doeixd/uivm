@@ -928,6 +928,34 @@ describe("Passive observation invariant & Vite DevTools Kit read-only adapter (Â
     await harness.dispose();
   });
 
+  it("explains sweep decisions and lets a developer identify an uncertain operation", () => {
+    const client = createMockClient({
+      warming: [{
+        view: "issueDetail", mode: "observe", reason: "low adoption or high cost",
+        limit: 64, proposed: 32, hits: 2, visits: 3, hovers: 10, conversions: 2,
+        payloadBytes: 300, reserved: 0, bytesPerRow: 100, remainingBytes: 1000,
+        buckets: { near: { samples: 12, used: 2 } },
+      }],
+      atomicOperations: [{
+        operationId: "1234567890123:example-operation", state: "uncertain",
+        createdAt: 1000, expiresAt: 301000, retryable: true, affectedRows: 2,
+      }],
+    });
+    const dt = mountDevtools(client, { target: root, initiallyOpen: true });
+    try {
+      root.querySelector<HTMLButtonElement>('[data-uivm-devtools-tab="scheduler"]')!.click();
+      const policy = root.querySelector("[data-uivm-warming]")!;
+      expect(policy.textContent).toContain("low adoption or high cost");
+      expect(policy.textContent).toContain("suggested 32");
+      root.querySelector<HTMLButtonElement>('[data-uivm-devtools-tab="state"]')!.click();
+      const ops = root.querySelector("[data-uivm-atomic-operations]")!;
+      expect(ops.textContent).toContain("uncertain");
+      expect(ops.textContent).toContain("Retry with same ID");
+      ops.querySelector<HTMLElement>(".uvdt-ch")!.click();
+      expect(root.textContent).toContain("1234567890123:example-operation");
+    } finally { dt.unmount(); }
+  });
+
   it("updates collapsed DevTools pill directly from client.status.get() with 0 client.inspect() calls until opened", async () => {
     const base = createMockClient();
     let status = { online: true, queuedMutations: 0, pendingMutations: 0, activeCuts: 1, watermark: 2n };

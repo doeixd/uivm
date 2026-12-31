@@ -7,6 +7,9 @@ import {
   type Collection,
 } from "@tanstack/db";
 import { Deferred, Effect, Exit, Fiber, Queue } from "effect";
+import { protectAtomic, runAtomic } from "./atomic-server.js";
+import { memoryAtomicStore } from "./atomic-store.js";
+import type { AtomicWire } from "./atomic.js";
 import {
   AsyncResult,
   IvmAuthError,
@@ -160,6 +163,16 @@ export interface ServerInspectSnapshot {
 }
 
 export interface ServerConfig {
+  /** Stable tenant + authenticated principal identity for durable operation receipts. */
+  readonly atomicScope?: (session: unknown) => string;
+  /** Additional transition policy evaluated on every validated atomic row. */
+  readonly authorizeAtomic?: (ctx: {
+    readonly table: string;
+    readonly key: string;
+    readonly before: Readonly<Record<string, unknown>>;
+    readonly after: Readonly<Record<string, unknown>>;
+    readonly session: unknown;
+  }) => boolean | Promise<boolean>;
   /** Optional server-side transport. May be omitted at creation and attached later via `server.attachTransport(...)`. */
   readonly transport?: Transport;
   readonly views: readonly ViewDef<any, any>[];
@@ -1239,6 +1252,7 @@ class CutSession {
       readonly ownerTransport?: Transport;
       readonly ownerConnId?: string;
       readonly projectionSourceClient?: string;
+      readonly compositionStamp?: (lsn: bigint, nonce: string) => string;
       readonly scopeId: string;
       readonly registry: ArrangementRegistry;
       readonly send: (
@@ -1492,7 +1506,8 @@ class CutSession {
     // Invalidate earlier tokens before enqueueing. A queued newer frame must
     // never let an older client baseline refer to the arrangement's newer rows.
     if (this.ctx.projectionSourceClient) {
-      this.projectionRevision = crypto.randomUUID();
+      const nonce = crypto.randomUUID();
+      this.projectionRevision = this.ctx.compositionStamp?.(lsn, nonce) ?? nonce;
       this.projectionLsn = lsn;
     }
     const frame: DeltaFrame = {
@@ -1687,6 +1702,8 @@ export function createServer(config: ServerConfig): IvmServer {
   }
 
   let lsn = 0n;
+  // Watermarks are comparable only inside one server lifetime.
+  const compositionAuthority = config.projectionReuse?.composition ? crypto.randomUUID() : undefined;
   let subscribeCount = 0;
   let frameCount = 0;
   let liveSeq = 0;
@@ -1703,8 +1720,19 @@ export function createServer(config: ServerConfig): IvmServer {
     }
   };
 
-  const advertisedCapabilities: readonly string[] =
-    config.scheduler?.advertisedCapabilities ?? [SCHEDULED_WINDOWS_CAPABILITY];
+  const atomicStore = ![...tables.values()].some(t => t.meta.atomic) ? undefined :
+    config.persistence ? config.persistence.atomic : memoryAtomicStore((table, key) => {
+    const row = tables.get(table)?.collection.get(key);
+    return row && cleanRow(row);
+  });
+  const atomicAuthority = atomicStore &&
+    !externalSubscriptions.some(t => tables.get(t.name)?.meta.atomic) &&
+    (!config.scheduler?.advertisedCapabilities || config.scheduler.advertisedCapabilities.includes("atomicAddV1"))
+    ? atomicStore.authority : undefined;
+  const advertisedCapabilities: readonly string[] = [
+    ...(config.scheduler?.advertisedCapabilities ?? [SCHEDULED_WINDOWS_CAPABILITY]).filter(c => c !== "atomicAddV1"),
+    ...(atomicAuthority ? ["atomicAddV1", "atomicReplayMs:300000", "atomicAuthority:" + atomicAuthority] : []),
+  ];
   const supportsScheduledWindows = advertisedCapabilities.includes(SCHEDULED_WINDOWS_CAPABILITY);
   const maxBgGlobal =
     config.scheduler?.maxBackgroundQueries !== undefined &&
@@ -2026,6 +2054,7 @@ export function createServer(config: ServerConfig): IvmServer {
     return victimKey;
   };
 
+  let committing: { target: string; clientId: string; operationId: string; cuts: string[] } | undefined;
   const send = (
     message: ServerMessage,
     priority: Priority = "critical",
@@ -2039,6 +2068,15 @@ export function createServer(config: ServerConfig): IvmServer {
     if (target?.scope?.closed || (target?.transport && !attachedTransports.has(target.transport))) {
       onSent?.();
       return;
+    }
+    if (committing && message.type === "frame" && message.frame.deltas.length &&
+        !message.frame.cutId.startsWith("@") && targetKeyOf(target) === committing.target) {
+      const { frame } = message;
+      committing.cuts.push(frame.cutId);
+      // Mark inclusion only on the originating connection. Acknowledgments and
+      // data frames can travel at different priorities and arrive out of order.
+      message = { type: "frame", frame: { ...frame, clientId: committing.clientId,
+        atomicOperationId: committing.operationId } };
     }
     const isControl =
       message.type === "frame" &&
@@ -2663,6 +2701,7 @@ export function createServer(config: ServerConfig): IvmServer {
         });
       }
       const clean = cleanRow(validated);
+      protectAtomic(meta, key, clean);
       if (meta.versionColumn && clean[meta.versionColumn] === undefined) {
         clean[meta.versionColumn] = 1;
       }
@@ -2693,6 +2732,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       const existing = cleanRow(existingRaw as AnyRow);
       const clean = cleanRow(validated);
+      protectAtomic(meta, keyInput, clean, existing);
       if (meta.versionColumn && typeof existing[meta.versionColumn] === "number") {
         clean[meta.versionColumn] = Number(existing[meta.versionColumn]) + 1;
       }
@@ -3014,6 +3054,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       const validated = validateRow(tableName, meta, safeKeyOf(meta, incoming), incoming);
       stagedKey = String(meta.getKey(validated));
+      protectAtomic(meta, stagedKey, validated);
       if (stagedKey === "" || stagedKey === "undefined" || stagedKey === "null") {
         throw makeValidationError(tableName, stagedKey, `Missing or invalid primary key for table ${tableName}`);
       }
@@ -3058,6 +3099,7 @@ export function createServer(config: ServerConfig): IvmServer {
         });
       }
       const existing = cleanRow(existingRaw as AnyRow);
+      protectAtomic(meta, keyInput, validated, existing);
       checkVersionConflict(
         tableName,
         meta,
@@ -3147,6 +3189,41 @@ export function createServer(config: ServerConfig): IvmServer {
     target?: OutboundTarget,
     effectiveSession: unknown = session,
   ) => {
+    if (Array.isArray(msg.ops) && msg.ops.some(op => op?.op === "atomic")) {
+      const wire = msg.ops[0]?.row as AtomicWire;
+      const affected: string[] = [];
+      try {
+        if (!msg.clientId || msg.ops.length !== 1) throw makeValidationError("@atomic", "", "Mixed batches are unsupported");
+        const scope = config.atomicScope?.(effectiveSession) ??
+          (effectiveSession == null ? "anonymous" : undefined);
+        const outcome = await runAtomic(wire, atomicAuthority, scope, atomicStore,
+          table => tables.get(table)?.meta, validateRow,
+          async (meta, key, before, after) =>
+            isRowVisible(meta.name, meta, before, effectiveSession) &&
+            isRowVisible(meta.name, meta, after, effectiveSession) &&
+            await checkAuthorize(meta.name, meta, "update", key, after, effectiveSession) &&
+            (before === after || !config.authorizeAtomic ||
+              await config.authorizeAtomic({ table: meta.name, key, before, after, session: effectiveSession })),
+          () => closed || !!target?.scope?.closed, changes => {
+            const grouped = new Map<string, CollectionChange<AnyRow>[]>();
+            for (const { table, key, row } of changes) {
+              const list = grouped.get(table) ?? [];
+              list.push({ type: tables.get(table)!.collection.has(key) ? "update" : "insert", key, value: row! });
+              grouped.set(table, list);
+              lastRowWriter.delete(`${table}:${key}`);
+            }
+            for (const [table, rows] of grouped) tables.get(table)!.apply(rows);
+            committing = { target: targetKeyOf(target), clientId: msg.clientId!, operationId: wire.operationId, cuts: affected };
+            try { recordAndBroadcast(); } finally { committing = undefined; }
+            publishPubSub(changes.map(({ table, key, row }) => ({ table, key, row: row!, op: "update" })));
+            for (const { table, key } of changes) emitEvent({ type: "mutation", source: "client", table, key, op: "update", ok: true, clientSeq: msg.clientSeq });
+          });
+        sendAck(msg.clientSeq, "@atomic", wire.operationId, true, { outcome, affected }, msg.clientId, target);
+      } catch (error) {
+        sendAck(msg.clientSeq, "@atomic", "", false, error, msg.clientId, target);
+      }
+      return;
+    }
     const cached = recentAcks.get(ackCacheKey(msg.clientSeq, msg.clientId, target));
     if (cached) {
       send({ type: "frame", frame: cached }, "critical", undefined, target);
@@ -3186,6 +3263,7 @@ export function createServer(config: ServerConfig): IvmServer {
           });
         }
         const meta = tbl.meta;
+        if (op.op === "atomic") throw makeValidationError("@batch", "", "Unexpected atomic operation");
         const authRow =
           op.row !== undefined
             ? op.row
@@ -3276,6 +3354,7 @@ export function createServer(config: ServerConfig): IvmServer {
             });
           }
           const clean = cleanRow(validated);
+          protectAtomic(meta, key, clean);
           if (meta.versionColumn && clean[meta.versionColumn] === undefined) {
             clean[meta.versionColumn] = 1;
           }
@@ -3315,6 +3394,7 @@ export function createServer(config: ServerConfig): IvmServer {
             effectiveSession,
           );
           const clean = cleanRow(validated);
+          protectAtomic(meta, op.key, clean, existing);
           if (meta.versionColumn && typeof existing[meta.versionColumn] === "number") {
             clean[meta.versionColumn] = Number(existing[meta.versionColumn]) + 1;
           }
@@ -3418,7 +3498,7 @@ export function createServer(config: ServerConfig): IvmServer {
         type: "mutation",
         source: "client",
         table: first?.table ?? "@batch",
-        op: first?.op ?? "update",
+        op: first?.op === "atomic" ? "update" : first?.op ?? "update",
         key: first?.key ?? "",
         ok: false,
         clientSeq: msg.clientSeq,
@@ -4042,7 +4122,16 @@ export function createServer(config: ServerConfig): IvmServer {
         let transformInitial: ((frame: DeltaFrame) => DeltaFrame) | undefined;
         if (reuse && !isSource && hint && clientId) {
           const { source, revision, key } = hint;
-          if (typeof source === "string" && typeof revision === "string" && typeof key === "string") {
+          if (hint.parts && typeof key === "string" && reuse.composition) {
+            const composition = reuse.composition;
+            transformInitial = frame => composition.compress(view, key, hint.parts!, frame, (id, token) => {
+              const sourceKey = makeCutKey(sourceTransport, ownerConnId, id);
+              const cut = cuts.get(sourceKey);
+              if (!cut || cut.ownerTransport !== sourceTransport || cut.ownerConnId !== ownerConnId ||
+                  pendingSubscribes.has(sourceKey)) return;
+              return cut.projectionBase(clientId, token, key, frame.watermark);
+            });
+          } else if (typeof source === "string" && typeof revision === "string" && typeof key === "string") {
             // Resolve the hint at snapshot time. Never keep the source alive on
             // behalf of the target, even if the outgoing frame is backpressured.
             transformInitial = frame => {
@@ -4064,6 +4153,10 @@ export function createServer(config: ServerConfig): IvmServer {
           cutId: msg.cutId,
           cutKey,
           ...(isSource && hint && Object.keys(hint).length === 0 ? { projectionSourceClient: clientId } : {}),
+          compositionStamp: isSource && compositionAuthority && !config.collections?.[plan.root]
+            ? reuse?.composition?.stamp(view, compositionAuthority, candidate =>
+                viewsByName.get(candidate.name) === candidate && !viewHasAnyScope(candidate))
+            : undefined,
           ...(sourceTransport !== undefined ? { ownerTransport: sourceTransport } : {}),
           ...(ownerConnId !== undefined ? { ownerConnId } : {}),
           scopeId,

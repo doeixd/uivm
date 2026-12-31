@@ -150,6 +150,14 @@ export interface PersistentDeclOptions {
   readonly name?: string;
 }
 
+import type { AtomicColumns, AtomicEnabled } from "./atomic.js";
+export { atomic, type AtomicInteger, type AtomicTx, type AtomicChanges, type AtomicAdd, type AtomicOperation } from "./atomic.js";
+
+interface WithAtomic<Row extends object, InputRow extends object> {
+  withAtomic<const A extends AtomicColumns<Row>>(fields: A & Record<Exclude<keyof A, keyof AtomicColumns<Row>>, never>):
+    ServerTableDecl<Row, InputRow> & AtomicEnabled<keyof A & string>;
+}
+
 export interface ServerTableDecl<
   Row extends object = Record<string, any>,
   InputRow extends object = Row,
@@ -198,7 +206,7 @@ export type AnyDbDecl =
 
 export type MaterializeDbDecl<T> =
   T extends ServerTableDecl<infer Row, infer InputRow>
-    ? Table<Row, "server", InputRow>
+    ? Table<Row, "server", InputRow> & (T extends AtomicEnabled ? AtomicEnabled<T["__atomicFields"]> : {})
     : T extends LocalTableDecl<infer Row, infer InputRow>
       ? Table<Row, "local", InputRow>
       : T extends SingletonDecl<infer State>
@@ -216,24 +224,22 @@ function isSchemaLike(v: unknown): boolean {
 export function server<S extends TableSchemaInput<any, any>>(
   schema: S,
   options?: ServerDeclOptions<InferSchemaRow<S>, InferSchemaIn<S>>,
-): ServerTableDecl<InferSchemaRow<S>, InferSchemaIn<S>>;
+): ServerTableDecl<InferSchemaRow<S>, InferSchemaIn<S>> & WithAtomic<InferSchemaRow<S>, InferSchemaIn<S>>;
 export function server<Row extends object, InputRow extends object = Row>(
   options?: ServerDeclOptions<Row, InputRow>,
-): ServerTableDecl<Row, InputRow>;
+): ServerTableDecl<Row, InputRow> & WithAtomic<Row, InputRow>;
 export function server(schemaOrOpts?: any, maybeOpts?: any): ServerTableDecl<any, any> {
-  if (isSchemaLike(schemaOrOpts)) {
-    return {
-      __ivmDecl: "server",
-      schema: schemaOrOpts,
-      options: maybeOpts,
-      ...(maybeOpts?.name ? { name: maybeOpts.name } : {}),
-    };
-  }
-  return {
+  const schema = isSchemaLike(schemaOrOpts);
+  const options = schema ? maybeOpts : schemaOrOpts;
+  const decl: ServerTableDecl<any, any> = {
     __ivmDecl: "server",
-    options: schemaOrOpts,
-    ...(schemaOrOpts?.name ? { name: schemaOrOpts.name } : {}),
+    ...(schema ? { schema: schemaOrOpts } : {}),
+    options,
+    ...(options?.name ? { name: options.name } : {}),
   };
+  return Object.defineProperty(decl, "withAtomic", {
+    value: (atomic: unknown) => ({ ...decl, options: { ...options, atomic } }),
+  });
 }
 
 /** Declares a UIVM-owned local table inside `defineDb` / `createDb` (supports `policies: [retainLast(n), expireAfter(...)]`). */

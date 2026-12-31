@@ -1,6 +1,7 @@
 import { AsyncResult } from "@doeixd/uivm-core";
 import { canonicalParams } from "./canonical-params.js";
 import type { ClientHydrationAccess } from "./client.js";
+import type { CompositionClient } from "./projection-composition.js";
 import { inferListDetail } from "./list-detail.js";
 import type { Params } from "./plan.js";
 import { batchIdentity, projections } from "./projection-metadata.js";
@@ -64,9 +65,11 @@ export class CoverageIndex extends Map<string, Runtime> {
 
 /** A passive snapshot for one logical request. Editable describes whether a
  * confirmed row can back an editor. The server still authorizes every write. */
-export interface QueryCoverage<Field extends string = string> {
+export interface QueryCoverage<Field extends string = string, Row = Record<string, unknown>> {
   readonly state: "absent" | "loading" | "partial" | "complete" | "empty" | "failed";
-  readonly source: "none" | "exact" | "batch" | "projection" | "hydration";
+  readonly source: "none" | "exact" | "batch" | "projection" | "hydration" | "composition";
+  readonly preview?: Readonly<Partial<Row>>;
+  readonly fieldSources?: Readonly<Partial<Record<Field, { readonly view: string; readonly cutId: string }>>>;
   readonly sourceView?: string;
   readonly cutId?: string;
   readonly fields: readonly Field[];
@@ -122,7 +125,7 @@ export function seedBatch(mounts: CoverageIndex, target: Runtime) {
   return source.cutId;
 }
 
-export function queryCoverage(mounts: CoverageIndex, view: View | undefined, params: Params): QueryCoverage {
+export function queryCoverage(mounts: CoverageIndex, view: View | undefined, params: Params, composition?: CompositionClient): QueryCoverage {
   const declared = view ? [...(projections.get(view.plan)?.fields.keys() ?? [])] : [];
   const report = (state: QueryCoverage["state"], source: QueryCoverage["source"], runtime?: Runtime,
     fields: readonly string[] = []): QueryCoverage => {
@@ -158,9 +161,11 @@ export function queryCoverage(mounts: CoverageIndex, view: View | undefined, par
   }
   const hit = batch(mounts, view, params);
   if (hit) return report("complete", "batch", hit.source, declared);
+  const composed = composition?.preview(view, params);
+  if (composed) return composed;
   const seed = pending?.detailHydrated() && pending.one.get();
   if (seed && AsyncResult.isSuccess(seed)) return report("partial", "hydration", pending, Object.keys(seed.value));
-  for (const r of mounts.related(view)) {
+  for (const r of composed === null ? [] : mounts.related(view)) {
     if (r.view === view || r.plan.root !== view.plan.root || r.detailPhase() !== "confirmed") continue;
     const projection = inferListDetail(r.view, view)?.projection;
     const id = projection?.key(params);

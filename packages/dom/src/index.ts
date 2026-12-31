@@ -133,6 +133,7 @@ export {
   type SsrHtmlNode,
 } from "./template-runtime.js";
 export * from "./ux.js";
+export { bindViewDemand } from "./view-demand.js";
 export * from "./head.js";
 export * from "./hotkeys.js";
 export * from "./forms-and-async.js";

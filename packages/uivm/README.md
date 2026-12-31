@@ -1761,6 +1761,8 @@ The [Solid Router JSX source](https://github.com/doeixd/uivm/blob/main/examples/
 
 ## API reference
 
+On `main` after v0.9.0, see [atomic integer writes](https://github.com/doeixd/uivm/blob/main/docs/atomic-mutations.md), [component demand](https://github.com/doeixd/uivm/blob/main/docs/component-demand.md), [combining projections](https://github.com/doeixd/uivm/blob/main/docs/projection-composition.md), and [adaptive warming](https://github.com/doeixd/uivm/blob/main/docs/navigation-warming.md#tune-speculative-detail-loading).
+
 Start with `@doeixd/uivm/client` for data, `@doeixd/uivm/server` for server work, and `@doeixd/uivm/solid` for JSX or `@doeixd/uivm/dom` for plain TypeScript. Import additional modules as you need them.
 
 <details>

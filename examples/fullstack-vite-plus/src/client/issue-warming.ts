@@ -1,6 +1,6 @@
 import { untrack } from "solid-js";
 import { bindNavigationWarming } from "@doeixd/uivm/warming";
-import { detailSweep, siblingNavigation } from "../shared/issue-navigation.js";
+import { detailSweep, siblingNavigation, sweepMode } from "../shared/issue-navigation.js";
 import type { IvmClient } from "@doeixd/uivm/client";
 import { pulseHierarchy, pulseRoutes } from "../shared/routes.js";
 import type { PulseRouter } from "./services.js";
@@ -41,6 +41,7 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
     routes: pulseRoutes,
     destinations: pulseHierarchy.sidebar,
     navigation: siblingNavigation,
+    warm: sweepMode,
     sweep: { ...detailSweep, maxScopes: projectLimit },
   });
   return { ...warming, update() {

@@ -150,7 +150,8 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
         pulseConfirmed: () => confirmed,
         // Only inspect at measurement boundaries. Per-frame sampling uses pulseCuts.
         pulseMetrics: () => {
-          const { cache, metrics } = client.inspect().scheduler;
+          const { scheduler: { cache, metrics }, warming } = client.inspect();
+          const policy = warming?.[0];
           if (cache.parkedViews > cache.maxViews || cache.estimatedBytes > cache.maxBytes) {
             throw new Error("Warm cache exceeds its configured budget");
           }
@@ -162,6 +163,13 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
             prefetchedBytesWasted: metrics.prefetchedBytesWasted,
             promotions: metrics.promotions,
             evictions: metrics.evictions,
+            ...(policy && {
+              sweepBytes: policy.payloadBytes,
+              sweepTransfers: policy.transfers,
+              sweepLookahead: policy.limit,
+              warmVisits: policy.hits,
+              unusedMembers: Object.values(policy.buckets).reduce((n, b) => n + b.samples - b.used, 0),
+            }),
           };
         },
       });

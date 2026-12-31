@@ -42,7 +42,7 @@ export const SubscribeWindowSchema = Schema.Struct({
 
 export const BatchMutationOpSchema = Schema.Struct({
   table: NonEmptyIdSchema,
-  op: MutationOpSchema,
+  op: Schema.Literals(["insert", "update", "delete", "atomic"]),
   key: Schema.String,
   row: Schema.optionalKey(Schema.Unknown),
   baseVersion: Schema.optionalKey(BaseVersionSchema),
@@ -63,6 +63,11 @@ export const SubscribeMessageSchema = Schema.Struct({
     source: Schema.optionalKey(NonEmptyIdSchema),
     revision: Schema.optionalKey(NonEmptyIdSchema),
     key: Schema.optionalKey(Schema.String),
+    parts: Schema.optionalKey(Schema.Array(Schema.Struct({
+      source: NonEmptyIdSchema,
+      revision: NonEmptyIdSchema,
+      fields: Schema.Array(NonEmptyIdSchema),
+    }))),
   })),
 });
 

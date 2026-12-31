@@ -171,6 +171,7 @@ export const DeltaFrameSchema = /* @__PURE__ */ Schema.Struct({
   windowReady: /* @__PURE__ */ Schema.optionalKey(WindowReadyMetaSchema),
   capabilities: /* @__PURE__ */ Schema.optionalKey(/* @__PURE__ */ Schema.Array(Schema.String)),
   projectionRevision: /* @__PURE__ */ Schema.optionalKey(Schema.String),
+  atomicOperationId: /* @__PURE__ */ Schema.optionalKey(Schema.String),
 });
 
 export type DeltaFrame = {
@@ -185,6 +186,8 @@ export type DeltaFrame = {
   readonly capabilities?: readonly string[];
   /** Server-issued revision for the confirmed contents of one source cut. */
   readonly projectionRevision?: string;
+  /** An authoritative change represented by this cut's data frame. */
+  readonly atomicOperationId?: string;
 };
 
 export const DeltaFrameWireCodec = /* @__PURE__ */ Schema.toCodecJson(DeltaFrameSchema);

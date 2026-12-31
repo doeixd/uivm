@@ -12,8 +12,8 @@ const stepWait = Number(process.env.STEP_WAIT ?? 0);
 const modes = [...new Set((process.env.MODES ?? "off,reuse,warm,both").split(",").map(s => s.trim()))];
 if (![rounds, delay, dwell, steps, stepWait].every(Number.isSafeInteger) || rounds < 1 || delay < 0 || delay > 2000 || dwell < 0 || steps < 0 || stepWait < 0)
   throw Error("Use positive ROUNDS, DELAY between 0 and 2000 and nonnegative DWELL (ms), STEP_WAIT (ms) and STEPS");
-if (modes.some(mode => !["off", "reuse", "warm", "both"].includes(mode)))
-  throw Error("MODES must be a comma-separated subset of off,reuse,warm,both");
+if (modes.some(mode => !["off", "reuse", "warm", "both", "observe", "auto"].includes(mode)))
+  throw Error("MODES must be a comma-separated subset of off,reuse,warm,both,observe,auto");
 
 async function measureClick(page, control) {
   await control.evaluate(el => {

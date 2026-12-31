@@ -4,6 +4,7 @@ import type { ListDetailDef } from "./list-detail.js";
 import type { ViewDef } from "./query.js";
 import type { PreloadHandle, Priority } from "./scheduler.js";
 import type { ViewRowOf } from "./surface.js";
+import { observers as warmObservers } from "./warming-signals.js";
 
 type Direction = -1 | 1;
 type Query = Readonly<Record<string, unknown>>;
@@ -227,7 +228,7 @@ export interface ListDetailBinding<Row> {
 
 type Lease = {
   readonly handle: PreloadHandle;
-  readonly priority: WarmRequest["priority"];
+  priority: WarmRequest["priority"];
   reasons: readonly Reason[];
 };
 
@@ -422,13 +423,17 @@ export function bindListDetail<
       const old = leases.get(key);
       if (old) {
         old.reasons = request.reasons;
-        if (old.priority === request.priority || old.handle.status().state === "completed") continue;
+        if (old.priority !== request.priority) {
+          old.priority = request.priority;
+          old.handle.setPriority(request.priority);
+        }
+        continue;
       }
       if (bytes >= budget) {
         blocked = "byte-budget";
         break;
       }
-      if (!old && running >= concurrency) {
+      if (running >= concurrency) {
         // Preempt speculation rather than making focus wait for a background page.
         const victim = request.priority === "user-visible" && [...leases].find(([, l]) =>
           l.priority === "background" && ["running", "queued", "suspended"].includes(l.handle.status().state));
@@ -437,14 +442,12 @@ export function bindListDetail<
         leases.delete(victim[0]);
         running--;
       }
-      // Attach before cancelling to avoid a moment with zero owners on a priority change.
       const handle = client.preload(definition.detail, request.params, {
         demandReason: request.reasons[0] ?? "intent",
         priority: request.priority, ttlMs, deadlineMs: handoffMs,
       });
       leases.set(key, { handle, priority: request.priority, reasons: request.reasons });
-      old?.handle.cancel("priority-change");
-      if (!old) running++;
+      running++;
       void handle.done.then(() => {
         if (!disposed && leases.get(key)?.handle === handle) reconcile();
       });
@@ -528,6 +531,9 @@ export function bindListDetail<
       if (disposed || !policy) return;
       const id = keyFor(target);
       if (id === undefined || intents[kind]?.id === id) return;
+      if (kind === "hover") for (const o of warmObservers.get(client) ?? []) {
+        if (o.view === definition.detail.name) o.hover(id);
+      }
       intents[kind] = { id, since: Date.now() };
       reconcile();
     },

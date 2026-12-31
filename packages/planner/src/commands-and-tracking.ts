@@ -1017,7 +1017,7 @@ export function createSubmissionTracker(
     if (event.type === "mutation:send") {
       if (activeCapture && !activeCapture.terminal) {
         attachSeqToRecord(activeCapture, event.clientSeq);
-        const inferred = targetsFromMutationEvent(event.table, event.op, event.key);
+        const inferred = event.atomicTargets ?? targetsFromMutationEvent(event.table, event.op, event.key);
         if (activeCapture.targets.length === 0 && inferred.length > 0) {
           activeCapture.targets.push(...inferred);
           indexTargets(activeCapture, inferred);
@@ -1034,11 +1034,11 @@ export function createSubmissionTracker(
         }
       }
       // Untracked raw client.tx mutation: auto-create a submission record!
-      const targets = targetsFromMutationEvent(event.table, event.op, event.key);
+      const targets = event.atomicTargets ?? targetsFromMutationEvent(event.table, event.op, event.key);
       const online = client.status().online;
       const rec = createRecord<void>(
         {
-          action: `${event.table}.${event.op}`,
+          action: event.atomicTargets ? "tx.atomic" : `${event.table}.${event.op}`,
           params: event.table === "@batch" ? { keys: event.key } : { id: event.key },
           targets,
         },

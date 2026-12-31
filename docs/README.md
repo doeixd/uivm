@@ -9,6 +9,10 @@ The [agent skill](../skills/uivm/SKILL.md) and application developers share thes
 | Question | Read |
 | --- | --- |
 | Which module exports this symbol? | [API index](../skills/uivm/references/api-reference.md) |
+| How can two users increment a counter safely? | [Atomic integer mutations](atomic-mutations.md) |
+| How does visibility control priority? | [Component demand](component-demand.md) |
+| Can a detail page reuse fields from several queries? | [Combining projections](projection-composition.md) |
+| How do I limit background work? | [Navigation warming](navigation-warming.md) |
 | Which filters belong on the server? | [Queries and surfaces](../skills/uivm/references/queries-fragments-surfaces.md) |
 | How do I render, inspect, and dispose a view? | [Solid, DOM and DevTools](../skills/uivm/references/dom-and-devtools.md) |
 | When should I preload or park a view? | [Routing and navigation](../skills/uivm/references/routing-bfcache-url.md) |

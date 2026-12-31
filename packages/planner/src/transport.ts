@@ -6,12 +6,13 @@ import {
   type Priority,
 } from "@doeixd/uivm-core";
 import { TRANSPORT_ROUTING, createPostFailureFrame } from "./transport-internal.js";
+import { notePayload } from "./warming-signals.js";
 
 export type { Priority };
 
 export interface BatchMutationOp {
   readonly table: string;
-  readonly op: "insert" | "update" | "delete";
+  readonly op: "insert" | "update" | "delete" | "atomic";
   readonly key: string;
   readonly row?: unknown;
   readonly baseVersion?: string | number;
@@ -28,7 +29,16 @@ export type ClientMessage =
       readonly paramEpoch?: number;
       readonly planFingerprint?: string;
       /** Empty on a source offer, otherwise an exact confirmed baseline hint. */
-      readonly projectionReuse?: { readonly source?: string; readonly revision?: string; readonly key?: string };
+      readonly projectionReuse?: {
+        readonly source?: string;
+        readonly revision?: string;
+        readonly key?: string;
+        readonly parts?: readonly {
+          readonly source: string;
+          readonly revision: string;
+          readonly fields: readonly string[];
+        }[];
+      };
       readonly priority?: Priority;
       readonly clientId?: string;
       readonly window?: {
@@ -1231,7 +1241,12 @@ export function createSseTransportHandler(
             (isPlainObj(value.projectionReuse) &&
               isOptStr(value.projectionReuse.source) &&
               isOptStr(value.projectionReuse.revision) &&
-              isOptStr(value.projectionReuse.key))) &&
+              isOptStr(value.projectionReuse.key) &&
+              (value.projectionReuse.parts === undefined ||
+                (Array.isArray(value.projectionReuse.parts) && value.projectionReuse.parts.length <= 8 &&
+                  value.projectionReuse.parts.every(p => isPlainObj(p) && typeof p.source === "string" &&
+                    typeof p.revision === "string" && Array.isArray(p.fields) && p.fields.length <= 64 &&
+                    p.fields.every((f: unknown) => typeof f === "string")))))) &&
           isOptPriority(value.priority) &&
           isOptStr(value.clientId) &&
           (value.window === undefined ||
@@ -1800,7 +1815,10 @@ export function createSseTransport(options: SseClientTransportOptions): SseClien
       lastEventId = event.lastEventId;
       if (/^\d+$/.test(event.lastEventId)) lastWatermark = maxWm(lastWatermark, BigInt(event.lastEventId));
     }
-    if (isFrameMessage(decoded)) lastWatermark = maxWm(lastWatermark, decoded.frame.watermark);
+    if (isFrameMessage(decoded)) {
+      notePayload(decoded.frame, event.data);
+      lastWatermark = maxWm(lastWatermark, decoded.frame.watermark);
+    }
     notifyAll(listeners, decoded);
   };
 

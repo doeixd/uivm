@@ -135,6 +135,7 @@ export interface TableMeta<Row extends object = any, InputRow extends object = R
   readonly customKey?: boolean;
   /** Optional optimistic concurrency version column (numeric counter auto-incremented on server, or string etag/timestamp). */
   readonly versionColumn?: string;
+  readonly atomic?: Readonly<Record<string, import("./atomic.js").AtomicInteger>>;
   /** Optional client-side ID generator for optimistic inserts (e.g. `createId`). */
   readonly defaultId?: () => string;
   /** Optional default field values (object or context-aware factory) applied before validation on insert/upsert/forms. */
@@ -181,6 +182,7 @@ export interface TableOptions<Row extends object, InputRow extends object = Row>
   readonly keyColumn?: keyof Row & string;
   /** Optional optimistic concurrency version column (integer counter or string etag/timestamp). */
   readonly versionColumn?: keyof Row & string;
+  readonly atomic?: import("./atomic.js").AtomicColumns<Row>;
   /** Optional client-side ID generator for optimistic inserts (e.g. `createId`). */
   readonly defaultId?: () => string;
   /**
@@ -270,6 +272,11 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
           }
         : (row) => String(externalGetKey(row));
   const normalizedSchema = normalizeTableSchema(options?.schema);
+  if (options?.atomic && (kind !== "server" || typeof keyOption === "function" ||
+      Object.keys(options.atomic).some(k => k === keyColumn || k === options.versionColumn || k.startsWith("$") ||
+        k === "__proto__" || k === "constructor" || k === "prototype"))) {
+    throw new TypeError("Atomic fields require non-key, non-version columns on a server table");
+  }
   if (options?.collection && (options.maxRows !== undefined || options.ttlMs !== undefined)) {
     throw new Error(
       `localTable "${name}": maxRows and ttlMs policies are only supported on UIVM-owned local tables, not borrowed external collections. Use a bounded view instead.`,
@@ -289,6 +296,7 @@ function makeTable<Row extends object, InputRow extends object, Kind extends Tab
     getKey,
     ...(typeof keyOption === "function" ? { customKey: true } : {}),
     ...(options?.versionColumn !== undefined ? { versionColumn: String(options.versionColumn) } : {}),
+    ...(options?.atomic ? { atomic: options.atomic as TableMeta["atomic"] & {} } : {}),
     ...(options?.defaultId ? { defaultId: options.defaultId } : {}),
     ...(options?.defaults !== undefined ? { defaults: options.defaults } : {}),
     ...(options?.rules ? { rules: options.rules } : {}),

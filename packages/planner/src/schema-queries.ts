@@ -1723,6 +1723,7 @@ function inactiveWarmHandle(cutId: string): PreloadHandle {
   return Object.assign(noop, {
     id: "inactive:" + cutId,
     promote: noop,
+    setPriority: noop,
     release: noop,
     pause: noop,
     resume: noop,

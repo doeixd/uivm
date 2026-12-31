@@ -1,6 +1,7 @@
 import type { ClientHydrationAccess, IvmClient } from "./client.js";
 import type { ListDetailDef } from "./list-detail.js";
 import type { PreloadHandle } from "./scheduler.js";
+import { createAdaptiveSweep, type AdaptiveMode } from "./adaptive-warming.js";
 
 export interface DetailSweepOptions {
   /** Includes the active scope. */
@@ -12,6 +13,8 @@ export interface DetailSweepOptions {
   pipeline?: number;
   /** Use measured bytes per row to size subsequent batches, up to batchSize. */
   targetBatchBytes?: number;
+  /** Estimated detail payload budget per pass, including in-flight batches. */
+  maxBytes?: number;
   settleMs: number;
   ttlMs: number;
 }
@@ -19,7 +22,7 @@ export interface DetailSweepOptions {
 /** Opt in for unwindowed, string-keyed lists with one scope and a detail
  * constrained by that same scope and primary key. Only direct children are
  * supported. Never infer scope values by enumerating routes or running loaders. */
-export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, options: DetailSweepOptions) {
+export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, options: DetailSweepOptions, warm?: AdaptiveMode) {
   const { list, detail } = definition;
   const plan = detail.plan;
   const [scopeParam] = list.plan.params;
@@ -37,7 +40,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     throw new TypeError("Detail sweep requires a scoped index and primary-key detail with direct includes");
   }
   const capacity = options.pipeline ?? 1;
-  for (const n of [options.maxScopes, options.maxRows, options.batchSize, options.ttlMs, capacity, options.targetBatchBytes ?? 1]) {
+  for (const n of [options.maxScopes, options.maxRows, options.batchSize, options.ttlMs, capacity, options.targetBatchBytes ?? 1, options.maxBytes ?? 1]) {
     if (!Number.isSafeInteger(n) || n <= 0) throw new RangeError("Expected a positive detail sweep budget");
   }
   if (!Number.isSafeInteger(options.settleMs) || options.settleMs < 0 ||
@@ -45,6 +48,9 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     throw new RangeError("Invalid detail sweep timing");
   }
   const mounts = registry, scope = scopeParam, id = idParam, group = groupParam;
+  const adaptive = warm || options.maxBytes !== undefined
+    ? createAdaptiveSweep(client, mounts, detail.name, group.key, id.key, options, warm ?? "observe")
+    : undefined;
   type Runtime = NonNullable<ReturnType<typeof mounts.get>>;
   const confirmed = (r: Runtime) => r.detailPhase() === "confirmed" && r.coverage().freshness === "live" && !r.hasMore.get();
   const matches = (r: Runtime, key: string, value: string) => {
@@ -70,7 +76,10 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       advance();
     }, Math.max(ms, cooldown - Date.now()));
   }
-  function run(view: typeof list, params: Record<string, unknown>, retry = true) {
+  function run(view: typeof list, params: Record<string, unknown>, retry = true, distances: number[] = []) {
+    const keys = params[id.key] as string[] | undefined;
+    if (adaptive && keys && keys.length > adaptive.capacity()) { remaining = 0; return; }
+    const finish = keys && adaptive?.reserve(String(params[group.key]), keys, distances);
     const handle = client.demand(view, params, {
       priority: "idle", ttlMs: options.ttlMs, reason: view === list ? "index" : "sweep",
     });
@@ -84,6 +93,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     observe(handle.status.get());
     function settle(result: Awaited<PreloadHandle["done"]>) {
       if (!jobs.delete(handle)) return;
+      finish?.(result.state === "completed", handle.status.get().bytes);
       renewAfterExpiry();
       if (result.state === "completed" && result.reason === "budget") {
         remaining = 0;
@@ -93,7 +103,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
         const retryTimer = setTimeout(() => {
           retries.delete(retryTimer);
           if (disposed) return;
-          run(view, params, false);
+          run(view, params, false, distances);
         }, 1000);
         retries.add(retryTimer);
         return;
@@ -109,6 +119,8 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   }
   function advance() {
     if (retries.size || jobs.size >= capacity) return;
+    if (adaptive?.paused()) return;
+    if (adaptive && !adaptive.capacity()) return;
     const live = [...mounts.values()];
     // Let the existing adjacent/intent policy finish its higher-priority wave.
     if (live.some(r => r.view.name === detail.name && matches(r, group.key, scopes[0]!) &&
@@ -130,30 +142,40 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
         for (const key of r.params()[id.key] ?? []) known.add(key);
       }
       let batch: string[] = [];
-      const take = (key: string | undefined) => {
+      let distances: number[] = [];
+      const take = (key: string | undefined, distance: number) => {
         if (!key || known.has(key) || jobs.size >= capacity) return;
         const token = JSON.stringify([project, key]);
         if (attempted.has(token) || remaining <= 0) return;
         attempted.add(token);
         remaining--;
         batch.push(key);
-        if (batch.length === batchSize) {
-          run(detail, { [group.key]: project, [id.key]: batch });
+        distances.push(distance);
+        if (batch.length >= Math.min(batchSize, adaptive?.capacity() ?? Infinity)) {
+          run(detail, { [group.key]: project, [id.key]: batch }, true, distances);
           batch = [];
+          distances = [];
+          if (adaptive && !adaptive.capacity()) remaining = 0;
         }
       };
-      for (let i = 0; i < keys.length && remaining > 0; i++) {
-        if (at < 0) take(keys[i]);
-        else if (i) { take(keys[at - i]); take(keys[at + i]); }
+      const ranges = at > -1 && adaptive?.farFirst() ? [[1, 4], [13, keys.length], [4, 13]] as const : [[0, keys.length]] as const;
+      for (const [lo, hi] of ranges) for (let i = lo; i < hi && remaining > 0; i++) {
+        if (at < 0) take(keys[i], -1);
+        else if (i) { take(keys[at - i], i); take(keys[at + i], i); }
         if (jobs.size >= capacity) return;
       }
-      if (batch.length) return run(detail, { [group.key]: project, [id.key]: batch });
+      if (batch.length) return run(detail, { [group.key]: project, [id.key]: batch }, true, distances);
       if ([...jobs.values()].includes(project)) return;
     }
   }
   // A cancelled or failed adjacent read may never deliver a frame.
   const wake = (r: Runtime) => { if (r.view === detail) schedule(50); };
   access.terminal.add(wake);
+  const resume = () => { if (active && !adaptive?.paused()) schedule(0); };
+  const doc = adaptive && typeof document !== "undefined" ? document : undefined;
+  const connection = adaptive && typeof navigator !== "undefined" ? (navigator as Navigator & { connection?: EventTarget }).connection : undefined;
+  doc?.addEventListener("visibilitychange", resume);
+  connection?.addEventListener?.("change", resume);
   const off = client.subscribeEvents(event => {
     if (event.type === "cut:frame" && (event.view === list.name || event.view === detail.name)) schedule(50);
     if (event.type === "session:reset") {
@@ -180,16 +202,17 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     renewal = setTimeout(() => {
       attempted.clear();
       indexes.clear();
-      remaining = options.maxRows;
       start();
     }, options.ttlMs);
   }
   function start() {
     if (disposed || !active) return;
+    remaining = adaptive?.begin() ?? options.maxRows;
     schedule(options.settleMs);
     renewAfterExpiry();
   }
   return {
+    inspect: () => adaptive?.snapshot(),
     update(project: string, key: string, available: readonly string[]) {
       const next = [...new Set([project, ...available])].slice(0, options.maxScopes);
       const token = JSON.stringify([next, key]);
@@ -205,6 +228,14 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       reset();
       start();
     },
-    dispose() { disposed = true; access.terminal.delete(wake); off(); reset(); },
+    dispose() {
+      disposed = true;
+      doc?.removeEventListener("visibilitychange", resume);
+      connection?.removeEventListener?.("change", resume);
+      adaptive?.dispose();
+      access.terminal.delete(wake);
+      off();
+      reset();
+    },
   };
 }

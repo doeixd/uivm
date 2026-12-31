@@ -71,6 +71,7 @@ export interface DevtoolsCutSnapshot {
   readonly hasMore?: boolean;
   readonly freshness?: string;
   readonly role?: string;
+  readonly demand?: { readonly owners: number; readonly visible: number; readonly priority: string };
   readonly error?: unknown;
   readonly waiting?: boolean;
   readonly loading?: boolean;
@@ -242,11 +243,21 @@ export interface DevtoolsInspectSnapshot {
   readonly activeCuts: readonly DevtoolsCutSnapshot[];
   readonly derivedViews?: readonly DevtoolsDerivedSnapshot[];
   readonly pendingMutations: readonly DevtoolsPendingWrite[];
+  readonly atomicOperations?: readonly {
+    operationId: string; state: string; createdAt: number; expiresAt: number;
+    retryable: boolean; affectedRows: number;
+  }[];
   readonly pendingActions?: readonly DevtoolsPendingWrite[];
   readonly localTables: Readonly<Record<string, number>>;
   readonly localTableDetails?: readonly DevtoolsLocalTableDetail[];
   readonly preloadCount: number;
   readonly scheduler?: DevtoolsSchedulerSnapshot;
+  readonly warming?: readonly {
+    view: string; mode: string; reason: string; limit: number; proposed: number;
+    hits: number; visits: number; hovers: number; conversions: number;
+    payloadBytes: number; reserved: number; remainingBytes?: number; bytesPerRow: number;
+    buckets: Record<string, { samples: number; used: number }>;
+  }[];
   /** Last observed metadata only. Inspecting must never read through a resolver. */
   readonly listDetails?: {
     readonly resolvers: readonly {
@@ -564,8 +575,8 @@ const matchEvFilter = (ev: DevtoolsClientEvent, f: EventFilter) =>
 
 function tabFingerprint(s: DevtoolsInspectSnapshot, t: TabKey, navs?: readonly DevtoolsNavigationRecord[]): string {
   const data = t === "cuts" ? [s.activeCuts, s.derivedViews]
-    : t === "scheduler" ? [s.activeCuts.map(c => c.view), s.scheduler, s.listDetails, navs]
-    : [getPendingWrites(s), s.localTableDetails ?? s.localTables];
+    : t === "scheduler" ? [s.activeCuts.map(c => c.view), s.scheduler, s.warming, s.listDetails, navs]
+    : [getPendingWrites(s), s.atomicOperations, s.localTableDetails ?? s.localTables];
   // Compare all records, even when there are more than the trace export limit.
   return JSON.stringify(redactTraceValue([s.lastWatermark, s.status, s.preloadCount, data], {
     maxArrayLength: Number.MAX_SAFE_INTEGER, maxStringLength: Number.MAX_SAFE_INTEGER, maxDepth: 12,
@@ -1116,6 +1127,7 @@ export function mountDevtools(
                   c.plan.placement !== "local" && ["Server", describeHalf(c.plan.server, c.plan.serverAggregate) ?? "All rows"],
                   (c.plan.placement !== "server" || Boolean(cli)) && ["Browser", cli ?? "All rows"],
                   c.role && ["Role", c.role],
+                  c.demand && ["Demand", `${c.demand.priority} · ${c.demand.visible}/${c.demand.owners} visible`],
                   (c.stats.mirrorRows > 0 || c.stats.nestedEntries > 0) && ["Cached", `${c.stats.mirrorRows} mirror · ${c.stats.nestedEntries} nested`],
                 ]),
               ];
@@ -1182,6 +1194,21 @@ export function mountDevtools(
         ], { "data-uivm-devtools-scheduler-summary": "true" }));
       }
 
+      for (const w of snapshot.warming ?? []) {
+        append(frag, [sec(w.view, w.mode), div("u-st", [
+          div("u-dm", w.reason),
+          kvGrid([
+            ["Lookahead", w.limit + (w.mode === "observe" ? " (suggested " + w.proposed + ")" : "")],
+            ["Warm visits", w.hits + " / " + w.visits],
+            ["Hover conversions", w.conversions + " / " + w.hovers],
+            ["SSE payload", w.payloadBytes ? fmtBytes(w.payloadBytes) : "Unmeasured"],
+            ["Est. per row", fmtBytes(w.bytesPerRow)],
+            ["Reserved", fmtBytes(w.reserved)],
+            w.remainingBytes !== undefined && ["Remaining", fmtBytes(w.remainingBytes)],
+            ["Unused on eviction", String(Object.values(w.buckets).reduce((n, b) => n + b.samples - b.used, 0))],
+          ]),
+        ], { "data-uivm-warming": w.mode })]);
+      }
       const details = snapshot.listDetails;
       if (details) {
         const leases = details.bindings.flatMap(b => b.leases);
@@ -1303,6 +1330,19 @@ export function mountDevtools(
             );
           })),
           (queued > writes.length || (!writes.length && pend > 0)) && div("u-wn u-nt", queued > writes.length ? `${plural(queued, "write")} queued offline.` : `${plural(pend, "write")} in flight.`),
+        ],
+        !!s.atomicOperations?.length && [
+          sec("Atomic operations", String(s.atomicOperations.length)),
+          div("uvdt-list", s.atomicOperations.map(op => card(
+            "atomic:" + op.operationId, sp("u-m", op.operationId.slice(-12)), op.state,
+            op.state === "rejected" ? "u-er" : op.state === "uncertain" || op.state === "pending" ? "u-wn" : "u-ok",
+            [plural(op.affectedRows, "row"), op.retryable ? "Retry with same ID" : "No retry"],
+            () => kvGrid([
+              ["Operation ID", op.operationId],
+              ["Created", new Date(op.createdAt).toISOString()],
+              ["Replay until", new Date(op.expiresAt).toISOString()],
+            ]),
+          )), { "data-uivm-atomic-operations": "true" }),
         ],
         sec(`Local data (${locals.length})`),
         !locals.length ? div("u-em", "No local data.") : div("uvdt-list", locals.map((t) => {

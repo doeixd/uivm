@@ -93,6 +93,8 @@ export interface PreloadHandle {
   pause(): void;
   /** Raise this consumer's priority without creating a second job. */
   promote(priority?: Priority): void;
+  /** Change either direction. The highest active owner still wins. */
+  setPriority(priority: Priority): void;
   /** Release this consumer only. Other owners retain their interest. */
   release(): void;
   resume(): void;
@@ -176,6 +178,7 @@ export interface SchedulerTraceEntry {
     | "suspended"
     | "resumed"
     | "promoted"
+    | "demoted"
     | "completed"
     | "cancelled"
     | "failed"
@@ -440,6 +443,7 @@ const NO_WIN = `Server does not support "${SCHEDULED_WINDOWS_CAPABILITY}".`;
 const REASONS = new Set<string>(["manual", "foreground", "offline", "hidden", "budget", "backpressure", "capability"]);
 
 export interface PreloadScheduler {
+  navigating(): boolean;
   readonly generation: number;
   readonly parkedCount: number;
   isUnadoptedWarmCut(cutId: string): boolean;
@@ -650,6 +654,9 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
 
   const blockPrio = (prio: Priority, ret?: number): WarmReason | undefined => {
     if (!host.isOnline()) return "offline";
+    // A hover can have foreground priority while still being speculative.
+    // Critical destination work and explicit dependencies must remain runnable.
+    if (prio === "user-visible" && isHidden() && !activeWpHold()) return "hidden";
     if (isForegroundPriority(prio)) return undefined;
     if (holds.size > 0 || resT !== undefined) return "foreground";
     if (isHidden()) return "hidden";
@@ -740,11 +747,10 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     let best: Priority | undefined;
     for (const j of c.jobs) if (!j.done && !j.paused) best = best ? maxPriority(best, j.ePrio) : j.ePrio;
     if (!best) return;
-    const prev = c.prio;
     c.prio = best;
     if (c.idleH && priorityRank(best) > 0) clrIdle(c);
     if (c.brw && c.fl) c.rt?.promotePendingWindow?.(best);
-    if (c.rt && !c.prom && !c.brw && best !== c.sPrio && (!c.fl || priorityRank(best) > priorityRank(c.sPrio ?? prev))) {
+    if (c.rt && !c.prom && !c.brw && best !== c.sPrio) {
       c.rt.sendPriority(best);
       c.sPrio = best;
     }
@@ -1149,6 +1155,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       status: createLiveValue<WarmStatus>(() => st, () => () => {}),
       pause() {},
       promote() {},
+      setPriority() {},
       release() {},
       resume() {},
       cancel() {},
@@ -1229,17 +1236,22 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       return rawDone;
     });
     const cancelFn = (rsn = "manual") => cancelJob(j, rsn);
+    const setPriority = (priority: Priority) => {
+      if (j.done || priority === j.ePrio) return;
+      const raised = priorityRank(priority) > priorityRank(j.ePrio);
+      j.ePrio = priority;
+      j.pRsn = "explicit-demand";
+      recompPrio(j.cut);
+      traceJob(j, raised ? "promoted" : "demoted", j.pRsn);
+      schedPump();
+    };
     const handle: PreloadHandle = Object.assign(() => cancelFn("manual"), {
       id,
       status: statusLive,
       promote: (priority: Priority = "user-visible") => {
-        if (j.done || priorityRank(priority) <= priorityRank(j.ePrio)) return;
-        j.ePrio = priority;
-        j.pRsn = "explicit-demand";
-        recompPrio(j.cut);
-        traceJob(j, "promoted", j.pRsn);
-        schedPump();
+        if (priorityRank(priority) > priorityRank(j.ePrio)) setPriority(priority);
       },
+      setPriority,
       release: () => cancelFn("released"),
       pause: () => {
         if (j.done || j.paused) return;
@@ -1384,6 +1396,10 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   }
 
   return {
+    navigating() {
+      for (const h of holds.values()) if (h.prio === "critical" && (h.wp || h.rsn === "navigation")) return true;
+      return false;
+    },
     get generation() { return gen; },
     get parkedCount() { return parked.size; },
     isUnadoptedWarmCut(cutId) {

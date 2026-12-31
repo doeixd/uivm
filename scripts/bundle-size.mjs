@@ -34,16 +34,16 @@ const targets = [
     name: "@doeixd/uivm/client (full barrel)",
     entry: fromRoot("packages/planner/dist/client-entry.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    // Full client includes the coverage index and scoped demand batching.
-    maxGzipKb: 100.5,
+    // Includes atomic transactions, optimistic overlays and shared demand owners.
+    maxGzipKb: 104,
   },
   {
     name: "@doeixd/uivm/client (tree-shaken)",
     virtualCode: `export { table, defineView, createClient } from ${JSON.stringify(fromRoot("packages/planner/dist/client-entry.js"))};`,
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
     excludeWarming: true,
-    // Keep the route hierarchy, sweeps and storage adapters out of this build.
-    maxGzipKb: 50,
+    // Mutation settlement and priority changes are part of createClient.
+    maxGzipKb: 53,
   },
   {
     name: "@doeixd/uivm/rpc (own code)",
@@ -55,14 +55,14 @@ const targets = [
     name: "@doeixd/uivm/devtools (own code)",
     entry: fromRoot("packages/dom/dist/devtools.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    // Includes dependency drill-down and navigation timing summaries.
-    maxGzipKb: 23.75,
+    // Includes atomic outcomes and adaptive decision summaries.
+    maxGzipKb: 24.25,
   },
   {
     name: "@doeixd/uivm/router (full barrel)",
     entry: fromRoot("packages/planner/dist/router.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 34,
+    maxGzipKb: 34.25,
   },
   {
     name: "@doeixd/uivm/router (tree-shaken)",
@@ -74,7 +74,8 @@ const targets = [
     name: "@doeixd/uivm/warming (own code)",
     entry: fromRoot("packages/uivm/dist/warming.js"),
     external: [],
-    maxGzipKb: 3,
+    // Observation, estimated reservations and adaptive ranking are optional.
+    maxGzipKb: 5.25,
   },
   {
     name: "@doeixd/uivm/persistence (own code)",
@@ -86,7 +87,7 @@ const targets = [
     name: "@doeixd/uivm/solid (own code)",
     entry: fromRoot("packages/dom/dist/solid.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 12.5,
+    maxGzipKb: 13,
   },
   {
     name: "@doeixd/uivm/solid-router (own code)",
@@ -142,8 +143,8 @@ async function measureTarget(target) {
   const outputs = Array.isArray(result) ? result : [result];
   const chunk = outputs[0].output.find((o) => o.type === "chunk");
   if (target.excludeWarming && Object.entries(chunk.modules).some(([path, info]) =>
-    /(?:list-detail-warming|navigation-warming|detail-sweep|route-deltas|route-storage)\.js$/.test(path) && info.renderedLength > 0)) {
-    throw new Error("The base client pulled in optional navigation or storage modules");
+    /(?:list-detail-warming|navigation-warming|detail-sweep|adaptive-warming|projection-composition|atomic-server|atomic-store|route-deltas|route-storage)\.js$/.test(path) && info.renderedLength > 0)) {
+    throw new Error("The base client pulled in an optional warming, projection, server or storage module");
   }
   const code = Buffer.from(chunk.code, "utf8");
   const gzip = gzipSync(code, { level: 9 });

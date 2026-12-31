@@ -1761,6 +1761,8 @@ The [Solid Router JSX source](examples/solid-router-starter/src/app.tsx) is desi
 
 ## API reference
 
+On `main` after v0.9.0, see [atomic integer writes](docs/atomic-mutations.md), [component demand](docs/component-demand.md), [combining projections](docs/projection-composition.md), and [adaptive warming](docs/navigation-warming.md#tune-speculative-detail-loading).
+
 Start with `@doeixd/uivm/client` for data, `@doeixd/uivm/server` for server work, and `@doeixd/uivm/solid` for JSX or `@doeixd/uivm/dom` for plain TypeScript. Import additional modules as you need them.
 
 <details>

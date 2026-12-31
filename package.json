@@ -20,6 +20,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "bench": "npm run build && node scripts/bench.mjs",
+    "bench:atomic": "npm run build && node scripts/bench-atomic.mjs",
     "check": "npm run build && npm test",
     "docs:check": "npm run build && node scripts/check-docs.mjs",
     "docs:sync": "node scripts/check-docs.mjs --sync-readme",

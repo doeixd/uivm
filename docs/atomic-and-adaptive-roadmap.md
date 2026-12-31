@@ -1,6 +1,6 @@
 # Atomic writes, automatic demand, and reusable reads
 
-**Proposed roadmap after v0.9.0.** The examples below describe intended APIs. Start with [RFC #3](https://github.com/doeixd/uivm/issues/3). Ship each capability independently so an application can adopt atomic writes without changing how it loads a page.
+**Roadmap after v0.9.0.** See [RFC #3](https://github.com/doeixd/uivm/issues/3). The first implementation covers [atomic integers](atomic-mutations.md), [component demand](component-demand.md), [projection composition](projection-composition.md) and [adaptive sweeps](navigation-warming.md#tune-speculative-detail-loading). Those guides describe current support. The gates below also include longer-term targets, especially multi-authority recovery and default rollout.
 
 | Order | Developer-visible outcome | Dependency |
 | --- | --- | --- |
@@ -17,15 +17,11 @@ The existing ordered mutation path and recent acknowledgement cache in [server.t
 
 ```ts
 const db = defineDb({
-  counters: server<{ id: string, count: number }>({
-    key: "id",
-    atomic: {
-      count: atomic.integer({ min: 0, max: 1_000_000, maxStep: 10, writes: "atomic-only" }),
-    },
-  }),
+  counters: server<{ id: string, count: number }>({ key: "id" })
+    .withAtomic({ count: atomic.integer({ min: 0, max: 1_000_000, maxStep: 10 }) }),
 })
 
-// Proposed primitive behind counter.increment("count")
+// Primitive behind client.db.counters.increment("global", "count")
 const tx = client.tx.atomic(db.tables.counters, "global", {
   count: atomic.add(1),
 })
