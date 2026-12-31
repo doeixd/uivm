@@ -1,4 +1,5 @@
 import { createPulseControlFetch } from "./control-fetch.js";
+import { persistRouteData } from "@doeixd/uivm/router";
 import { orderedControl, demoClientId } from "./services.js";
 import { createBrowserClient } from "@doeixd/uivm/client";
 import { hydrate, type MountHandle } from "@doeixd/uivm/dom";
@@ -35,6 +36,15 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     },
   });
   const { client, router, ssrExtra, setOnline } = browser;
+  // Only public reads. Keep viewer-specific state and optimistic writes out.
+  const reload = persistRouteData(client, {
+    key: `pulse:reload:v1:${pulseClientId}`,
+    storage: "session",
+    views: ["allProjects", "activeProject", "projectStats", "projectIssues",
+      "issueCommentCounts", "projectIssueIndex", "issueDetail"],
+    includeWarm: true,
+    restore: !browser.ssr,
+  });
   const warming = createIssueWarmingCoordinator(client, router);
 
   // Sync initial pre-paint theme attribute, SSR role, and artificial API delay
@@ -166,6 +176,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
 
   import.meta.hot?.dispose(() => {
     disposed = true;
+    reload.dispose();
     dtThemeUnsub?.();
     dtDispose?.();
     appHandle?.unmount();

@@ -1,8 +1,6 @@
 import { untrack } from "solid-js";
 import type { IvmClient, PreloadHandle } from "@doeixd/uivm/client";
-import {
-  activeProjectView, issueCommentCountsView, projectIssueIndexView, projectIssuesView, projectStatsView,
-} from "../shared/views.js";
+import { pulseHierarchy, pulseRoutes } from "../shared/routes.js";
 import type { PulseRouter } from "./services.js";
 
 interface Navigation {
@@ -12,7 +10,39 @@ interface Navigation {
 
 // Six small project reads plus one shared count query fit in the same wave.
 // Detail threads still have their own two-slot budget in issue-navigation.ts.
-const projectLimit = 3;
+const projectLimit = pulseHierarchy.sidebarLimit;
+
+interface Branch {
+  readonly id: string;
+  readonly views?: readonly { name: string; plan: { params: readonly { column: string }[] } }[];
+  readonly children?: readonly Branch[];
+}
+const branches = new Map<string, Branch>();
+function indexRoutes(routes: readonly Branch[]) {
+  for (const route of routes) {
+    branches.set(route.id, route);
+    if (route.children) indexRoutes(route.children);
+  }
+}
+indexRoutes(pulseRoutes);
+
+const nextRoutes: Readonly<Record<string, readonly string[]>> = pulseHierarchy.next;
+function eligibleReads(destinations: readonly string[]) {
+  const shared = new Set<string>(), scoped = new Set<string>();
+  for (const id of destinations) {
+    for (const view of branches.get(id)?.views ?? []) {
+      // The sidebar supplies only projectId. An issueId (or any other
+      // unknown parameter) must come from the list/detail intent policy.
+      const params = view.plan.params;
+      if (!params.length) shared.add(view.name);
+      else if (params.every(p => p.column === "projectId")) scoped.add(view.name);
+    }
+  }
+  return { shared, scoped };
+}
+const sidebar = eligibleReads(pulseHierarchy.sidebar);
+const next = new Map(Object.entries(nextRoutes).map(([id, destinations]) => [id, eligibleReads(destinations)]));
+
 export const pulseScheduler = {
   cache: { maxViews: 64, maxBytes: 8 * 1024 * 1024, eviction: "lru" },
   background: {
@@ -38,7 +68,7 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
     const ids = projects().slice(0, projectLimit);
     if (disposed || timer || match.notFound) return;
     const required = new Set(match.chain.flatMap(layer => layer.route.views ?? []).map(view => view.name));
-    const current = match.id === "overview" ? undefined : match.params.projectId;
+    const current = match.chain.some(layer => layer.route.path.includes(":projectId")) ? match.params.projectId : undefined;
     const wanted = new Set<string>();
     function warm(view: string, projectId?: string) {
       const key = JSON.stringify([view, projectId]);
@@ -65,20 +95,17 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
         // A speculative read must not take down the current route. Retry on the next change.
       }
     }
-    // The URL is known before the sidebar arrives. Start the active branch first.
+    // Schedule all ready groups together. Shared queries never fan out
+    // per project. The active URL can get ahead of sidebar discovery.
+    const child = next.get(match.id);
     if (current) {
-      warm(activeProjectView.name, current);
-      warm(projectIssuesView.name, current);
-      if (required.has(projectIssuesView.name) || required.has(projectIssueIndexView.name)) {
-        warm(projectIssueIndexView.name, current);
-      }
+      for (const view of sidebar.scoped) warm(view, current);
+      for (const view of child?.scoped ?? []) warm(view, current);
     }
-    warm(projectStatsView.name);
-    warm(issueCommentCountsView.name);
+    for (const view of sidebar.shared) warm(view);
+    for (const view of child?.shared ?? []) warm(view);
     for (const id of ids) {
-      if (id === current) continue;
-      warm(activeProjectView.name, id);
-      warm(projectIssuesView.name, id);
+      if (id !== current) for (const view of sidebar.scoped) warm(view, id);
     }
     // Required keys stay wanted through lazy route adoption. An obsolete
     // index or a removed sidebar project should release its pending work.

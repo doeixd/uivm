@@ -215,6 +215,31 @@ export const clientRouterDef = sharedRouterDef.withSurfaces(
 
 ---
 
+### Restoring data after a reload
+
+Install the optional mirror before mounting any surfaces. Pick a small set of public, JSON-compatible views. Mirror data can include server columns used by the client query even when the UI hides those columns.
+
+```ts
+import { persistRouteData } from "@doeixd/uivm/router";
+
+const cache = persistRouteData(browser.client, {
+  key: `tracker:v2:${workspaceId}:${viewerId}`,
+  storage: "session",
+  views: ["projectIssues", "issueDetail"],
+  includeWarm: true,
+  restore: !browser.ssr,
+  ttlMs: 120_000,
+});
+
+// When tearing down the app
+cache.dispose();
+```
+
+- `"session"` uses sessionStorage. `"device"` uses localStorage. A custom synchronous `StorageLike` supplies `getItem`, `setItem`, and optionally `removeItem`. For asynchronous stores, use `captureRouteData` and `restoreRouteData` with your own I/O and expiry handling.
+- Use a versioned key per account, authorization scope and schema. Avoid sensitive data. The browser can edit stored previews. Live subscriptions still revalidate every mount. A matching preview can make `loading()` false while `coverage().freshness` is still `"warming"`.
+- Writes coalesce for 750 ms by default and flush on pagehide. The default size limit is 524,288 characters. `cache.flush()` saves immediately. `cache.clear()` removes the snapshot and pending restores. Session resets and outgoing mutations or actions invalidate the stored snapshot. Dispose the adapter when changing identities and install a new one with the correct key.
+- Only confirmed query data is eligible. Expanded lists restore their declared initial window. The live cache, offline mutation queue and local draft persistence each have separate lifetimes.
+
 ## 3. Unified Route Contracts (`route()`, `routeFragment()`, `defineContractRouter()`)
 
 Declare shared route data requirements, staged DAG fragments, actions, local state, SSR gating modifiers, and optional browser surfaces in one composable contract (`@doeixd/uivm/router` & `@doeixd/uivm/client`):

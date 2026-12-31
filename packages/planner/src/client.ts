@@ -2937,6 +2937,7 @@ interface ManagedMountController {
 }
 
 export interface ClientHydrationAccess {
+  readonly mounts: ReadonlyMap<string, MountRuntime>;
   readonly knownServerTables: ReadonlySet<string>;
   seed(watermark: bigint, tables: Record<string, readonly AnyRow[]>): void;
   snapshot(): { readonly watermark: bigint; readonly tables: Record<string, ReadonlyArray<AnyRow>> };
@@ -3194,6 +3195,7 @@ class ClientRuntime implements IvmClient {
     this.tx = this.#makeTx();
 
     const access: ClientHydrationAccess = {
+      mounts: this.mounts,
       knownServerTables: this.#_srvT,
       seed: (watermark, tables) => this.#seedHydration(watermark, tables),
       snapshot: () => this.#snapshotHydration(),

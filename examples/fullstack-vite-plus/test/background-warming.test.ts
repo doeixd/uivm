@@ -10,6 +10,7 @@ import {
   type Transport,
 } from "@doeixd/uivm/client";
 import { delayTransport, offline, pipeTransport } from "@doeixd/uivm/pipeline";
+import { persistRouteData, type RouteDataCacheOptions } from "@doeixd/uivm/router";
 import { createPulseLatency } from "../src/shared/latency.js";
 import { createPulseControlFetch } from "../src/client/control-fetch.js";
 import { orderedControl } from "../src/client/services.js";
@@ -128,7 +129,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     }
   });
 
-  function setup(initialUrl = "/projects/p-core/issues", hold?: ControlledTransport["holdPredicate"]) {
+  function setup(initialUrl = "/projects/p-core/issues", hold?: ControlledTransport["holdPredicate"], cache?: RouteDataCacheOptions) {
     const dir = mkdtempSync(join(tmpdir(), "uivm-pulse-warm-"));
     dirs.push(dir);
     const runtime = createPulseRuntime({ dbPath: join(dir, "pulse.sqlite") });
@@ -141,6 +142,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
       persist: false,
       scheduler: pulseScheduler,
     });
+    const mirror = cache && persistRouteData(client, cache);
     const urlAdapter = createMemoryUrlAdapter(initialUrl);
     const router = createPulseRouter(client, undefined, urlAdapter);
     const warming: IssueWarmingCoordinator = createIssueWarmingCoordinator(client, router);
@@ -155,6 +157,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     );
 
     const dispose = () => {
+      mirror?.dispose();
       handle.unmount();
       warming.dispose();
       router.dispose();
@@ -164,7 +167,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     };
     cleanups.push(dispose);
 
-    return { runtime, transport, client, router, warming, urlAdapter, container, dispose };
+    return { runtime, transport, client, router, warming, urlAdapter, container, dispose, mirror };
   }
 
   type Env = ReturnType<typeof setup>;
@@ -177,6 +180,36 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     env.transport.holdPredicate = undefined;
     env.transport.flushAll();
   };
+
+  it.each(["session", "device"] as const)("restores detail, comments and index independently from %s storage", async storage => {
+    const key = "pulse:reload:test";
+    const cache = { key, storage, views: ["allProjects", "issueDetail", "projectIssueIndex"] };
+    const url = "/projects/p-core/issues/solid-5798";
+    const store = storage === "session" ? sessionStorage : localStorage;
+    store.removeItem(key);
+    try {
+      const first = setup(url, undefined, cache);
+      const title = (env: Env) => env.container.querySelector<HTMLTextAreaElement>("[data-detail-title]")?.value;
+      await waitFor(() => first.container.querySelectorAll("[data-comment-id]").length === 2 &&
+        !!first.container.querySelector("[data-issue-stepper]"));
+      first.mirror!.flush();
+      first.mirror!.dispose();
+      const second = setup(url, () => true, cache);
+      await waitFor(() => !!second.container.querySelector("[data-comment-input]"));
+      expect(title(second)).toBe(title(first));
+      expect(second.container.querySelectorAll("[data-comment-id]")).toHaveLength(2);
+      expect(second.container.querySelector("[data-issue-stepper]")?.textContent).toContain("1 / 299");
+      const reads = subscriptions(second, "issueDetail");
+      expect(reads.filter(m => Object.values(m.params).some(v => v.includes("solid-5798")))).toHaveLength(1);
+      expect(reads.filter(m => m.priority === "user-visible")).toHaveLength(2);
+      await waitFor(() => second.transport.heldServerFrames.length > 0);
+      release(second);
+      await waitFor(() => second.client.inspect().activeCuts.some(c => c.view === "issueDetail" && c.freshness === "live"));
+      expect(second.container.querySelectorAll("[data-comment-id]")).toHaveLength(2);
+      second.client.resetSession();
+      expect(store.getItem(key)).toBeNull();
+    } finally { store.removeItem(key); }
+  });
 
   it("queues the workspace in one wave, promotes an interrupted list, and never waits for other projects", async () => {
     const env = setup("/", holdWarm);

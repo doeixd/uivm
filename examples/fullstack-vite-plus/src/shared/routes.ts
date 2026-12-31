@@ -4,7 +4,7 @@
  * - Browser client (`src/client/router.ts` -> `pulseRouterDef.withSurfaces(...)`)
  */
 import { defineUrlState, urlParam } from "@doeixd/uivm/client";
-import { defineRoute, defineRouter } from "@doeixd/uivm/router";
+import { defineRoute, defineRouter, type RouteIdOf } from "@doeixd/uivm/router";
 import { priorities, statuses } from "../db/schema.js";
 import { filters } from "./tables.js";
 import {
@@ -76,6 +76,22 @@ export const pulseRoutes = [
     ],
   }),
 ] as const;
+
+// Only name destinations and the source of their IDs. The matched route
+// always owns its required reads. Never execute a loader to discover IDs.
+type PulseRouteId = RouteIdOf<typeof pulseRoutes>;
+export const pulseHierarchy = {
+  sidebarLimit: 3,
+  sidebar: ["project", "issues"],
+  next: {
+    projectIndex: ["issueDetail"],
+    issues: ["issueDetail"],
+  },
+} as const satisfies {
+  sidebarLimit: number;
+  sidebar: readonly PulseRouteId[];
+  next: Partial<Record<PulseRouteId, readonly PulseRouteId[]>>;
+};
 
 export const pulseRouterDef = defineRouter({
   routes: pulseRoutes,

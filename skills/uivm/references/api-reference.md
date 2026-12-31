@@ -13,7 +13,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/dom](#doeixduivmdom) | 268 | Typed `h` elements, keyed lists, forms, templates, and hydration |
 | [@doeixd/uivm/solid](#doeixduivmsolid) | 41 | Solid 2 providers, `useView`, `useSurface`, and forms |
 | [@doeixd/uivm/solid-router](#doeixduivmsolid-router) | 31 | Solid Router integration and route contracts |
-| [@doeixd/uivm/router](#doeixduivmrouter) | 128 | Nested routes, transitions, prefetching, and history |
+| [@doeixd/uivm/router](#doeixduivmrouter) | 133 | Nested routes, transitions, prefetching, and history |
 | [@doeixd/uivm/ssr](#doeixduivmssr) | 21 | HTML and head rendering, streaming, and template injection |
 | [@doeixd/uivm/vite](#doeixduivmvite) | 31 | Vite plugin, hot reload, and development server integration |
 | [@doeixd/uivm/compiler](#doeixduivmcompiler) | 69 | Static analysis, query optimization, diagnostics, and CLI |
@@ -1295,6 +1295,16 @@ Solid Router integration and route contracts.
 Nested routes, transitions, prefetching, and history.
 
 - Shared with [@doeixd/uivm/dom](#doeixduivmdom) — `HeadDescriptor`, `HeadLinkTag`, `HeadMetaTag`
+
+### Confirmed route data
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `persistRouteData` | **function** · `(client, options) => { flush, clear, dispose }` | Restore matching public data before mounting, then mirror confirmed frames through a [storage adapter](routing-bfcache-url.md#restoring-data-after-a-reload). |
+| `RouteDataCacheOptions` | **interface** | Storage key, adapter, permitted view names, warm data, restore flag, expiry, size limit and write delay. |
+| `captureRouteData` | **function** · `(client, { views, includeWarm? }) => RouteDataEntry[]` | Capture live server projections and initial pagination windows for selected views. |
+| `restoreRouteData` | **function** · `(client, entries) => () => void` | Seed future mounts by view and parameters until their first real frame. Returns a cleanup function. |
+| `RouteDataEntry` | **interface** | View name, canonical parameters, confirmed mirror tables and pagination flag. |
 
 ### Unified Route Contracts & Staged Fragments
 

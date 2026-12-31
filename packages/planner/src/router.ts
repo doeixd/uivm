@@ -23,6 +23,7 @@ import {
   type DerivedValueDef,
 } from "./derived.js";
 import { dehydrateCut, type ConfirmedSnapshot } from "./hydrate.js";
+export { captureRouteData, restoreRouteData, persistRouteData, type RouteDataEntry, type RouteDataCacheOptions } from "./route-data.js";
 import type { Params } from "./plan.js";
 import {
   getSingletonMeta,
