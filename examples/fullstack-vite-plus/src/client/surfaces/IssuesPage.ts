@@ -697,9 +697,41 @@ export const IssuesPage = defineSurface(
       prefetchMoreIssues(25, "background");
     });
 
-    if (typeof window !== "undefined" && window.matchMedia?.("(hover: none)").matches) {
-      effect(() => nav.visible(req.views.projectIssues.loading() ? [] : req.views.issues.rows.keys().slice(0, 6)));
-    }
+    // Heavy controls mount ahead of scrolling. Detail requests only follow
+    // rows actually on screen, including the first eagerly rendered page.
+    const visibleRows = new Map<Element, string>();
+    let viewportDisposed = false;
+    let pendingVisibility = false;
+    const reportVisible = () => {
+      if (pendingVisibility || viewportDisposed) return;
+      pendingVisibility = true;
+      queueMicrotask(() => {
+        pendingVisibility = false;
+        if (!viewportDisposed) nav.visible([...visibleRows.values()]);
+      });
+    };
+    const viewport = req.services.warming.enabled && issueNavigation.warm &&
+      typeof IntersectionObserver !== "undefined" ? new IntersectionObserver(entries => {
+        if (viewportDisposed) return;
+        for (const { target, isIntersecting } of entries) {
+          const id = (target as HTMLElement).dataset.issueRow;
+          if (isIntersecting && id && target.isConnected) visibleRows.set(target, id);
+          else visibleRows.delete(target);
+        }
+        reportVisible();
+      }) : undefined;
+    const observeRow = (el: HTMLLIElement) => {
+      viewport?.observe(el);
+      return () => {
+        viewport?.unobserve(el);
+        if (visibleRows.delete(el)) reportVisible();
+      };
+    };
+    onCleanup(() => {
+      viewportDisposed = true;
+      viewport?.disconnect();
+      visibleRows.clear();
+    });
 
     return h.div({ class: "page" },
       // Compact page heading with live project name & exact server total vs loaded window!
@@ -922,6 +954,7 @@ export const IssuesPage = defineSurface(
         itemAttrs: (id, entry) => {
           return {
             "data-issue-row": id,
+            ...(viewport ? { ref: observeRow } : {}),
             "data-kb-focused": () => (isRowFocused(id) ? "true" : "false"),
             class: () => {
               const e = entry();

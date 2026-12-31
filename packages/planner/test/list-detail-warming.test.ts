@@ -103,6 +103,29 @@ describe("list/detail policy", () => {
     expect(evaluateWarmPolicy(policy, { order, now: 0, active: "x" }).requests).toEqual([]);
   });
 
+  it("settles visible rows, keeps overlapping work, and lets focus preempt speculation", async () => {
+    const { nav, handles, preload } = setup({
+      detail: { viewport: { settleMs: 500 }, focus: true }, budget: { concurrent: 2 },
+    });
+    nav.visible(["f"]);
+    await vi.advanceTimersByTimeAsync(499);
+    nav.visible(["a", "b"]);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(preload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(preload).toHaveBeenCalledTimes(2);
+    expect(nav.inspect().leases.map(l => l.priority)).toEqual(["background", "background"]);
+    nav.visible(["b", "c"]);
+    expect(handles[0]!.cancel).toHaveBeenCalledWith("obsolete");
+    expect(handles[1]!.cancel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(preload).toHaveBeenCalledTimes(3);
+    nav.intent("d", "focus");
+    expect(preload).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ issueId: "d" }),
+      expect.objectContaining({ priority: "user-visible" }));
+    nav.dispose();
+  });
+
   it("only warms a complete small list after settlement and prioritizes intent within the cap", () => {
     const warm = defineWarmPolicy({
       detail: { smallList: { maxRows: 6, settleMs: 1500 }, focus: true },

@@ -24,8 +24,8 @@ const common = {
 export const issueNavigation = defineListDetail({
   ...common, list: projectIssuesView,
   warm: warm && defineWarmPolicy({
-    detail: { ...detail, smallList: { maxRows: 12, settleMs: 1500 } },
-    budget: { ...budget, maxDetailLeases: 12, maxBufferedBytes: 1024 * 1024 },
+    detail: { ...detail, viewport: { settleMs: 500 }, smallList: { maxRows: 12, settleMs: 1500 } },
+    budget: { ...budget, maxDetailLeases: 20, maxBufferedBytes: 1024 * 1024 },
     retain: { ttlMs: 120_000 },
     list: { window: { settleMs: 280, chunkSize: 75, maxRows: 400 } },
   }),

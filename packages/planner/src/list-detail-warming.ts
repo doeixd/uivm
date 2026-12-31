@@ -7,8 +7,9 @@ import type { ViewRowOf } from "./surface.js";
 
 type Direction = -1 | 1;
 type Query = Readonly<Record<string, unknown>>;
-type Intent = "hover" | "focus" | "touch";
-type Reason = Intent | "adjacent" | "predicted" | "small-list";
+const gestures = ["hover", "focus", "touch"] as const;
+type Intent = typeof gestures[number];
+type Reason = Intent | "adjacent" | "predicted" | "small-list" | "viewport";
 type TimedIntent = { readonly id: string; readonly since: number };
 type WindowPolicy = { readonly settleMs: number; readonly chunkSize: number; readonly maxRows: number };
 
@@ -26,6 +27,8 @@ export interface WarmPolicy {
     readonly smallList?: { readonly maxRows: number; readonly settleMs: number };
     readonly hover?: { readonly dwellMs: number };
     readonly focus?: boolean;
+    /** Pass intersecting keys to visible(). Explicit gestures take precedence. */
+    readonly viewport?: { readonly settleMs: number };
     readonly touch?: { readonly visible: number; readonly settleMs: number };
     readonly adjacent?: {
       readonly before: number;
@@ -62,7 +65,12 @@ export interface WarmPolicyInput {
   readonly active?: string;
   readonly direction?: { readonly delta: Direction; readonly since: number };
   readonly intents?: Partial<Record<Intent, TimedIntent>>;
-  readonly visible?: { readonly ids: readonly string[]; readonly since: number };
+  readonly visible?: {
+    readonly ids: readonly string[];
+    readonly since: number;
+    /** Rows retained on screen while newly visible rows settle. */
+    readonly retained?: readonly string[];
+  };
   readonly blockedUntil?: number;
   readonly listSince?: number;
   /** Unfiltered parent size, absent until the entire list is confirmed. */
@@ -135,8 +143,12 @@ export function evaluateWarmPolicy(policy: WarmPolicy, input: WarmPolicyInput): 
       if (i <= after) add(order[at + i], "adjacent", "background");
     }
   }
-  if (touch && visible?.ids.length && due(visible.since + count(touch.settleMs))) {
-    for (const id of visible.ids.slice(0, count(touch.visible))) add(id, "touch", "background");
+  const viewport = policy.detail?.viewport;
+  const visibility = viewport ?? touch;
+  if (visibility && visible?.ids.length) {
+    const ids = due(visible.since + count(visibility.settleMs)) ? visible.ids : visible.retained ?? [];
+    const limit = viewport ? max : count(touch?.visible);
+    for (const id of ids.slice(0, limit)) add(id, viewport ? "viewport" : "touch", "background");
   }
   const small = policy.detail?.smallList;
   if (small && input.completeListSize !== undefined && input.completeListSize > 0 &&
@@ -305,9 +317,7 @@ export function bindListDetail<
     leases.clear();
   }
   function resetSignals() {
-    delete intents.hover;
-    delete intents.touch;
-    delete intents.focus;
+    for (const kind of gestures) delete intents[kind];
     visible = direction = undefined;
   }
 
@@ -338,10 +348,10 @@ export function bindListDetail<
     const coverage = small ? list.coverage() : undefined;
     const completeListSize = coverage?.complete && !list.hasMore() ? list.count() : undefined;
     const smallList = small && completeListSize !== undefined && completeListSize <= count(small.maxRows);
-    const hasInterest = smallList || active !== undefined || visible?.ids.length || intents.focus || intents.hover || intents.touch;
+    const hasInterest = smallList || active !== undefined || visible?.ids.length || gestures.some(kind => intents[kind]);
     const sequence = hasInterest ? snapshot() : undefined;
     const ids = sequence?.ids ?? [];
-    for (const type of ["hover", "focus", "touch"] as const) {
+    for (const type of gestures) {
       const signal = intents[type];
       if (signal && !sequence?.positions.has(signal.id)) delete intents[type];
     }
@@ -450,10 +460,14 @@ export function bindListDetail<
 
   const cleanup: Array<() => void> = [];
   if (policy && browser) {
-    document.addEventListener("visibilitychange", reconcile);
-    connection?.addEventListener?.("change", reconcile);
-    window.addEventListener("online", reconcile);
-    window.addEventListener("offline", reconcile);
+    const listen = (target: EventTarget | undefined, event: string) => {
+      target?.addEventListener?.(event, reconcile);
+      cleanup.push(() => target?.removeEventListener?.(event, reconcile));
+    };
+    listen(document, "visibilitychange");
+    listen(connection, "change");
+    listen(window, "online");
+    listen(window, "offline");
     let online = client.status().online;
     cleanup.push(client.status.subscribe(status => {
       if (online === status.online) return;
@@ -477,8 +491,7 @@ export function bindListDetail<
       if (cachedOrder && cachedOrder.version === orderSource?.orderVersion?.() &&
           source === canonicalKey(list.params()) && !deltas.some(d => {
             const key = d.path[0];
-            return key === active || key === intents.focus?.id || key === intents.hover?.id ||
-              key === intents.touch?.id || (typeof key === "string" && watched.has(key));
+            return key === active || gestures.some(kind => key === intents[kind]?.id) || watched.has(key);
           })) return;
       invalidate();
     }));
@@ -516,7 +529,7 @@ export function bindListDetail<
       reconcile();
     },
     cancelIntent(id, kind) {
-      for (const type of ["hover", "focus", "touch"] as const) {
+      for (const type of gestures) {
         if ((!kind || type === kind) && (id === undefined || id === intents[type]?.id)) delete intents[type];
       }
       reconcile();
@@ -524,7 +537,9 @@ export function bindListDetail<
     visible(ids) {
       if (disposed || !policy) return;
       if (visible && visible.ids.length === ids.length && visible.ids.every((id, i) => id === ids[i])) return;
-      visible = { ids: [...ids], since: Date.now() };
+      // Keep existing demand for rows still on screen during a scroll.
+      const retained = policy.detail?.viewport ? ids.filter(id => watched.has(id)) : undefined;
+      visible = { ids: [...ids], since: Date.now(), retained };
       reconcile();
     },
     active(id) {
@@ -603,12 +618,6 @@ export function bindListDetail<
       if (disposed) return;
       disposed = true;
       cancelAll("disposed");
-      if (policy && browser) {
-        document.removeEventListener("visibilitychange", reconcile);
-        connection?.removeEventListener?.("change", reconcile);
-        window.removeEventListener("online", reconcile);
-        window.removeEventListener("offline", reconcile);
-      }
       for (const stop of cleanup) stop();
       options.onDispose?.();
     },

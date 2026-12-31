@@ -401,6 +401,36 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     flush();
   });
 
+  it("preloads only intersecting rows of a large list without a hover", async () => {
+    const tracked = new Map<Element, (visible: boolean) => void>();
+    class Observer {
+      constructor(private notify: (entries: { target: Element; isIntersecting: boolean }[]) => void) {}
+      observe(el: Element) {
+        if (el.hasAttribute("data-issue-row")) {
+          tracked.set(el, isIntersecting => this.notify([{ target: el, isIntersecting }]));
+        }
+      }
+      unobserve(el: Element) { tracked.delete(el); }
+      disconnect() {}
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    try {
+      const env = setup();
+      await waitFor(() => tracked.size === 25);
+      const rows = [...tracked.keys()];
+      tracked.get(rows[0]!)!(true);
+      tracked.get(rows[0]!)!(false);
+      tracked.get(rows[14]!)!(true);
+      const details = () => env.transport.sentByClient.filter(
+        (m): m is Extract<ClientMessage, { type: "subscribe" }> => m.type === "subscribe" && m.view === "issueDetail",
+      );
+      await waitFor(() => details().length > 0);
+      expect(details()).toHaveLength(1);
+      expect(Object.values(details()[0]!.params)).toContainEqual([rows[14]!.getAttribute("data-issue-row")]);
+      expect(details()[0]?.priority).toBe("background");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("warms every Compiler issue and opens the last one without a second detail subscription", async () => {
     const env = setup("/projects/p-compiler/issues");
     const links = () => env.container.querySelectorAll<HTMLAnchorElement>("[data-open-issue]");
