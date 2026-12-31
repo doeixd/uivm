@@ -2985,7 +2985,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 // ---------------------------------------------------------------------------
 
 interface PendingAck {
-  readonly atomicSteps?: readonly AtomicStep[];
+  readonly atomicSteps?: readonly { table: string }[];
   resolve(value: unknown): void;
   reject(error: unknown): void;
   onReject?: (cause: Cause.Cause<unknown>) => void;
@@ -4930,24 +4930,26 @@ class ClientRuntime implements IvmClient {
       : this.#txInsert(table, prepared, preferredRuntime);
   }
 
-  #atomicTx(steps: AtomicStep[]): AtomicTx {
+  #atomicTx(steps: AtomicStep[], edits: BatchMutationOp[] = []): AtomicTx {
+    const crud = structuredClone(edits);
     const epoch = this.#_sEp;
     const operationId = Date.now() + ":" + crypto.randomUUID();
     const authority = this.atomic.authority;
-    const affectedRows = new Set(steps.map(s => JSON.stringify([s.table, s.key]))).size;
+    const targets = [...steps, ...crud];
+    const affectedRows = new Set(targets.map(s => JSON.stringify([s.table, s.key]))).size;
     const wire: AtomicWire = { operationId, authority: authority ?? "", steps: structuredClone(steps) };
     let current: AtomicTx;
     let sequence = 0;
     const attempt = (): AtomicTx => {
       const finish = (p: Promise<unknown>) => Object.assign(txResultFromPromise(p), { operationId, retry: attempt });
-      if (!authority || authority !== this.atomic.authority || epoch !== this.#_sEp || !this.#_tOn || this.#disposed ||
+      if (!authority || (crud.length && !this.atomic.mixed) || authority !== this.atomic.authority || epoch !== this.#_sEp || !this.#_tOn || this.#disposed ||
           Date.now() - Number(operationId.slice(0, 13)) > 300_000) {
         return finish(Promise.reject(new Error("Atomic mutation unsupported, offline, expired, or session changed")));
       }
       const pending = this.#_pAck.has(sequence);
       const clientSeq = pending ? sequence : ++this.#_cSeq;
       const msg = { type: "mutateBatch" as const, clientSeq, clientId: this.#_cid,
-        ops: [{ table: "@atomic", key: operationId, op: "atomic" as const, row: wire }] };
+        ops: [{ table: "@atomic", key: operationId, op: "atomic" as const, row: wire }, ...crud] };
       if (pending) {
         try {
           this.transport.send(msg);
@@ -4956,7 +4958,7 @@ class ClientRuntime implements IvmClient {
         }
         return current;
       }
-      const optimistic = sequence === 0;
+      const optimistic = !crud.length && sequence === 0;
       sequence = clientSeq;
       const timeout = setTimeout(() => {
         this.#settlePending(false, clientSeq, this.#_wm, false, undefined,
@@ -4972,7 +4974,7 @@ class ClientRuntime implements IvmClient {
           resolve, reject,
           onReject: cause => {
             const tag = (causeError(cause) as { _tag?: string })?._tag;
-            if (tag === "IvmAuthError" || tag === "IvmValidationError" || tag === "IvmNotFoundError") {
+            if (tag === "IvmConflictError" || tag === "IvmAuthError" || tag === "IvmValidationError" || tag === "IvmNotFoundError") {
               this.atomic.record(operationId, affectedRows, "rejected");
               this.atomic.settle(operationId);
             } else uncertain();
@@ -4981,11 +4983,12 @@ class ClientRuntime implements IvmClient {
             this.atomic.record(operationId, affectedRows, v?.outcome === "duplicate" ? "duplicate" : "applied");
             this.atomic.settle(operationId, v?.affected);
           },
-          table: "@atomic", op: "atomic", atomicSteps: wire.steps, key: operationId, epoch, createdAt: Date.now(),
+          table: "@atomic", op: "atomic", atomicSteps: targets, key: operationId, epoch, createdAt: Date.now(),
         });
         if (optimistic) this.atomic.begin(operationId, wire.steps);
         this.emitEvent({ type: "mutation:send", clientSeq, table: "@atomic", key: operationId, op: "update", operationId,
-          atomicTargets: wire.steps.map(({ table, key, changes }) => ({ kind: "row", table, key, fields: Object.keys(changes) })) });
+          atomicTargets: targets.map(t => ({ kind: "row", table: t.table, key: t.key,
+            fields: Object.keys(("changes" in t ? t.changes : t.row) ?? {}) })) });
       }, msg, () => {
         uncertain();
         this.emitEvent({ type: "mutation:ack", clientSeq, table: "@atomic", op: "atomic", key: operationId,
@@ -5022,10 +5025,7 @@ class ClientRuntime implements IvmClient {
       delete: (table, key) => { queued.push({ kind: "delete", table, key }); },
     };
     fn(builder);
-    if (steps.length) {
-      if (queued.length) throw new Error("Mixed CRUD and atomic batches are unsupported");
-      return this.#atomicTx(steps);
-    }
+    if (steps.length && !queued.length) return this.#atomicTx(steps);
     if (queued.length === 0) return txResultFromPromise(Promise.resolve());
 
     for (const item of queued) {
@@ -5118,6 +5118,10 @@ class ClientRuntime implements IvmClient {
       }
     }
 
+    if (steps.length) {
+      if (localOps.length) throw new Error("Mixed batches require server tables");
+      return this.#atomicTx(steps, wireOps);
+    }
     const localResults = localOps.map((run) => run());
     if (wireOps.length === 0) {
       return txResultFromPromise(Promise.all(localResults.map((r) => r.settled)));
@@ -5515,6 +5519,7 @@ class ClientRuntime implements IvmClient {
     if (msgType !== "frame") return;
     const frame = message.frame;
     if (frame.capabilities !== undefined) {
+      this.atomic.mixed = frame.capabilities.includes("atomicMixedV1");
       this.atomic.authority = frame.capabilities.includes("atomicAddV1")
         ? frame.capabilities.find(c => c.startsWith("atomicAuthority:"))?.slice("atomicAuthority:".length)
         : undefined;

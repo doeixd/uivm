@@ -4,6 +4,7 @@ export type AtomicRow = Record<string, unknown>;
 export interface AtomicChange {
   readonly table: string;
   readonly key: string;
+  readonly op?: "insert" | "update" | "delete";
   readonly before?: AtomicRow;
   readonly row?: AtomicRow;
 }
@@ -11,9 +12,11 @@ export interface AtomicReceipt {
   readonly id: string;
   readonly fingerprint: string;
   readonly expires: number;
-  readonly rejection?: "missing" | "invalid" | "unauthorized";
+  readonly failedTarget?: { table: string; key: string };
+  readonly rejection?: "conflict" | "missing" | "invalid" | "unauthorized";
 }
 export interface AtomicStore {
+  readonly supportsMixed?: boolean;
   readonly authority: string;
   read(table: string, key: string): AtomicRow | undefined;
   lookup(id: string): AtomicReceipt | undefined;
@@ -23,6 +26,7 @@ export interface AtomicStore {
 /** Remote stores read the receipt and all targets in one round trip. A fresh
  * snapshot is required for every retry, including reauthorization. */
 export interface AtomicSnapshotStore {
+  readonly supportsMixed?: boolean;
   readonly authority: string;
   snapshot(id: string, targets: readonly { table: string; key: string }[]): Promise<AtomicStore>;
 }
@@ -30,6 +34,7 @@ export interface AtomicSnapshotStore {
 export function memoryAtomicStore(read: AtomicStore["read"]): AtomicStore {
   const receipts = new Map<string, AtomicReceipt>();
   return {
+    supportsMixed: true,
     authority: "memory:" + crypto.randomUUID(),
     read,
     lookup: id => receipts.get(id),

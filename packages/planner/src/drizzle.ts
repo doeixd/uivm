@@ -1283,6 +1283,7 @@ export function createSqlitePersistence(
     prepared = true;
   };
   const atomic: import("./atomic-store.js").AtomicStore = {
+    supportsMixed: true,
     get authority() {
       prepareReceipts();
       db.exec("CREATE TABLE IF NOT EXISTS __uivm_authority_v1 (id INTEGER PRIMARY KEY, nonce TEXT NOT NULL)");
@@ -1308,13 +1309,14 @@ export function createSqlitePersistence(
         if (atomic.lookup(receipt.id) || changes.some(c =>
           JSON.stringify(atomic.read(c.table, c.key)) !== JSON.stringify(c.before))) return;
         if (!receipt.rejection) {
-          for (const { table, key, row } of changes) {
-            if (!row) throw new Error("Missing atomic target");
-            applyOneOp({ table, key, row, op: "update" });
+          for (const { table, key, row, op = "update" } of changes) {
+            if (!row && op !== "delete") throw new Error("Missing atomic target");
+            applyOneOp({ table, key, ...(row && { row }), op });
           }
           // A trigger on a later write can still alter an earlier target.
-          for (const { table, key, row } of changes) {
+          for (const { table, key, row, op } of changes) {
             const actual = atomic.read(table, key);
+            if (op === "delete" && !actual) continue;
             if (!actual || !row || Object.keys(row).some(k => JSON.stringify(actual[k]) !== JSON.stringify(row[k]))) {
               throw new Error("SQLite changed a validated atomic row");
             }
@@ -1521,6 +1523,7 @@ async function migrateD1Atomic(db: D1DatabaseLike, tables: ReadonlyMap<string, R
       ") SELECT 0 WHERE NOT (" + condition + ")").bind(...params);
   return {
     authority,
+    supportsMixed: true,
     async snapshot(id, targets) {
       const unique = new Map(targets.map(t => [token(t.table, t.key), t]));
       const rows = Array.from(unique, ([key, target]) => {
@@ -1555,11 +1558,23 @@ async function migrateD1Atomic(db: D1DatabaseLike, tables: ReadonlyMap<string, R
             checks.push(raw ? guard(matches, table.columns.map(c => raw[c.name]))
               : guard("NOT EXISTS (SELECT 1 FROM " + name + where + ")", [pk]));
             if (next.rejection) continue;
-            if (!raw || !change.row) throw new Error("Missing D1 atomic row");
+            if (change.op === "delete") {
+              writes.push(db.prepare("DELETE FROM " + name + where).bind(pk));
+              verify.push(guard("NOT EXISTS (SELECT 1 FROM " + name + where + ")", [pk], true));
+              continue;
+            }
+            if (!change.row) throw new Error("Missing D1 atomic row");
             const params = serializeRowParams(table, change.row, change.key);
             const canonical = deserializeDbRow(table, Object.fromEntries(table.columns.map((c, i) => [c.name, params[i]])));
             if (Object.entries(change.row).some(([k, v]) => JSON.stringify(canonical[k]) !== JSON.stringify(v))) {
               throw new Error("D1 binding changed a validated atomic row");
+            }
+            if (!raw) {
+              if (change.op !== "insert") throw new Error("Missing D1 atomic target");
+              writes.push(db.prepare("INSERT INTO " + name + " (" + columns.join(",") +
+                ") VALUES (" + columns.map(() => "?").join(",") + ")").bind(...params));
+              verify.push(guard(matches, params, true));
+              continue;
             }
             const set: string[] = [], values: unknown[] = [];
             table.columns.forEach((c, i) => {

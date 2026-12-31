@@ -285,6 +285,22 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
       return { ...h, page, persistence };
     }
 
+    it("guards inserts and deletes in the same D1 batch as additions", async () => {
+      const mock = openMockD1();
+      const h = await start(mock);
+      try {
+        mock.resetStats();
+        await h.client.tx.batch(b => {
+          b.atomic(counts, "a", { n: atomic.add(-2) });
+          b.insert(counts, { id: "c", n: 2, note: "moved" });
+          b.delete(counts, "b");
+        }).settled;
+        expect(mock.batchSizes).toHaveLength(2);
+        expect(mock.sqlite.prepare("SELECT id,value FROM counter_rows ORDER BY id").all())
+          .toEqual([{ id: "a", value: 3 }, { id: "c", value: 2 }]);
+      } finally { await h.dispose(); mock.sqlite.close(); }
+    });
+
     it("uses one snapshot and one guarded commit, then deduplicates across restarts", async () => {
       const mock = openMockD1();
       expect(createD1Persistence(mock.d1, binding).atomic).toBeUndefined();

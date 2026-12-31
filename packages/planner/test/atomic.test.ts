@@ -18,6 +18,78 @@ const options = { db, views: [all], initialData };
 const fixture = () => createMemoryHarness({ tables: db, views: [all], initialData });
 
 describe("atomic integer operations", () => {
+  it("commits mixed edits once, preserving unprojected fields and retry identity", async () => {
+    const h = fixture();
+    try {
+      const page = h.client.mount(all);
+      await h.flush();
+      const tx = h.client.tx.batch(b => {
+        b.atomic(counters, "a", { count: atomic.add(2) });
+        b.patch(counters, "b", { cost: 20 });
+        b.insert(counters, { id: "new", count: 3, cost: 9 });
+      });
+      await tx.settled;
+      if (!tx.retry) throw new Error("Missing retry");
+      await tx.retry();
+      await h.flush();
+      expect(page.rows.value("a")).toMatchObject({ count: 7, version: 2 });
+      expect(page.rows.value("b")).toMatchObject({ count: 1, version: 2 });
+      expect(page.rows.value("new")).toMatchObject({ count: 3, version: 1 });
+      await h.client.tx.batch(b => {
+        b.atomic(counters, "a", { count: atomic.add(-1) });
+        b.delete(counters, "new");
+      }).settled;
+      await h.flush();
+      expect(page.rows.value("new")).toBeUndefined();
+      expect(page.rows.value("a")?.count).toBe(6);
+    } finally { await h.dispose(); }
+  });
+
+  it("rejects denied, duplicate, overlapping or atomic-only edits without any partial writes", async () => {
+    const h = fixture();
+    try {
+      const page = h.client.mount(all);
+      await h.flush();
+      for (const key of ["denied", "b", "a", "missing"]) {
+        await expect(h.client.tx.batch(b => {
+          b.atomic(counters, "a", { count: atomic.add(1) });
+          b.insert(counters, { id: "new", count: 3, cost: 9 });
+          if (key === "b") b.patch(counters, key, { count: 7 });
+          else b.delete(counters, key);
+        }).settled).rejects.toThrow();
+        await h.flush();
+        expect(page.rows.value("a")?.count).toBe(5);
+        expect(page.rows.value("new")).toBeUndefined();
+      }
+    } finally { await h.dispose(); }
+  });
+
+  it("keeps a stale mixed write rejected after the other client changes the target", async () => {
+    const app = createMultiClientTestApp(options);
+    try {
+      const a = app.client("a"), b = app.client("b");
+      const page = a.client.mount(all);
+      b.client.mount(all);
+      await app.settle();
+      a.network.delayMutations();
+      const mixed = a.client.tx.batch(batch => {
+        batch.atomic(counters, "a", { count: atomic.add(2) });
+        batch.delete(counters, "b");
+      });
+      expect(page.rows.value("a")?.count).toBe(5);
+      expect(page.rows.value("b")?.count).toBe(1);
+      await b.db.counters.increment("b", "count");
+      await app.settle();
+      a.network.releaseMutations();
+      await expect(mixed.settled).rejects.toThrow();
+      await expect(mixed.retry!().settled).rejects.toThrow();
+      await app.settle();
+      expect(a.client.inspect().atomicOperations[0]?.state).toBe("rejected");
+      expect(page.rows.value("a")?.count).toBe(5);
+      expect(page.rows.value("b")?.count).toBe(2);
+    } finally { await app.dispose(); }
+  });
+
   it("rebases optimistic increments over concurrent commits and rejects unsupported fields", async () => {
     const app = createMultiClientTestApp(options);
     try {
@@ -279,6 +351,22 @@ describe("atomic integer operations", () => {
     } finally { await app.dispose(); }
   });
 
+  it("never sends a mixed batch to a peer that only supports additions", async () => {
+    const h = createMemoryHarness({ tables: db, views: [all], initialData,
+      server: { scheduler: { advertisedCapabilities: ["atomicAddV1"] } } });
+    try {
+      h.client.mount(all);
+      await h.flush();
+      const send = vi.spyOn(h.transport.client, "send");
+      await expect(h.client.tx.batch(b => {
+        b.atomic(counters, "a", { count: atomic.add(1) });
+        b.delete(counters, "b");
+      }).settled).rejects.toThrow(/unsupported/);
+      expect(send).not.toHaveBeenCalled();
+      await h.client.tx.atomic(counters, "a", { count: atomic.add(1) });
+    } finally { await h.dispose(); }
+  });
+
   it("refuses a server that does not negotiate the capability, even when it has CRUD", async () => {
     const h = createMemoryHarness({ tables: db, views: [all], initialData,
       server: { scheduler: { advertisedCapabilities: [] } } });
@@ -312,6 +400,26 @@ describe("atomic integer operations", () => {
       }).settled).rejects.toThrow();
       expect(persistence.atomic!.read("counters", "a")?.count).toBe(5);
       expect(sqlite.prepare("SELECT * FROM __uivm_atomic_v1").all()).toHaveLength(0);
+      await expect(h.client.tx.batch(batch => {
+        batch.atomic(counters, "a", { count: atomic.add(-1) });
+        batch.insert(counters, { id: "new", count: 1, cost: 3 });
+        batch.patch(counters, "b", { cost: 8 });
+      }).settled).rejects.toThrow();
+      expect(persistence.atomic!.read("counters", "new")).toBeUndefined();
+      expect(persistence.atomic!.read("counters", "a")?.count).toBe(5);
+      expect(sqlite.prepare("SELECT * FROM __uivm_atomic_v1").all()).toHaveLength(0);
+      sqlite.exec("DROP TRIGGER refuse_b");
+      await h.client.tx.batch(batch => {
+        batch.atomic(counters, "a", { count: atomic.add(-1) });
+        batch.insert(counters, { id: "new", count: 1, cost: 3 });
+        batch.patch(counters, "b", { cost: 8 });
+      }).settled;
+      expect(persistence.atomic!.read("counters", "b")).toMatchObject({ cost: 8, version: 2 });
+      await h.client.tx.batch(batch => {
+        batch.atomic(counters, "a", { count: atomic.add(1) });
+        batch.delete(counters, "new");
+      }).settled;
+      expect(persistence.atomic!.read("counters", "new")).toBeUndefined();
       const spy = vi.spyOn(h.transport.client, "send");
       await h.client.tx.atomic(counters, "a", { count: atomic.add(1) });
       const request = spy.mock.calls.find(([m]) => m.type === "mutateBatch")![0];

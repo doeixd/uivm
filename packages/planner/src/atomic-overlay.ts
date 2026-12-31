@@ -19,6 +19,7 @@ interface Overlay {
  * Only tables explicitly declaring atomic fields pay for an optimistic layer.
  * The query runs over this layer so filters, ordering and client aggregates re-evaluate. */
 export class AtomicOverlays {
+  mixed = false;
   authority: string | undefined;
   readonly #bindings = new Set<Binding>();
   readonly #pending = new Map<string, Overlay>();

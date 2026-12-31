@@ -41,7 +41,26 @@ await client.tx.batch(batch => {
 }).settled
 ```
 
-All steps succeed together. A denied destination or a source below its minimum leaves both rows unchanged. A versioned row advances once per committed batch. Keep atomic steps separate from CRUD batches in this release. See the [Pulse estimate transfer](../examples/fullstack-vite-plus/test/estimate-transfer.test.ts) for a SQLite example.
+All steps succeed together. A denied destination or a source below its minimum leaves both rows unchanged. A versioned row advances once per committed batch. See the [Pulse estimate transfer](../examples/fullstack-vite-plus/test/estimate-transfer.test.ts) for a SQLite example.
+
+## Split a counter into two rows
+
+Suppose the global counter holds five units. Move two into a new row in one transaction.
+
+```ts
+const split = client.tx.batch(batch => {
+  batch.atomic(db.tables.counters, "global", { count: atomic.add(-2) })
+  batch.insert(db.tables.counters, { id: "reserved", count: 2, version: 1 })
+})
+await split.settled
+```
+
+If `reserved` already exists, `global` stays at five. On success the live view shows three and two. If the acknowledgement is lost, retry the original transaction with `split.retry?.()` to reuse its receipt.
+
+- Mixed batches wait for confirmation before displaying changes. Batches containing only additions keep their optimistic preview.
+- Each ordinary insert, update or delete must target a distinct row, separate from every addition. Multiple additions can target the same row. Updates and deletes on versioned tables require the current version in the client mirror. A stale version rejects the entire batch.
+- Use one server authority and at most 128 steps. Managed memory, synchronous SQLite and opt-in D1 advertise `atomicMixedV1`. Custom stores must implement all three operations transactionally and set `supportsMixed: true`. Include both `atomicAddV1` and `atomicMixedV1` if overriding the server capability list.
+- Local tables, injected collections and offline queues cannot participate. A peer missing the capability rejects the request before sending any writes.
 
 ## Authorization, recovery and durability
 

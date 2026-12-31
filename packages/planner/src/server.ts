@@ -1729,8 +1729,11 @@ export function createServer(config: ServerConfig): IvmServer {
     !externalSubscriptions.some(t => tables.get(t.name)?.meta.atomic) &&
     (!config.scheduler?.advertisedCapabilities || config.scheduler.advertisedCapabilities.includes("atomicAddV1"))
     ? atomicStore.authority : undefined;
+  const mixed = atomicAuthority && atomicStore?.supportsMixed &&
+    (!config.scheduler?.advertisedCapabilities || config.scheduler.advertisedCapabilities.includes("atomicMixedV1"));
   const advertisedCapabilities: readonly string[] = [
-    ...(config.scheduler?.advertisedCapabilities ?? [SCHEDULED_WINDOWS_CAPABILITY]).filter(c => c !== "atomicAddV1"),
+    ...(config.scheduler?.advertisedCapabilities ?? [SCHEDULED_WINDOWS_CAPABILITY]).filter(c => c !== "atomicAddV1" && c !== "atomicMixedV1"),
+    ...(mixed ? ["atomicMixedV1"] : []),
     ...(atomicAuthority ? ["atomicAddV1", "atomicReplayMs:300000", "atomicAuthority:" + atomicAuthority] : []),
   ];
   const supportsScheduledWindows = advertisedCapabilities.includes(SCHEDULED_WINDOWS_CAPABILITY);
@@ -3193,11 +3196,13 @@ export function createServer(config: ServerConfig): IvmServer {
       const wire = msg.ops[0]?.row as AtomicWire;
       const affected: string[] = [];
       try {
-        if (!msg.clientId || msg.ops.length !== 1) throw makeValidationError("@atomic", "", "Mixed batches are unsupported");
+        if (!msg.clientId || msg.ops[0]?.op !== "atomic" || (msg.ops.length > 1 && !mixed))
+          throw makeValidationError("@atomic", "", "Unsupported atomic batch");
         const scope = config.atomicScope?.(effectiveSession) ??
           (effectiveSession == null ? "anonymous" : undefined);
         const outcome = await runAtomic(wire, atomicAuthority, scope, atomicStore,
-          table => tables.get(table)?.meta, validateRow,
+          table => externalSubscriptions.some(t => t.name === table) ? undefined : tables.get(table)?.meta,
+          (table, meta, key, row) => cleanRow(validateRow(table, meta, key, cleanRow(row))),
           async (meta, key, before, after) =>
             isRowVisible(meta.name, meta, before, effectiveSession) &&
             isRowVisible(meta.name, meta, after, effectiveSession) &&
@@ -3208,16 +3213,20 @@ export function createServer(config: ServerConfig): IvmServer {
             const grouped = new Map<string, CollectionChange<AnyRow>[]>();
             for (const { table, key, row } of changes) {
               const list = grouped.get(table) ?? [];
-              list.push({ type: tables.get(table)!.collection.has(key) ? "update" : "insert", key, value: row! });
+              list.push(row ? { type: tables.get(table)!.collection.has(key) ? "update" : "insert", key, value: row }
+                : { type: "delete", key });
               grouped.set(table, list);
               lastRowWriter.delete(`${table}:${key}`);
             }
             for (const [table, rows] of grouped) tables.get(table)!.apply(rows);
             committing = { target: targetKeyOf(target), clientId: msg.clientId!, operationId: wire.operationId, cuts: affected };
             try { recordAndBroadcast(); } finally { committing = undefined; }
-            publishPubSub(changes.map(({ table, key, row }) => ({ table, key, row: row!, op: "update" })));
-            for (const { table, key } of changes) emitEvent({ type: "mutation", source: "client", table, key, op: "update", ok: true, clientSeq: msg.clientSeq });
-          });
+            publishPubSub(changes.map(({ table, key, row, op = "update" }) => ({ table, key, ...(row && { row }), op })));
+            for (const { table, key, op = "update" } of changes) emitEvent({ type: "mutation", source: "client", table, key, op, ok: true, clientSeq: msg.clientSeq });
+          }, msg.ops.slice(1), async (meta, { table, key, op, before, row }) =>
+            (!before || isRowVisible(table, meta, before, effectiveSession)) &&
+            (!row || isRowVisible(table, meta, row, effectiveSession)) &&
+            await checkAuthorize(table, meta, op!, key, row ?? before, effectiveSession));
         sendAck(msg.clientSeq, "@atomic", wire.operationId, true, { outcome, affected }, msg.clientId, target);
       } catch (error) {
         sendAck(msg.clientSeq, "@atomic", "", false, error, msg.clientId, target);
