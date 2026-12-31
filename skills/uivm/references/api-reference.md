@@ -1935,7 +1935,7 @@ Drizzle tables, SQLite persistence, and `createD1Persistence`.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
-| `CreateD1PersistenceOptions` | **Interface** | `interface CreateD1PersistenceOptions { readonly seedBatchSize?: number; readonly seedVersion?: number; readonly seedKey?: string; }` |
+| `CreateD1PersistenceOptions` | **Interface** | `interface CreateD1PersistenceOptions { readonly atomic?: boolean; readonly seedBatchSize?: number; readonly seedVersion?: number; readonly seedKey?: string; }` |
 | `D1ColumnSpec` | **TypeAlias** | `type D1ColumnSpec = SqliteColumnSpec;` |
 | `D1DatabaseLike` | **Interface** | `interface D1DatabaseLike { prepare(query: string): D1PreparedStatementLike; batch<T = unknown>(statements: readonly D1PreparedStatementLike[]): Promise…` |
 | `D1PersistenceAdapter` | **Interface** | `interface D1PersistenceAdapter extends ServerPersistenceAdapter { migrate(): Promise<void>; seedIfEmpty(data: Readonly<Record<string, readonly Record<s…` |
@@ -1945,7 +1945,7 @@ Drizzle tables, SQLite persistence, and `createD1Persistence`.
 | `ServerPersistOp` | **TypeAlias** | `type ServerPersistOp = PersistenceMutationOp;` |
 | `SqliteColumnReferenceSpec` | **Interface** | `interface SqliteColumnReferenceSpec { readonly table: string; readonly column: string; readonly onDelete?: SqliteForeignKeyAction; readonly onUpdate?: …` |
 | `SqliteForeignKeyAction` | **TypeAlias** | `type SqliteForeignKeyAction = "cascade" \| "restrict" \| "no action" \| "set null" \| "set default";` |
-| `createD1Persistence` | **Function** | Persist writes and load subsets using a Cloudflare D1 binding. |
+| `createD1Persistence` | **Function** | Persist writes and load subsets using Cloudflare D1. For atomic integer operations set `atomic: true`, await `migrate()`, then pass the whole adapter to the server. |
 
 ## `@doeixd/uivm/rpc`
 

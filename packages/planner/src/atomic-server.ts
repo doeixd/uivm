@@ -1,6 +1,6 @@
 import { IvmAuthError, IvmNotFoundError, IvmValidationError } from "@doeixd/uivm-core";
 import { addFields, type AtomicWire } from "./atomic.js";
-import type { AtomicChange, AtomicReceipt, AtomicRow, AtomicStore } from "./atomic-store.js";
+import type { AtomicChange, AtomicReceipt, AtomicRow, AtomicSnapshotStore, AtomicStore } from "./atomic-store.js";
 import type { TableMeta } from "./query.js";
 
 function invalid(table: string, key: string, message: string) {
@@ -19,7 +19,7 @@ export function protectAtomic(meta: TableMeta, key: string, row: AtomicRow, befo
 }
 
 export async function runAtomic(wire: AtomicWire, authority: string | undefined, scope: string | undefined,
-    store: AtomicStore | undefined, metaFor: (table: string) => TableMeta | undefined,
+    store: AtomicStore | AtomicSnapshotStore | undefined, metaFor: (table: string) => TableMeta | undefined,
     validate: (table: string, meta: TableMeta, key: string, row: AtomicRow) => AtomicRow,
     authorize: (meta: TableMeta, key: string, before: AtomicRow, after: AtomicRow) => Promise<boolean>,
     closed: () => boolean, publish: (changes: AtomicChange[]) => void) {
@@ -48,6 +48,9 @@ export async function runAtomic(wire: AtomicWire, authority: string | undefined,
     return [s.table, s.key, fields];
   }));
   if (fingerprint.length > 65536) throw invalid("@atomic", "", "Atomic payload too large");
+  for (const step of wire.steps) {
+    if (!metaFor(step.table)?.atomic) throw invalid("@atomic", "", "Unsupported atomic table");
+  }
   function fail(kind: AtomicReceipt["rejection"]) {
     const { table, key } = wire.steps[0]!;
     if (kind === "unauthorized") throw new IvmAuthError({ table, key, message: "Unauthorized atomic operation" });
@@ -56,18 +59,16 @@ export async function runAtomic(wire: AtomicWire, authority: string | undefined,
   }
   for (let attempt = 0; attempt < 16; attempt++) {
     if (issued > Date.now() + 30_000 || expires < Date.now()) throw invalid("@atomic", "", "Expired atomic operation");
-    const prior = store.lookup(id);
+    const snapshot = "snapshot" in store ? await store.snapshot(id, wire.steps) : store;
+    const prior = snapshot.lookup(id);
     if (prior && prior.fingerprint !== fingerprint) throw invalid("@atomic", "", "Operation ID payload mismatch");
     const staged = new Map<string, AtomicChange>();
     let rejection: AtomicReceipt["rejection"];
     for (const { table, key, changes } of wire.steps) {
-      const meta = metaFor(table);
-      if (typeof table !== "string" || typeof key !== "string" || !meta?.atomic) {
-        throw invalid("@atomic", "", "Unsupported atomic table");
-      }
+      const meta = metaFor(table)!;
       const token = JSON.stringify([table, key]);
       const existing = staged.get(token);
-      const before = existing ? existing.before : store.read(table, key);
+      const before = existing ? existing.before : snapshot.read(table, key);
       if (!before) {
         staged.set(token, { table, key });
         rejection = "missing";
@@ -113,7 +114,8 @@ export async function runAtomic(wire: AtomicWire, authority: string | undefined,
       return "duplicate";
     }
     if (Date.now() > expires) throw invalid("@atomic", "", "Expired atomic operation");
-    if (store.commit({ id, fingerprint, expires, ...(rejection ? { rejection } : {}) }, writes) === "changed") continue;
+    const result = snapshot.commit({ id, fingerprint, expires, ...(rejection ? { rejection } : {}) }, writes);
+    if ((typeof result === "string" ? result : await result) === "changed") continue;
     fail(rejection);
     publish(writes);
     return "applied";

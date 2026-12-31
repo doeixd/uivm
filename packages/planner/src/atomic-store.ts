@@ -17,7 +17,14 @@ export interface AtomicStore {
   readonly authority: string;
   read(table: string, key: string): AtomicRow | undefined;
   lookup(id: string): AtomicReceipt | undefined;
-  commit(receipt: AtomicReceipt, changes: readonly AtomicChange[]): "changed" | "applied";
+  commit(receipt: AtomicReceipt, changes: readonly AtomicChange[]): "changed" | "applied" | Promise<"changed" | "applied">;
+}
+
+/** Remote stores read the receipt and all targets in one round trip. A fresh
+ * snapshot is required for every retry, including reauthorization. */
+export interface AtomicSnapshotStore {
+  readonly authority: string;
+  snapshot(id: string, targets: readonly { table: string; key: string }[]): Promise<AtomicStore>;
 }
 
 export function memoryAtomicStore(read: AtomicStore["read"]): AtomicStore {

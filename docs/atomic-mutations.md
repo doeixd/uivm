@@ -51,9 +51,46 @@ For authenticated sessions configure `createServer({ ..., atomicScope: session =
 | --- | --- |
 | Managed memory | Within the current server lifetime, up to 65,536 unexpired receipts. A full store rejects new work. |
 | Synchronous SQLite | The transaction compares the rows read during validation and commits data and receipts together. The same database retains its identity across restarts. |
-| D1, injected collections, or an adapter without transactional atomic support | Do not enable these controls. There is no automatic replacement-write fallback. |
+| Cloudflare D1 with `atomic: true` | A guarded D1 batch commits every change and the receipt together. The database retains its identity across Worker restarts. |
+| Default D1, injected collections, or an adapter without transactional atomic support | Do not enable these controls. There is no automatic replacement-write fallback. |
 
 The replay window is five minutes from creation, subject to server clock checks. Keep clocks synchronized. If an acknowledgement is missing after 30 seconds, the outcome is uncertain. Check `client.inspect().atomicOperations` or DevTools → State. If the operation is retryable, use `tx.retry()` on the original atomic handle. It keeps the operation ID. Calling `increment` again creates a new intent. Avoid retries across authority or session changes. After expiry, reconcile from live data. Offline replay and independent writing authorities are outside this guarantee.
+
+## Use Cloudflare D1 with Drizzle
+
+Declare the enabled field on the shared table. Other numeric fields, including the version, remain ordinary columns.
+
+```ts
+import { atomic, defineDb } from "@doeixd/uivm/client"
+import { tableFromDrizzle } from "@doeixd/uivm/drizzle"
+import { estimatesTable } from "./schema"
+
+export const db = defineDb({
+  estimates: tableFromDrizzle(estimatesTable, {
+    versionColumn: "version",
+    atomic: { minutes: atomic.integer({ min: 0, maxStep: 15 }) },
+  }),
+})
+```
+
+On the Worker, enable durable receipts and await migration before creating the server. Pass the adapter itself so the server can discover its atomic capability.
+
+```ts
+import { createD1Persistence } from "@doeixd/uivm/drizzle"
+import { createServer } from "@doeixd/uivm/server"
+
+const persistence = createD1Persistence(env.DB, { estimates: estimatesTable }, { atomic: true })
+await persistence.migrate()
+const server = createServer({
+  transport, views, tables: db, persistence,
+  initialData: await persistence.loadInitial(),
+  atomicScope: session => scopeForAuthenticatedUser(session),
+})
+```
+
+Keep one live server authority for each dataset. An accepted operation normally takes two D1 batches. The first reads the receipt and distinct targets. The second checks every original column, writes only changed columns, verifies all final rows and records the outcome. A concurrent change restarts validation and authorization. If D1 loses the response, a receipt probe can identify this specific attempt. A trigger that changes a validated target rolls the batch back.
+
+Migration creates three internal tables for database identity, receipts and transaction checks. The guard table stays empty. The database binding must support transactional batches. Use small transfers that fit your D1 statement and parameter limits. See the [adapter tests](../packages/planner/test/d1-persistence.test.ts) and the [typed Pulse transfer fixture](../examples/fullstack-vite-plus/test/estimate-transfer.test.ts).
 
 ## Measure the tradeoff
 

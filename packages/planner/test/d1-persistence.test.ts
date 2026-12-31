@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AsyncResult } from "@doeixd/uivm-core";
 import {
+  atomic, createMemoryHarness, defineDb, server, view,
   createClient,
   createD1Persistence,
   createInMemoryTransport,
@@ -253,6 +254,122 @@ describe("createD1Persistence (Cloudflare D1 over node:sqlite mock)", () => {
 
   it("re-exports identically from drizzle and root index entrypoints", () => {
     expect(createD1Persistence).toBe(createD1PersistenceFromDrizzle);
+  });
+
+  describe("durable atomic operations", () => {
+    const db = defineDb({
+      counts: server<{ id: string; n: number; note: string | null; version: number }>({
+        key: "id", versionColumn: "version",
+      }).withAtomic({ n: atomic.integer({ min: 0 }) }),
+    });
+    const { counts } = db.tables;
+    const counters = view("counters", {
+      from: { counts },
+      query: (q, t) => q.from({ c: t.counts }).select(({ c }) => ({ id: c.id, n: c.n })),
+    });
+    const binding = { counts: { tableName: "counter_rows", columns: [
+      { prop: "id", primary: true }, { prop: "n", name: "value", sqlType: "INTEGER" as const },
+      { prop: "note" }, { prop: "version", sqlType: "INTEGER" as const },
+    ] } };
+    async function start(mock: MockD1Handle, check = (_n: number) => true) {
+      const persistence = createD1Persistence(mock.d1, binding, { atomic: true });
+      expect(() => persistence.atomic).toThrow(/migrate/);
+      await persistence.migrate();
+      await persistence.seedIfEmpty({ counts: ["a", "b"].map(id => ({ id, n: 5, note: null, version: 1 })) });
+      const h = createMemoryHarness({
+        tables: db, views: [counters], initialData: await persistence.loadInitial(),
+        server: { persistence, authorizeAtomic: ({ before }) => check(Number(before.n)) },
+      });
+      const page = h.client.mount(counters);
+      await h.flush();
+      return { ...h, page, persistence };
+    }
+
+    it("uses one snapshot and one guarded commit, then deduplicates across restarts", async () => {
+      const mock = openMockD1();
+      expect(createD1Persistence(mock.d1, binding).atomic).toBeUndefined();
+      const h = await start(mock);
+      const sent = vi.spyOn(h.transport.client, "send");
+      mock.resetStats();
+      try {
+        await h.client.tx.batch(b => {
+          b.atomic(counts, "a", { n: atomic.add(-2) });
+          b.atomic(counts, "b", { n: atomic.add(2) });
+        }).settled;
+        expect(mock.batchSizes).toHaveLength(2);
+        expect(h.page.rows.value("a")?.n).toBe(3);
+        expect(h.page.rows.value("b")?.n).toBe(7);
+      } finally { await h.dispose(); }
+      const next = await start(mock);
+      try {
+        expect(next.persistence.atomic!.authority).toBe(h.persistence.atomic!.authority);
+        const request = sent.mock.calls.find(([m]) => m.type === "mutateBatch")![0];
+        const replies = vi.spyOn(next.transport.server, "send");
+        next.transport.client.send(request);
+        await next.flush();
+        expect(replies.mock.calls[0]?.[0]).toMatchObject({ frame: { deltas: [{ value: { value: { outcome: "duplicate" } } }] } });
+        expect((await next.persistence.loadInitial()).counts).toMatchObject([
+          { id: "a", n: 3, version: 2 }, { id: "b", n: 7, version: 2 },
+        ]);
+      } finally { await next.dispose(); }
+    });
+
+    it.each([true, false])("rechecks a concurrent edit and its authorization (allowed %s)", async allowed => {
+      const mock = openMockD1();
+      const seen: number[] = [];
+      const h = await start(mock, n => {
+        seen.push(n);
+        if (seen.length === 1) mock.sqlite.exec("UPDATE counter_rows SET value = 9 WHERE id = 'a'");
+        return n === 5 || allowed;
+      });
+      try {
+        const tx = h.client.tx.atomic(counts, "a", { n: atomic.add(1) });
+        if (allowed) await tx.settled;
+        else await expect(tx.settled).rejects.toThrow();
+        expect(seen).toEqual([5, 9]);
+        expect((await h.persistence.loadInitial()).counts?.[0]).toMatchObject({ n: allowed ? 10 : 9 });
+      } finally { await h.dispose(); }
+    });
+
+    it("rolls back a triggering write, its sibling and its receipt", async () => {
+      const mock = openMockD1();
+      const h = await start(mock);
+      try {
+        mock.sqlite.exec("CREATE TRIGGER change_b AFTER UPDATE ON counter_rows WHEN NEW.id='b' BEGIN UPDATE counter_rows SET value=0 WHERE id='a'; END");
+        await expect(h.client.tx.batch(b => {
+          b.atomic(counts, "a", { n: atomic.add(-1) });
+          b.atomic(counts, "b", { n: atomic.add(1) });
+        }).settled).rejects.toThrow();
+        await h.flush();
+        expect(mock.sqlite.prepare("SELECT count(*) AS n FROM __uivm_atomic_v1").get()?.n).toBe(0);
+        expect((await h.persistence.loadInitial()).counts?.map(r => r.n)).toEqual([5, 5]);
+        expect(h.page.rows.value("a")?.n).toBe(5);
+      } finally { await h.dispose(); }
+    });
+
+    it("recovers a lost D1 response without losing the live update or applying it twice", async () => {
+      const mock = openMockD1();
+      const h = await start(mock);
+      const batch = mock.d1.batch.bind(mock.d1);
+      let dropped = false;
+      mock.d1.batch = async <T>(statements: readonly D1PreparedStatementLike[]) => {
+        const result = await batch<T>(statements);
+        if (!dropped && statements.some(s => (s as MockD1Statement).query.startsWith("INSERT INTO __uivm_atomic_v1"))) {
+          dropped = true;
+          throw new Error("Lost response after commit");
+        }
+        return result;
+      };
+      try {
+        const tx = h.client.tx.atomic(counts, "a", { n: atomic.add(1) });
+        await tx.settled;
+        expect(dropped).toBe(true);
+        expect(h.page.rows.value("a")?.n).toBe(6);
+        await tx.retry().settled;
+        expect(h.page.rows.value("a")?.n).toBe(6);
+        expect((await h.persistence.loadInitial()).counts?.[0]).toMatchObject({ n: 6, version: 2 });
+      } finally { await h.dispose(); }
+    });
   });
 
   it("migrate() creates all tables in a single db.batch() call and is idempotent", async () => {

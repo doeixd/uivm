@@ -1,17 +1,24 @@
 import { DatabaseSync } from "node:sqlite";
-import { expect, it } from "vitest";
-import { atomic, defineDb, server, view } from "@doeixd/uivm/client";
-import { createSqlitePersistence } from "@doeixd/uivm/drizzle";
+import { expect, expectTypeOf, it } from "vitest";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { atomic, defineDb, view, type AtomicChanges } from "@doeixd/uivm/client";
+import { createSqlitePersistence, tableFromDrizzle } from "@doeixd/uivm/drizzle";
 import { createMemoryHarness } from "@doeixd/uivm/testing";
 import { SEED_ISSUES } from "../src/db/solid-seed.js";
 
-// Exercise the SQLite-only planning feature separately from the deployed D1 schema.
+// Exercise planning on a separate Drizzle table without changing the public demo schema.
 it("transfers an estimate between Pulse issues only if both are editable", async () => {
   const [from, to, locked] = SEED_ISSUES.slice(0, 3).map(issue => issue.id) as [string, string, string];
+  const estimatesTable = sqliteTable("estimates", {
+    id: text("id").primaryKey(),
+    minutes: integer("minutes").notNull(),
+    version: integer("version").notNull(),
+  });
   const db = defineDb({
-    estimates: server<{ id: string; minutes: number }>({
-      key: "id", authorize: ({ key }) => key !== locked,
-    }).withAtomic({ minutes: atomic.integer({ min: 0, maxStep: 15 }) }),
+    estimates: tableFromDrizzle(estimatesTable, {
+      versionColumn: "version", authorize: ({ key }) => key !== locked,
+      atomic: { minutes: atomic.integer({ min: 0, maxStep: 15 }) },
+    }),
   });
   const { estimates } = db.tables;
   const plan = view("planning", {
@@ -20,14 +27,15 @@ it("transfers an estimate between Pulse issues only if both are editable", async
   });
   const sqlite = new DatabaseSync(":memory:");
   const persistence = createSqlitePersistence(sqlite, {
-    estimates: { columns: [{ prop: "id", primary: true }, { prop: "minutes", sqlType: "INTEGER" }] },
+    estimates: estimatesTable,
   }, { autoMigrate: true });
-  persistence.seedIfEmpty({ estimates: [from, to, locked].map(id => ({ id, minutes: 30 })) });
+  persistence.seedIfEmpty({ estimates: [from, to, locked].map(id => ({ id, minutes: 30, version: 1 })) });
   const h = createMemoryHarness({
     tables: db, views: [plan], initialData: persistence.loadInitial(), server: { persistence },
   });
   try {
     const mounted = h.client.mount(plan);
+    expectTypeOf<keyof AtomicChanges<typeof estimates>>().toEqualTypeOf<"minutes">();
     await h.flush();
     const transfer = (destination: string) => h.client.tx.batch(batch => {
       batch.atomic(estimates, from, { minutes: atomic.add(-15) });
@@ -41,6 +49,11 @@ it("transfers an estimate between Pulse issues only if both are editable", async
     await expect(transfer(locked).settled).rejects.toThrow();
     await h.flush();
     check([30, 30, 30]);
+    sqlite.exec("CREATE TRIGGER corrupt_first AFTER UPDATE ON estimates WHEN NEW.minutes = 45 BEGIN UPDATE estimates SET minutes = 0 WHERE minutes = 15; END");
+    await expect(transfer(to).settled).rejects.toThrow();
+    await h.flush();
+    check([30, 30, 30]);
+    sqlite.exec("DROP TRIGGER corrupt_first");
     await transfer(to).settled;
     await h.flush();
     check([15, 45, 30]);

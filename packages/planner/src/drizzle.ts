@@ -11,6 +11,7 @@ import {
   type SimpleComparison,
 } from "@tanstack/db";
 import type { CompiledPlanBundle } from "./optimizer.js";
+import type { AtomicColumns, AtomicEnabled, AtomicInteger } from "./atomic.js";
 import { table, type Table, type TableOptions } from "./query.js";
 
 export interface DrizzleTableOptions<Row extends object, InputRow extends object = Row>
@@ -49,23 +50,29 @@ function inferDrizzlePrimaryKey(pgTable: unknown): string | undefined {
   return undefined;
 }
 
+type DrizzleSource = { readonly $inferSelect: object; readonly $inferInsert?: object };
+type DrizzleInput<T extends DrizzleSource> =
+  T["$inferInsert"] extends object ? T["$inferInsert"] : T["$inferSelect"];
+
 /**
  * Derive a typed `@doeixd/uivm-planner` server table descriptor from a Drizzle table
  * object (e.g. `pgTable(...)`). `pgTable` itself is not imported at runtime.
  */
-export function tableFromDrizzle<
-  TTable extends { readonly $inferSelect: object; readonly $inferInsert?: object },
->(
+export function tableFromDrizzle<T extends DrizzleSource, const Fields extends string>(
+  pgTable: T,
+  options: DrizzleTableOptions<T["$inferSelect"], DrizzleInput<T>> & {
+    readonly atomic: Record<Fields, AtomicInteger> &
+      Record<Exclude<Fields, keyof AtomicColumns<T["$inferSelect"]>>, never>;
+  },
+): Table<T["$inferSelect"], "server", DrizzleInput<T>> & AtomicEnabled<Fields>;
+export function tableFromDrizzle<T extends DrizzleSource>(
+  pgTable: T,
+  options?: DrizzleTableOptions<T["$inferSelect"], DrizzleInput<T>>,
+): Table<T["$inferSelect"], "server", DrizzleInput<T>>;
+export function tableFromDrizzle<TTable extends DrizzleSource>(
   pgTable: TTable,
-  options?: DrizzleTableOptions<
-    TTable["$inferSelect"],
-    TTable["$inferInsert"] extends object ? TTable["$inferInsert"] : TTable["$inferSelect"]
-  >,
-): Table<
-  TTable["$inferSelect"],
-  "server",
-  TTable["$inferInsert"] extends object ? TTable["$inferInsert"] : TTable["$inferSelect"]
-> {
+  options?: DrizzleTableOptions<TTable["$inferSelect"], DrizzleInput<TTable>>,
+): Table<TTable["$inferSelect"], "server", DrizzleInput<TTable>> {
   const name = options?.name ?? inferDrizzleTableName(pgTable);
   if (!name) {
     throw new TypeError(
@@ -73,10 +80,7 @@ export function tableFromDrizzle<
     );
   }
   const inferredKey = options?.keyColumn ?? inferDrizzlePrimaryKey(pgTable) ?? "id";
-  return table<
-    TTable["$inferSelect"],
-    TTable["$inferInsert"] extends object ? TTable["$inferInsert"] : TTable["$inferSelect"]
-  >(name, {
+  return table<TTable["$inferSelect"], DrizzleInput<TTable>>(name, {
     ...(options ?? {}),
     keyColumn: options?.keyColumn ?? (inferredKey as keyof TTable["$inferSelect"] & string),
   });
@@ -175,7 +179,7 @@ export function selectColumnsForView(
  */
 export interface ServerPersistenceAdapter {
   /** Optional receipt + compare-and-commit capability. Ordinary persist is insufficient. */
-  readonly atomic?: import("./atomic-store.js").AtomicStore;
+  readonly atomic?: import("./atomic-store.js").AtomicStore | import("./atomic-store.js").AtomicSnapshotStore;
   /**
    * Persist one or more mutations atomically (in a SQL transaction for `tx.batch`).
    * Optionally return a map of `${table}:${key}` -> canonical persisted row (e.g. DB defaults).
@@ -457,6 +461,7 @@ export interface CreateSqlitePersistenceOptions {
 }
 
 export interface SqlitePersistenceAdapter extends ServerPersistenceAdapter {
+  readonly atomic?: import("./atomic-store.js").AtomicStore;
   /** Synchronous initial hydration for `createServer({ initialData })`. */
   loadInitial(): Record<string, readonly Record<string, unknown>[]>;
   /** Executes `CREATE TABLE IF NOT EXISTS` for every bound table. */
@@ -1302,12 +1307,17 @@ export function createSqlitePersistence(
       runInTransaction(() => {
         if (atomic.lookup(receipt.id) || changes.some(c =>
           JSON.stringify(atomic.read(c.table, c.key)) !== JSON.stringify(c.before))) return;
-        if (!receipt.rejection) for (const { table, key, row } of changes) {
-          if (!row) throw new Error("Missing atomic target");
-          applyOneOp({ table, key, row, op: "update" });
-          const actual = atomic.read(table, key);
-          if (!actual || Object.keys(row).some(k => JSON.stringify(actual[k]) !== JSON.stringify(row[k]))) {
-            throw new Error("SQLite changed a validated atomic row");
+        if (!receipt.rejection) {
+          for (const { table, key, row } of changes) {
+            if (!row) throw new Error("Missing atomic target");
+            applyOneOp({ table, key, row, op: "update" });
+          }
+          // A trigger on a later write can still alter an earlier target.
+          for (const { table, key, row } of changes) {
+            const actual = atomic.read(table, key);
+            if (!actual || !row || Object.keys(row).some(k => JSON.stringify(actual[k]) !== JSON.stringify(row[k]))) {
+              throw new Error("SQLite changed a validated atomic row");
+            }
           }
         }
         db.prepare("DELETE FROM __uivm_atomic_v1 WHERE expires < ?").run(Date.now());
@@ -1426,6 +1436,8 @@ export type D1TableBinding<Row extends Record<string, unknown> = Record<string, 
   SqliteTableBinding<Row>;
 
 export interface CreateD1PersistenceOptions {
+  /** Opt into durable atomic integer receipts. Await migrate() before createServer(). */
+  readonly atomic?: boolean;
   /**
    * Maximum number of `INSERT OR IGNORE` statements per `db.batch(...)` call in
    * `seedIfEmpty()`. Defaults to `50` so Cloudflare D1 stays well under per-batch
@@ -1482,6 +1494,106 @@ function extractD1Results(result: unknown): readonly Record<string, unknown>[] {
   return [];
 }
 
+async function migrateD1Atomic(db: D1DatabaseLike, tables: ReadonlyMap<string, ResolvedSqliteTable>):
+    Promise<import("./atomic-store.js").AtomicSnapshotStore> {
+  async function batch(statements: D1PreparedStatementLike[]) {
+    const results = await db.batch(statements);
+    if (results.length !== statements.length) throw new Error("Incomplete D1 atomic batch");
+    for (const result of results) assertD1ResultOk(result);
+    return results;
+  }
+  const init = await batch([
+    db.prepare("CREATE TABLE IF NOT EXISTS __uivm_authority_v1 (id INTEGER PRIMARY KEY, nonce TEXT NOT NULL)"),
+    db.prepare("INSERT OR IGNORE INTO __uivm_authority_v1 (id, nonce) VALUES (1, ?)").bind(crypto.randomUUID()),
+    db.prepare("CREATE TABLE IF NOT EXISTS __uivm_atomic_v1 (id TEXT PRIMARY KEY, receipt TEXT NOT NULL, expires INTEGER NOT NULL)"),
+    db.prepare("CREATE INDEX IF NOT EXISTS __uivm_atomic_expiry ON __uivm_atomic_v1(expires)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS __uivm_guard_v1 (ok INTEGER CONSTRAINT uivm_snapshot_changed CHECK (ok = 1), verified INTEGER CONSTRAINT uivm_write_changed CHECK (verified = 1))"),
+    db.prepare("SELECT nonce FROM __uivm_authority_v1 WHERE id = 1"),
+  ]);
+  const nonce = extractD1Results(init.at(-1))[0]?.nonce;
+  if (typeof nonce !== "string" || !nonce) throw new Error("Missing D1 atomic authority");
+  const authority = "d1:" + nonce;
+  const token = (table: string, key: string) => JSON.stringify([table, key]);
+  // The guard never inserts data. A false predicate aborts the entire D1
+  // batch via a named CHECK, including writes that preceded a failed postcondition.
+  const guard = (condition: string, params: unknown[], post = false) =>
+    db.prepare("INSERT INTO __uivm_guard_v1 (" + (post ? "verified" : "ok") +
+      ") SELECT 0 WHERE NOT (" + condition + ")").bind(...params);
+  return {
+    authority,
+    async snapshot(id, targets) {
+      const unique = new Map(targets.map(t => [token(t.table, t.key), t]));
+      const rows = Array.from(unique, ([key, target]) => {
+        const table = tables.get(target.table);
+        if (!table) throw new Error("Missing D1 atomic binding for " + target.table);
+        const pk = toSqliteBindValue(target.key, table.pkColumn);
+        const where = " WHERE " + quoteSqlIdent(table.pkColumn.name) + " = ?";
+        return { key, table, pk, where };
+      });
+      const results = await batch([
+        db.prepare("SELECT receipt FROM __uivm_atomic_v1 WHERE id = ?").bind(id),
+        ...rows.map(r => db.prepare(r.table.selectSql + r.where).bind(r.pk)),
+      ]);
+      const receipt = extractD1Results(results[0])[0]?.receipt;
+      const records = new Map(rows.map((r, i) => [r.key, { ...r, raw: extractD1Results(results[i + 1])[0] }]));
+      return {
+        authority,
+        lookup: () => receipt == null ? undefined : JSON.parse(String(receipt)),
+        read(table, key) {
+          const record = records.get(token(table, key))!;
+          return record.raw && deserializeDbRow(record.table, record.raw);
+        },
+        async commit(next, changes) {
+          const checks = [guard("NOT EXISTS (SELECT 1 FROM __uivm_atomic_v1 WHERE id = ?)", [id])];
+          const writes: D1PreparedStatementLike[] = [], verify: D1PreparedStatementLike[] = [];
+          for (const change of changes) {
+            const { table, raw, pk, where } = records.get(token(change.table, change.key))!;
+            const name = quoteSqlIdent(table.sqlTableName);
+            const columns = table.columns.map(c => quoteSqlIdent(c.name));
+            const matches = "EXISTS (SELECT 1 FROM " + name + " WHERE " +
+              columns.map(c => c + " COLLATE BINARY IS ?").join(" AND ") + ")";
+            checks.push(raw ? guard(matches, table.columns.map(c => raw[c.name]))
+              : guard("NOT EXISTS (SELECT 1 FROM " + name + where + ")", [pk]));
+            if (next.rejection) continue;
+            if (!raw || !change.row) throw new Error("Missing D1 atomic row");
+            const params = serializeRowParams(table, change.row, change.key);
+            const canonical = deserializeDbRow(table, Object.fromEntries(table.columns.map((c, i) => [c.name, params[i]])));
+            if (Object.entries(change.row).some(([k, v]) => JSON.stringify(canonical[k]) !== JSON.stringify(v))) {
+              throw new Error("D1 binding changed a validated atomic row");
+            }
+            const set: string[] = [], values: unknown[] = [];
+            table.columns.forEach((c, i) => {
+              if (c !== table.pkColumn && params[i] !== raw[c.name]) {
+                set.push(columns[i] + " = ?");
+                values.push(params[i]);
+              }
+            });
+            if (set.length) writes.push(db.prepare("UPDATE " + name + " SET " + set.join(", ") + where).bind(...values, pk));
+            verify.push(guard(matches, params, true));
+          }
+          // If the batch response is lost after commit, distinguish our write
+          // from another request with the same operation ID before broadcasting.
+          const encoded = JSON.stringify({ ...next, attempt: crypto.randomUUID() });
+          try {
+            await batch([...checks, ...writes, ...verify,
+              db.prepare("DELETE FROM __uivm_atomic_v1 WHERE expires < ?").bind(Date.now()),
+              db.prepare("INSERT INTO __uivm_atomic_v1 (id, receipt, expires) VALUES (?, ?, ?)")
+                .bind(id, encoded, next.expires),
+            ]);
+          } catch (error) {
+            const message = String(error) + " " + String((error as Error)?.cause);
+            if (/CHECK constraint failed: uivm_snapshot_changed\b/i.test(message)) return "changed";
+            const [probe] = await batch([db.prepare("SELECT receipt FROM __uivm_atomic_v1 WHERE id = ?").bind(id)]);
+            if (extractD1Results(probe)[0]?.receipt === encoded) return "applied";
+            throw error;
+          }
+          return "applied";
+        },
+      };
+    },
+  };
+}
+
 /**
  * Creates a zero-boilerplate, zero-dependency Cloudflare D1 persistence adapter
  * for `createServer({ persistence, initialData })`:
@@ -1517,6 +1629,7 @@ export function createD1Persistence(
   const seedKey = options?.seedKey ?? "default";
 
   const resolved = resolveSqliteBindings(bindings, "createD1Persistence");
+  let atomic: import("./atomic-store.js").AtomicSnapshotStore | undefined;
   const entries = [...resolved.values()];
   const createSeedMetaSql =
     'CREATE TABLE IF NOT EXISTS "_uivm_seed_meta" ("key" TEXT PRIMARY KEY, "version" INTEGER NOT NULL, "status" TEXT NOT NULL)';
@@ -1526,6 +1639,10 @@ export function createD1Persistence(
     'INSERT INTO "_uivm_seed_meta" ("key", "version", "status") VALUES (?, ?, ?) ON CONFLICT("key") DO UPDATE SET "version" = excluded."version", "status" = excluded."status"';
 
   return {
+    get atomic() {
+      if (options?.atomic && !atomic) throw new Error("Await D1 migrate() before enabling atomic writes");
+      return atomic;
+    },
     async migrate() {
       if (entries.length === 0) return;
       const stmts = entries.map((entry) => db.prepare(entry.createSql));
@@ -1533,6 +1650,7 @@ export function createD1Persistence(
       for (const res of results) {
         assertD1ResultOk(res);
       }
+      if (options?.atomic) atomic = await migrateD1Atomic(db, resolved);
     },
 
     async seedIfEmpty(data) {
