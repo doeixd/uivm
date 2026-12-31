@@ -11,6 +11,10 @@
 
 Start the demand instrumentation and projection compatibility tests in parallel with the counter fixture. Keep the scheduler independent of the mutation protocol. Composition can ship before lifecycle integration if it passes its own correctness tests. Run adaptive decisions in observation mode until both read paths report trustworthy outcomes.
 
+## Next implementation phases
+
+[PRs 10–22 and the live-query design](live-query-roadmap.md) extend this roadmap with one coverage planner, continuous warming, shared persistent storage, resumable reads, progressive delivery, conditional and offline writes, navigation diagnostics and performance gates. Start with the [Pulse journey and delivery sequence](live-query-roadmap.md#delivery-sequence). The seven workstreams include dependencies, fallback behavior and acceptance tests.
+
 ## Implementation status on main
 
 | Area | Available now | Rollout limit |
@@ -77,7 +81,7 @@ Test a 15-minute estimate transfer between two Pulse issues. A rejected destinat
 Build on [shared demand](navigation-warming.md), [Solid hooks](../packages/dom/src/solid.ts) and [the scheduler](../packages/planner/src/scheduler.ts). A mount already owns a live read. Give that owner a priority and lifetime instead of creating a second preload for the same query.
 
 ```tsx
-// Proposed opt-in at the hook factory. No extra work per ordinary component.
+// Opt in at the hook factory.
 const { useView } = createSolidHooks(client, { demand: "auto" })
 const issue = useView(issueDetail, { params: () => ({ id: props.id }) })
 return <article ref={issue.observeVisibility}>...</article>
@@ -151,4 +155,4 @@ Keep automatic warming opt-in until repeatable runs show lower p95 navigation la
 
 Each PR includes focused tests, public type checks, DevTools diagnostics where applicable, docs and bundle-size checks. Run the full suite, demo suite and old-peer interoperability tests before enabling a capability in Pulse. Keep the existing route policy and full-frame path as independent fallbacks. If an atomic capability is unavailable, disable that operation and explain why.
 
-**First review checkpoint.** Review the counter fixture, receipt lifetime, field permissions and causal inclusion protocol before implementing durable storage. In parallel, capture the fixed-policy Pulse baseline and add negative tests for incompatible projection sources. Those results determine which later optimization is worth enabling.
+**Next review checkpoint.** Compare a confirmed hit and a slow step using the same navigation trace. Verify that the proposed coverage planner agrees with full execution before enabling new reuse decisions. Keep the [Pulse baseline](navigation-warming.md#pulse-browser-comparison) available for comparison.

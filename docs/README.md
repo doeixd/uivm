@@ -19,6 +19,11 @@ The [agent skill](../skills/uivm/SKILL.md) and application developers share thes
 | What does a subscription send? | [Architecture and protocol](../skills/uivm/references/architecture-and-protocol.md) |
 | How do I deploy, persist, and test changes? | [Transports, security and persistence](../skills/uivm/references/transports-security-persistence.md) |
 
+## Design and roadmap
+
+- [Atomic writes, demand, projection reuse and warming](atomic-and-adaptive-roadmap.md) tracks the first nine changes and current limitations.
+- [Live query execution and recovery](live-query-roadmap.md) lays out proposed PRs 10–22, their dependencies and release tests.
+
 ## Maintaining the docs
 
 1. Edit the root README and run `npm run docs:sync` to generate the package README with absolute repository links.
