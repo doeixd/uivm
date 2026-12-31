@@ -148,6 +148,22 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
       Object.assign(window, {
         pulseCuts: () => client.activeCuts(),
         pulseConfirmed: () => confirmed,
+        // Only inspect at measurement boundaries. Per-frame sampling uses pulseCuts.
+        pulseMetrics: () => {
+          const { cache, metrics } = client.inspect().scheduler;
+          if (cache.parkedViews > cache.maxViews || cache.estimatedBytes > cache.maxBytes) {
+            throw new Error("Warm cache exceeds its configured budget");
+          }
+          return {
+            activeCuts: client.activeCuts(),
+            parkedViews: cache.parkedViews,
+            parkedBytes: cache.estimatedBytes,
+            prefetchedBytesUsed: metrics.prefetchedBytesUsed,
+            prefetchedBytesWasted: metrics.prefetchedBytesWasted,
+            promotions: metrics.promotions,
+            evictions: metrics.evictions,
+          };
+        },
       });
     }
     if (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEVTOOLS === "true") {

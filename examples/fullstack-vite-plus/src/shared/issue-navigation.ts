@@ -31,7 +31,10 @@ export const issueNavigation = defineListDetail({
 });
 
 // The app shell supplies the available projects. Index rows supply all issue IDs.
-export const detailSweep = { maxRows: 400, batchSize: 24, settleMs: 1500, ttlMs: 30 * 60_000 };
+export const detailSweep = {
+  maxRows: 400, batchSize: 24, pipeline: 3, targetBatchBytes: 48 * 1024,
+  settleMs: 1500, ttlMs: 30 * 60_000,
+};
 
 // Once on detail, the live sibling index supplies the same header projection.
 export const siblingNavigation = defineListDetail({

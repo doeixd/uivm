@@ -4,6 +4,8 @@ import { openMirror, type MirrorOptions } from "./mirror-store.js";
 export type { MirrorOptions } from "./mirror-store.js";
 export type { StorageLike } from "./sync.js";
 export * from "./route-data.js";
+export * from "./route-storage.js";
+export * from "./route-deltas.js";
 
 /** Decorate the factory passed to TanStack DB's collectionOptions(id, factory).
  * A seed is a preview. The adapter still owns readiness and must replace stale

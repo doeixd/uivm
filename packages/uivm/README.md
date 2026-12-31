@@ -472,6 +472,24 @@ const prepare = () => client.preload(projectTodos, { projectId: ["p2"] }, { ttlM
 
 Click within ten seconds and the matching view can reuse the preload. To see the difference between preparing a destination and keeping a previous screen live, compare [Pulse’s preloads](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/client/issue-warming.ts) with its [parking limits](https://github.com/doeixd/uivm/blob/main/examples/fullstack-vite-plus/src/client/router-browser.ts).
 
+### See what a screen can already show (on main)
+
+In Pulse, a list row can supply the title while the description and comments load. A confirmed batch can supply the whole thread. Check either case without starting a request.
+
+```ts
+const params = { projectId: "p-core", issueId: "solid-5798" };
+const hit = client.coverage(issueDetailView, params);
+console.log(hit.source, hit.fields, hit.missing, hit.freshness);
+
+const interest = client.demand(issueDetailView, params, { reason: "viewport" });
+// When the pointer enters the row
+interest.promote("user-visible");
+// When the row leaves the viewport
+interest.release();
+```
+
+Two consumers can share the request. Releasing one leaves the other in place. The [navigation guide](https://github.com/doeixd/uivm/blob/main/docs/navigation-warming.md) shows how to batch nearby reads, discover other projects, and limit speculative work. For reuse after a live query is disposed, see [incremental route persistence](https://github.com/doeixd/uivm/blob/main/docs/route-persistence.md).
+
 ### Queue an edit and replay it
 
 In `tasks.ts`, wrap the client side of the transport. Replace the existing `client` declaration and leave the server unchanged.
@@ -1746,7 +1764,7 @@ The [Solid Router JSX source](https://github.com/doeixd/uivm/blob/main/examples/
 Start with `@doeixd/uivm/client` for data, `@doeixd/uivm/server` for server work, and `@doeixd/uivm/solid` for JSX or `@doeixd/uivm/dom` for plain TypeScript. Import additional modules as you need them.
 
 <details>
-<summary>All 26 package entry points in v0.8.0</summary>
+<summary>All 28 package entry points on main</summary>
 
 | Import | Purpose |
 | --- | --- |
@@ -1759,6 +1777,8 @@ Start with `@doeixd/uivm/client` for data, `@doeixd/uivm/server` for server work
 | `@doeixd/uivm/solid` | Solid 2 providers, `useView`, `useSurface`, and forms |
 | `@doeixd/uivm/solid-router` | Solid Router integration and route contracts |
 | `@doeixd/uivm/router` | Nested routes, transitions, prefetching, and history |
+| `@doeixd/uivm/warming` | Route discovery, ordered detail batches, and idle scheduling |
+| `@doeixd/uivm/persistence` | Collection mirrors and incremental memory or IndexedDB storage |
 | `@doeixd/uivm/ssr` | HTML and head rendering, streaming, and template injection |
 | `@doeixd/uivm/drizzle` | Drizzle tables, SQLite persistence, and `createD1Persistence` |
 | `@doeixd/uivm/transports` | SSE, WebSocket, and MessagePort clients |

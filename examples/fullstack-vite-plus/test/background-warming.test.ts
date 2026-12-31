@@ -217,15 +217,18 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     expect(batches()).toHaveLength(0);
     env.transport.holdPredicate = msg => msg.type === "frame" && batches().some(sub => sub.cutId === msg.frame.cutId);
     env.transport.flushAll();
-    await waitFor(() => batches().length === 1 && env.transport.heldServerFrames.length > 0);
+    await waitFor(() => batches().length === 3 && env.transport.heldServerFrames.length >= 3);
     expect(subscriptions(env, "issueDetail").filter(sub => sub.priority === "user-visible")).toHaveLength(6);
-    const batch = batches()[0]!;
+    const pending = batches();
+    const keys = pending.flatMap(m => Object.values(m.params).find(values => values.length > 1)!);
+    expect(new Set(keys).size).toBe(72);
     env.router.navigate("issues", { projectId: "p-core" });
-    await waitFor(() => env.transport.sentByClient.some(m => m.type === "unsubscribe" && m.cutId === batch.cutId));
+    await waitFor(() => pending.every(batch => env.transport.sentByClient.some(m =>
+      m.type === "unsubscribe" && m.cutId === batch.cutId)));
     release(env);
     await wait(150);
-    expect(batches()).toHaveLength(1);
-    expect(env.client.inspect().activeCuts.some(c => c.cutId === batch.cutId)).toBe(false);
+    expect(batches()).toHaveLength(3);
+    expect(env.client.inspect().activeCuts.some(c => pending.some(batch => c.cutId === batch.cutId))).toBe(false);
   }, 10_000);
 
   it("waits for the measured foreground list even when sidebar projects are live", async () => {

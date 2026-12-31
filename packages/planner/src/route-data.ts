@@ -11,8 +11,8 @@ export interface RouteDataEntry {
   readonly hasMore: boolean;
 }
 
-const mountsFor = (client: IvmClient) =>
-  (client as IvmClient & { __ivmHydrationAccess?: ClientHydrationAccess }).__ivmHydrationAccess?.mounts;
+const accessFor = (client: IvmClient) =>
+  (client as IvmClient & { __ivmHydrationAccess?: ClientHydrationAccess }).__ivmHydrationAccess;
 
 /** Capture only explicitly permitted remote views. Callers own lifetime and session isolation. */
 export function captureRouteData(client: IvmClient, options: {
@@ -20,7 +20,7 @@ export function captureRouteData(client: IvmClient, options: {
   includeWarm?: boolean;
 }): RouteDataEntry[] {
   const entries: RouteDataEntry[] = [];
-  const mounts = mountsFor(client);
+  const mounts = accessFor(client)?.mounts;
   if (!mounts) return entries;
   const snapshot = client.inspect();
   if (snapshot.pendingMutations.length || snapshot.status.queuedMutations) return entries;
@@ -55,8 +55,14 @@ type Preview = RouteDataEntry & { expiresAt?: number };
 const entryKey = (entry: RouteDataEntry) => JSON.stringify([entry.view, entry.paramsKey]);
 
 function installPreviews(client: IvmClient, pending: Map<string, Preview>): () => void {
-  const mounts = mountsFor(client);
+  const access = accessFor(client);
+  const mounts = access?.mounts;
   if (!mounts || !pending.size) return () => pending.clear();
+  const hasPreview = (view: string, paramsKey: string) => {
+    const entry = pending.get(JSON.stringify([view, paramsKey]));
+    return !!entry?.tables && (entry.expiresAt ?? Infinity) > Date.now();
+  };
+  access.previews.add(hasPreview);
   const stop = client.subscribeEvents(event => {
     if (event.type === "session:reset") return clear();
     if (event.type !== "cut:mount" && event.type !== "cut:frame") return;
@@ -70,7 +76,7 @@ function installPreviews(client: IvmClient, pending: Map<string, Preview>): () =
     if (event.type === "cut:frame" || !runtime.loading.get() ||
         (entry.expiresAt !== undefined && entry.expiresAt <= Date.now())) {
       pending.delete(key);
-      if (!pending.size) stop();
+      if (!pending.size) clear();
       return;
     }
     if (!entry.tables || typeof entry.hasMore !== "boolean") return;
@@ -82,7 +88,7 @@ function installPreviews(client: IvmClient, pending: Map<string, Preview>): () =
     try { runtime.seedFromHydration(tables, { hasMore: entry.hasMore }); }
     catch { pending.delete(key); } // Stale schema. The live subscription is still active.
   });
-  function clear() { pending.clear(); stop(); }
+  function clear() { access?.previews.delete(hasPreview); pending.clear(); stop(); }
   return clear;
 }
 

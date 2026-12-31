@@ -66,6 +66,11 @@ describe("confirmed route data", () => {
 
     const next = setup([{ ...rows[1]!, title: "changed" }]);
     const reload = persistRouteData(next.client, opts);
+    expect(next.client.coverage(list, { projectId: "a" })).toMatchObject({
+      state: "partial", source: "hydration", freshness: "stale", editable: false,
+    });
+    expect(next.client.coverage(list, { projectId: "b" }).state).toBe("absent");
+    expect(next.client.activeCuts()).toBe(0);
     const other = next.client.mount(list, { params: { projectId: "b" } });
     expect(other.loading()).toBe(true);
     const same = next.client.mount(list, { params: { projectId: "a" } });

@@ -8,6 +8,10 @@ export interface DetailSweepOptions {
   /** Maximum additional detail keys per pass, excluding already live rows. */
   maxRows: number;
   batchSize: number;
+  /** Cap simultaneous batches. One keeps strictly sequential delivery. */
+  pipeline?: number;
+  /** Use measured bytes per row to size subsequent batches, up to batchSize. */
+  targetBatchBytes?: number;
   settleMs: number;
   ttlMs: number;
 }
@@ -31,7 +35,8 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       new Set(plan.server.includes.map(c => c.table)).size !== plan.server.includes.length) {
     throw new TypeError("Detail sweep requires a scoped index and primary-key detail with direct includes");
   }
-  for (const n of [options.maxScopes, options.maxRows, options.batchSize, options.ttlMs]) {
+  const capacity = options.pipeline ?? 1;
+  for (const n of [options.maxScopes, options.maxRows, options.batchSize, options.ttlMs, capacity, options.targetBatchBytes ?? 1]) {
     if (!Number.isSafeInteger(n) || n <= 0) throw new RangeError("Expected a positive detail sweep budget");
   }
   if (!Number.isSafeInteger(options.settleMs) || options.settleMs < 0 ||
@@ -46,66 +51,63 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     return values?.length === 1 && values[0] === value;
   };
 
-  // Borrow a single confirmed thread from a live batch. The exact foreground
-  // subscription still owns writes, freshness, and first-frame reconciliation.
-  function seed(target: Runtime) {
-    if (!target.loading.get()) return;
-    const params = target.params();
-    const key = params[id.key]?.[0], project = params[group.key]?.[0];
-    if (typeof key !== "string" || typeof project !== "string" || params[id.key]?.length !== 1 ||
-        params[group.key]?.length !== 1) return;
-    for (const source of mounts.values()) {
-      if (source.view.name !== detail.name || source === target || !matches(source, group.key, project) ||
-          !source.params()[id.key]?.includes(key) || !confirmed(source)) continue;
-      const tables = source.snapshotConfirmedTables();
-      const row = tables[plan.root]?.find(r => r[plan.rootKeyColumn] === key && r[group.serverColumn] === project);
-      if (!row) continue;
-      const subset = new Map([[plan.root, [row]]]);
-      for (const child of plan.server.includes) {
-        subset.set(child.table, (tables[child.table] ?? []).filter(r => r[child.childColumn] === row[child.parentColumn]));
-      }
-      target.seedFromHydration(subset);
-      return;
-    }
-  }
-
   let scopes: string[] = [], active = "", signature = "";
   let timer: ReturnType<typeof setTimeout> | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
-  let job: PreloadHandle | undefined;
+  const jobs = new Map<PreloadHandle, string>();
+  const retries = new Set<ReturnType<typeof setTimeout>>();
+  let batchSize = options.batchSize;
   let disposed = false;
   const attempted = new Set<string>();
   const indexes = new Set<string>();
   let remaining = options.maxRows;
   let cooldown = 0;
   function schedule(ms: number) {
-    if (disposed || timer || job || !active || remaining <= 0) return;
+    if (disposed || timer || jobs.size >= capacity || !active || remaining <= 0) return;
     timer = setTimeout(() => {
       timer = undefined;
       advance();
     }, Math.max(ms, cooldown - Date.now()));
   }
   function run(view: typeof list, params: Record<string, unknown>, retry = true) {
-    const handle = job = client.preload(view, params, { priority: "idle", ttlMs: options.ttlMs });
-    void handle.done.then(result => {
-      if (job !== handle) return;
-      job = undefined;
+    const handle = client.demand(view, params, {
+      priority: "idle", ttlMs: options.ttlMs, reason: view === list ? "index" : "sweep",
+    });
+    jobs.set(handle, String(params[view === list ? scope.key : group.key]));
+    // Reading done during a scoped foreground hold would promote speculation.
+    const observe = ({ state }: ReturnType<typeof handle.status.get>) => {
+      if (state === "running" || state === "queued" || state === "suspended") return;
+      void handle.done.then(settle);
+    };
+    handle.status.subscribe(observe);
+    observe(handle.status.get());
+    function settle(result: Awaited<PreloadHandle["done"]>) {
+      if (!jobs.delete(handle)) return;
       renewAfterExpiry();
       if (result.state === "completed" && result.reason === "budget") {
         remaining = 0;
         return;
       }
       if (result.state === "failed" && retry) {
-        timer = setTimeout(() => {
-          timer = undefined;
+        const retryTimer = setTimeout(() => {
+          retries.delete(retryTimer);
+          if (disposed) return;
           run(view, params, false);
         }, 1000);
+        retries.add(retryTimer);
         return;
       }
+      const { bytes, loadedRows } = handle.status.get();
+      if (view === detail && options.targetBatchBytes && bytes && loadedRows && result.state === "completed") {
+        const target = Math.floor(options.targetBatchBytes * loadedRows / bytes);
+        // Shrink immediately for expensive threads. Grow gradually after a light frame.
+        batchSize = Math.max(1, Math.min(options.batchSize, Math.ceil(batchSize * 1.5), target));
+      }
       schedule(0);
-    });
+    }
   }
   function advance() {
+    if (retries.size || jobs.size >= capacity) return;
     const live = [...mounts.values()];
     // Let the existing adjacent/intent policy finish its higher-priority wave.
     if (live.some(r => r.view.name === detail.name && matches(r, group.key, scopes[0]!) &&
@@ -113,7 +115,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     for (const project of scopes) {
       const index = live.find(r => r.view.name === list.name && matches(r, scope.key, project) && confirmed(r));
       if (!index) {
-        if (project === scopes[0]) return;
+        if (project === scopes[0] || jobs.size) return;
         if (indexes.has(project)) continue;
         indexes.add(project);
         return run(list, { [scope.key]: project });
@@ -126,27 +128,29 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
         if (r.view.name !== detail.name || !matches(r, group.key, project) || !confirmed(r)) continue;
         for (const key of r.params()[id.key] ?? []) known.add(key);
       }
-      const batch: string[] = [];
+      let batch: string[] = [];
       const take = (key: string | undefined) => {
-        if (!key || known.has(key) || batch.length >= options.batchSize) return;
+        if (!key || known.has(key) || jobs.size >= capacity) return;
         const token = JSON.stringify([project, key]);
         if (attempted.has(token) || remaining <= 0) return;
         attempted.add(token);
         remaining--;
         batch.push(key);
+        if (batch.length === batchSize) {
+          run(detail, { [group.key]: project, [id.key]: batch });
+          batch = [];
+        }
       };
-      for (let i = 0; i < keys.length && batch.length < options.batchSize && remaining > 0; i++) {
+      for (let i = 0; i < keys.length && remaining > 0; i++) {
         if (at < 0) take(keys[i]);
         else if (i) { take(keys[at - i]); take(keys[at + i]); }
+        if (jobs.size >= capacity) return;
       }
       if (batch.length) return run(detail, { [group.key]: project, [id.key]: batch });
+      if ([...jobs.values()].includes(project)) return;
     }
   }
   const off = client.subscribeEvents(event => {
-    if (event.type === "cut:mount" && event.view === detail.name) {
-      const target = mounts.get(event.cutId);
-      if (target) seed(target);
-    }
     if (event.type === "cut:frame" && (event.view === list.name || event.view === detail.name)) schedule(50);
     if (event.type === "session:reset") {
       reset();
@@ -157,9 +161,10 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     clearTimeout(renewal);
     clearTimeout(timer);
     timer = undefined;
-    const previous = job;
-    job = undefined;
-    previous?.cancel();
+    for (const retry of retries) clearTimeout(retry);
+    retries.clear();
+    for (const job of jobs.keys()) job.release();
+    jobs.clear();
     attempted.clear();
     indexes.clear();
     remaining = options.maxRows;

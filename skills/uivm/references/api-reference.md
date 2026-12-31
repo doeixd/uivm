@@ -7,7 +7,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | Import | Exports | Purpose |
 | --- | ---: | --- |
 | [@doeixd/uivm/core](#doeixduivmcore) | 62 | Delta frames, streams, async results, and domain errors |
-| [@doeixd/uivm/client](#doeixduivmclient) | 546 | Schema and view definitions, client state, writes, and preloading |
+| [@doeixd/uivm/client](#doeixduivmclient) | 548 | Schema and views, client state, writes, data coverage, and scheduling |
 | [@doeixd/uivm/server](#doeixduivmserver) | 268 | Query execution, actions, HTTP handlers, and subscriptions |
 | [@doeixd/uivm/node](#doeixduivmnode) | 11 | Node server and static file helpers |
 | [@doeixd/uivm/dom](#doeixduivmdom) | 268 | Typed `h` elements, keyed lists, forms, templates, and hydration |
@@ -22,7 +22,8 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/rpc](#doeixduivmrpc) | 12 | `IvmRpcGroup` and `createTransportFromRpcClient` |
 | [@doeixd/uivm/devtools](#doeixduivmdevtools) | 45 | Element picker, live query inspection, and trace recording |
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
-| [@doeixd/uivm/persistence](#doeixduivmpersistence) | 8 | Confirmed collection and route mirrors |
+| [@doeixd/uivm/warming](#doeixduivmwarming) | 4 | Route-aware warming and scoped batches of detail queries |
+| [@doeixd/uivm/persistence](#doeixduivmpersistence) | 18 | Collection mirrors, route snapshots, and incremental memory and IndexedDB adapters |
 | [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 31 | Transport observers, latency simulation, and offline behavior |
 | [@doeixd/uivm/protocol](#doeixduivmprotocol) | 59 | Packet types, message schemas, validation, and decoding |
 | [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
@@ -32,7 +33,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/effect/worker](#doeixduivmeffectworker) | 5 | Effect worker and runner adapters |
 | [@doeixd/uivm/effect/rpc](#doeixduivmeffectrpc) | 15 | `UivmRpcGroupV2`, `fromEffectRpcClient`, and server bridge |
 | [@doeixd/uivm/cloudflare](#doeixduivmcloudflare) | 7 | `createDurableObjectTransportHandler` |
-| [@doeixd/uivm](#doeixduivm) | 924 | Combined core, planner, and DOM exports |
+| [@doeixd/uivm](#doeixduivm) | 926 | Combined core, planner, and DOM exports |
 
 ## `@doeixd/uivm/core`
 
@@ -536,8 +537,9 @@ Schema and view definitions, client state, writes, and preloading.
 | `SCHEDULED_WINDOWS_CAPABILITY` | **const** · `"scheduledWindowsV1"` | Negotiated capability token (`"scheduledWindowsV1"`) enabling chunked background window expansion. *(also in `/server`)* |
 | `AdoptionOutcome` | **type** · `{ kind: "none", … } \| { kind: "promoted-queued", … } \| { kind: "adopted-runtime", … }` | TypeScript type alias for `AdoptionOutcome` in Priority-Aware Background Preload Scheduler. |
 | `ClientSchedulerConfig` | **interface** · `{ clock?, background?, idle?, cache? }` | Configuration descriptor for `ClientScheduler`. |
-| `PreloadHandle` | **interface** · `{ () => void, id, status, pause(), resume(), cancel(), … (+1) }` | Live handle returned by `Preload` with reactive state and cleanup controls. |
-| `PreloadOptions` | **interface** · `{ ttlMs?, priority?, strategy?, chunkSize?, maxRows?, signal?, … (+2) }` | Configuration options interface for `Preload`. |
+| `DemandReason` | **type** | Why a consumer needs a view. Pass `reason` to `client.demand`, for example `"hover"`, `"route"`, `"adjacent"` or `"sweep"`. |
+| `PreloadHandle` | **interface** · `{ id, status, pause(), resume(), promote(priority?), release(), cancel(reason?), done }` | Returned by `client.demand` and scheduled `client.preload`. Promote a consumer in place or release it while other consumers keep their interest. |
+| `PreloadOptions` | **interface** · `{ demandReason?, ttlMs?, priority?, strategy?, chunkSize?, maxRows?, signal?, deadlineMs?, fallback? }` | Timing, scheduling, window expansion and cancellation options. |
 | `PriorityScopeHandle` | **interface** · `{ id, priority, active, release() }` | Live handle returned by `PriorityScope` with reactive state and cleanup controls. |
 | `ScheduledPreloadOptions` | **interface** · `extends PreloadOptions { priority?, strategy?, chunkSize?, maxRows?, signal?, deadlineMs?, … (+1) }` | Configuration options interface for `ScheduledPreload`. |
 | `SchedulerClock` | **interface** · `{ now(), setTimeout(), clearTimeout(), requestIdleCallback?(), cancelIdleCallback?() }` | TypeScript interface for `SchedulerClock` in Priority-Aware Background Preload Scheduler. |
@@ -546,7 +548,8 @@ Schema and view definitions, client state, writes, and preloading.
 | `SchedulerInspectSnapshot` | **interface** · `{ activeHoldReasons, holdCount, inFlightCount, capabilities, jobs, metrics, … (+2) }` | Read-only diagnostic/inspection snapshot shape for `SchedulerInspect`. |
 | `SchedulerJobSnapshot` | **interface** · `{ id, view, paramsRedacted, requestedPriority, effectivePriority, strategy, … (+7) }` | Read-only diagnostic/inspection snapshot shape for `SchedulerJob`. |
 | `SchedulerTraceEntry` | **interface** · `{ timestamp, jobId, view, event, reason?, cutId?, … (+1) }` | TypeScript interface for `SchedulerTraceEntry` in Priority-Aware Background Preload Scheduler. |
-| `ViewCoverage` | **interface** · `{ confirmedRows, targetRows?, hasMore, complete, freshness, partial }` | TypeScript interface for `ViewCoverage` in Priority-Aware Background Preload Scheduler. |
+| `QueryCoverage` | **interface** · `<Field extends string = string>` | Passive result of `client.coverage(view, params)`. Read `state`, `source`, `sourceView`, `cutId`, `fields`, `missing`, `freshness` and `editable`. Sources include exact cuts, batches, projections and hydration. Server authorization still governs writes. |
+| `ViewCoverage` | **interface** · `{ confirmedRows, targetRows?, hasMore, complete, freshness, partial }` | Window progress for an already mounted view via `mounted.coverage()`. |
 | `WarmReason` | **type** · `"manual" \| "foreground" \| "offline" \| "hidden" \| "budget" \| "backpressure" \| "capability"` | TypeScript type alias for `WarmReason` in Priority-Aware Background Preload Scheduler. |
 | `WarmResult` | **type** · `{ state: "completed", … } \| { state: "promoted", … } \| { state: "cancelled", … } \| { state: "failed", … }` | Structured result type returned by `Warm`. |
 | `WarmState` | **type** · `"queued" \| "running" \| "suspended" \| "completed" \| "promoted" \| "cancelled" \| "failed"` | TypeScript type alias for `WarmState` in Priority-Aware Background Preload Scheduler. |
@@ -566,7 +569,7 @@ Schema and view definitions, client state, writes, and preloading.
 | `ClientInspectSnapshot` | **interface** · `{ lastWatermark, status, activeCuts, derivedViews, pendingMutations, localTables, … (+3) }` | Read-only diagnostic/inspection snapshot shape for `ClientInspect`. |
 | `ClientStatus` | **interface** · `{ online, queuedMutations, pendingMutations, activeCuts, watermark }` | TypeScript interface for `ClientStatus` in Client Runtime, Mounting, BFCache & Presence. |
 | `ClientTx` | **interface** · `{ insert(), insert(), update(), update(), patch(), patch(), … (+4) }` | TypeScript interface for `ClientTx` in Client Runtime, Mounting, BFCache & Presence. |
-| `IvmClient` | **interface** · `{ tx, lastWatermark, dbClient, status, pending, submissions, … (+25) }` | TypeScript interface for `IvmClient` in Client Runtime, Mounting, BFCache & Presence. |
+| `IvmClient` | **interface** · `{ tx, mount, coverage, demand, preload, park, status, inspect, … }` | Use `coverage(view, params)` to inspect available data without subscribing. Use `demand(view, params, { priority, reason })` to request scheduled work and receive a `PreloadHandle`. |
 | `MountedView` | **interface** · `<RowType> { cutId, view, rows, values(), value(), first(), … (+14) }` | TypeScript interface for `MountedView` in Client Runtime, Mounting, BFCache & Presence. |
 | `MountStats` | **interface** · `{ active, entries, visible, nestedStreams, nestedEntries, mirrorRows, … (+2) }` | TypeScript interface for `MountStats` in Client Runtime, Mounting, BFCache & Presence. *(also in `/dom`)* |
 | `MountViewOptions` | **interface** · `{ cutId?, params? }` | Configuration options interface for `MountView`. |
@@ -1291,6 +1294,17 @@ Solid Router integration and route contracts.
 | `SolidRouterPreloadArgs` | **interface** · `<TParams> { params, location, intent }` | TypeScript interface for `SolidRouterPreloadArgs` in Solid Router Preload & SSR Dehydration. |
 
 
+## `@doeixd/uivm/warming`
+
+Bind one policy in the browser app shell. Pass only authorized scope IDs and dispose the binding with its owner. A navigation binding already owns its detail sweep.
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `bindNavigationWarming` | **function** · `(client, policy) => { update, clear, dispose }` | Call `update(router.current(), availableScopeIds)` when the route or available scopes change. Infer shared and scoped reads from route declarations without running speculative loaders. |
+| `NavigationPolicy` | **interface** · `<Routes>` | The route tree, allowed `destinations`, a `defineListDetail` declaration as `navigation`, a `sweep` budget and optional route `ttlMs`. |
+| `bindDetailSweep` | **function** · `(client, definition, options) => { update, clear, dispose }` | For standalone use, call `update(scopeId, activeKey, availableScopeIds)`. Read outward through a mounted unpaginated index, then visit additional scopes. Requires string keys, a single scope and primary-key details with at most direct includes. |
+| `DetailSweepOptions` | **interface** · `{ maxScopes, maxRows, batchSize, settleMs, ttlMs, pipeline?, targetBatchBytes? }` | Bound scopes and extra detail keys per pass. `pipeline` controls concurrent batches. `targetBatchBytes` guides batch sizing using observed bytes per row and cannot guarantee a hard byte limit. |
+
 ## `@doeixd/uivm/persistence`
 
 - Shared with [@doeixd/uivm/router](#doeixduivmrouter) — `captureRouteData`, `restoreRouteData`, `persistRouteData`, `RouteDataEntry`, `RouteDataCacheOptions`
@@ -1300,6 +1314,16 @@ Solid Router integration and route contracts.
 |---|---|---|
 | `withCollectionMirror` | **function** · `(factory, options) => factory` | Decorate a TanStack DB collection factory to restore and save confirmed rows. |
 | `MirrorOptions` | **interface** | Storage adapter, key, expiry, restore flag, size and write delay shared with route caching. |
+| `persistRouteDeltas` | **function** · `(client, options) => { ready, flush, clear, dispose }` | Restore exact route previews asynchronously, then persist confirmed changes by key. Mount immediately to overlap reads with the network. Await `flush()` before disposal to finish pending writes. |
+| `RouteDeltaOptions` | **interface** | Required `adapter`, `key`, `scope`, `version` and allowlisted `views`. Configure `maxEntries`, `ttlMs`, `writeDelayMs`, `restore`, `includeWarm` and `onError` as needed. |
+| `memoryRouteStorage` | **function** · `() => RouteStorage` | Create an isolated in-memory adapter. Share the instance across clients to simulate a reload in tests. |
+| `indexedDBRouteStorage` | **function** · `(name?) => RouteStorage` | Open a browser database lazily. Apply each group of row changes and metadata in a transaction. |
+| `RouteStorage` | **interface** · `{ read(namespace), apply(namespace, changes), clear(namespace) }` | Async adapter contract. Apply grouped changes atomically within one schema and authorization namespace. |
+| `RouteStorageChange` | **type** | A route replacement, incremental patch with keyed `puts` and `deletes`, or a drop of the entire route. |
+| `StoredRoute` | **interface** · `{ record, rows }` | One route returned by `RouteStorage.read`. |
+| `RouteRecord` | **interface** · `{ view, paramsKey, tables, hasMore, savedAt, expiresAt }` | Metadata identifying the exact parameter window, its tables and its expiry. |
+| `RouteRowKey` | **interface** · `{ table, key }` | Identifies a row within a stored route. |
+| `RouteRow` | **interface** · `{ table, key, value }` | A confirmed table row stored independently of other rows. |
 
 ## `@doeixd/uivm/router`
 
@@ -2255,6 +2279,8 @@ Effect worker and runner adapters.
 ## `@doeixd/uivm`
 
 Combined core, planner, and DOM exports.
+
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `DemandReason`, `QueryCoverage`
 
 - Shared with [@doeixd/uivm/dom](#doeixduivmdom) — `ATTR_BRAND`, `AttrDescriptor`, `AttrInput`, `AttrsInput`, `BindHotkeysOptions`, `BindInputOptions`, `BoundWriteHandleLike`, `ClassValue`, `ConflictDetails`, `DialogOptions`, `DomChild`, `DomChildren`, `DomPrimitive`, `DraftHandle`, `DraftOptions`, `DynamicPrefixedHelpers`, `ErrorBoundaryContext`, `HeadDescriptor`, `HeadLinkTag`, `HeadMetaTag`, `HotkeyBinding`, `HotkeyHandler`, `HotkeyMap`, `Html`, `HtmlTagBuilders`, `InputType`, `KeyedListOptions`, `KnownAttrHelpers`, `LiveValueLike`, `MatchEntryOptions`, `MatchErrorHandlers`, `MatchOneOptions`, `MaybeAccessor`, `MountHandle`, `ReactiveStream`, `StreamOrView`, `StyleObject`, `SurfaceLike`, `SurfaceMountHandle`, `SvgOnlyTagName`, `SvgTagBuilders`, `TagBuilder`, `TxFieldOptions`, `TxState`, `TxStateOptions`, `activeKeyedListCount`, `bindHotkeys`, `createDialog`, `createDraft`, `createTxState`, `effect`, `flush`, `h`, `isAttrDescriptor`, `mount`, `mountSurface`, `onCleanup`, `untrack`, `useHead`, `useStream`, `useValue`
 - Shared with [@doeixd/uivm/ssr](#doeixduivmssr) — `mergeHeadDescriptors`, `renderHeadToHtml`

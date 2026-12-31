@@ -60,8 +60,8 @@
       "import": "./dist/compiler.js"
     },
     "./warming": {
-      "types": "./dist/detail-sweep.d.ts",
-      "import": "./dist/detail-sweep.js"
+      "types": "./dist/warming.d.ts",
+      "import": "./dist/warming.js"
     },
     "./persistence": {
       "types": "./dist/persistence.d.ts",

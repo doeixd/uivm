@@ -1236,6 +1236,74 @@ describe("routerOutlet progressive transitions (RFC #4 Follow-up 1 §§2–6)", 
 // ---------------------------------------------------------------------------
 
 describe("DevTools Scheduler panel, Navigation lane & TraceEvent v1 preload/transition redaction", () => {
+  it("explains committed waits, follows dependencies to their coverage source, and ignores truncated timings", () => {
+    const makeCut = (view: string, cutId: string) => ({
+      view, cutId, watermark: 0n, params: { token: ["private-token"] },
+      plan: { root: "issues", placement: "server", params: [], server: { joins: [], includes: [] }, client: { joins: [], includes: [] } },
+      stats: { active: true, visible: 1, nestedStreams: 0, nestedEntries: 0, mirrorRows: 1 },
+    });
+    const detail = { ...makeCut("detail", "issue-1"), freshness: "warming" };
+    const coverage = vi.fn((view: string) => ({
+      state: "partial", source: "projection", fields: ["title"], missing: ["comments"], freshness: "live",
+      sourceView: "list", cutId: "list-1", editable: false,
+    }));
+    const dt = mountDevtools({
+      coverage,
+      inspect: () => ({
+        lastWatermark: 0n, pendingMutations: [], localTables: {}, preloadCount: 0,
+        activeCuts: [detail, makeCut("list", "list-1")],
+        navigationHistory: [
+          { navigationId: 1, phase: "committed", warmHit: true, timeToUsableMs: 0 },
+          { navigationId: 2, phase: "holding", outcome: "superseded", warmHit: false, timeToUsableMs: 9000 },
+          { navigationId: 3, from: "list", displayedRoute: "detail", to: "detail", phase: "committed", warmHit: false,
+            timeToShellMs: 100, timeToUsableMs: 2010, requiredKeys: ["detail"], deferredKeys: ["loader:project"] },
+          { navigationId: 4, phase: "holding", outcome: "active", holdReason: "code-pending" },
+        ],
+        scheduler: {
+          jobs: [{ id: "j", view: "list", effectivePriority: "idle", demandReason: "sweep", state: "suspended", reason: "hidden" }],
+          cache: { parkedViews: 2, maxViews: 8, estimatedBytes: 1024, maxBytes: 1048576 },
+          metrics: { promotions: 1, evictions: 2 },
+          trace: [
+            { jobId: "a", timestamp: 30, event: "queued", view: "list" },
+            { jobId: "b", timestamp: 40, event: "failed", view: "detail" },
+            { jobId: "a", timestamp: 80, event: "completed", view: "list", cutId: "list-1" },
+          ],
+        },
+      }),
+    }, { target: root, initiallyOpen: true });
+    const click = (selector: string) => root.querySelector<HTMLElement>(selector)!.click();
+    const button = (text: string) => [...root.querySelectorAll("button")].find(b => b.textContent === text)!;
+    try {
+      expect(root.textContent).toContain("Validating");
+      click('[data-uivm-devtools-tab="scheduler"]');
+      const summary = root.querySelector("[data-uivm-navigation-summary]")!.textContent;
+      expect(summary).toContain("No initial wait1 / 2");
+      expect(summary).toContain("Ready p952010 ms");
+      expect(summary).toContain("Waited for detail");
+      expect(root.textContent).toContain("Waiting for route code");
+      expect(root.textContent).toContain("Background work paused");
+      expect(root.textContent).toContain("Trigger · sweep");
+      expect(root.textContent).toContain("Tab hidden");
+      expect(root.textContent).toContain("2 / 8 views · 1.0KB / 1.0MB");
+      expect(root.textContent).toContain("1 promotion · 2 evictions");
+      expect(root.textContent).toContain("Completed · 50 ms");
+      expect(root.textContent).not.toContain("Failed · 40 ms");
+      click('[data-uivm-nav-entry="3"] .uvdt-ch');
+      expect(root.textContent).toContain("list → detail");
+      expect(root.textContent).toContain("Shell to ready · 1910 ms");
+      expect(button("Inspect loader:project")).toBeUndefined();
+      expect(coverage).not.toHaveBeenCalled();
+      button("Inspect detail").click();
+      click('[data-uivm-cut="issue-1"] .uvdt-ch');
+      expect(coverage).toHaveBeenCalledExactlyOnceWith("detail", detail.params);
+      expect(root.textContent).toContain("Projection · list");
+      expect(root.textContent).toContain("Missingcomments");
+      expect(root.textContent).not.toContain("private-token");
+      button("Inspect source").click();
+      expect(root.querySelector('[data-uivm-cut="list-1"] .u-ex')).toBeTruthy();
+    } finally { dt.unmount(); }
+  });
+
   it("renders Scheduler table & Navigation lane passively with redacted params and triggers 0 speculative queries", () => {
     const preloadSpy = vi.fn();
     const mountSpy = vi.fn();

@@ -131,6 +131,7 @@ export interface DevtoolsSchedulerJobSnapshot {
   readonly hasMore?: boolean;
   readonly explanation?: string;
   readonly promotionReason?: string;
+  readonly demandReason?: string;
   readonly paramsRedacted?: boolean;
   readonly params?: Readonly<Record<string, unknown>>;
   readonly requestedLimit?: number;
@@ -150,6 +151,13 @@ export interface DevtoolsSchedulerJobSnapshot {
 
 export interface DevtoolsSchedulerSnapshot {
   readonly jobs: readonly DevtoolsSchedulerJobSnapshot[];
+  readonly trace?: readonly {
+    readonly event: string;
+    readonly timestamp: number;
+    readonly view: string;
+    readonly jobId: string;
+    readonly cutId?: string;
+  }[];
   readonly activeHolds?: readonly string[];
   readonly activeHoldReasons?: readonly string[];
   readonly holdCount?: number;
@@ -265,6 +273,17 @@ export interface DevtoolsInspectSnapshot {
 
 export interface DevtoolsClientLike {
   inspect(): DevtoolsInspectSnapshot;
+  /** Resolve metadata only when the user expands a query. */
+  coverage?(view: string, params: DevtoolsCutSnapshot["params"]): {
+    readonly state: string;
+    readonly source: string;
+    readonly sourceView?: string;
+    readonly cutId?: string;
+    readonly fields: readonly string[];
+    readonly missing: readonly string[];
+    readonly freshness: string;
+    readonly editable: boolean;
+  };
   subscribeEvents?(listener: (event: DevtoolsClientEvent) => void): () => void;
   readonly status?: {
     get?(): DevtoolsStatusSnapshot;
@@ -475,7 +494,13 @@ const ST_LBL: Record<string, string> = {
 const stLbl = (s?: string, fb = "") => (s && ST_LBL[s]) || cap(s) || fb;
 const placeLbl = (p: string) => (p === "local" ? "Local" : p === "split" ? "Server + browser" : "Server");
 const prioLbl = (p?: string) => (p === "user-visible" ? "User-visible" : cap(p));
-const fmtBytes = (n = 0) => (n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`);
+const pauseLabels: Record<string, string> = {
+  hidden: "Tab hidden", offline: "Offline", manual: "Manually paused",
+  foreground: "Foreground work", budget: "Resource limit or data saver",
+  backpressure: "Waiting for capacity",
+};
+const fmtBytes = (n = 0) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)}MB` : n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`);
+const fmtMs = (ms: number) => `${Math.round(ms)} ms`;
 const fmtList = (a: readonly string[]) => (a.length <= 2 ? a.join(", ") : `${a.slice(0, 2).join(", ")} +${a.length - 2}`);
 const tone = (s: string) =>
   /^(act|run|pro|com)/i.test(s) ? "u-ok" : /^(sus|par|hol|fal|war|sta)/i.test(s) ? "u-wn" : /^(fai|can|sup|err)/i.test(s) ? "u-er" : "u-mu";
@@ -539,7 +564,7 @@ const matchEvFilter = (ev: DevtoolsClientEvent, f: EventFilter) =>
 
 function tabFingerprint(s: DevtoolsInspectSnapshot, t: TabKey, navs?: readonly DevtoolsNavigationRecord[]): string {
   const data = t === "cuts" ? [s.activeCuts, s.derivedViews]
-    : t === "scheduler" ? [s.activeCuts.length, s.scheduler, s.listDetails, navs]
+    : t === "scheduler" ? [s.activeCuts.map(c => c.view), s.scheduler, s.listDetails, navs]
     : [getPendingWrites(s), s.localTableDetails ?? s.localTables];
   // Compare all records, even when there are more than the trace export limit.
   return JSON.stringify(redactTraceValue([s.lastWatermark, s.status, s.preloadCount, data], {
@@ -769,9 +794,9 @@ export function mountDevtools(
   const inspectorCardEl = div("u-iw", undefined, { style: "display:none" });
   const bodyEl = div("uvdt-body", [cutsPane, schedulerPane, statePane, eventsPane, inspectorCardEl]);
 
-  function queryLink(cutId?: string, view?: string): HTMLButtonElement | false {
+  function queryLink(cutId?: string, view?: string, label = "Show query"): HTMLButtonElement | false {
     if (!cutId && !view) return false;
-    return mkBtn("Show query", () => {
+    return mkBtn(label, () => {
       const cut = snapshot.activeCuts.find(c => c.cutId === cutId);
       if (cut) expanded.add(`c:${cut.cutId}`);
       searchInput.value = cut?.cutId ?? view ?? cutId!;
@@ -1052,17 +1077,18 @@ export function mountDevtools(
           const exp = c.expanding ?? cov.expanding ?? false, more = c.hasMore ?? cov.hasMore, fresh = c.freshness ?? cov.freshness;
           const isErr = Boolean(c.error) || (c.stats.failed ?? 0) > 0;
           const isWait = !isErr && Boolean(c.waiting || c.loading || (c.stats.waiting ?? 0) > 0 || (!c.stats.visible && (!c.stats.active || (fresh === "warming" && !exp))));
-          const stLbl = isErr ? "Failed" : isWait ? "Loading…" : join(fresh === "stale" ? "Stale" : "Live", plural(c.stats.visible, "row"), c.stats.nestedStreams > 0 && `${c.stats.nestedStreams} nested`);
+          const stLbl = isErr ? "Failed" : isWait ? "Loading…" : join(fresh === "stale" ? "Stale" : fresh === "warming" ? "Validating" : "Live", plural(c.stats.visible, "row"), c.stats.nestedStreams > 0 && `${c.stats.nestedStreams} nested`);
           const page = join(c.role && c.role !== "foreground" && cap(c.role), tgt !== undefined && `${conf ?? c.stats.visible} of ${tgt} requested`, exp ? "Loading more…" : more === true ? "More available" : more === false ? "End reached" : false);
 
           return card(
-            `c:${c.cutId}`, sp("u-nm", c.view), stLbl, isErr ? "u-er" : isWait || fresh === "stale" ? "u-wn" : "u-ok",
+            `c:${c.cutId}`, sp("u-nm", c.view), stLbl, isErr ? "u-er" : isWait || fresh === "stale" || fresh === "warming" ? "u-wn" : "u-ok",
             [
               div("u-sb", [sp("u-dm", `Source · ${c.plan.root}`), sp("u-dm", placeLbl(c.plan.placement)), ...formatParams(c.params).map(([pk, pv]) => sp("u-m", [sp("u-dm", `${pk}: `), pv]))]),
               page && div("u-sb u-m", page),
             ],
             () => {
               const cli = describeHalf(c.plan.client), samples = c.sampleRows;
+              const info = client.coverage?.(c.view, c.params);
               return [
                 mkBtn("Show activity", () => {
                   activitySearch.value = JSON.stringify(c.cutId);
@@ -1070,6 +1096,15 @@ export function mountDevtools(
                   filterBtns.all.click();
                   bodyEl.scrollTop = 0;
                 }),
+                info && [
+                  sec("Data coverage", cap(info.state)),
+                  kvGrid([
+                    ["Source", join(cap(info.source), info.sourceView)],
+                    ["Readiness", join(cap(info.freshness), info.editable ? "Editable" : "Read only")],
+                    kv("Available", info.fields), kv("Missing", info.missing),
+                  ]),
+                  info.cutId && info.cutId !== c.cutId && queryLink(info.cutId, info.sourceView, "Inspect source"),
+                ],
                 isErr ? div("u-er", typeof c.error === "string" ? `Query failed: ${redactTraceValue(c.error)}` : "Query failed.")
                   : samples?.length ? sample(`c:${c.cutId}`, c.stats.visible > samples.length ? `Sample rows · ${samples.length} of ${c.stats.visible}` : `Sample rows · ${samples.length}`, samples)
                     : div("u-dm", isWait ? "Waiting for data…" : c.stats.visible > 0 ? "Row preview unavailable." : "No matching rows."),
@@ -1109,14 +1144,40 @@ export function mountDevtools(
   function renderLoadingPane(navs = getPassiveNavRecords()): void {
     replacePane(schedulerPane, (frag) => {
       const sch = snapshot.scheduler, holds = sch?.activeHolds ?? sch?.activeHoldReasons ?? [], jobs = sch?.jobs ?? [], m = sch?.metrics;
+      const commits = navs.filter(n => (n.outcome ?? n.phase) === "committed");
+      const timings = commits.flatMap(n => n.timeToUsableMs ?? []).sort((a, b) => a - b);
+      const measured = commits.filter(n => n.warmHit !== undefined), latest = commits.at(-1);
+      if (latest) append(frag, [
+        sec("Recent navigations", plural(commits.length, "commit")),
+        div("u-st", [
+          kvGrid([
+            measured.length > 0 && ["No initial wait", `${measured.filter(n => n.warmHit).length} / ${measured.length}`],
+            timings.length > 0 && ["Ready p95", fmtMs(timings[Math.ceil(timings.length * .95) - 1]!)],
+          ]),
+          div("u-r", [
+            sp("u-nm", latest.to ?? latest.requestedRoute),
+            sp("u-dm", latest.warmHit ? "Immediately ready" : latest.requiredKeys?.length ? `Waited for ${fmtList(latest.requiredKeys)}` : latest.holdReason),
+          ]),
+        ], { "data-uivm-navigation-summary": "true" }),
+      ]);
       if (sch) {
+        const cache = sch.cache;
+        const paused = jobs.length > 0 && jobs.every(j => (j.status ?? j).state === "suspended");
         append(frag, div("u-st", [
-          div("u-tp", [sp(holds.length ? "u-nm u-wn" : "u-nm", holds.length ? `Background work paused · ${holds.join(", ")}` : "Background work active"), sp("u-dm u-m", plural(jobs.length, "job"))]),
+          div("u-tp", [sp(holds.length || paused ? "u-nm u-wn" : "u-nm", holds.length || paused ? join("Background work paused", holds.join(", ")) : jobs.length ? "Background work active" : "Background work idle"), sp("u-dm u-m", plural(jobs.length, "job"))]),
           div("u-sg2", [
             statCell("Used", fmtBytes(m?.prefetchedBytesUsed)),
             statCell("Unused", fmtBytes(m?.unusedBytesEvicted ?? m?.prefetchedBytesWasted)),
             statCell("Active", String(m?.activeCuts ?? snapshot.activeCuts.length)),
             statCell("Cached for reuse", String(m?.parkedCuts ?? sch.cache?.parkedViews ?? snapshot.preloadCount)),
+          ]),
+          cache && div("u-ch2", [
+            div("u-tp", [sp("u-dm", "Warm cache"), sp("u-m", join(
+              cache.maxViews !== undefined && `${cache.parkedViews ?? 0} / ${cache.maxViews} views`,
+              cache.maxBytes !== undefined && `${fmtBytes(cache.estimatedBytes)} / ${fmtBytes(cache.maxBytes)}`,
+            ))]),
+            div("u-dm", join(m?.promotions !== undefined && plural(m.promotions, "promotion"),
+              m?.evictions !== undefined && plural(m.evictions, "eviction"))),
           ]),
         ], { "data-uivm-devtools-scheduler-summary": "true" }));
       }
@@ -1159,7 +1220,8 @@ export function mountDevtools(
           const conf = j.confirmedRows ?? js.loadedRows ?? 0, tgt = js.targetRows ?? j.requestedLimit, reqP = j.priority ?? j.requestedPriority;
           const prio = reqP && reqP !== j.effectivePriority ? `${prioLbl(reqP)} → ${prioLbl(j.effectivePriority)}` : prioLbl(j.effectivePriority);
           const rows = tgt !== undefined ? `${conf} of ${tgt} rows` : plural(conf, "row");
-          const det = join(j.explanation, j.promotionReason && `Promoted (${j.promotionReason})`, js.reason && `Paused (${js.reason})`, redactParamLabel(j.params, j.paramsRedacted));
+          const det = join(j.demandReason && `Trigger · ${j.demandReason}`, j.explanation, j.promotionReason && `Promoted (${j.promotionReason})`,
+            js.reason && (pauseLabels[js.reason] ?? js.reason), redactParamLabel(j.params, j.paramsRedacted));
           return card(
             `j:${j.id}`, sp("u-nm", j.view), stLbl(st, "Queued"), tone(st),
             [div("u-sb", [sp("", prio), sp("u-m", rows), js.bytes !== undefined && sp("u-m u-dm", fmtBytes(js.bytes))]), det && div("u-sb u-dm", det)],
@@ -1168,33 +1230,52 @@ export function mountDevtools(
         }), { "data-uivm-devtools-preloading": "true" }),
         sec(`Navigation (${navs.length})`),
         !navs.length ? div("u-em", "No navigations.") : div("uvdt-list", [...navs].reverse().map((n) => {
-          const st = n.outcome ?? n.phase, act = st === "holding" || st === "fallback";
+          const st = n.outcome === "active" ? n.phase : n.outcome ?? n.phase, act = st === "holding" || st === "fallback";
           const rem = n.holdRemainingMs ?? n.remainingMs, bl = n.pendingRequired ?? [], df = n.pendingDeferred ?? [];
           const parts = join(
             act && bl.length ? `Waiting for ${fmtList(bl)}${n.phase === "holding" && rem !== undefined ? ` · ${Math.round(rem)} ms remaining` : ""}`
               : act && n.phase === "holding" && rem !== undefined ? `Waiting · ${Math.round(rem)} ms remaining` : false,
-            !act && n.timeToUsableMs !== undefined && `Ready in ${Math.round(n.timeToUsableMs)} ms`,
-            !act && n.timeToShellMs !== undefined && `Shell in ${Math.round(n.timeToShellMs)} ms`,
+            act && n.holdReason === "code-pending" && "Waiting for route code",
+            st === "committed" && n.timeToUsableMs !== undefined && `Ready in ${fmtMs(n.timeToUsableMs)}`,
+            !act && n.timeToShellMs !== undefined && `Shell in ${fmtMs(n.timeToShellMs)}`,
             n.holdMs !== undefined && `Wait budget ${n.holdMs} ms`,
             (n.indicatorVisible ?? n.indicatorShown) && "Loading indicator",
             (n.skeletonVisible ?? n.fallbackRevealed) && "Fallback shown",
-            n.warmHit && "Warm cache",
+            n.warmHit && "No initial wait",
+            st === "committed" && !n.warmHit && n.requiredKeys?.length && `Waited for ${fmtList(n.requiredKeys)}`,
             n.cacheAdopted && "Cached for reuse",
             n.supersessionReason && `Replaced (${n.supersessionReason})`,
             redactParamLabel(n.params),
           );
           return card(
             `n:${n.navigationId}`,
-            sp("u-nm u-m", `#${n.navigationId} ${n.displayedRoute ?? n.from ?? "—"} → ${n.requestedRoute ?? n.to ?? "—"}`),
+            sp("u-nm u-m", `#${n.navigationId} ${n.from ?? n.displayedRoute ?? "—"} → ${n.requestedRoute ?? n.to ?? "—"}`),
             stLbl(st, "Idle"), tone(st),
             [div("u-sb", parts || stLbl(n.phase)), df.length > 0 && div("u-sb u-dm", `Deferred: ${fmtList(df)}`)],
             () => [
               kvGrid([kv("Policy", n.policySource), kv("Reason", n.holdReason), kv("Required", n.requiredKeys), kv("Deferred", n.deferredKeys), kv("Waiting on", bl), kv("Loading", df)]),
+              st === "committed" && n.timeToUsableMs !== undefined && n.timeToShellMs !== undefined &&
+                div("u-nt", `Shell to ready · ${fmtMs(Math.max(0, n.timeToUsableMs - n.timeToShellMs))}`),
+              div("u-cs", [...new Set([...(n.requiredKeys ?? bl), ...(n.deferredKeys ?? df)])].map(view =>
+                snapshot.activeCuts.some(c => c.view === view) && queryLink(undefined, view, `Inspect ${view}`))),
               dataBlock("Details", n),
             ],
             { "data-uivm-nav-entry": String(n.navigationId) },
           );
         }), { "data-uivm-devtools-nav-lane": "true" }),
+      ]);
+      // The trace is a ring. Never invent a start time for truncated jobs.
+      const trace = sch?.trace ?? [];
+      const recent = trace.filter(t => /^(completed|promoted|failed|evicted|cancelled)$/.test(t.event)).slice(-6).reverse();
+      if (recent.length) append(frag, [
+        sec("Recent preload decisions"),
+        div("u-st", recent.map(t => {
+          const start = trace.find(e => e.jobId === t.jobId && e.event === "queued");
+          return div("u-tp", [
+            queryLink(t.cutId, t.view, t.view),
+            sp(tone(t.event), join(cap(t.event), start && fmtMs(t.timestamp - start.timestamp))),
+          ]);
+        })),
       ]);
     });
   }

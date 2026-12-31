@@ -444,6 +444,13 @@ const adapter = createViteDevtoolsAdapter(client, recorder);
 
 Search and copy use redacted previews. Long strings and nested values may be truncated. **Record** and **Copy trace** use the passive `TraceEvent` v1 recorder. Drag the launcher or header to reposition the panel, use the width toggle for long values, and press Escape to close.
 
+### Explain a slow navigation
+
+1. Check **Loading → Recent navigations**. **Ready p95** uses the recorded times for committed navigations in the retained history. Superseded, cancelled and failed attempts do not count. **No initial wait** counts commits where the router reported immediate readiness. This can include screens with no required reads, so it does not measure network cache hits.
+2. Expand a navigation to see which views or loaders held it up and which could finish later. **Shell to ready** measures the interval between revealing the destination shell and committing the route. Select **Inspect** next to a dependency to search currently mounted queries for that view. The current data may have changed since the recorded navigation.
+3. In **Queries**, expand a query to see **Data coverage**. A partial projection might supply a title while the comment thread is still missing. **Inspect source** opens the supplying subscription when available. **Editable** means the data can back an editor. The server still decides whether a write is authorized.
+4. Check the job trigger, effective priority and pause reason. **Warm cache** shows retained views and estimated bytes against scheduler limits. **Recent preload decisions** shows the last six outcomes. Durations include queue time and appear only when the matching queue event remains in the trace.
+
 ---
 
 ## 7. SolidJS 2.0 Guardrails, Pitfalls & Workarounds

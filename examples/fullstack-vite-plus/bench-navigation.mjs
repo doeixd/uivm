@@ -7,8 +7,63 @@ const early = process.env.EARLY === "1";
 const rounds = Number(process.env.ROUNDS ?? 5);
 const delay = Number(process.env.DELAY ?? 500);
 const dwell = Number(process.env.DWELL ?? 120);
-if (![rounds, delay, dwell].every(Number.isSafeInteger) || rounds < 1 || delay < 0 || delay > 2000 || dwell < 0)
-  throw Error("Use positive ROUNDS, DELAY between 0 and 2000 and nonnegative DWELL (ms)");
+const steps = Number(process.env.STEPS ?? 0);
+const stepWait = Number(process.env.STEP_WAIT ?? 0);
+const modes = [...new Set((process.env.MODES ?? "off,reuse,warm,both").split(",").map(s => s.trim()))];
+if (![rounds, delay, dwell, steps, stepWait].every(Number.isSafeInteger) || rounds < 1 || delay < 0 || delay > 2000 || dwell < 0 || steps < 0 || stepWait < 0)
+  throw Error("Use positive ROUNDS, DELAY between 0 and 2000 and nonnegative DWELL (ms), STEP_WAIT (ms) and STEPS");
+if (modes.some(mode => !["off", "reuse", "warm", "both"].includes(mode)))
+  throw Error("MODES must be a comma-separated subset of off,reuse,warm,both");
+
+async function measureClick(page, control) {
+  await control.evaluate(el => {
+    const title = el.dataset.openIssue ? el.textContent.trim() : undefined;
+    const previous = location.pathname;
+    const result = window.sample = { peakCuts: window.pulseCuts() };
+    let start;
+    // The preview may swap its controls for live ones during hover.
+    document.addEventListener("click", () => { start = performance.now(); }, { capture: true, once: true });
+    const visible = node => node?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    const editable = node => !node.readOnly && !node.matches(":disabled") && !node.closest("[inert]");
+    function frame() {
+      result.peakCuts = Math.max(result.peakCuts, window.pulseCuts());
+      if (start !== undefined && location.pathname !== previous) {
+        const ms = Math.round(performance.now() - start);
+        const header = document.querySelector("[data-detail-title]");
+        const screen = header?.closest(".page");
+        // During a hold the URL already names the next issue. Count only its
+        // own controls, never the previous issue's still-editable editor.
+        const key = screen?.querySelector(".breadcrumb .issue-key")?.textContent.trim().toLowerCase();
+        if (key === location.pathname.split("/").at(-1) && visible(header) &&
+            (title === undefined || header.value.trim() === title)) {
+          result.header ??= ms;
+          if (editable(header)) result.edit ??= ms;
+          const input = screen.querySelector("[data-comment-input]");
+          if (visible(input) && editable(input)) result.comments ??= ms;
+        }
+      }
+      if (result.edit === undefined || result.comments === undefined) requestAnimationFrame(frame);
+    }
+    frame();
+  });
+  if (dwell) {
+    await control.hover();
+    await page.waitForTimeout(dwell);
+  }
+  await control.click();
+  await page.waitForFunction(() => window.sample.edit !== undefined && window.sample.comments !== undefined);
+  return page.evaluate(() => window.sample);
+}
+
+async function retainedHeap(cdp) {
+  // GC is deliberately outside all click-to-ready windows.
+  try {
+    await cdp.send("HeapProfiler.collectGarbage");
+    return (await cdp.send("Runtime.getHeapUsage")).usedSize;
+  } catch {
+    return undefined;
+  }
+}
 
 async function sample(browser, url, mode) {
   const page = await browser.newPage();
@@ -24,46 +79,35 @@ async function sample(browser, url, mode) {
     await page.goto(new URL("/projects/p-core/issues", url).href, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => window.pulseCuts && document.querySelector("[data-open-issue]"));
     if (!early) await page.waitForFunction(() => window.pulseConfirmed());
-    const link = page.locator("[data-open-issue]").first();
-    await link.evaluate(link => {
-      const title = link.textContent.trim();
-      const issueId = link.dataset.openIssue;
-      window.sample = { peakCuts: window.pulseCuts() };
-      const result = window.sample;
-      let start;
-      document.addEventListener("click", event => {
-        if (event.target.closest("[data-open-issue]")?.dataset.openIssue === issueId) start = performance.now();
-      }, { capture: true, once: true });
-      const visible = el => el?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-      const editable = el => !el.readOnly && !el.matches(":disabled") && !el.closest("[inert]");
-      function frame() {
-        result.peakCuts = Math.max(result.peakCuts, window.pulseCuts());
-        if (start !== undefined) {
-          const ms = Math.round(performance.now() - start);
-          const header = document.querySelector("[data-detail-title]");
-          if (header?.value.trim() === title && visible(header)) {
-            result.header ??= ms;
-            if (editable(header)) result.edit ??= ms;
-            const input = document.querySelector("[data-comment-input]");
-            if (visible(input) && editable(input)) result.comments ??= ms;
-          }
-        }
-        if (result.edit === undefined || result.comments === undefined) requestAnimationFrame(frame);
-      }
-      frame();
-    });
     const initialBytes = bytes;
-    if (dwell) {
-      await link.hover();
-      await page.waitForTimeout(dwell);
-    }
-    await link.click();
-    await page.waitForFunction(() => window.sample.edit !== undefined && window.sample.comments !== undefined);
+    const first = await measureClick(page, page.locator("[data-open-issue]").first());
     await page.waitForTimeout(delay + 300);
-    const result = await page.evaluate(() => window.sample);
+    first.sseBytes = bytes;
+    first.afterListBytes = bytes - initialBytes;
+    if (steps && stepWait) await page.waitForTimeout(stepWait);
+    const cutsBefore = await page.evaluate(() => window.pulseCuts());
+    const repeat = [];
+    const heapBefore = steps ? await retainedHeap(cdp) : undefined;
+    const arrows = [page.locator("[data-next-issue]"), page.locator("[data-prev-issue]")];
+    for (let i = 0, direction = 0; i < steps; i++) {
+      await page.locator("[data-issue-stepper]").waitFor();
+      if (await arrows[direction].isDisabled()) direction = 1 - direction;
+      repeat.push(await measureClick(page, arrows[direction]));
+    }
+    if (steps) await page.waitForTimeout(delay + 300);
+    const resources = await page.evaluate(() => window.pulseMetrics());
+    resources.sessionSseBytes = bytes;
+    if (steps) {
+      resources.activeCutsDelta = resources.activeCuts - cutsBefore;
+      const heap = await retainedHeap(cdp);
+      if (heap !== undefined && heapBefore !== undefined) {
+        resources.retainedHeapBytes = heap;
+        resources.heapDeltaBytes = heap - heapBefore;
+      } else console.warn("Chromium heap measurement unavailable");
+    }
     if (pageError) throw pageError;
     if (!bytes) throw Error("No SSE data recorded. Check the Chromium network instrumentation.");
-    return { ...result, sseBytes: bytes, afterListBytes: bytes - initialBytes };
+    return { first, repeat, resources };
   } catch (error) {
     throw new Error(`Navigation sample failed (${mode}): ${(pageError ?? error).message}`, { cause: pageError ?? error });
   } finally {
@@ -71,8 +115,19 @@ async function sample(browser, url, mode) {
   }
 }
 
-const modes = ["off", "reuse", "warm", "both"];
 const samples = Object.fromEntries(modes.map(m => [m, []]));
+function report(title, observations) {
+  console.log(title);
+  console.table(modes.flatMap(mode => {
+    const rows = observations(samples[mode]);
+    const keys = new Set(rows.flatMap(row => Object.keys(row)));
+    return [...keys].map(metric => {
+      const sorted = rows.map(row => row[metric]).filter(Number.isFinite).sort((a, b) => a - b);
+      const percentile = p => sorted[Math.ceil(sorted.length * p / 100) - 1];
+      return { mode, metric, n: sorted.length, p50: percentile(50), p95: percentile(95), p99: percentile(99) };
+    });
+  }));
+}
 const browser = await chromium.launch({ channel: process.env.CHANNEL || undefined });
 try {
   const runtime = createPulseRuntime({ dbPath: ":memory:", initialDelayMs: delay });
@@ -83,22 +138,17 @@ try {
     onClose: () => runtime.close(),
   });
   try {
-    console.log({ rounds, delay, dwell, early });
+    console.log({ rounds, delay, dwell, early, steps, stepWait, modes });
     for (let r = 0; r < rounds; r++) {
       for (let i = 0; i < modes.length; i++) {
         const mode = modes[(i + r) % modes.length];
         const result = await sample(browser, server.url, mode);
         samples[mode].push(result);
-        console.log(mode, result);
+        console.log(mode, result.first, result.resources);
       }
     }
-    console.table(modes.map(mode => {
-      const row = { mode };
-      for (const key of Object.keys(samples[mode][0])) {
-        const sorted = samples[mode].map(s => s[key]).sort((a,b) => a - b);
-        for (const p of [50, 95]) row[key + "P" + p] = sorted[Math.ceil(rounds * p / 100) - 1];
-      }
-      return row;
-    }));
+    report("List to detail", runs => runs.map(r => r.first));
+    if (steps) report("Stepper navigation", runs => runs.flatMap(r => r.repeat));
+    report("Session resources after navigation", runs => runs.map(r => r.resources));
   } finally { await server.close(); }
 } finally { await browser.close(); }

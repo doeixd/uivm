@@ -1722,6 +1722,8 @@ function inactiveWarmHandle(cutId: string): PreloadHandle {
   const noop = () => {};
   return Object.assign(noop, {
     id: "inactive:" + cutId,
+    promote: noop,
+    release: noop,
     pause: noop,
     resume: noop,
     cancel: noop,

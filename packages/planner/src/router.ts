@@ -1806,6 +1806,7 @@ export function defineRouter<
             started++;
             try {
               const opts: PreloadOptions = {
+                demandReason: "route",
                 priority: spec.priority ?? "background",
                 ...(spec.strategy !== undefined ? { strategy: spec.strategy } : {}),
                 ...(spec.chunkSize !== undefined ? { chunkSize: spec.chunkSize } : {}),
@@ -2309,6 +2310,7 @@ export function defineRouter<
           if (isAlreadyLive(view, params)) return;
           cancels.push(
             client.preload(view, params, {
+              demandReason: "route",
               priority: "user-visible",
               ttlMs: cache.prefetchTtlMs,
             }),

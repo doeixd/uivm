@@ -83,14 +83,9 @@ type PulseRouteId = RouteIdOf<typeof pulseRoutes>;
 export const pulseHierarchy = {
   sidebarLimit: 3,
   sidebar: ["project", "issues"],
-  next: {
-    projectIndex: ["issueDetail"],
-    issues: ["issueDetail"],
-  },
 } as const satisfies {
   sidebarLimit: number;
   sidebar: readonly PulseRouteId[];
-  next: Partial<Record<PulseRouteId, readonly PulseRouteId[]>>;
 };
 
 export const pulseRouterDef = defineRouter({

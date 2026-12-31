@@ -1,0 +1,29 @@
+# Incremental route persistence
+
+Use `persistRouteDeltas` for route data that should survive disposal of a live query. A bounded in-memory cache supplies previews during navigation. The adapter persists confirmed rows so a new client can also reuse them.
+
+```ts
+import { indexedDBRouteStorage, persistRouteDeltas } from "@doeixd/uivm/persistence";
+
+const cache = persistRouteDeltas(client, {
+  adapter: indexedDBRouteStorage(),
+  key: "tracker",
+  scope: JSON.stringify([workspaceId, viewerId, role]),
+  version: 1,
+  views: ["projectIssues", "issueDetail"],
+  maxEntries: 64,
+  ttlMs: 120_000,
+  writeDelayMs: 250,
+  onError: error => console.warn("Route cache unavailable", error),
+});
+```
+
+Install the cache before mounting routes. Mount immediately to overlap the storage read with the network. A late cache hit can populate a still-loading view. A live response always wins. Await `cache.ready` before mounting only if the first render needs to include available previews.
+
+A preview is scoped to one view and its exact parameters. The first server frame reconciles changed and removed records. After the initial capture, each mirror reports changed keys. A flush reads those keys from the confirmed base, skips pending writes, and commits row changes and route metadata atomically. Restoring a paginated query uses its declared first window. Set `includeWarm: true` to include warm and parked cuts. The entry limit counts queries, so choose bounded queries when their child records can be large.
+
+Only opt in to data safe for browser storage, including any hidden columns and nested rows. Use a different scope per identity and permission set. Increment the version for incompatible schemas. Use independent keys for concurrent writers. On sign-out, `await cache.clear()` and call `cache.dispose()` before switching identities. A client session reset also retires the binding and initiates asynchronous removal. Reinstall it for the new session.
+
+For ordinary teardown, `await cache.flush()` before `cache.dispose()` if you need pending writes saved. The page-hide flush is best effort. Storage failures report through `onError` and leave the live connection usable.
+
+Use `memoryRouteStorage()` for tests or session-local retention. Share that adapter instance across clients to simulate reloads. A custom `RouteStorage` implements `read`, `apply`, and `clear`. Apply each group of route replacements, patches, and drops in a single transaction. The existing synchronous `persistRouteData` API remains available for small Web Storage snapshots.

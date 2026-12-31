@@ -34,16 +34,16 @@ const targets = [
     name: "@doeixd/uivm/client (full barrel)",
     entry: fromRoot("packages/planner/dist/client-entry.js"),
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
-    // Includes the optional list/detail warming engine and policy evaluator.
-    maxGzipKb: 98,
+    // Full client includes the coverage index and scoped demand batching.
+    maxGzipKb: 100.5,
   },
   {
     name: "@doeixd/uivm/client (tree-shaken)",
     virtualCode: `export { table, defineView, createClient } from ${JSON.stringify(fromRoot("packages/planner/dist/client-entry.js"))};`,
     external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
     excludeWarming: true,
-    // Includes keyed coverage reads. Keep policy/intent code out of this build.
-    maxGzipKb: 48,
+    // Keep the route hierarchy, sweeps and storage adapters out of this build.
+    maxGzipKb: 50,
   },
   {
     name: "@doeixd/uivm/rpc (own code)",
@@ -55,8 +55,8 @@ const targets = [
     name: "@doeixd/uivm/devtools (own code)",
     entry: fromRoot("packages/dom/dist/devtools.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    // Optional inspector includes the record browser and activity search.
-    maxGzipKb: 22.75,
+    // Includes dependency drill-down and navigation timing summaries.
+    maxGzipKb: 23.75,
   },
   {
     name: "@doeixd/uivm/router (full barrel)",
@@ -74,7 +74,13 @@ const targets = [
     name: "@doeixd/uivm/warming (own code)",
     entry: fromRoot("packages/uivm/dist/warming.js"),
     external: [],
-    maxGzipKb: 2.5,
+    maxGzipKb: 3,
+  },
+  {
+    name: "@doeixd/uivm/persistence (own code)",
+    entry: fromRoot("packages/uivm/dist/persistence.js"),
+    external: [/^@tanstack\/db(\/.*)?$/, /^effect(\/.*)?$/],
+    maxGzipKb: 6,
   },
   {
     name: "@doeixd/uivm/solid (own code)",
@@ -136,8 +142,8 @@ async function measureTarget(target) {
   const outputs = Array.isArray(result) ? result : [result];
   const chunk = outputs[0].output.find((o) => o.type === "chunk");
   if (target.excludeWarming && Object.entries(chunk.modules).some(([path, info]) =>
-    path.endsWith("list-detail-warming.js") && info.renderedLength > 0)) {
-    throw new Error("The base client pulled in speculative list/detail warming");
+    /(?:list-detail-warming|navigation-warming|detail-sweep|route-deltas|route-storage)\.js$/.test(path) && info.renderedLength > 0)) {
+    throw new Error("The base client pulled in optional navigation or storage modules");
   }
   const code = Buffer.from(chunk.code, "utf8");
   const gzip = gzipSync(code, { level: 9 });

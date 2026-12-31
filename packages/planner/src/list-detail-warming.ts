@@ -439,6 +439,7 @@ export function bindListDetail<
       }
       // Attach before cancelling to avoid a moment with zero owners on a priority change.
       const handle = client.preload(definition.detail, request.params, {
+        demandReason: request.reasons[0] ?? "intent",
         priority: request.priority, ttlMs, deadlineMs: handoffMs,
       });
       leases.set(key, { handle, priority: request.priority, reasons: request.reasons });
@@ -507,7 +508,7 @@ export function bindListDetail<
     // lease is owned by the navigation, so list teardown cannot cancel it.
     const params = definition.params(row);
     const destination = policy && browser && !gated() && !client.hasForegroundCut(definition.detail, params)
-      ? client.preload(definition.detail, params, { priority: "critical", ttlMs: handoffMs, deadlineMs: handoffMs })
+      ? client.preload(definition.detail, params, { priority: "critical", demandReason: "intent", ttlMs: handoffMs, deadlineMs: handoffMs })
       : undefined;
     let released = false;
     return {

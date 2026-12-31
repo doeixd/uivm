@@ -143,6 +143,8 @@ import {
 } from "./commands-and-tracking.js";
 import type { LocalPersistenceHandle } from "./sync.js";
 import { canonicalParams } from "./canonical-params.js";
+import { CoverageIndex, queryCoverage, seedBatch, batch as confirmedBatch, type QueryCoverage } from "./coverage.js";
+export type { QueryCoverage } from "./coverage.js";
 import type { BatchMutationOp, ClientMessage, ServerMessage, Transport } from "./transport.js";
 
 type AnyRow = Record<string, any>;
@@ -482,8 +484,14 @@ export interface MountViewOptions {
 }
 
 export interface IvmClient {
+  /** Share scheduled work for equal view parameters. Each caller owns a separate handle. */
+  demand(view: AnyViewDef<any> | string, params?: Params | ReactiveParamInput,
+    options?: ScheduledPreloadOptions & { reason?: import("./scheduler.js").DemandReason }): PreloadHandle;
   readonly tx: ClientTx;
   readonly lastWatermark: bigint;
+  /** Inspect exact, batched, hydrated, or projected coverage without starting a query. */
+  coverage<V extends ViewDef<any, any>>(view: V, params?: ReactiveParamInput): QueryCoverage<Extract<keyof ViewRowOf<V>, string>>;
+  coverage(view: string, params?: ReactiveParamInput): QueryCoverage;
   /** Reuse a confirmed projection while a borrowed detail mount validates membership. */
   resolveDetail<N extends ListDetailDef<any, any, any>>(definition: N, options: ResolveDetailOptions<N>): ResolvedDetail<N>;
   resolveViewDetail<D extends ViewDef<any, any>>(view: D, options: ResolveDetailOptions<AutoDetail<D>>): ResolvedDetail<AutoDetail<D>>;
@@ -1098,6 +1106,8 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   #projectionPending = false;
 
   detailPhysical(): MountRuntime { return this.sharedPhysical?.runtime ?? this; }
+
+  detailHydrated(): boolean { return this.#_reconc && !this.#_awP; }
 
   detailPhase(): "disposed" | "waiting" | "failed" | "confirmed" {
     if (this.#disposed) return "disposed";
@@ -1876,6 +1886,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     // A late first frame may still be needed to apply the next epoch's deltas.
     // Forget its old base but let restore request a full snapshot if necessary.
     if (this.#projectionOffered) this.#client.projections?.forget(this);
+    this.#client.mounts.reindex(this, next);
     this.#currentParams = next;
     this.#paramEpoch += 1;
     this.#detailFailed = false;
@@ -2937,6 +2948,7 @@ interface ManagedMountController {
 }
 
 export interface ClientHydrationAccess {
+  readonly previews: CoverageIndex["previews"];
   readonly mounts: ReadonlyMap<string, MountRuntime>;
   readonly knownServerTables: ReadonlySet<string>;
   seed(watermark: bigint, tables: Record<string, readonly AnyRow[]>): void;
@@ -2959,7 +2971,7 @@ class ClientRuntime implements IvmClient {
   readonly localCollections = new Map<string, Collection<any, any>>();
   readonly localMetas = new Map<string, TableMeta>();
   readonly tableMetas = new Map<string, TableMeta>();
-  readonly mounts = new Map<string, MountRuntime>();
+  readonly mounts = new CoverageIndex();
   readonly #_nCol = new Map<string, Collection<any, string>>();
   readonly #preloads = new Map<string, PreloadEntry>();
   readonly #_hyd = new Map<string, ReadonlyArray<AnyRow>>();
@@ -3195,6 +3207,7 @@ class ClientRuntime implements IvmClient {
     this.tx = this.#makeTx();
 
     const access: ClientHydrationAccess = {
+      previews: this.mounts.previews,
       mounts: this.mounts,
       knownServerTables: this.#_srvT,
       seed: (watermark, tables) => this.#seedHydration(watermark, tables),
@@ -3685,16 +3698,8 @@ class ClientRuntime implements IvmClient {
         ? this.views.get(viewOrName)
         : (this.views.get(viewOrName.name) ?? viewOrName);
     if (!view || !("plan" in view)) return false;
-    const targetKey = this.#preloadKey(view.name, this.normalizeViewParams(view, params));
-    for (const cutId of this.#_fg) {
-      const runtime = this.mounts.get(cutId);
-      if (
-        runtime &&
-        runtime.view.name === view.name &&
-        this.#preloadKey(runtime.view.name, runtime.params()) === targetKey
-      ) {
-        return true;
-      }
+    for (const runtime of this.mounts.exact(view, this.normalizeViewParams(view, params))) {
+      if (this.#_fg.has(runtime.cutId)) return true;
     }
     return false;
   }
@@ -3745,6 +3750,13 @@ class ClientRuntime implements IvmClient {
       if (!out.has(runtime.view.name)) out.set(runtime.view.name, runtime);
     }
     return out;
+  }
+
+  coverage<V extends ViewDef<any, any>>(view: V, params?: ReactiveParamInput): QueryCoverage<Extract<keyof ViewRowOf<V>, string>>;
+  coverage(view: string, params?: ReactiveParamInput): QueryCoverage;
+  coverage(viewOrName: ViewDef<any, any> | string, params?: ReactiveParamInput): QueryCoverage {
+    const view = typeof viewOrName === "string" ? this.views.get(viewOrName) : viewOrName;
+    return queryCoverage(this.mounts, view, view ? this.normalizeViewParams(view, params) : {});
   }
 
   #resolveView(viewOrName: ViewDef<any, any> | string): ViewDef<any, any> {
@@ -4302,6 +4314,7 @@ class ClientRuntime implements IvmClient {
   }
 
   #emitMountEvent(runtime: MountRuntime, fromPreload: boolean): void {
+    seedBatch(this.mounts, runtime);
     this.emitEvent({
       type: "cut:mount",
       cutId: runtime.cutId,
@@ -4314,19 +4327,17 @@ class ClientRuntime implements IvmClient {
 
   #_seedSettled(runtime: MountRuntime): void {
     if (!runtime.loading.get()) return;
-    const targetKey = this.#preloadKey(runtime.view.name, runtime.params());
     const targetLimit = runtime.windowLimit();
-    for (const existing of this.mounts.values()) {
+    for (const existing of this.mounts.exact(runtime.view, runtime.params())) {
       const cov = existing.coverage();
       if (
         existing !== runtime &&
         !this.#_isPre(existing) &&
-        existing.view.name === runtime.view.name &&
+        existing.view === runtime.view &&
         !existing.loading.get() &&
         cov.complete &&
         !cov.partial &&
-        existing.windowLimit() === targetLimit &&
-        this.#preloadKey(existing.view.name, existing.params()) === targetKey
+        existing.windowLimit() === targetLimit
       ) {
         const snap = existing.snapshotConfirmedTables();
         if (targetLimit !== undefined && existing.confirmedRowCount() > targetLimit) {
@@ -4461,10 +4472,20 @@ class ClientRuntime implements IvmClient {
         return () => unsubs.forEach((u) => u());
       }),
       pause: () => handles.forEach((h) => h.pause()),
+      promote: (priority?: Priority) => handles.forEach(h => h.promote(priority)),
+      release: () => handles.forEach(h => h.release()),
       resume: () => handles.forEach((h) => h.resume()),
       cancel,
       done,
     });
+  }
+
+  demand(view: AnyViewDef<any> | string, params?: Params | ReactiveParamInput,
+    options: ScheduledPreloadOptions & { reason?: import("./scheduler.js").DemandReason } = {}): PreloadHandle {
+    return this.preload(view, params, {
+      ...options, priority: options.priority ?? "background",
+      demandReason: options.reason ?? options.demandReason ?? "manual",
+    }) as PreloadHandle;
   }
 
   preload<TTables extends Record<string, AnyTableSource>, Row>(
@@ -4499,6 +4520,10 @@ class ClientRuntime implements IvmClient {
       }
       const view = this.#resolveView(viewOrName);
       const effectiveParams = this.normalizeViewParams(view, params);
+      if (!options?.signal?.aborted && options?.strategy !== "expand" &&
+          confirmedBatch(this.mounts, view, effectiveParams)?.source.coverage().freshness === "live") {
+        return this.#scheduler.createSettledHandle(view, "completed", { state: "completed", reason: "exhausted" });
+      }
       return this.#scheduler.schedulePreload(view, effectiveParams, options);
     }
 

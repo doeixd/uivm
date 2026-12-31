@@ -16,6 +16,16 @@ export const projections = new WeakMap<CutPlan, {
   simpleTarget: boolean;
 }>();
 
+/** The scheduler and the consumer of a batch must agree that filtering
+ * the confirmed root by one key preserves the logical query. */
+export function batchIdentity(p: CutPlan) {
+  if (p.server.limit || p.client.limit || p.serverAggregate || p.server.joins.length ||
+      !projections.get(p)?.simpleTarget ||
+      p.server.includes.some(c => c.parentAlias !== p.rootAlias || c.table === p.root) ||
+      new Set(p.server.includes.map(c => c.table)).size !== p.server.includes.length) return;
+  return p.params.find(s => s.serverColumn === p.rootKeyColumn && s.serverAlias === p.rootAlias);
+}
+
 export function recordParents(child: Fragment, bases: readonly Fragment[]) {
   parents.set(child, bases);
 }
