@@ -431,7 +431,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it("warms every Compiler issue and opens the last one without a second detail subscription", async () => {
+  it("opens and steps through warmed Compiler issues while the sibling index is delayed", async () => {
     const env = setup("/projects/p-compiler/issues");
     const links = () => env.container.querySelectorAll<HTMLAnchorElement>("[data-open-issue]");
     const details = () => env.transport.sentByClient.filter(
@@ -443,12 +443,21 @@ describe("Pulse generous background warming, priority promotion & warming coordi
       cut => cut.view === "issueDetail" && cut.freshness === "live" && cut.confirmedRows === 1,
     ).length === 10, 4000);
     expect(details()).toHaveLength(10);
+    const titles = Array.from(links(), link => link.textContent!.trim());
+    // Even the sibling index cannot arrive. Each destination must be fully
+    // editable from its preload, beyond just showing the list preview.
     env.transport.holdServerFrames = true;
-    const last = links()[9]!;
-    const title = last.textContent!.trim();
-    last.click();
-    await waitFor(() => !!env.container.querySelector("[data-comment-input]"));
-    expect(env.container.querySelector<HTMLTextAreaElement>("[data-detail-title]")?.value).toBe(title);
+    const expectEditable = (index: number) => waitFor(() => {
+      const editor = env.container.querySelector<HTMLTextAreaElement>("[data-detail-title]");
+      return !!editor && !editor.readOnly && editor.value === titles[index]
+        && !!env.container.querySelector("[data-comment-input]");
+    });
+    links()[9]!.click();
+    await expectEditable(9);
+    for (const [key, index] of [["k", 8], ["k", 7], ["j", 8], ["j", 9]] as const) {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      await expectEditable(index);
+    }
     expect(details()).toHaveLength(10);
   });
 
