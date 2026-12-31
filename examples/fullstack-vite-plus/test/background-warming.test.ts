@@ -401,6 +401,27 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     flush();
   });
 
+  it("warms every Compiler issue and opens the last one without a second detail subscription", async () => {
+    const env = setup("/projects/p-compiler/issues");
+    const links = () => env.container.querySelectorAll<HTMLAnchorElement>("[data-open-issue]");
+    const details = () => env.transport.sentByClient.filter(
+      m => m.type === "subscribe" && m.view === "issueDetail",
+    );
+    await waitFor(() => links().length === 10);
+    expect(details()).toHaveLength(0);
+    await waitFor(() => env.client.inspect().activeCuts.filter(
+      cut => cut.view === "issueDetail" && cut.freshness === "live" && cut.confirmedRows === 1,
+    ).length === 10, 4000);
+    expect(details()).toHaveLength(10);
+    env.transport.holdServerFrames = true;
+    const last = links()[9]!;
+    const title = last.textContent!.trim();
+    last.click();
+    await waitFor(() => !!env.container.querySelector("[data-comment-input]"));
+    expect(env.container.querySelector<HTMLTextAreaElement>("[data-detail-title]")?.value).toBe(title);
+    expect(details()).toHaveLength(10);
+  });
+
   it("opens a confirmed header immediately without warming unbounded comment threads", async () => {
     const env = setup("/projects/p-core/issues");
     await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);

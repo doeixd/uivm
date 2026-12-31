@@ -103,6 +103,23 @@ describe("list/detail policy", () => {
     expect(evaluateWarmPolicy(policy, { order, now: 0, active: "x" }).requests).toEqual([]);
   });
 
+  it("only warms a complete small list after settlement and prioritizes intent within the cap", () => {
+    const warm = defineWarmPolicy({
+      detail: { smallList: { maxRows: 6, settleMs: 1500 }, focus: true },
+      budget: { maxDetailLeases: 2 },
+    });
+    const input = { order: ["a", "b", "c"], listSince: 100, now: 1600 };
+    expect(evaluateWarmPolicy(warm, input).requests).toEqual([]);
+    expect(evaluateWarmPolicy(warm, { ...input, completeListSize: 100 }).requests).toEqual([]);
+    const eligible = { ...input, completeListSize: 6 };
+    expect(evaluateWarmPolicy(warm, { ...eligible, now: 1599 })).toMatchObject({ requests: [], wakeAt: 1600 });
+    expect(evaluateWarmPolicy(warm, { ...eligible, intents: { focus: { id: "c", since: 1599 } } }).requests)
+      .toEqual([
+        { id: "c", priority: "user-visible", reasons: ["focus"] },
+        { id: "a", priority: "background", reasons: ["small-list"] },
+      ]);
+  });
+
   it("does not lose an overlapping hover on blur or restart dwell on duplicate intent", async () => {
     const { nav, preload, handles } = setup();
     nav.intent("a");

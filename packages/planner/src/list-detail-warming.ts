@@ -8,7 +8,7 @@ import type { ViewRowOf } from "./surface.js";
 type Direction = -1 | 1;
 type Query = Readonly<Record<string, unknown>>;
 type Intent = "hover" | "focus" | "touch";
-type Reason = Intent | "adjacent" | "predicted";
+type Reason = Intent | "adjacent" | "predicted" | "small-list";
 type TimedIntent = { readonly id: string; readonly since: number };
 type WindowPolicy = { readonly settleMs: number; readonly chunkSize: number; readonly maxRows: number };
 
@@ -22,6 +22,8 @@ export interface WarmPolicy {
     readonly window?: WindowPolicy;
   };
   readonly detail?: {
+    /** After settling, preload individual details only for a fully loaded small list. */
+    readonly smallList?: { readonly maxRows: number; readonly settleMs: number };
     readonly hover?: { readonly dwellMs: number };
     readonly focus?: boolean;
     readonly touch?: { readonly visible: number; readonly settleMs: number };
@@ -63,6 +65,8 @@ export interface WarmPolicyInput {
   readonly visible?: { readonly ids: readonly string[]; readonly since: number };
   readonly blockedUntil?: number;
   readonly listSince?: number;
+  /** Unfiltered parent size, absent until the entire list is confirmed. */
+  readonly completeListSize?: number;
 }
 
 export interface WarmRequest {
@@ -133,6 +137,15 @@ export function evaluateWarmPolicy(policy: WarmPolicy, input: WarmPolicyInput): 
   }
   if (touch && visible?.ids.length && due(visible.since + count(touch.settleMs))) {
     for (const id of visible.ids.slice(0, count(touch.visible))) add(id, "touch", "background");
+  }
+  const small = policy.detail?.smallList;
+  if (small && input.completeListSize !== undefined && input.completeListSize > 0 &&
+      input.completeListSize <= count(small.maxRows) && order.length <= input.completeListSize &&
+      input.listSince !== undefined && due(input.listSince + count(small.settleMs))) {
+    for (const id of order) {
+      if (wants.size >= max) break;
+      add(id, "small-list", "background");
+    }
   }
   const near = policy.list?.nearEnd ?? (policy.ahead ? { rows: 8, prefetchMore: policy.ahead } : undefined);
   const tail = near && order.length ? order.slice(-Math.min(order.length, count(near.rows))) : [];
@@ -321,7 +334,11 @@ export function bindListDetail<
     blocked = gated();
     if (blocked) return cancelAll(blocked);
 
-    const hasInterest = active !== undefined || visible?.ids.length || intents.focus || intents.hover || intents.touch;
+    const small = policy.detail?.smallList;
+    const coverage = small ? list.coverage() : undefined;
+    const completeListSize = coverage?.complete && !list.hasMore() ? list.count() : undefined;
+    const smallList = small && completeListSize !== undefined && completeListSize <= count(small.maxRows);
+    const hasInterest = smallList || active !== undefined || visible?.ids.length || intents.focus || intents.hover || intents.touch;
     const sequence = hasInterest ? snapshot() : undefined;
     const ids = sequence?.ids ?? [];
     for (const type of ["hover", "focus", "touch"] as const) {
@@ -332,8 +349,8 @@ export function bindListDetail<
     // Hydrated rows may be visible before the server confirms their window.
     // Start the idle interval at confirmation so a quick detail click does
     // not queue a second list page alongside the foreground request.
-    if (policy.list?.window && !windowLease && list.windowLimit() !== undefined) {
-      if (!list.coverage().complete) {
+    if (small || (policy.list?.window && !windowLease && list.windowLimit() !== undefined)) {
+      if (!(coverage ?? list.coverage()).complete) {
         stopWaiting ??= client.subscribeEvents(event => {
           // A merged list's logical ID can differ from the physical frame ID.
           // Check once after application, even for zero-delta SSR confirmation.
@@ -348,7 +365,7 @@ export function bindListDetail<
     }
     const decision = evaluateWarmPolicy(policy, {
       order: ids, now, active, activeIndex, direction, visible, intents, blockedUntil,
-      listSince: stopWaiting ? undefined : listSince,
+      listSince: stopWaiting ? undefined : listSince, completeListSize,
     });
     if (decision.wakeAt !== undefined) timer = setTimeout(reconcile, decision.wakeAt - now);
     if (now < blockedUntil) {
