@@ -48,9 +48,15 @@ export function captureRouteData(client: IvmClient, options: {
 /** Install before mounting routes. Seed matching cuts and let their real
  * first frame reconcile changes and removals. Never advance the sync watermark. */
 export function restoreRouteData(client: IvmClient, entries: readonly RouteDataEntry[]): () => void {
+  return installPreviews(client, new Map(entries.map(entry => [entryKey(entry), entry])));
+}
+
+type Preview = RouteDataEntry & { expiresAt?: number };
+const entryKey = (entry: RouteDataEntry) => JSON.stringify([entry.view, entry.paramsKey]);
+
+function installPreviews(client: IvmClient, pending: Map<string, Preview>): () => void {
   const mounts = mountsFor(client);
-  if (!mounts || !entries.length) return () => {};
-  const pending = new Map(entries.map(entry => [JSON.stringify([entry.view, entry.paramsKey]), entry]));
+  if (!mounts || !pending.size) return () => pending.clear();
   const stop = client.subscribeEvents(event => {
     if (event.type === "session:reset") return clear();
     if (event.type !== "cut:mount" && event.type !== "cut:frame") return;
@@ -61,7 +67,8 @@ export function restoreRouteData(client: IvmClient, entries: readonly RouteDataE
     if (!entry) return;
     // Two surfaces (e.g. sidebar and overview) can mount the same query
     // before either gets a frame. Both need the preview during that interval.
-    if (event.type === "cut:frame" || !runtime.loading.get()) {
+    if (event.type === "cut:frame" || !runtime.loading.get() ||
+        (entry.expiresAt !== undefined && entry.expiresAt <= Date.now())) {
       pending.delete(key);
       if (!pending.size) stop();
       return;
@@ -89,6 +96,7 @@ export interface RouteDataCacheOptions extends MirrorOptions {
 export function persistRouteData(client: IvmClient, options: RouteDataCacheOptions) {
   const { views, writeDelayMs = 750 } = options;
   const mirror = openMirror(options);
+  const pending = new Map<string, Required<Preview>>();
   let stop: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -99,9 +107,14 @@ export function persistRouteData(client: IvmClient, options: RouteDataCacheOptio
     stop?.();
     mirror.clear();
   }
-  mirror.read((record, remaining) => {
-    const { entries } = record as { entries: RouteDataEntry[] };
-    stop = restoreRouteData(client, entries.filter(e => views.includes(e.view)));
+  mirror.read((record, remaining, deadline) => {
+    const { entries } = record as { entries: Preview[] };
+    for (const entry of entries) {
+      if (!views.includes(entry.view)) continue;
+      const expiresAt = Math.min(entry.expiresAt ?? deadline, deadline);
+      if (expiresAt > Date.now()) pending.set(entryKey(entry), { ...entry, expiresAt });
+    }
+    stop = installPreviews(client, pending);
     expiry = setTimeout(stop, remaining);
   });
   function flush() {
@@ -110,7 +123,16 @@ export function persistRouteData(client: IvmClient, options: RouteDataCacheOptio
     if (!mirror.enabled) return;
     try {
       const entries = captureRouteData(client, options);
-      if (entries.length) mirror.write({ entries });
+      if (!entries.length) return;
+      // A fast response must not evict a slower route on a second reload.
+      // Retain the original expiry so repeated partial writes cannot extend it.
+      for (const entry of entries) pending.delete(entryKey(entry));
+      const now = Date.now();
+      for (const [key, entry] of pending) {
+        if (entry.expiresAt > now) entries.push(entry);
+        else pending.delete(key);
+      }
+      mirror.write({ entries });
     } catch { clear(); }
   }
   const off = client.subscribeEvents(event => {

@@ -16,6 +16,29 @@ function memory() {
 }
 
 describe("withCollectionMirror", () => {
+  it("uses local defaults only once, even after deleting every row", async () => {
+    const storage = memory();
+    const items = collectionOptions("items", withCollectionMirror(
+      () => localOnlyCollectionOptions<Item, number>({
+        id: "items", getKey, initialData: [{ id: 1, text: "default" }, { id: 2, text: "remove" }],
+      }), { storage, key: "defaults" },
+    ));
+    const first = new DbClient();
+    const original = first.collection(items);
+    await original.update(1, draft => { draft.text = "saved"; }).when("settled");
+    await original.delete(2).when("settled");
+    await first.cleanup();
+    const second = new DbClient();
+    const restored = second.collection(items);
+    expect([...restored.base.values()]).toEqual([{ id: 1, text: "saved" }]);
+    await restored.delete(1).when("settled");
+    await second.cleanup();
+    const third = new DbClient();
+    expect(third.collection(items).base.size).toBe(0);
+    await third.cleanup();
+    expect(storage.setItem).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps descriptors lazy and local writes, deletes, typed keys and utilities intact", async () => {
     const storage = memory();
     const items = collectionOptions("items", withCollectionMirror(

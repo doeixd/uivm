@@ -26,15 +26,16 @@ export function openMirror(options: MirrorOptions) {
       else store?.setItem(key, "");
     } catch { /* unavailable */ }
   }
-  function read(restore: (record: unknown, remaining: number) => void) {
+  function read(restore: (record: unknown, remaining: number, deadline: number) => void) {
     if (options.restore === false) return;
     try {
       const raw = store?.getItem(key);
       if (!raw) return;
       if (raw.length > maxChars) return clear();
       const data = JSON.parse(raw);
-      const remaining = data.saved + ttlMs - Date.now();
-      if (remaining > 0 && remaining <= ttlMs) restore(data, remaining);
+      const deadline = data.saved + ttlMs;
+      const remaining = deadline - Date.now();
+      if (remaining > 0 && remaining <= ttlMs) restore(data, remaining, deadline);
       else clear();
     } catch { clear(); }
   }

@@ -25,6 +25,30 @@ function adapter() {
 }
 
 describe("confirmed route data", () => {
+  it("preserves an outstanding preview across partial reloads without renewing its TTL", async () => {
+    const storage = adapter();
+    const opts = { storage, views: ["list"], key: "reload", ttlMs: 60_000 };
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      for (const elapsed of [0, 40_000, 50_000, 65_000]) {
+        clock.mockReturnValue(start + elapsed);
+        const h = setup();
+        const cache = persistRouteData(h.client, opts);
+        const fast = h.client.mount(list, { params: { projectId: "b" } });
+        expect(fast.loading()).toBe(elapsed === 0);
+        await h.flush();
+        const slow = h.client.mount(list, { params: { projectId: "a" } });
+        expect(slow.loading()).toBe(elapsed === 0 || elapsed >= opts.ttlMs);
+        if (!slow.loading()) expect(slow.rows.keys()).toEqual(["1", "2"]);
+        if (elapsed === 0) await h.flush();
+        cache.flush();
+        cache.dispose();
+        await h.dispose();
+      }
+    } finally { clock.mockRestore(); }
+  });
+
   it("restores an exact parameter window before the network and reconciles changes and removals", async () => {
     const storage = adapter();
     const opts = { storage, views: ["list"], key: "v1:user1" };

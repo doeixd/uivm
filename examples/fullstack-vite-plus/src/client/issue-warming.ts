@@ -3,6 +3,14 @@ import type { IvmClient, PreloadHandle } from "@doeixd/uivm/client";
 import { pulseHierarchy, pulseRoutes } from "../shared/routes.js";
 import type { PulseRouter } from "./services.js";
 
+/** Sidebar preloads can finish before the SSR list gets its first frame. */
+export function projectListConfirmed(client: IvmClient, projectId: string | undefined) {
+  return !!projectId && client.inspect().activeCuts.some(cut =>
+    cut.view === "projectIssues" && cut.role === "foreground" &&
+    cut.plan.params.some(param => param.column === "projectId" && cut.params[param.key]?.includes(projectId)) &&
+    cut.freshness === "live" && !cut.error && cut.confirmedRows > 0);
+}
+
 interface Navigation {
   clear(options: { cooldownMs: number }): void;
   dispose(): void;

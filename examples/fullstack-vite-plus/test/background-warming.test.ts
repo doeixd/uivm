@@ -18,6 +18,7 @@ import { flush, mount } from "@doeixd/uivm/dom";
 import { createPulseApp } from "../src/client/App.js";
 import {
   createIssueWarmingCoordinator,
+  projectListConfirmed,
   pulseScheduler,
   type IssueWarmingCoordinator,
 } from "../src/client/issue-warming.js";
@@ -180,6 +181,22 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     env.transport.holdPredicate = undefined;
     env.transport.flushAll();
   };
+
+  it("waits for the measured foreground list even when sidebar projects are live", async () => {
+    const env = setup("/", msg => msg.type === "frame" &&
+      subscriptions(env, "projectIssues", "p-core").some(sub => sub.cutId === msg.frame.cutId));
+    await waitFor(() => env.client.inspect().activeCuts.some(cut =>
+      cut.view === "projectIssues" && cut.role !== "foreground" && cut.freshness === "live" &&
+      cut.confirmedRows > 0));
+    env.router.navigate("issues", { projectId: "p-core" });
+    await waitFor(() => env.client.inspect().activeCuts.some(cut =>
+      cut.view === "projectIssues" && cut.role === "foreground"));
+    expect(projectListConfirmed(env.client, "p-core")).toBe(false);
+    expect(projectListConfirmed(env.client, "p-compiler")).toBe(false);
+    release(env);
+    await waitFor(() => projectListConfirmed(env.client, "p-core"));
+    expect(projectListConfirmed(env.client, "p-compiler")).toBe(false);
+  });
 
   it.each(["session", "device"] as const)("restores detail, comments and index independently from %s storage", async storage => {
     const key = "pulse:reload:test";

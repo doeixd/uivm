@@ -21,12 +21,14 @@ export function withCollectionMirror<C extends CollectionConfig<any, any, any, a
         const mirror = openMirror(options);
         if (!mirror.enabled) return source.sync(ctx);
         const { collection } = ctx;
+        let restored = false;
         // DbClient applies initialData and SSR chunks before starting sync.
         if (collection.status !== "ready" && !collection.base.size) {
           mirror.read(data => {
             const chunk = data as Parameters<DbClient["applyCollectionChunk"]>[0];
             if (chunk.collectionId === collection.id && Array.isArray(chunk.rows)) {
               client.applyCollectionChunk({ collectionId: collection.id, rows: chunk.rows });
+              restored = true;
             }
           });
         }
@@ -49,15 +51,28 @@ export function withCollectionMirror<C extends CollectionConfig<any, any, any, a
           flush();
         }
         try {
+          // localOnly inserts its defaults synchronously before markReady.
+          // An empty saved collection is also a complete seed (all rows deleted).
+          // TanStack's localStorage provider also has acceptMutations, but
+          // owns its own storage and must always deliver its initial snapshot.
+          let skipDefaults = (restored || collection.base.size > 0) &&
+            config.startSync === true && config.gcTime === 0 &&
+            typeof config.utils?.acceptMutations === "function" && !config.utils.clearStorage;
           const result = source.sync({
             ...ctx,
+            write(change) {
+              if (skipDefaults) return;
+              return ctx.write(change);
+            },
             commit(signal) {
               const receipt = ctx.commit(signal);
+              if (skipDefaults && restored) return receipt;
               if (receipt === true) schedule();
               else void receipt.then(schedule, () => {});
               return receipt;
             },
           });
+          skipDefaults = false;
           win?.addEventListener("pagehide", flush);
           const hooks = typeof result === "function" ? { cleanup: result } : result;
           return { ...hooks, cleanup() { close(); return hooks?.cleanup?.(); } };

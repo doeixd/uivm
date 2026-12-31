@@ -7,7 +7,7 @@ import { setApiDelayAction, switchRoleAction } from "../shared/actions.js";
 import { pulseDb } from "../shared/tables.js";
 import { projectIssueDetailsView } from "../shared/views.js";
 import { createPulseApp, type PulseAppOutlet } from "./App.js";
-import { createIssueWarmingCoordinator, pulseScheduler } from "./issue-warming.js";
+import { createIssueWarmingCoordinator, projectListConfirmed, pulseScheduler } from "./issue-warming.js";
 import { pulseBrowserRouterDef, warmInitialBrowserSurfaces } from "./router-browser.js";
 import type { AppControls } from "./services.js";
 
@@ -130,8 +130,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     );
 
     if (import.meta.env.MODE === "benchmark") {
-      const listReady = () => client.inspect().activeCuts.some(cut =>
-        cut.view === "projectIssues" && cut.freshness === "live" && !cut.error && cut.confirmedRows > 0);
+      const listReady = () => projectListConfirmed(client, router.current().params.projectId);
       let confirmed = listReady();
       if (!confirmed) {
         const stop = client.subscribeEvents(event => {
