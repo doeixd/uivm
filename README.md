@@ -584,6 +584,27 @@ You can also pass an existing native collection directly as `pins: registry.coll
 </details>
 
 <details>
+<summary>Mirror a TanStack DB collection across refreshes (on main)</summary>
+
+Wrap the factory passed to `collectionOptions`. A refresh in the same tab can restore these pins before the first render.
+
+```ts
+import { collectionOptions, localOnlyCollectionOptions } from "@tanstack/db";
+import { withCollectionMirror } from "@doeixd/uivm/persistence";
+
+const pins = collectionOptions("pins", withCollectionMirror(
+  () => localOnlyCollectionOptions<{ todoId: string }>({
+    id: "pins", getKey: pin => pin.todoId,
+  }),
+  { storage: "session", key: "demo:pins:v1", ttlMs: 3_600_000 },
+));
+```
+
+Use `pins` in `defineDb` or call `registry.collection(pins)` as usual. The mirror saves confirmed rows in batches. Use `"device"` for localStorage or supply a synchronous storage adapter. Scope keys by account and schema version. For remote data, the original sync adapter must reconcile deleted rows. [Storage and refresh behavior](skills/uivm/references/transports-security-persistence.md#mirroring-native-collections)
+
+</details>
+
+<details>
 <summary>Reuse one parameterized query for a read-only list and a completion KPI</summary>
 
 The [project query](#2-choose-what-crosses-the-network) declares `param.string("p1")` and compares `todo.projectId` with the typed expression `p.projectId`. Here the list and counter both consume that view. Write edits to the underlying table.

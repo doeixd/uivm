@@ -107,6 +107,10 @@
       "types": "./dist/solid-compiler.d.ts",
       "import": "./dist/solid-compiler.js"
     },
+    "./persistence": {
+      "types": "./dist/persistence.d.ts",
+      "import": "./dist/persistence.js"
+    },
     "./pipeline": {
       "types": "./dist/pipeline.d.ts",
       "import": "./dist/pipeline.js"

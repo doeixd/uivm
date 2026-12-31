@@ -1,7 +1,7 @@
 import type { ClientHydrationAccess, IvmClient } from "./client.js";
 import { canonicalParams } from "./canonical-params.js";
 import type { ConfirmedSnapshot } from "./hydrate.js";
-import type { StorageLike } from "./sync.js";
+import { openMirror, type MirrorOptions } from "./mirror-store.js";
 
 /** Confirmed mirror rows for one exact query, never a union of table projections. */
 export interface RouteDataEntry {
@@ -79,24 +79,16 @@ export function restoreRouteData(client: IvmClient, entries: readonly RouteDataE
   return clear;
 }
 
-export interface RouteDataCacheOptions {
-  /** Include the data schema version and the identity / authorization scope. */
-  key: string;
-  storage: "session" | "device" | StorageLike;
+export interface RouteDataCacheOptions extends MirrorOptions {
   views: readonly string[];
   includeWarm?: boolean;
-  /** Disable restoration when the server supplied a newer SSR payload. */
-  restore?: boolean;
-  ttlMs?: number;
-  maxChars?: number;
-  writeDelayMs?: number;
 }
 
 /** Opt-in, read-through preview for JSON-compatible public data. Call before
  * mounting. Group frames into one write, flush on pagehide, clear on reset. */
 export function persistRouteData(client: IvmClient, options: RouteDataCacheOptions) {
-  const { key, storage, views, ttlMs = 120_000, maxChars = 524_288, writeDelayMs = 750 } = options;
-  let store: StorageLike | undefined;
+  const { views, writeDelayMs = 750 } = options;
+  const mirror = openMirror(options);
   let stop: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -105,39 +97,26 @@ export function persistRouteData(client: IvmClient, options: RouteDataCacheOptio
     timer = undefined;
     clearTimeout(expiry);
     stop?.();
-    try {
-      if (store?.removeItem) store.removeItem(key);
-      else store?.setItem(key, "");
-    } catch { /* browser storage may be disabled */ }
+    mirror.clear();
   }
-  try {
-    store = storage === "session" ? sessionStorage : storage === "device" ? localStorage : storage;
-    const raw = options.restore !== false && store.getItem(key);
-    if (raw && raw.length <= maxChars) {
-      const { saved, entries } = JSON.parse(raw);
-      const remaining = saved + ttlMs - Date.now();
-      if (remaining > 0 && remaining <= ttlMs) {
-        stop = restoreRouteData(client, entries.filter((e: RouteDataEntry) => views.includes(e.view)));
-        expiry = setTimeout(stop, remaining);
-      } else clear();
-    }
-  } catch { clear(); }
+  mirror.read((record, remaining) => {
+    const { entries } = record as { entries: RouteDataEntry[] };
+    stop = restoreRouteData(client, entries.filter(e => views.includes(e.view)));
+    expiry = setTimeout(stop, remaining);
+  });
   function flush() {
     clearTimeout(timer);
     timer = undefined;
-    if (!store) return;
+    if (!mirror.enabled) return;
     try {
       const entries = captureRouteData(client, options);
-      if (!entries.length) return;
-      const raw = JSON.stringify({ saved: Date.now(), entries });
-      if (raw.length <= maxChars) store.setItem(key, raw);
-      else clear();
+      if (entries.length) mirror.write({ entries });
     } catch { clear(); }
   }
   const off = client.subscribeEvents(event => {
     if (event.type === "session:reset" || event.type === "mutation:send" || event.type === "action:send") return clear();
     if (event.type === "cut:frame" && !views.includes(event.view)) return;
-    if (store && !timer && (event.type === "cut:frame" || event.type.endsWith(":ack"))) {
+    if (mirror.enabled && !timer && (event.type === "cut:frame" || event.type.endsWith(":ack"))) {
       timer = setTimeout(flush, writeDelayMs);
     }
   });

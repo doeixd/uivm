@@ -452,6 +452,24 @@ const followerTransport = createBroadcastTabTransport({
 
 ---
 
+### Mirroring native collections
+
+Use `withCollectionMirror` from `@doeixd/uivm/persistence` inside TanStack DB's `collectionOptions(id, factory)`. The wrapper runs when a DbClient starts syncing a collection. It keeps the adapter's utilities, mutation handlers, subset loading and cleanup. Plan analysis does no storage I/O.
+
+```ts
+import { collectionOptions, localOnlyCollectionOptions } from "@tanstack/db";
+import { withCollectionMirror } from "@doeixd/uivm/persistence";
+
+const pins = collectionOptions("pins", withCollectionMirror(
+  () => localOnlyCollectionOptions<{ id: string }>({ id: "pins", getKey: row => row.id }),
+  { storage: "session", key: `pins:v2:${accountId}`, ttlMs: 60_000 },
+));
+```
+
+The mirror uses a synchronous `StorageLike` adapter or the `"session"` and `"device"` shortcuts. It saves a full JSON snapshot of `collection.base` after applied commits, coalesced over 750 ms by default, and flushes pending writes on pagehide and cleanup. Defaults are a two-minute lifetime and 524,288 characters. Use it for small, JSON-compatible collections. Do not use it as a durable write log or for sensitive data. Scope keys per user, tenant, collection and schema version. Dispose the owning DbClient before removing the account's stored keys.
+
+Nonempty initial or SSR rows take precedence. On a cold start the seed supplies rows while the provider retains control of readiness. A remote provider should publish its authoritative initial set with `begin({ snapshot: true })`, truncate, or send explicit deletes. A partial feed alone cannot evict missing rows. The mirror does not save provider cursors or row metadata. For UIVM route subscriptions use [persistRouteData](routing-bfcache-url.md#restoring-data-after-a-reload).
+
 ## 4. Security: RLS `scope`, `authorize`, Validation & Backpressure
 
 ### Read-Side Row-Level Security (`scope`)

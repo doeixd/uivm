@@ -22,6 +22,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/rpc](#doeixduivmrpc) | 12 | `IvmRpcGroup` and `createTransportFromRpcClient` |
 | [@doeixd/uivm/devtools](#doeixduivmdevtools) | 45 | Element picker, live query inspection, and trace recording |
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
+| [@doeixd/uivm/persistence](#doeixduivmpersistence) | 8 | Confirmed collection and route mirrors |
 | [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 31 | Transport observers, latency simulation, and offline behavior |
 | [@doeixd/uivm/protocol](#doeixduivmprotocol) | 59 | Packet types, message schemas, validation, and decoding |
 | [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
@@ -1289,6 +1290,16 @@ Solid Router integration and route contracts.
 | `SolidRouterLocationLike` | **interface** · `{ pathname, search, hash?, query? }` | Structural duck-typed interface matching `SolidRouterLocation` without a hard runtime dependency. |
 | `SolidRouterPreloadArgs` | **interface** · `<TParams> { params, location, intent }` | TypeScript interface for `SolidRouterPreloadArgs` in Solid Router Preload & SSR Dehydration. |
 
+
+## `@doeixd/uivm/persistence`
+
+- Shared with [@doeixd/uivm/router](#doeixduivmrouter) — `captureRouteData`, `restoreRouteData`, `persistRouteData`, `RouteDataEntry`, `RouteDataCacheOptions`
+- Shared with [@doeixd/uivm/client](#doeixduivmclient) — `StorageLike`
+
+| Symbol | Kind / Signature | Description |
+|---|---|---|
+| `withCollectionMirror` | **function** · `(factory, options) => factory` | Decorate a TanStack DB collection factory to restore and save confirmed rows. |
+| `MirrorOptions` | **interface** | Storage adapter, key, expiry, restore flag, size and write delay shared with route caching. |
 
 ## `@doeixd/uivm/router`
 
