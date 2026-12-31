@@ -433,11 +433,16 @@ const adapter = createViteDevtoolsAdapter(client, recorder);
 // adapter.snapshot(), adapter.subscribeFrom(cursor, cb), adapter.inspectNode(el), adapter.explain(query), adapter.exportRedactedTrace()
 ```
 
-Displays live tabs plus header **Element Picker** (`[data-uivm-dt-picker]`), **Record / Stop Profiler** (`[data-uivm-dt-profile]`), and **Export Redacted Trace** (`[data-uivm-dt-export]`) — powered by `client.inspect()`, `client.subscribeEvents()`, and `TraceEvent` v1 (Tailwind Zinc light/dark theme toggle, draggable launcher & header, Escape to close, width toggle `⤢`, Copy JSON, lazy row sampling, and O(1) incremental event prepending):
-1. **Views** (`cuts`) — searchable list of active server/split/local views (placement badge, `root`, active params, row & nested counts) and client-derived views/values (`0 server cuts`, inline value preview); click any card to inspect query split stats and live sample rows JSON.
-2. **State** (`state`) — live online/offline sync banner (watermark, pending, queued, preloaded), pending optimistic writes, and all local tables/singletons with trait badges (`singleton`, `persist`, `broadcast`), inline singleton key-value chips, and click-to-expand JSON preview.
-3. **Activity** (`events`) — filterable (`All` / `Writes` / `Views` / `Errors`) and clearable waterfall of `cut:*`, `mutation:*`, `action:*`, `preload`, `transition`, and `session:reset` events; click any row to inspect the full event payload JSON.
-4. **Scheduler & Navigation Lanes** — passive, read-only lanes powered by `client.inspect().scheduler` (`DevtoolsSchedulerSnapshot`: queued/running/suspended/promoted preload jobs, active foreground holds, prefetched bytes used vs. evicted, warm cache occupancy) and `options.outlet` (`DevtoolsNavigationRecord`: displayed vs. requested route, phase, `policySource`, `holdMs`/`holdRemainingMs`, `timeToShellMs`/`timeToUsableMs`, required vs. deferred keys, warm cache adoption, and supersession reasons). Reading either lane never starts or retains queries.
+### Follow a record through the app
+
+1. Click **Inspect**, then pick a rendered element. If the binding has query attribution, **Show query** takes you to its active cut (a specific query subscription) or searches by view name.
+2. In **Queries**, search by table, view, parameter value, cut ID or role. In Pulse, try an issue ID such as `solid-5802` to find a detail subscription. To find that issue inside a list, expand the list query and search its sample instead.
+3. Select a row to read its fields. **Copy row** copies one record. **JSON** shows the whole sample. The client samples up to 25 rows per active cut. A missing row in that sample says nothing about the rest of the result. **Execution** shows the server and browser work, sync version and cache counts.
+4. Click **Show activity** to narrow the recent event log to the cut ID. Expand an event to see its payload. Clear the search to see unrelated writes, acknowledgements and errors. The log is bounded and only includes events observed since the overlay mounted or the last reset.
+5. Use **Loading** to check background priorities, grouped warming reasons, active holds, cache usage and navigation timings. Expand a job and choose **Show query** to check its data. Reading this panel never starts or retains queries.
+6. Check **State** for offline queues, pending optimistic writes and browser-owned records. Local tables and computed views use the same sample viewer.
+
+Search and copy use redacted previews. Long strings and nested values may be truncated. **Record** and **Copy trace** use the passive `TraceEvent` v1 recorder. Drag the launcher or header to reposition the panel, use the width toggle for long values, and press Escape to close.
 
 ---
 

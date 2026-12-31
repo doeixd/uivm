@@ -357,7 +357,8 @@ const CSS =
   '.u-tb,.u-sc,.u-nm,.u-sb2.on,.u-et{font-weight:500}' +
   '.uvdt-body{padding:10px 12px;overflow-y:auto;flex:1;line-height:1.45}' +
   '.u-br{margin-bottom:8px}.u-fi{flex:1;padding:5px 9px;outline:none}.u-fi:focus{border-color:var(--e)}' +
-  '.u-fi,.u-pr,.u-sg{border-radius:6px}' +
+  '.u-fi,.u-pr,.u-sg{border-radius:6px}.u-fi{min-width:0}.u-record{width:100%;margin-bottom:6px}' +
+  '.u-fields{max-height:240px;overflow:auto;margin:6px 0}.u-field{display:grid;grid-template-columns:32% 1fr;gap:8px;overflow-wrap:anywhere;padding:5px 4px;border-bottom:1px solid var(--d);white-space:pre-wrap}.u-field:hover{background:var(--h)}' +
   '.u-sc{margin:12px 0 6px}.u-sc:first-child{margin-top:0}' +
   '.u-cd:last-child,.u-ev:last-child{border-bottom:none}' +
   '.uvdt-ch,.u-ev,.u-de summary{cursor:pointer}.uvdt-ch{gap:3px;padding:8px 10px}' +
@@ -554,6 +555,59 @@ function dataBlock(title: string, data: unknown): HTMLElement {
   return el("details", { class: "u-de" }, [el("summary", undefined, title), copy, el("pre", { class: "u-pr u-m" }, json)]);
 }
 
+function searchBox(label: string, update: () => void) {
+  return el("input", { type: "search", class: "u-fi", "aria-label": label, placeholder: label, onInput: update });
+}
+
+interface SampleSelection { search: string; row?: string }
+
+function sampleBrowser(title: string, data: unknown, selection: SampleSelection) {
+  // Filter, label and copy only sanitized data. Never search the source objects.
+  const safe = redactTraceValue(data);
+  const label = (v: unknown) => typeof v === "string" || typeof v === "number" ? String(v) : "";
+  const rows = (Array.isArray(safe) ? safe : [safe]).map((value, i) => {
+    const fields: Record<string, unknown> = isRec(value) ? value : { value };
+    const id = label(fields.id) || label(fields.key) || String(i + 1);
+    return { id, fields, label: join(id, label(fields.title ?? fields.name)), text: JSON.stringify(fields).toLowerCase() };
+  });
+  const fields = div("u-fields u-m");
+  const search = searchBox("Find a row by field or value", refresh);
+  search.value = selection.search;
+  const select = el("select", { class: "u-fi u-record", "aria-label": "Sample row", onChange: display });
+  const copy = mkBtn("Copy row", () => {
+    if (select.value) void copyText(copy, JSON.stringify(rows[Number(select.value)]!.fields, null, 2), "Copy row");
+  });
+  function display() {
+    const row = select.value ? rows[Number(select.value)] : undefined;
+    copy.disabled = !row;
+    if (row) selection.row = row.id;
+    fields.replaceChildren();
+    if (!row) return append(fields, div("u-em", "No matching sample rows."));
+    append(fields, Object.entries(row.fields).map(([k, v]) => div("u-field", [
+      sp("u-mu", k), sp(typeof v === "string" ? "" : "u-ok", JSON.stringify(v, null, 2) ?? "undefined"),
+    ])));
+  }
+  function refresh() {
+    selection.search = search.value;
+    const q = selection.search.trim().toLowerCase();
+    select.replaceChildren();
+    let selected = 0;
+    rows.forEach((row, i) => {
+      if (!row.text.includes(q)) return;
+      if (selection.row === row.id) selected = select.length;
+      select.append(el("option", { value: i }, row.label));
+    });
+    if (select.length) select.selectedIndex = selected;
+    show(select, rows.length > 1 && select.length > 0);
+    display();
+  }
+  refresh();
+  return div("", [
+    div("u-br", [sp("u-nm", title), copy]),
+    (rows.length > 1 || !!selection.search) && div("u-br", search), select, fields, dataBlock("JSON · full sample", safe),
+  ]);
+}
+
 export function mountDevtools(
   client: DevtoolsClientLike,
   options: MountDevtoolsOptions = {},
@@ -581,6 +635,11 @@ export function mountDevtools(
   let events: RecordedEvent[] = [];
   let eventSeq = 0, viewSearch = "", eventFilter: EventFilter = "all";
   const expanded = new Set<string>(), tabScroll = new Map<TabKey, number>();
+  const selections = new Map<string, SampleSelection>();
+  function sample(key: string, title: string, data: unknown) {
+    if (!selections.has(key)) selections.set(key, { search: "" });
+    return sampleBrowser(title, data, selections.get(key)!);
+  }
   let pointer: number | undefined, deferredPaneSync = false, unmounted = false;
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -684,7 +743,7 @@ export function mountDevtools(
   );
 
   const searchInput = el("input", {
-    class: "u-fi", "aria-label": "Filter queries", "data-uivm-devtools-search": "true", placeholder: "Filter queries…",
+    class: "u-fi", type: "search", "aria-label": "Filter queries", "data-uivm-devtools-search": "true", placeholder: "Search queries, tables, IDs or parameters",
     onInput: () => { viewSearch = searchInput.value; show(clearSearchBtn, Boolean(viewSearch)); renderQueriesList(); },
   });
   const clearSearchBtn = mkBtn("Clear", () => { viewSearch = searchInput.value = ""; show(clearSearchBtn, false); renderQueriesList(); }, { style: "display:none" });
@@ -703,11 +762,24 @@ export function mountDevtools(
     mkBtn("Clear log", () => { events = []; renderTabs(); renderEventsList(); }, { "data-uivm-devtools-clear": "true" }),
   ]);
   const eventsCapEl = div("u-dm u-sl", undefined, { style: "display:none;margin-bottom:5px" });
-  const eventsListEl = div(), eventsPane = div("", [eventsBar, eventsCapEl, eventsListEl]);
+  const activitySearch = searchBox("Search activity by event, query or ID", renderEventsList);
+  const eventsListEl = div(), eventsPane = div("", [div("u-br", activitySearch), eventsBar, eventsCapEl, eventsListEl]);
   const panes: Record<TabKey, HTMLElement> = { cuts: cutsPane, scheduler: schedulerPane, state: statePane, events: eventsPane };
 
   const inspectorCardEl = div("u-iw", undefined, { style: "display:none" });
   const bodyEl = div("uvdt-body", [cutsPane, schedulerPane, statePane, eventsPane, inspectorCardEl]);
+
+  function queryLink(cutId?: string, view?: string): HTMLButtonElement | false {
+    if (!cutId && !view) return false;
+    return mkBtn("Show query", () => {
+      const cut = snapshot.activeCuts.find(c => c.cutId === cutId);
+      if (cut) expanded.add(`c:${cut.cutId}`);
+      searchInput.value = cut?.cutId ?? view ?? cutId!;
+      tabBtns.cuts.click();
+      searchInput.dispatchEvent(new Event("input"));
+      bodyEl.scrollTop = 0;
+    });
+  }
 
   const clrRel = () => releaseTimer && (clearTimeout(releaseTimer), (releaseTimer = undefined));
   const flushDeferred = () => {
@@ -729,6 +801,12 @@ export function mountDevtools(
     expanded.has(key) ? expanded.delete(key) : expanded.add(key);
     lastPaneFp = "";
     renderActivePane(true);
+    if (expanded.has(key)) {
+      const head = [...bodyEl.querySelectorAll<HTMLElement>("[data-uivm-focus]")]
+        .find(node => node.dataset.uivmFocus === key);
+      if (head && head.parentElement!.getBoundingClientRect().bottom > bodyEl.getBoundingClientRect().bottom)
+        bodyEl.scrollTop += head.getBoundingClientRect().top - bodyEl.getBoundingClientRect().top;
+    } else selections.delete(key);
   };
 
   function card(
@@ -749,7 +827,7 @@ export function mountDevtools(
     const top = bodyEl.scrollTop;
     const act = document.activeElement;
     const opened = new Set<string>();
-    let key: string | undefined;
+    let key: string | undefined, ordinal = 0, caret: number | null = null;
     const visit = (restore: boolean) => {
       for (const head of container.querySelectorAll<HTMLElement>("[data-uivm-focus]")) {
         const id = head.dataset.uivmFocus!;
@@ -759,9 +837,15 @@ export function mountDevtools(
           else if (detail.open) opened.add(id);
         }
         if (restore && id === key) {
-          const node = head.tagName === act?.tagName ? head : detail?.querySelector<HTMLElement>(act!.tagName);
+          const node = head.tagName === act?.tagName ? head :
+            head.nextElementSibling?.querySelectorAll<HTMLElement>(act!.tagName)[ordinal];
           node?.focus({ preventScroll: true });
-        } else if (head === act || detail?.contains(act)) key = id;
+          if (caret != null && node instanceof HTMLInputElement) node.setSelectionRange(caret, caret);
+        } else if (!restore && (head === act || head.nextElementSibling?.contains(act))) {
+          key = id;
+          if (act && head !== act) ordinal = [...head.nextElementSibling!.querySelectorAll(act.tagName)].indexOf(act);
+          if (act instanceof HTMLInputElement) caret = act.selectionStart;
+        }
       }
     };
     visit(false);
@@ -792,6 +876,7 @@ export function mountDevtools(
               kv("Record", [r.table, r.key].filter(Boolean).join(":")),
               kv("Source", r.source && [r.source.file, r.source.line, r.source.column].filter((x) => x != null).join(":")),
             ]),
+            queryLink(r.cutId, r.view),
             div("u-ch2", inspectedChain.chain.map((entry, idx) => {
               const m = entry.meta as Record<string, unknown>;
               const ps = join(m.label, ...(["binding", "component", "surface", "view", "fragment", "relation", "cutId"] as const).map((k) => m[k] && `${k === "relation" ? "rel" : k === "cutId" ? "cut" : k}=${m[k]}`));
@@ -838,6 +923,7 @@ export function mountDevtools(
       inspectedMissTarget = chain ? null : node instanceof Element ? node.tagName.toLowerCase() : (node?.nodeName ?? "node");
       setPickerActive(false);
       renderInspectorCard();
+      bodyEl.scrollTop = 0;
     };
     const off = listen(document, [["mouseover", onHover], ["pointermove", onHover], ["click", onClick as EventListener]], true);
     pickerCleanup = () => (off(), removeHl());
@@ -898,7 +984,7 @@ export function mountDevtools(
   }
 
   function pruneExpanded(navs?: readonly DevtoolsNavigationRecord[]): void {
-    if (!expanded.size) return;
+    if (!expanded.size && !selections.size) return;
     const ok = new Set<string>();
     const add = <T>(a: readonly T[] | undefined, p: string, f: (x: T) => unknown) => a?.forEach((x) => ok.add(`${p}:${f(x)}`));
     add(snapshot.activeCuts, "c", (c) => c.cutId);
@@ -910,6 +996,7 @@ export function mountDevtools(
     else add(Object.keys(snapshot.localTables), "l", (k) => k);
     add(events, "e", (e) => e.id);
     for (const k of expanded) if (!ok.has(k)) expanded.delete(k);
+    for (const k of selections.keys()) if (!expanded.has(k)) selections.delete(k);
   }
 
   const pendCount = () => Math.max(getPendingWrites(snapshot).length, snapshot.status?.pendingMutations ?? 0);
@@ -950,10 +1037,11 @@ export function mountDevtools(
   function renderQueriesList(): void {
     replacePane(viewsListEl, (frag) => {
       const s = snapshot, derived = s.derivedViews ?? [];
-      show(viewsSearchBar, s.activeCuts.length + derived.length >= 2 || Boolean(viewSearch));
+      show(viewsSearchBar, s.activeCuts.length + derived.length > 0 || Boolean(viewSearch));
       const q = viewSearch.trim().toLowerCase(), hit = (ps: readonly string[]) => !q || ps.some((p) => p.toLowerCase().includes(q));
-      const cuts = s.activeCuts.filter((c) => hit([c.view, c.plan.root, c.cutId, ...Object.keys(c.params)]));
-      const fDer = derived.filter((d) => hit([d.name, ...d.sources]));
+      const exact = s.activeCuts.find(c => c.cutId === viewSearch);
+      const cuts = exact ? [exact] : s.activeCuts.filter((c) => hit([c.view, c.plan.root, c.cutId, c.role ?? ""]) || hit([safeJson(c.params, 0)]));
+      const fDer = exact ? [] : derived.filter((d) => hit([d.name, ...d.sources]));
 
       if (!s.activeCuts.length && !derived.length) return append(frag, div("u-em", "No active queries."));
       if (!cuts.length && !fDer.length) return append(frag, div("u-em", `No queries match "${viewSearch}".`));
@@ -965,7 +1053,7 @@ export function mountDevtools(
           const isErr = Boolean(c.error) || (c.stats.failed ?? 0) > 0;
           const isWait = !isErr && Boolean(c.waiting || c.loading || (c.stats.waiting ?? 0) > 0 || (!c.stats.visible && (!c.stats.active || (fresh === "warming" && !exp))));
           const stLbl = isErr ? "Failed" : isWait ? "Loading…" : join(fresh === "stale" ? "Stale" : "Live", plural(c.stats.visible, "row"), c.stats.nestedStreams > 0 && `${c.stats.nestedStreams} nested`);
-          const page = join(tgt !== undefined && `${conf ?? c.stats.visible} of ${tgt} requested`, exp ? "Loading more…" : more === true ? "More available" : more === false ? "End reached" : false);
+          const page = join(c.role && c.role !== "foreground" && cap(c.role), tgt !== undefined && `${conf ?? c.stats.visible} of ${tgt} requested`, exp ? "Loading more…" : more === true ? "More available" : more === false ? "End reached" : false);
 
           return card(
             `c:${c.cutId}`, sp("u-nm", c.view), stLbl, isErr ? "u-er" : isWait || fresh === "stale" ? "u-wn" : "u-ok",
@@ -976,17 +1064,25 @@ export function mountDevtools(
             () => {
               const cli = describeHalf(c.plan.client), samples = c.sampleRows;
               return [
+                mkBtn("Show activity", () => {
+                  activitySearch.value = JSON.stringify(c.cutId);
+                  tabBtns.events.click();
+                  filterBtns.all.click();
+                  bodyEl.scrollTop = 0;
+                }),
+                isErr ? div("u-er", typeof c.error === "string" ? `Query failed: ${redactTraceValue(c.error)}` : "Query failed.")
+                  : samples?.length ? sample(`c:${c.cutId}`, c.stats.visible > samples.length ? `Sample rows · ${samples.length} of ${c.stats.visible}` : `Sample rows · ${samples.length}`, samples)
+                    : div("u-dm", isWait ? "Waiting for data…" : c.stats.visible > 0 ? "Row preview unavailable." : "No matching rows."),
+                sec("Execution"),
                 kvGrid([
                   ["Runs on", placeLbl(c.plan.placement)],
+                  ["Cut ID", c.cutId],
                   ["Sync", `Sync v${c.watermark}`],
                   c.plan.placement !== "local" && ["Server", describeHalf(c.plan.server, c.plan.serverAggregate) ?? "All rows"],
                   (c.plan.placement !== "server" || Boolean(cli)) && ["Browser", cli ?? "All rows"],
                   c.role && ["Role", c.role],
                   (c.stats.mirrorRows > 0 || c.stats.nestedEntries > 0) && ["Cached", `${c.stats.mirrorRows} mirror · ${c.stats.nestedEntries} nested`],
                 ]),
-                isErr ? div("u-er", typeof c.error === "string" ? `Query failed: ${c.error}` : "Query failed.")
-                  : samples?.length ? dataBlock(c.stats.visible > samples.length ? `Sample rows · ${samples.length} of ${c.stats.visible}` : `Sample rows · ${samples.length}`, samples)
-                    : div("u-dm", isWait ? "Waiting for data…" : c.stats.visible > 0 ? "Row preview unavailable." : "No matching rows."),
               ];
             },
             { "data-uivm-cut": c.cutId },
@@ -1002,7 +1098,7 @@ export function mountDevtools(
             join(d.kind === "value" ? "Computed value" : "Computed list", d.visible !== undefined && plural(d.visible, "row")),
             "",
             [div("u-sb", [sp("u-dm", `Uses ${d.sources.join(", ") || "local data"}`), valSample !== undefined && sp("u-m", compactVal(valSample, 48))])],
-            () => (d.sample !== undefined ? dataBlock(d.kind === "value" ? "Current value" : "Sample rows", d.sample) : div("u-dm", "Row preview unavailable.")),
+            () => (d.sample !== undefined ? sample(`d:${d.id ?? d.name}`, d.kind === "value" ? "Current value" : "Sample rows", d.sample) : div("u-dm", "Row preview unavailable.")),
             { "data-uivm-derived": d.name },
           );
         }))]);
@@ -1031,6 +1127,11 @@ export function mountDevtools(
         const blocked = new Set(details.bindings.flatMap(b => b.blocked ? [b.blocked] : []));
         if (details.resolvers.length || leases.length || blocked.size) {
           const names = new Map(jobs.map(j => [j.id, j.view]));
+          const reasons = new Map<string, number>();
+          for (const lease of leases) {
+            const label = join(names.get(lease.jobId), prioLbl(lease.priority), lease.reasons.join(", "));
+            reasons.set(label, (reasons.get(label) ?? 0) + 1);
+          }
           append(frag, [
             sec("List to detail"),
             div("u-st", [
@@ -1044,7 +1145,7 @@ export function mountDevtools(
               ...[...blocked].map(code => div("u-sb u-wn", `Warming blocked · ${code}`)),
               leases.length > 0 && div("u-ch2", [
                 sp("u-dm", plural(leases.length, "warming lease")),
-                ...leases.map(l => div("u-sb", join(names.get(l.jobId), prioLbl(l.priority), l.reasons.join(", ")))),
+                ...Array.from(reasons, ([label, count]) => div("u-sb", join(count > 1 && `${count} ×`, label))),
               ]),
             ], { "data-uivm-devtools-list-detail": "true" }),
           ]);
@@ -1062,7 +1163,7 @@ export function mountDevtools(
           return card(
             `j:${j.id}`, sp("u-nm", j.view), stLbl(st, "Queued"), tone(st),
             [div("u-sb", [sp("", prio), sp("u-m", rows), js.bytes !== undefined && sp("u-m u-dm", fmtBytes(js.bytes))]), det && div("u-sb u-dm", det)],
-            () => dataBlock("Details", j), undefined, { "data-uivm-scheduler-job": j.id },
+            () => [queryLink(j.cutId, j.view), dataBlock("Details", j)], undefined, { "data-uivm-scheduler-job": j.id },
           );
         }), { "data-uivm-devtools-preloading": "true" }),
         sec(`Navigation (${navs.length})`),
@@ -1140,7 +1241,7 @@ export function mountDevtools(
               const samples = t.sampleRows;
               return [
                 kvGrid([kv("Source", t.sourceId), kv("Ownership", t.ownership), kv("Readiness", t.readiness), kv("Runs on", t.execution)]),
-                samples?.length ? dataBlock(t.singleton ? "Current state" : `Sample rows · ${samples.length}`, t.singleton ? samples[0] : samples) : div("u-dm", "Empty."),
+                samples?.length ? sample(`l:${t.name}`, t.singleton ? "Current state" : `Sample rows · ${samples.length}`, t.singleton ? samples[0] : samples) : div("u-dm", "Empty."),
               ];
             },
             { "data-uivm-local-table": t.name },
@@ -1155,7 +1256,9 @@ export function mountDevtools(
       let errs = 0;
       for (const i of events) if (matchEvFilter(i.event, "errors")) errs++;
       filterBtns.errors.textContent = errs ? `Errors (${errs})` : "Errors";
-      const vis = events.filter((i) => matchEvFilter(i.event, eventFilter));
+      const q = activitySearch.value.trim().toLowerCase();
+      const vis = events.filter(({ event }) => matchEvFilter(event, eventFilter) &&
+        (!q || safeJson(event, 0).toLowerCase().includes(q)));
       show(eventsCapEl, events.length > 0);
       if (events.length) eventsCapEl.textContent = `Showing ${vis.length} of ${events.length} · last ${maxEvents}`;
       if (!vis.length) return append(frag, div("u-em", events.length ? "No matching events." : "No activity yet."));
@@ -1163,7 +1266,7 @@ export function mountDevtools(
         const k = `e:${item.id}`, isExp = expanded.has(k), [head, det] = describeEvent(item.event);
         return div("u-ev", [
           div("uvdt-ev-row", [sp("u-dm u-m", item.time), sp(`u-et ${evTone(item.event)}`, head), det && sp("u-mu", det)], expProps(k, isExp, () => toggleExpanded(k))),
-          isExp && div("", [div("u-dm u-m u-sl", `Event: ${item.event.type}`), dataBlock("Details", item.event)]),
+          isExp && div("", [div("u-dm u-m u-sl", `Event: ${item.event.type}`), queryLink(item.event.cutId, item.event.view), dataBlock("Details", item.event)]),
         ], { "data-uivm-event": item.event.type });
       })));
     });
@@ -1266,7 +1369,13 @@ export function mountDevtools(
       const didReset = sessionResetPending;
       sessionResetPending = false;
       const batch = pendingRecords.splice(0).reverse();
-      if (didReset) { events = []; expanded.clear(); tabScroll.clear(); inspectedChain = inspectedMissTarget = null; lastPaneFp = ""; }
+      if (didReset) {
+        events = []; expanded.clear(); selections.clear(); tabScroll.clear();
+        inspectedChain = inspectedMissTarget = null;
+        lastPaneFp = activitySearch.value = searchInput.value = viewSearch = "";
+        show(clearSearchBtn, false);
+        for (const pane of [eventsListEl, viewsListEl, schedulerPane, statePane]) pane.replaceChildren();
+      }
       if (batch.length) events = [...batch, ...events].slice(0, maxEvents);
       syncSnapshot(false, didReset, true);
     });

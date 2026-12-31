@@ -55,7 +55,8 @@ const targets = [
     name: "@doeixd/uivm/devtools (own code)",
     entry: fromRoot("packages/dom/dist/devtools.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],
-    maxGzipKb: 21.5,
+    // Optional inspector includes the record browser and activity search.
+    maxGzipKb: 22.75,
   },
   {
     name: "@doeixd/uivm/router (full barrel)",

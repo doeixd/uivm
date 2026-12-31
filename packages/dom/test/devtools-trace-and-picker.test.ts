@@ -973,6 +973,54 @@ describe("Passive observation invariant & Vite DevTools Kit read-only adapter (Â
     dt.unmount();
   });
 
+  it("follows a record from sanitized parameters to its sample and exact activity across refreshes", async () => {
+    const cut = {
+      view: "issueDetail", cutId: "issue:1", watermark: 1n,
+      params: { issueId: ["solid-42"], token: ["private-param"] },
+      plan: { root: "issues", placement: "server", params: [], server: { joins: [], includes: [] }, client: { joins: [], includes: [] } },
+      stats: { active: true, visible: 2, nestedStreams: 0, nestedEntries: 0, mirrorRows: 2 },
+      sampleRows: [{ id: "a", title: "First" }, { id: "b", title: "Second", password: "private-row" }],
+    };
+    const client = createMockClient({ activeCuts: [cut] });
+    const dt = mountDevtools(client, { target: root, initiallyOpen: true });
+    const find = (selector: string) => root.querySelector<HTMLInputElement>(selector)!;
+    const type = (selector: string, value: string) => {
+      const input = find(selector);
+      input.value = value;
+      input.dispatchEvent(new Event("input"));
+    };
+    try {
+      type("[data-uivm-devtools-search]", "private-param");
+      expect(root.querySelector("[data-uivm-cut]")).toBeNull();
+      type("[data-uivm-devtools-search]", "SOLID-42");
+      find(".uvdt-ch").click();
+      type(".u-ex input", "private-row");
+      expect(find(".u-fields").textContent).toContain("No matching");
+      type(".u-ex input", "second");
+      expect(find(".u-fields").textContent).toContain("Second");
+      expect(root.textContent).not.toContain("private-row");
+      type(".u-ex input", "");
+      find(".u-ex input").focus();
+      client.setSnapshot({ lastWatermark: 2n, activeCuts: [{ ...cut, sampleRows: [...cut.sampleRows].reverse() }] });
+      client.emit({ type: "cut:frame", cutId: "issue:1", view: cut.view });
+      client.emit({ type: "cut:frame", cutId: "issue:10", view: cut.view });
+      await Promise.resolve();
+      expect(document.activeElement).toBe(find(".u-ex input"));
+      expect(find(".u-fields").textContent).toContain("Second");
+      const click = (text: string) => [...root.querySelectorAll("button")].find(b => b.textContent === text)!.click();
+      click("Show activity");
+      expect(root.querySelectorAll("[data-uivm-event]")).toHaveLength(1);
+      find(".uvdt-ev-row").click();
+      click("Show query");
+      expect(find("[data-uivm-devtools-search]").value).toBe("issue:1");
+      expect(find(".u-fields").textContent).toContain("Second");
+      client.emit({ type: "session:reset" });
+      await Promise.resolve();
+      expect(find("[data-uivm-devtools-search]").value).toBe("");
+      expect(root.querySelector(".u-fields")).toBeNull();
+    } finally { dt.unmount(); }
+  });
+
   it("redacts secrets in collapsed previews (singleton local tables, query params, derived values)", () => {
     const client = createMockClient({
       lastWatermark: 4n,
