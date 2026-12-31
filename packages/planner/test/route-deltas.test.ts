@@ -31,6 +31,72 @@ async function write(adapter: RouteStorage) {
 }
 
 describe("incremental route storage", () => {
+  it("reconciles the initial snapshot before applying an overlapping parameter delta", async () => {
+    const h = setup();
+    const cache = persistRouteDeltas(h.client, options(memoryRouteStorage()));
+    const first = h.client.mount(list);
+    await h.flush();
+    await cache.flush();
+    first.dispose();
+    const next = h.client.mount(list);
+    expect(next.rows.keys()).toEqual(["1", "2", "3"]);
+    next.updateParams(next.params());
+    await h.flush();
+    expect(next.rows.keys()).toEqual(["1", "2", "3"]);
+    cache.dispose();
+    await h.dispose();
+  });
+
+  it("captures short visits and confirmed deletes before the debounce fires", async () => {
+    const h = setup();
+    const cache = persistRouteDeltas(h.client, options(memoryRouteStorage()));
+    const first = h.client.mount(list);
+    await h.flush();
+    first.dispose();
+    await cache.flush();
+    const next = h.client.mount(list);
+    expect(next.rows.keys()).toEqual(["1", "2", "3"]);
+    await h.flush();
+    h.client.tx.delete(tasks, "1");
+    await h.flush();
+    next.dispose();
+    await cache.flush();
+    expect(h.client.mount(list).rows.keys()).toEqual(["2", "3"]);
+    cache.dispose();
+    await h.dispose();
+  });
+
+  it("waits for a reset before rebinding the same namespace", async () => {
+    const h = setup();
+    const opts = options(memoryRouteStorage());
+    await write(opts.adapter);
+    const first = persistRouteDeltas(h.client, opts);
+    await first.ready;
+    expect(h.client.coverage(list).source).toBe("hydration");
+    h.client.resetSession();
+    const next = persistRouteDeltas(h.client, opts);
+    await next.ready;
+    expect(h.client.mount(list).rows.keys()).toEqual([]);
+    next.dispose();
+    await h.dispose();
+  });
+
+  it("bounds storage across write-only sessions", async () => {
+    const adapter = memoryRouteStorage();
+    for (const team of ["a", "b", "c"]) {
+      const h = setup();
+      const cache = persistRouteDeltas(h.client, { ...options(adapter), restore: false, maxEntries: 1 });
+      await cache.ready;
+      expect(h.client.coverage(list).source).toBe("none");
+      h.client.mount(list, { params: { team } });
+      await h.flush();
+      await cache.flush();
+      expect(await adapter.read(JSON.stringify(["test", 1, "alice:member"]))).toHaveLength(1);
+      cache.dispose();
+      await h.dispose();
+    }
+  });
+
   it("reports cached coverage after live disposal without remounting or reading disk", async () => {
     const adapter = memoryRouteStorage();
     const h = setup();

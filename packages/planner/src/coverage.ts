@@ -86,7 +86,7 @@ export function batch(mounts: CoverageIndex, view: View, params: Params):
   if (typeof key !== "string" && typeof key !== "number") return;
   for (const source of mounts.batches(view, key)) {
     if (source.view !== view || source.detailPhase() !== "confirmed" ||
-        source.detailPhysical() !== source || source.hasMore.get()) continue;
+        source.detailPhysical() !== source || source.hasMore.get() || source.hasOverlay() || source.hasRejections()) continue;
     const actual = source.params();
     if (!p.params.every(s => s === id || (actual[s.key]?.length === 1 && actual[s.key]![0] === params[s.key]![0]))) continue;
     // The local parameter singleton can expose only the first key of an
@@ -119,6 +119,7 @@ export function seedBatch(mounts: CoverageIndex, target: Runtime) {
     tables.set(child.table, children);
   }
   target.seedFromHydration(tables);
+  return source.cutId;
 }
 
 export function queryCoverage(mounts: CoverageIndex, view: View | undefined, params: Params): QueryCoverage {
@@ -143,7 +144,15 @@ export function queryCoverage(mounts: CoverageIndex, view: View | undefined, par
       continue;
     }
     const entry = r.one.get();
-    if (!entry) return report("empty", "exact", r);
+    if (r.hasOverlay()) return report("partial", "exact", r, declared);
+    if (r.hasRejections()) return report("failed", "exact", r);
+    if (!entry) {
+      const id = batchIdentity(r.plan);
+      if (id && (params[id.key]?.length ?? 0) > 1 && r.rootMirror.collection.base.size) {
+        return report(r.coverage().complete ? "complete" : "partial", "exact", r, declared);
+      }
+      return report("empty", "exact", r);
+    }
     if (!AsyncResult.isSuccess(entry)) return report("failed", "exact", r);
     return report(entry.waiting || !r.coverage().complete ? "partial" : "complete", "exact", r, Object.keys(entry.value));
   }

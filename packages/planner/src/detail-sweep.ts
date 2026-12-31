@@ -25,7 +25,8 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   const [scopeParam] = list.plan.params;
   const idParam = plan.params.find(p => p.serverColumn === plan.rootKeyColumn);
   const groupParam = plan.params.find(p => p.column === scopeParam?.column);
-  const registry = (client as IvmClient & { __ivmHydrationAccess?: ClientHydrationAccess }).__ivmHydrationAccess?.mounts;
+  const access = (client as IvmClient & { __ivmHydrationAccess?: ClientHydrationAccess }).__ivmHydrationAccess;
+  const registry = access?.mounts;
   if (!registry || !scopeParam || !idParam || !groupParam || groupParam === idParam || list.plan.params.length !== 1 ||
       plan.params.length !== 2 || plan.root !== list.plan.root || groupParam.serverColumn !== scopeParam.serverColumn ||
       list.plan.server.limit || plan.server.limit || plan.serverAggregate || plan.server.joins.length ||
@@ -150,6 +151,9 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       if ([...jobs.values()].includes(project)) return;
     }
   }
+  // A cancelled or failed adjacent read may never deliver a frame.
+  const wake = (r: Runtime) => { if (r.view === detail) schedule(50); };
+  access.terminal.add(wake);
   const off = client.subscribeEvents(event => {
     if (event.type === "cut:frame" && (event.view === list.name || event.view === detail.name)) schedule(50);
     if (event.type === "session:reset") {
@@ -201,6 +205,6 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       reset();
       start();
     },
-    dispose() { disposed = true; off(); reset(); },
+    dispose() { disposed = true; access.terminal.delete(wake); off(); reset(); },
   };
 }

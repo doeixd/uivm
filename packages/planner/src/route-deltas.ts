@@ -24,6 +24,9 @@ type Entry = {
   record: RouteRecord;
   tables: Map<string, Map<string, Row>>;
 };
+// A replacement binding can be created synchronously during session reset,
+// including with a new IndexedDB adapter pointing at the same store.
+const clearing = new Map<string, Promise<void>>();
 const identity = (view: string, params: string) => JSON.stringify([view, params]);
 const unchanged = (a: Row | undefined, b: Row) => a && Object.keys(a).length === Object.keys(b).length &&
   Object.keys(a).every(k => Object.hasOwn(b, k) && Object.is(a[k], b[k]));
@@ -59,8 +62,11 @@ export function persistRouteDeltas(client: IvmClient, options: RouteDeltaOptions
   const access = (client as IvmClient & { __ivmHydrationAccess?: ClientHydrationAccess }).__ivmHydrationAccess;
   const mounts = access?.mounts;
   const cache = new Map<string, Entry>();
-  const hasPreview = (view: string, paramsKey: string) =>
-    (cache.get(identity(view, paramsKey))?.record.expiresAt ?? 0) > Date.now();
+  const staged: RouteStorageChange[] = [];
+  const hasPreview = (view: string, paramsKey: string) => {
+    const entry = cache.get(identity(view, paramsKey));
+    return !!entry?.tables.size && entry.record.expiresAt > Date.now();
+  };
   access?.previews.add(hasPreview);
   const observers = new Map<string, ReturnType<typeof observe>>();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -76,6 +82,7 @@ export function persistRouteDeltas(client: IvmClient, options: RouteDeltaOptions
   }
   function releaseAll() {
     for (const observer of observers.values()) observer.dispose();
+    staged.length = 0;
     observers.clear();
     cache.clear();
   }
@@ -98,16 +105,23 @@ export function persistRouteDeltas(client: IvmClient, options: RouteDeltaOptions
   }
 
   async function restore() {
-    if (options.restore === false) return;
+    const barrier = clearing.get(namespace);
+    if (barrier) await barrier;
     const records = await adapter.read(namespace);
     if (generation || disposed) return;
     const now = Date.now();
     const drops: RouteStorageChange[] = [];
     for (const { record, rows } of [...records].sort((a, b) => b.record.savedAt - a.record.savedAt)) {
       const route = identity(record.view, record.paramsKey);
+      if (cache.has(route)) continue;
       const expiresAt = Math.min(record.expiresAt, record.savedAt + ttlMs);
       if (!views.includes(record.view) || cache.size >= maxEntries || record.savedAt > now || !(expiresAt > now)) {
         drops.push({ type: "drop", route });
+        continue;
+      }
+      // Keep eviction metadata even when a previous session cannot seed rows.
+      if (options.restore === false) {
+        cache.set(route, { record: { ...record, expiresAt }, tables: new Map() });
         continue;
       }
       const tables = new Map(record.tables.map(name => [name, new Map<string, Row>()]));
@@ -171,9 +185,23 @@ export function persistRouteDeltas(client: IvmClient, options: RouteDeltaOptions
       savedAt: now, expiresAt: now + ttlMs,
     };
     cache.set(route, { record, tables });
-    return { type: previous ? "patch" : "replace", route, record, puts, deletes } as const;
+    return { type: previous?.tables.size ? "patch" : "replace", route, record, puts, deletes } as const;
   }
 
+  function retire(runtime: Runtime) {
+    if (!runtime.remote || !views.includes(runtime.view.name) || (!options.includeWarm && !runtime.foreground()) ||
+        runtime.detailPhase() !== "confirmed" || runtime.hasOverlay()) return;
+    const meta = runtime.inspectMeta();
+    if (meta.freshness !== "live" || meta.error || meta.expanding) return;
+    const paramsKey = canonicalParams(runtime.params());
+    const route = identity(runtime.view.name, paramsKey);
+    const change = capture(runtime, route, paramsKey, Date.now());
+    if (change) {
+      staged.push(change);
+      timer ??= setTimeout(flush, writeDelayMs);
+    }
+  }
+  access?.terminal.add(retire);
   const ready = restore().catch(report);
   let tail = ready;
   function flush(): Promise<void> {
@@ -185,7 +213,7 @@ export function persistRouteDeltas(client: IvmClient, options: RouteDeltaOptions
       const snapshot = client.inspect();
       if (snapshot.pendingMutations.length || snapshot.status.queuedMutations) return;
       const now = Date.now();
-      const changes: RouteStorageChange[] = [];
+      const changes = staged.splice(0);
       const active = new Set<string>();
       // Prefer an exact foreground mount over a duplicate parked cut.
       const eligible = snapshot.activeCuts.filter(c => views.includes(c.view) &&
@@ -227,7 +255,12 @@ export function persistRouteDeltas(client: IvmClient, options: RouteDeltaOptions
     clearTimeout(timer);
     timer = undefined;
     releaseAll();
-    tail = tail.then(() => adapter.clear(namespace)).catch(report);
+    const prior = clearing.get(namespace);
+    const barrier = Promise.all([tail, prior]).then(() => adapter.clear(namespace));
+    clearing.set(namespace, barrier);
+    tail = barrier.catch(report).then(() => {
+      if (clearing.get(namespace) === barrier) clearing.delete(namespace);
+    });
     return tail;
   }
   const off = client.subscribeEvents(event => {
@@ -254,6 +287,7 @@ export function persistRouteDeltas(client: IvmClient, options: RouteDeltaOptions
   win?.addEventListener("pagehide", flush);
   function dispose() {
     disposed = true;
+    access?.terminal.delete(retire);
     access?.previews.delete(hasPreview);
     clearTimeout(timer);
     off();

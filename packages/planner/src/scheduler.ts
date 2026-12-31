@@ -443,6 +443,8 @@ export interface PreloadScheduler {
   readonly generation: number;
   readonly parkedCount: number;
   isUnadoptedWarmCut(cutId: string): boolean;
+  useBatch(cutId: string): void;
+  retainBatch(cutId: string, ttl?: number): boolean;
   isParkedCut(cutId: string): boolean;
   recordServerCapabilities(capabilities: readonly string[] | undefined): void;
   noteScheduledWindowsSupported(): void;
@@ -979,9 +981,10 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     }
 
     for (const j of act) {
+      if (j.done || j.paused) continue;
       if (init) qDelay += Math.max(0, now - j.qAt);
       setSt(j, mkStatus(j, "running", true));
-      traceJob(j, "dispatched", undefined, reqId);
+      if (!j.done && !j.paused) traceJob(j, "dispatched", undefined, reqId);
     }
 
     if (init && !c.rt!.remote) {
@@ -1386,6 +1389,19 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     isUnadoptedWarmCut(cutId) {
       const c = byId.get(cutId);
       return Boolean(c && !c.prom && !c.disp);
+    },
+    useBatch(cutId) {
+      const c = byId.get(cutId);
+      if (!c) return;
+      // Credit each physical transfer once, even when several members are used.
+      bUsed += c.tb ?? 0;
+      c.tb = 0;
+    },
+    retainBatch(cutId, ttl = 30_000) {
+      const c = byId.get(cutId);
+      if (!c?.pk || c.disp) return false;
+      if (clk.now() + ttl > c.pkExp!) insertPk(c, ttl);
+      return true;
     },
     isParkedCut(cutId) {
       const c = byId.get(cutId);

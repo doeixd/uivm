@@ -17,6 +17,72 @@ const detail = view("task", {
 const nav = defineListDetail({ list, detail, params: row => ({ team: row.team, taskId: row.id }) });
 
 describe("detail sweep", () => {
+  function grouped() {
+    return createMemoryHarness({
+      tables: [tasks], views: [list, detail],
+      initialData: { tasks: ["a1", "a2", "a3"].map(id => ({ id, team: "a" })) },
+      client: { scheduler: { background: { batch: { views: [detail], maxKeys: 2 } } } },
+    });
+  }
+  const one = { team: "a", taskId: "a1" }, two = { team: "a", taskId: "a2" };
+
+  it("resumes when an adjacent demand is released without a frame", async () => {
+    const h = grouped();
+    const send = h.transport.client.send.bind(h.transport.client);
+    vi.spyOn(h.transport.client, "send").mockImplementation(msg => {
+      if (msg.type === "subscribe" && msg.view === detail.name && msg.priority === "user-visible") return;
+      return send(msg);
+    });
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 1, maxRows: 3, batchSize: 2, settleMs: 1, ttlMs: 30_000,
+    });
+    try {
+      h.client.mount(list);
+      await h.flush();
+      const pending = h.client.demand(detail, two, { priority: "user-visible" });
+      await h.flush();
+      sweep.update("a", "a1", []);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(h.client.activeCuts()).toBe(2);
+      pending.release();
+      await vi.waitFor(() => expect(h.client.coverage(detail, two).state).toBe("complete"));
+    } finally { sweep.dispose(); await h.dispose(); }
+  });
+
+  it("preserves cancellation during a sibling dispatch callback", async () => {
+    const h = grouped();
+    try {
+      const a = h.client.demand(detail, one), b = h.client.demand(detail, two);
+      a.status.subscribe(s => { if (s.state === "running") b.release(); });
+      await h.flush();
+      expect((await b.done).state).toBe("cancelled");
+      expect(b.status.get().state).toBe("cancelled");
+    } finally { await h.dispose(); }
+  });
+
+  it("renews the physical batch when a member requests longer retention", async () => {
+    const h = grouped();
+    try {
+      await h.client.demand(detail, { team: "a", taskId: ["a1", "a2"] }, { ttlMs: 100 }).done;
+      await h.client.demand(detail, one, { ttlMs: 30_000 }).done;
+      await new Promise(resolve => setTimeout(resolve, 180));
+      expect(h.client.coverage(detail, one)).toMatchObject({ state: "complete", source: "batch" });
+      expect(h.client.activeCuts()).toBe(1);
+    } finally { await h.dispose(); }
+  });
+
+  it("credits narrowed batch transfers once and excludes them from eviction waste", async () => {
+    const h = grouped();
+    try {
+      await Promise.all([one, two].map(params => h.client.demand(detail, params, { ttlMs: 150 }).done));
+      const bytes = h.client.inspect().scheduler.metrics.totalBytesMeasured;
+      expect(bytes).toBeGreaterThan(0);
+      for (const params of [one, two]) expect(h.client.mount(detail, { params }).loading()).toBe(false);
+      await vi.waitFor(() => expect(h.client.activeCuts()).toBe(2));
+      expect(h.client.inspect().scheduler.metrics).toMatchObject({ prefetchedBytesUsed: bytes, prefetchedBytesWasted: 0 });
+    } finally { await h.dispose(); }
+  });
+
   it("shrinks subsequent batches after measuring an oversized response", async () => {
     const h = createMemoryHarness({ tables: [tasks], views: [list, detail], initialData: {
       tasks: ["a1", "a2", "a3", "a4", "a5", "a6"].map(id => ({ id, team: "a" })),

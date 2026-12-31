@@ -1107,6 +1107,15 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   detailPhysical(): MountRuntime { return this.sharedPhysical?.runtime ?? this; }
 
+  foreground() { return this.#client.hasForegroundLease(this.cutId); }
+
+  hasRejections() { return this.#rejections.size > 0; }
+
+  hasOverlay() {
+    return this.#_pKeys.size || this.#client.pendingFor(this) ||
+      this.allMirrors().some(m => m.collection._optimisticOverlaySize());
+  }
+
   detailHydrated(): boolean { return this.#_reconc && !this.#_awP; }
 
   detailPhase(): "disposed" | "waiting" | "failed" | "confirmed" {
@@ -2047,7 +2056,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       }
     }
 
-    const shouldReconcile = this.#_reconc && !isEarlierEpoch;
+    // The first accepted snapshot establishes the base even if a newer
+    // parameter request is already in flight. Later frames are deltas.
+    const shouldReconcile = this.#_reconc;
     if (shouldReconcile) this.#_reconc = false;
 
     this.#_appF = true;
@@ -2214,6 +2225,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     else this.#clearHolds(true);
     if (msgType === "subscribe" || msgType === "updateParams") {
       this.#detailFailed = true;
+      notifySet(this.#client.terminal, this);
       this.#client.details.transition(this);
     }
     if (msgType === "subscribe") {
@@ -2845,6 +2857,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   dispose(): void {
     if (this.#disposed) return;
     if (this.#client.details.deferDispose(this)) return;
+    notifySet(this.#client.terminal, this);
     this.#disposed = true;
     if (this.#projectionOffered) this.#client.projections?.forget(this);
     this.#_pWin = undefined;
@@ -2948,6 +2961,7 @@ interface ManagedMountController {
 }
 
 export interface ClientHydrationAccess {
+  readonly terminal: Set<(r: MountRuntime) => void>;
   readonly previews: CoverageIndex["previews"];
   readonly mounts: ReadonlyMap<string, MountRuntime>;
   readonly knownServerTables: ReadonlySet<string>;
@@ -2971,6 +2985,7 @@ class ClientRuntime implements IvmClient {
   readonly localCollections = new Map<string, Collection<any, any>>();
   readonly localMetas = new Map<string, TableMeta>();
   readonly tableMetas = new Map<string, TableMeta>();
+  readonly terminal: ClientHydrationAccess["terminal"] = new Set();
   readonly mounts = new CoverageIndex();
   readonly #_nCol = new Map<string, Collection<any, string>>();
   readonly #preloads = new Map<string, PreloadEntry>();
@@ -3207,6 +3222,7 @@ class ClientRuntime implements IvmClient {
     this.tx = this.#makeTx();
 
     const access: ClientHydrationAccess = {
+      terminal: this.terminal,
       previews: this.mounts.previews,
       mounts: this.mounts,
       knownServerTables: this.#_srvT,
@@ -4314,7 +4330,8 @@ class ClientRuntime implements IvmClient {
   }
 
   #emitMountEvent(runtime: MountRuntime, fromPreload: boolean): void {
-    seedBatch(this.mounts, runtime);
+    const source = seedBatch(this.mounts, runtime);
+    if (source) this.#scheduler.useBatch(source);
     this.emitEvent({
       type: "cut:mount",
       cutId: runtime.cutId,
@@ -4520,8 +4537,9 @@ class ClientRuntime implements IvmClient {
       }
       const view = this.#resolveView(viewOrName);
       const effectiveParams = this.normalizeViewParams(view, params);
+      const source = confirmedBatch(this.mounts, view, effectiveParams)?.source;
       if (!options?.signal?.aborted && options?.strategy !== "expand" &&
-          confirmedBatch(this.mounts, view, effectiveParams)?.source.coverage().freshness === "live") {
+          source?.coverage().freshness === "live" && this.#scheduler.retainBatch(source.cutId, options?.ttlMs)) {
         return this.#scheduler.createSettledHandle(view, "completed", { state: "completed", reason: "exhausted" });
       }
       return this.#scheduler.schedulePreload(view, effectiveParams, options);
@@ -5462,6 +5480,13 @@ class ClientRuntime implements IvmClient {
 
   activeCuts(): number {
     return this.mounts.size;
+  }
+
+  pendingFor(r: MountRuntime) {
+    for (const p of this.#_pAck.values()) {
+      if (p.op === "batch" || this.#runtimeMirrorFor(r, p.table)) return true;
+    }
+    return false;
   }
 
   pendingMutations(): number {

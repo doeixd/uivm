@@ -48,6 +48,35 @@ function fixture() {
 }
 
 describe("query coverage", () => {
+  it("does not seed confirmed children over a pending deletion", async () => {
+    const { client, flush } = fixture();
+    client.mount(detail, { params: batch });
+    await flush();
+    client.tx.delete(notes, "note-a");
+    expect(client.coverage(detail, route).editable).toBe(false);
+    const exact = client.mount(detail, { params: route });
+    expect(exact.first()?.notes.keys() ?? []).toEqual([]);
+    await flush();
+    expect(exact.first()?.notes.keys()).toEqual([]);
+  });
+
+  it("checks the whole exact result before reporting empty or editable", async () => {
+    const { client, flush } = fixture();
+    const params = { project: "p", issue: ["missing", "a"] };
+    client.mount(detail, { params });
+    client.mount(list, { params: { project: "p" } });
+    client.mount(detail, { params: route });
+    await flush();
+    expect(client.coverage(detail, params).state).toBe("complete");
+    client.tx.patch(issues, "b", { title: "pending" });
+    expect(client.coverage(list, { project: "p" })).toMatchObject({ state: "partial", editable: false });
+    await flush();
+    client.tx.delete(issues, "a");
+    expect(client.coverage(detail, route)).toMatchObject({ state: "partial", editable: false });
+    await flush();
+    expect(client.coverage(detail, route).state).toBe("empty");
+  });
+
   it("reports partial projections, confirmed fields and authoritative emptiness without starting reads", async () => {
     const { client, flush } = fixture();
     expect(client.coverage(detail, route).state).toBe("absent");

@@ -24,6 +24,8 @@ A preview is scoped to one view and its exact parameters. The first server frame
 
 Only opt in to data safe for browser storage, including any hidden columns and nested rows. Use a different scope per identity and permission set. Increment the version for incompatible schemas. Use independent keys for concurrent writers. On sign-out, `await cache.clear()` and call `cache.dispose()` before switching identities. A client session reset also retires the binding and initiates asynchronous removal. Reinstall it for the new session.
 
-For ordinary teardown, `await cache.flush()` before `cache.dispose()` if you need pending writes saved. The page-hide flush is best effort. Storage failures report through `onError` and leave the live connection usable.
+If you leave a route before the write delay expires, the cache captures its confirmed changes before releasing the live query. For ordinary teardown, `await cache.flush()` before `cache.dispose()` if you need pending writes saved. The page-hide flush is best effort. Storage failures report through `onError` and leave the live connection usable.
+
+Set `restore: false` to skip previews from previous sessions. The adapter still reads the namespace so expired entries and entries over the limit can be removed. A new binding in the same runtime waits for any reset already clearing its namespace.
 
 Use `memoryRouteStorage()` for tests or session-local retention. Share that adapter instance across clients to simulate reloads. A custom `RouteStorage` implements `read`, `apply`, and `clear`. Apply each group of route replacements, patches, and drops in a single transaction. The existing synchronous `persistRouteData` API remains available for small Web Storage snapshots.
