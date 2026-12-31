@@ -17,6 +17,7 @@ import { flush, mount } from "@doeixd/uivm/dom";
 import { createPulseApp } from "../src/client/App.js";
 import {
   createIssueWarmingCoordinator,
+  pulseScheduler,
   type IssueWarmingCoordinator,
 } from "../src/client/issue-warming.js";
 import { createPulseRouter, pulseClientRouterDef, type AppControls } from "../src/client/router.js";
@@ -127,27 +128,18 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     }
   });
 
-  function setup(initialUrl = "/projects/p-core/issues") {
+  function setup(initialUrl = "/projects/p-core/issues", hold?: ControlledTransport["holdPredicate"]) {
     const dir = mkdtempSync(join(tmpdir(), "uivm-pulse-warm-"));
     dirs.push(dir);
     const runtime = createPulseRuntime({ dbPath: join(dir, "pulse.sqlite") });
     const transport = createControlledTransport();
+    transport.holdPredicate = hold;
     const unbind = runtime.server.attachTransport(transport.server);
     const client = pulseDb.createClient({
       transport: transport.client,
       views: [...pulseClientRouterDef.views, projectIssueDetailsView],
       persist: false,
-      scheduler: {
-        cache: { maxViews: 64, maxBytes: 8 * 1024 * 1024, eviction: "lru" },
-        background: {
-          concurrency: 2,
-          chunkSize: 50,
-          resumeDelayMs: 60,
-          maxBytesPerSecond: 512 * 1024,
-          maxBufferedBytes: 12 * 1024 * 1024,
-        },
-        idle: { pauseWhenHidden: true, respectSaveData: true },
-      },
+      scheduler: pulseScheduler,
     });
     const urlAdapter = createMemoryUrlAdapter(initialUrl);
     const router = createPulseRouter(client, undefined, urlAdapter);
@@ -174,6 +166,159 @@ describe("Pulse generous background warming, priority promotion & warming coordi
 
     return { runtime, transport, client, router, warming, urlAdapter, container, dispose };
   }
+
+  type Env = ReturnType<typeof setup>;
+  const subscriptions = (env: Env, view: string, project?: string) =>
+    env.transport.sentByClient.filter((m): m is Extract<ClientMessage, { type: "subscribe" }> =>
+      m.type === "subscribe" && m.view === view &&
+      (!project || Object.values(m.params).some(values => values.includes(project))));
+  const holdWarm = (m: ServerMessage) => m.type === "frame" && m.frame.cutId.includes(":warm:");
+  const release = (env: Env) => {
+    env.transport.holdPredicate = undefined;
+    env.transport.flushAll();
+  };
+
+  it("queues the workspace in one wave, promotes an interrupted list, and never waits for other projects", async () => {
+    const env = setup("/", holdWarm);
+    await waitFor(() => subscriptions(env, "projectIssues").length === 3);
+    expect(subscriptions(env, "activeProject")).toHaveLength(3);
+    expect(subscriptions(env, "issueCommentCounts")).toHaveLength(1);
+    expect(subscriptions(env, "issueDetail")).toHaveLength(0);
+    expect(subscriptions(env, "projectIssueIndex")).toHaveLength(0);
+    const [target] = subscriptions(env, "projectIssues", "p-compiler");
+    expect(target!.priority).toBe("background");
+    await waitFor(() => env.transport.heldServerFrames.some(m => m.type === "frame" && m.frame.cutId === target!.cutId));
+    env.router.navigate("issues", { projectId: "p-compiler" });
+    await waitFor(() => env.transport.sentByClient.some(m => m.type === "setPriority" && m.cutId === target!.cutId));
+    // Only the selected project's response is allowed through.
+    const held = env.transport.heldServerFrames;
+    const chosen = new Set([target!.cutId, subscriptions(env, "activeProject", "p-compiler")[0]!.cutId]);
+    const other = held.splice(0).filter(m => {
+      if (m.type !== "frame" || !chosen.has(m.frame.cutId)) return true;
+      held.push(m);
+      return false;
+    });
+    env.transport.flushAll();
+    held.push(...other);
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 10);
+    expect(subscriptions(env, "projectIssues", "p-compiler")).toHaveLength(1);
+    expect(subscriptions(env, "activeProject", "p-compiler")).toHaveLength(1);
+    expect(held.length).toBeGreaterThan(0);
+    release(env);
+    await waitFor(() => subscriptions(env, "projectIssueIndex", "p-compiler").length === 1);
+    expect(env.container.querySelectorAll("[data-issue-row]")).toHaveLength(10);
+  });
+
+  it("respects overlapping foreground holds and resumes only after the last release", async () => {
+    const env = setup("/");
+    const a = env.client.acquireForegroundHold("editing");
+    const b = env.client.acquireForegroundHold("navigation");
+    await waitFor(() => env.client.inspect().scheduler.jobs.some(j => j.view === "projectIssues"));
+    a();
+    await wait(150);
+    expect(subscriptions(env, "projectIssues")).toHaveLength(0);
+    b();
+    await waitFor(() => subscriptions(env, "projectIssues").length === 3);
+    await waitFor(() => env.client.inspect().scheduler.jobs.length === 0);
+    expect(subscriptions(env, "projectIssues")).toHaveLength(3);
+  });
+
+  it("drops late frames across a reset and rewarms once after cooldown", async () => {
+    const env = setup("/", holdWarm);
+    await waitFor(() => subscriptions(env, "projectIssues").length === 3 && env.transport.heldServerFrames.length > 0);
+    const old = subscriptions(env, "projectIssues").map(m => m.cutId);
+    env.client.resetSession();
+    release(env);
+    await wait(200);
+    expect(subscriptions(env, "projectIssues")).toHaveLength(3);
+    expect(env.client.inspect().activeCuts.some(c => old.includes(c.cutId))).toBe(false);
+    await waitFor(() => subscriptions(env, "projectIssues").length === 6);
+    await waitFor(() => env.client.inspect().scheduler.jobs.length === 0);
+    expect(subscriptions(env, "projectIssues", "p-compiler")).toHaveLength(2);
+    expect(env.client.inspect().activeCuts.filter(c => c.view === "projectIssues")).toHaveLength(3);
+  });
+
+  it("keeps the foreground usable in a hidden tab and resumes only unclaimed work", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const env = setup("/");
+    await waitFor(() => env.client.inspect().scheduler.jobs.some(j => j.status.reason === "hidden"));
+    expect(subscriptions(env, "projectIssues")).toHaveLength(0);
+    env.router.navigate("issues", { projectId: "p-compiler" });
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 10);
+    expect(subscriptions(env, "projectIssues")).toHaveLength(1);
+    expect(subscriptions(env, "projectIssueIndex")).toHaveLength(0);
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => subscriptions(env, "projectIssueIndex").length === 1 &&
+      subscriptions(env, "projectIssues").length === 3);
+    expect(subscriptions(env, "projectIssues", "p-compiler")).toHaveLength(1);
+    expect(subscriptions(env, "issueDetail")).toHaveLength(0);
+  });
+
+  it("prioritizes the deep-linked project and discards a superseded index without cross-project rows", async () => {
+    const env = setup("/projects/p-core/issues",
+      m => m.type === "frame" && m.frame.cutId.includes("projectIssueIndex"));
+    await waitFor(() => subscriptions(env, "projectIssues", "p-compiler").length === 1 &&
+      env.transport.heldServerFrames.length > 0);
+    expect(subscriptions(env, "projectIssues", "p-compiler")[0]!.priority).toBe("idle");
+    const old = subscriptions(env, "projectIssueIndex", "p-core")[0]!;
+    expect(old.priority).toBe("background");
+    env.router.navigate("issues", { projectId: "p-compiler" });
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 10);
+    await waitFor(() => env.transport.sentByClient.some(m => m.type === "unsubscribe" && m.cutId === old.cutId));
+    release(env);
+    await waitFor(() => env.client.inspect().activeCuts.some(c =>
+      c.view === "projectIssueIndex" && c.confirmedRows === 10));
+    expect(env.client.inspect().activeCuts.some(c => c.cutId === old.cutId)).toBe(false);
+    expect(env.container.querySelector(".issues-page-title-group h1")?.textContent).toBe("Compiler, Router & Tooling");
+    expect(subscriptions(env, "projectIssues", "p-compiler")).toHaveLength(1);
+  });
+
+  it("adopts an in-flight neighbor on hover and click, then steps back without another fetch", async () => {
+    const env = setup("/projects/p-core/issues/solid-5791",
+      msg => holdWarm(msg) && msg.type === "frame" && msg.frame.cutId.includes("issueDetail"));
+    const target = () => subscriptions(env, "issueDetail").filter(m =>
+      Object.values(m.params).some(values => values.includes("solid-5790")));
+    const next = () => env.container.querySelector<HTMLButtonElement>("[data-next-issue]")!;
+    await waitFor(() => !!next() && !next().disabled && target().length === 1 &&
+      env.transport.heldServerFrames.some(m => m.type === "frame" && m.frame.cutId === target()[0]!.cutId));
+    expect(target()[0]!.priority).toBe("user-visible");
+    next().dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    next().click();
+    await waitFor(() => env.router.params().issueId === "solid-5790");
+    expect(target()).toHaveLength(1);
+    release(env);
+    await waitFor(() => !!env.container.querySelector("[data-comment-input]") &&
+      env.container.querySelector<HTMLTextAreaElement>("[data-detail-title]")?.readOnly === false);
+    expect(target()).toHaveLength(1);
+    env.transport.holdServerFrames = true;
+    env.container.querySelector<HTMLButtonElement>("[data-prev-issue]")!.click();
+    await waitFor(() => env.router.params().issueId === "solid-5791" &&
+      !!env.container.querySelector("[data-comment-input]"));
+    expect(subscriptions(env, "issueDetail").filter(m =>
+      Object.values(m.params).some(values => values.includes("solid-5791")))).toHaveLength(1);
+  });
+
+  it("isolates a failed speculative subscription and allows a foreground retry", async () => {
+    const env = setup("/");
+    const send = env.transport.client.send.bind(env.transport.client);
+    let failures = 0;
+    vi.spyOn(env.transport.client, "send").mockImplementation(message => {
+      if (message.type === "subscribe" && message.view === "projectIssues" &&
+        Object.values(message.params).some(values => values.includes("p-compiler")) && failures === 0) {
+        failures++;
+        throw new Error("synthetic transport failure");
+      }
+      send(message);
+    });
+    await waitFor(() => failures > 0 && env.client.inspect().scheduler.jobs.length === 0);
+    expect(subscriptions(env, "projectIssues")).toHaveLength(2);
+    expect(env.router.current().id).toBe("overview");
+    env.router.navigate("issues", { projectId: "p-compiler" });
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 10);
+    expect(subscriptions(env, "projectIssues", "p-compiler")).toHaveLength(1);
+    expect(env.client.inspect().scheduler.holdCount).toBe(0);
+  });
 
   it("releases old server subscriptions across repeated delayed cache resets", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pulse-delay-"));
@@ -432,7 +577,8 @@ describe("Pulse generous background warming, priority promotion & warming coordi
   });
 
   it("opens and steps through warmed Compiler issues while the sibling index is delayed", async () => {
-    const env = setup("/projects/p-compiler/issues");
+    const env = setup("/projects/p-compiler/issues",
+      msg => msg.type === "frame" && msg.frame.cutId.includes("projectIssueIndex"));
     const links = () => env.container.querySelectorAll<HTMLAnchorElement>("[data-open-issue]");
     const details = () => env.transport.sentByClient.filter(
       m => m.type === "subscribe" && m.view === "issueDetail",
@@ -481,7 +627,13 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     expect(header()?.readOnly).toBe(true);
     expect(env.container.querySelector('[data-issue-comments-loading="true"]')).toBeTruthy();
     expect(env.container.querySelectorAll("[data-comment-id]")).toHaveLength(0);
-    expect(subscriptions("issueDetail")).toHaveLength(1);
+    // A ready sibling index allows the first pair of neighbors to start
+    // alongside the cold destination, even while its comments are blocked.
+    const details = subscriptions("issueDetail");
+    expect(details).toHaveLength(3);
+    expect(details.filter(m => m.type === "subscribe" && m.priority === "user-visible")).toHaveLength(2);
+    expect(details.filter(m => m.type === "subscribe" && Object.values(m.params)
+      .some(values => values.includes("solid-5798")))).toHaveLength(1);
     expect("previewIssue" in env.client.db.ui.get()).toBe(false);
     expect(env.client.db.ui.get().siblingList).not.toHaveProperty("previews");
 
@@ -494,9 +646,8 @@ describe("Pulse generous background warming, priority promotion & warming coordi
   });
 
   it("enables Next at row 25 as soon as the delayed sibling index arrives", async () => {
-    const env = setup();
+    const env = setup(undefined, msg => msg.type === "frame" && msg.frame.cutId.includes("projectIssueIndex"));
     await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 25);
-    env.transport.holdPredicate = msg => msg.type === "frame" && msg.frame.cutId.includes("projectIssueIndex");
     (env.container.querySelectorAll("[data-issue-row]")[24] as HTMLElement).click();
     const next = () => env.container.querySelector<HTMLButtonElement>("[data-next-issue]");
     await waitFor(() => !!next() && env.transport.heldServerFrames.length > 0);

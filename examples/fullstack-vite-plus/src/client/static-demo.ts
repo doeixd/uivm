@@ -24,7 +24,7 @@ import { pulseRouterDef } from "../shared/routes.js";
 import { pulseDb } from "../shared/tables.js";
 import { projectIssueDetailsView } from "../shared/views.js";
 import { createPulseApp, type PulseAppOutlet } from "./App.js";
-import { createIssueWarmingCoordinator } from "./issue-warming.js";
+import { createIssueWarmingCoordinator, pulseScheduler } from "./issue-warming.js";
 import { pulseBrowserRouterDef, warmInitialBrowserSurfaces } from "./router-browser.js";
 import type { AppControls } from "./services.js";
 
@@ -81,17 +81,7 @@ export function bootstrapStaticDemo(): void {
     transport,
     views: [...pulseBrowserRouterDef.views, projectIssueDetailsView],
     broadcast: `pulse:demo:local:${pulseClientId}`,
-    scheduler: {
-      cache: { maxViews: 64, maxBytes: 8 * 1024 * 1024, eviction: "lru" },
-      background: {
-        concurrency: 2,
-        chunkSize: 50,
-        resumeDelayMs: 100,
-        maxBytesPerSecond: 512 * 1024,
-        maxBufferedBytes: 12 * 1024 * 1024,
-      },
-      idle: { pauseWhenHidden: true, respectSaveData: true },
-    },
+    scheduler: pulseScheduler,
   });
 
   const router = pulseBrowserRouterDef.createClientRouter(client);

@@ -6,7 +6,7 @@ import { setApiDelayAction, switchRoleAction } from "../shared/actions.js";
 import { pulseDb } from "../shared/tables.js";
 import { projectIssueDetailsView } from "../shared/views.js";
 import { createPulseApp, type PulseAppOutlet } from "./App.js";
-import { createIssueWarmingCoordinator } from "./issue-warming.js";
+import { createIssueWarmingCoordinator, pulseScheduler } from "./issue-warming.js";
 import { pulseBrowserRouterDef, warmInitialBrowserSurfaces } from "./router-browser.js";
 import type { AppControls } from "./services.js";
 
@@ -31,17 +31,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     broadcast: `pulse:local:${pulseClientId}`,
     ssrExtra: { role: "admin" as "admin" | "member", apiDelayMs: 0 },
     clientOptions: {
-      scheduler: {
-        cache: { maxViews: 64, maxBytes: 8 * 1024 * 1024, eviction: "lru" },
-        background: {
-          concurrency: 2,
-          chunkSize: 50,
-          resumeDelayMs: 100,
-          maxBytesPerSecond: 512 * 1024,
-          maxBufferedBytes: 12 * 1024 * 1024,
-        },
-        idle: { pauseWhenHidden: true, respectSaveData: true },
-      },
+      scheduler: pulseScheduler,
     },
   });
   const { client, router, ssrExtra, setOnline } = browser;

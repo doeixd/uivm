@@ -3,7 +3,7 @@ import { bindHotkeys, effect, h, onCleanup, row } from "@doeixd/uivm/dom";
 import { routerLink, routerOutlet } from "@doeixd/uivm/router";
 import { runtime, theme, toasts, ui } from "../shared/tables.js";
 import { allProjectsView } from "../shared/views.js";
-import { createIssueWarmingCoordinator } from "./issue-warming.js";
+import { createIssueWarmingCoordinator, workspaceWarming } from "./issue-warming.js";
 import {
   type AppControls,
   type FeedbackHandle,
@@ -490,7 +490,10 @@ export function createPulseApp(
 
   // Declarative zero-flicker nested router outlet with progressive hold/indicator policy & route-level fault isolation!
   const outlet = routerOutlet(router, {
-    services: { client, router, controls: guardedControls, feedback, warming },
+    services: {
+      client, router, controls: guardedControls, feedback, warming,
+      projectName: (id: string) => sidebarProjects.value(id)?.name,
+    },
     transition: {
       holdMs: 150,
       indicatorDelayMs: 50,
@@ -508,6 +511,12 @@ export function createPulseApp(
       ),
   });
   options?.onOutlet?.(outlet);
+
+  if (warming.enabled && typeof window !== "undefined") {
+    const workspace = workspaceWarming(client, router, () => sidebarProjects.values().map(p => p.id));
+    onCleanup(warming.attach(workspace));
+    effect(workspace.update);
+  }
 
   onCleanup(() => {
     if (ownsWarming) warming.dispose();

@@ -11,7 +11,6 @@ import {
 } from "../../db/schema.js";
 import { comments, filters, issueDraft, issues, pins, ui } from "../../shared/tables.js";
 import {
-  activeProjectView,
   filteredIssuesView,
   issueCommentCountsView,
   projectIssuesView,
@@ -32,7 +31,7 @@ import {
 } from "../icons.js";
 import { EmptyState } from "../EmptyState.js";
 import { issueNavigation, type IssuePreview } from "../../shared/issue-navigation.js";
-import { ClientService, FeedbackService, RouterService, WarmingService } from "../services.js";
+import { ClientService, FeedbackService, ProjectNameService, RouterService, WarmingService } from "../services.js";
 
 const NEXT_STATUS: Record<IssueStatus, IssueStatus> = {
   backlog: "in_progress",
@@ -124,7 +123,6 @@ const issueRowStates = {
 export const IssuesPage = defineSurface(
   {
     views: {
-      project: activeProjectView,
       issues: filteredIssuesView,
       projectIssues: projectIssuesView,
       commentCounts: issueCommentCountsView,
@@ -134,6 +132,7 @@ export const IssuesPage = defineSurface(
     state: { pins, filters, ui, issueDraft },
     services: {
       router: RouterService,
+      projectName: ProjectNameService,
       feedback: FeedbackService,
       warming: WarmingService,
       client: ClientService,
@@ -156,8 +155,10 @@ export const IssuesPage = defineSurface(
     );
     onCleanup(req.services.warming.attach(nav));
 
+    // Reuse the workspace sidebar projection instead of mounting the layout query twice.
+    const projectName = () => req.services.projectName(pinnedProjectId) ?? "Issues";
     useHead(() => ({
-      title: `${req.views.project.first()?.name ?? "Issues"} · Issues — Pulse`,
+      title: `${projectName()} · Issues — Pulse`,
     }));
 
     let titleInputEl: HTMLInputElement | undefined;
@@ -736,24 +737,20 @@ export const IssuesPage = defineSurface(
     return h.div({ class: "page" },
       // Compact page heading with live project name & exact server total vs loaded window!
       h.div({ class: "issues-page-head" },
-        h.matchOne(req.views.project, {
-          onEmpty: () => h.h1("Issues"),
-          onSuccess: (p) =>
-            h.div({ class: "issues-page-title-group" },
-              h.h1(() => p().name),
-              h.span({ class: "issues-count-badge", "data-issues-count": "true" }, () => {
-                const loaded = req.views.projectIssues.count();
-                const total = knownTotalIssues();
-                if (total === undefined) {
-                  return req.views.projectIssues.hasMore()
-                    ? `${loaded} issues loaded`
-                    : `${loaded} ${loaded === 1 ? "issue" : "issues"}`;
-                }
-                if (total > loaded) return `${loaded} of ${total} issues`;
-                return `${total} ${total === 1 ? "issue" : "issues"}`;
-              }),
-            ),
-        }),
+        h.div({ class: "issues-page-title-group" },
+          h.h1(projectName),
+          h.span({ class: "issues-count-badge", "data-issues-count": "true" }, () => {
+            const loaded = req.views.projectIssues.count();
+            const total = knownTotalIssues();
+            if (total === undefined) {
+              return req.views.projectIssues.hasMore()
+                ? `${loaded} issues loaded`
+                : `${loaded} ${loaded === 1 ? "issue" : "issues"}`;
+            }
+            if (total > loaded) return `${loaded} of ${total} issues`;
+            return `${total} ${total === 1 ? "issue" : "issues"}`;
+          }),
+        ),
       ),
 
       // Grouped create + filter toolbar

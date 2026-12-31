@@ -20,6 +20,7 @@ export interface FeedbackHandle {
   toggleShortcuts(): void;
 }
 
+export const ProjectNameService = service<(id: string) => string | undefined>("ProjectName", () => undefined);
 export const ClientService = service<IvmClient>("PulseClient");
 export const RouterService = service<PulseRouter>("PulseRouter");
 export const AppControlsService = service<AppControls>("AppControls");
