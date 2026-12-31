@@ -1,5 +1,7 @@
 # Preparing the next screen
 
+For proposed lifecycle integration, projection composition and adaptive policies, see the [roadmap after v0.9.0](atomic-and-adaptive-roadmap.md).
+
 Use `client.coverage(view, params)` to inspect a destination without retaining it. A projection can populate a header. A live batch can supply a complete thread. A storage preview can be stale. The exact subscription reconciles membership and removals when its first frame arrives. `editable` describes the available data. The server authorizes writes independently.
 
 ## Share and prioritize a request
