@@ -75,6 +75,10 @@ For authenticated sessions configure `createServer({ ..., atomicScope: session =
 
 The replay window is five minutes from creation, subject to server clock checks. Keep clocks synchronized. If an acknowledgement is missing after 30 seconds, the outcome is uncertain. Check `client.inspect().atomicOperations` or DevTools → State. If the operation is retryable, use `tx.retry()` on the original atomic handle. It keeps the operation ID. Calling `increment` again creates a new intent. Avoid retries across authority or session changes. After expiry, reconcile from live data. Offline replay and independent writing authorities are outside this guarantee.
 
+A retry checks current access before returning a receipt. For example, if the first request deleted a row and the authorization rule needs its contents, the server can no longer prove access. The operation stays `uncertain` and the client must reconcile with the live view. Reissuing the write with a new ID could apply it twice.
+
+A receipt can arrive while its data frame is still in transit. The server keeps connection-specific cut IDs separately from durable receipts for the replay window, including the allowed clock skew. A retry can then preserve the pending display until those frames arrive. The server caps this history at 65,536 entries and requests a resync when an evicted entry might be needed. The [atomic tests](../packages/planner/test/atomic.test.ts) cover delayed frames, turnover of the acknowledgement cache and SQLite restarts before commit, between commit and publication, and after publication.
+
 ## Use Cloudflare D1 with Drizzle
 
 Declare the enabled field on the shared table. Other numeric fields, including the version, remain ordinary columns.

@@ -168,6 +168,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
               sweepTransfers: policy.transfers,
               sweepLookahead: policy.limit,
               warmVisits: policy.hits,
+              unclaimedMembers: policy.unclaimedMembers,
               unusedMembers: Object.values(policy.buckets).reduce((n, b) => n + b.samples - b.used, 0),
             }),
           };

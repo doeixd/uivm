@@ -350,6 +350,7 @@ export interface SchedulerHost {
     },
   ): SchedulerCutRuntime;
   hasForegroundLease(cutId: string): boolean;
+  hasForegroundRead?(view: ViewDef<any, any>, params: Params): boolean;
   canonicalKey(viewName: string, params: Params): string;
 }
 
@@ -438,12 +439,16 @@ interface HoldRec {
   readonly wp: boolean;
 }
 
+interface Destination {
+  syncDemand(): void;
+}
+
 const MAX_TRACE = 128;
 const NO_WIN = `Server does not support "${SCHEDULED_WINDOWS_CAPABILITY}".`;
 const REASONS = new Set<string>(["manual", "foreground", "offline", "hidden", "budget", "backpressure", "capability"]);
 
 export interface PreloadScheduler {
-  navigating(): boolean;
+  navigating(target?: Destination, pending?: boolean): boolean;
   readonly generation: number;
   readonly parkedCount: number;
   isUnadoptedWarmCut(cutId: string): boolean;
@@ -538,6 +543,8 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   const queue: CutRec[] = [];
   const jobs = new Map<string, JobRec>();
   const holds = new Map<string, HoldRec>();
+  const destinations = new Set<Destination>();
+  let navigation = 0, session = 0;
   const bgGrants = new Map<number, Grant>();
   const trace: SchedulerTraceEntry[] = [];
 
@@ -1142,7 +1149,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
 
   const createSettledHandle = (
     v: ViewDef<any, any>,
-    state: "completed" | "cancelled" | "failed",
+    state: "completed" | "cancelled" | "failed" | "promoted",
     res: WarmResult,
     reason?: WarmReason,
     targetRows?: number,
@@ -1315,6 +1322,8 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     if (disposed) return () => {};
     const id = `hold:${++holdSeq}`;
     holds.set(id, { rsn, prio, wp });
+    const critical = prio === "critical" && (wp || rsn === "navigation");
+    if (critical) navigation++;
     clrResT();
     clrAllIdle();
     refreshSusp();
@@ -1323,6 +1332,9 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       if (rel) return;
       rel = true;
       if (!holds.delete(id) || disposed) return;
+      // A cancelled transition may never produce a frame. Only revisit cuts
+      // which actually borrowed priority, and only on the last release.
+      if (critical && --navigation === 0) for (const cut of destinations) cut.syncDemand();
       if (holds.size === 0) schedResume();
       else refreshSusp();
     };
@@ -1330,12 +1342,13 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
 
   const enterPriorityScope = (priority: Priority): PriorityScopeHandle => {
     const id = `scope:${++holdSeq}`;
+    const created = session;
     let on = true;
     const rel = isForegroundPriority(priority) ? acquireHold("with-priority", priority, true) : () => {};
     return {
       id,
       priority,
-      get active() { return on; },
+      get active() { return on && created === session; },
       release: () => { if (on) { on = false; rel(); } },
     };
   };
@@ -1353,6 +1366,12 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
 
   const resetSession = (reason: "session-reset" | "resync" | "disposed" = "session-reset") => {
     gen += 1;
+    if (reason !== "resync") {
+      session++;
+      destinations.clear();
+      navigation = 0;
+      for (const [id, h] of holds) if (h.wp || h.rsn === "navigation") holds.delete(id);
+    }
     clrResT();
     if (refT !== undefined) {
       clk.clearTimeout(refT);
@@ -1396,9 +1415,12 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   }
 
   return {
-    navigating() {
-      for (const h of holds.values()) if (h.prio === "critical" && (h.wp || h.rsn === "navigation")) return true;
-      return false;
+    navigating(target, pending) {
+      if (target) {
+        if (navigation && pending) destinations.add(target);
+        else destinations.delete(target);
+      }
+      return navigation > 0;
     },
     get generation() { return gen; },
     get parkedCount() { return parked.size; },
@@ -1470,6 +1492,10 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
 
       if (disposed) return imm("cancelled", { state: "cancelled", reason: "disposed" });
       if (opts.signal?.aborted) return imm("cancelled", { state: "cancelled", reason: "aborted" });
+      // Symmetric with adoptForMount: the foreground read already owns this request.
+      if (strat === "eager" && host.hasForegroundRead?.(view, params)) {
+        return createSettledHandle(view, "promoted", { state: "promoted" }, undefined, tgt, id);
+      }
       if (strat === "expand") {
         const msg = expandCapErr(view, fb === "eager");
         if (msg) return imm("failed", { state: "failed", error: new WarmError("capability", msg) }, "capability");

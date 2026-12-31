@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { and, createMemoryHarness, defineListDetail, eq, param, table, view } from "../src/index.js";
+import { bindNavigationWarming } from "../src/navigation-warming.js";
 import { bindDetailSweep } from "../src/detail-sweep.js";
 
 const tasks = table<{ id: string; team: string }>("tasks", { key: "id" });
@@ -17,6 +18,27 @@ const detail = view("task", {
 const nav = defineListDetail({ list, detail, params: row => ({ team: row.team, taskId: row.id }) });
 
 describe("detail sweep", () => {
+  it("drops previous scopes on reset without bypassing an active cooldown", async () => {
+    const h = grouped();
+    const route = { id: "tasks", path: "/:team", views: [list] };
+    const binding = bindNavigationWarming(h.client, {
+      routes: [route], destinations: ["tasks"], navigation: nav, warm: "auto",
+      sweep: { maxScopes: 2, maxRows: 2, batchSize: 1, settleMs: 1, ttlMs: 30_000 },
+    });
+    const match = { id: "tasks", chain: [{ route }], params: { team: "a" } } as Parameters<typeof binding.update>[0];
+    try {
+      const calls = vi.spyOn(h.client, "demand");
+      binding.clear({ cooldownMs: 40 });
+      binding.update(match, ["b"]);
+      h.client.resetSession();
+      binding.update(match, ["c"]);
+      expect(calls).not.toHaveBeenCalled();
+      await new Promise(resolve => setTimeout(resolve, 80));
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(calls.mock.calls[0]?.[1]).toEqual({ team: "c" });
+    } finally { binding.dispose(); await h.dispose(); }
+  });
+
   it("reserves an estimated pass budget across pipelined requests and releases it on reset", async () => {
     const h = grouped();
     const sweep = bindDetailSweep(h.client, nav, {
@@ -40,6 +62,47 @@ describe("detail sweep", () => {
       expect(h.client.inspect().warming).toBeUndefined();
       await h.dispose();
     }
+  });
+
+  it("keeps a scheduler budget stop across mode changes until the next pass", async () => {
+    const h = grouped();
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 1, maxRows: 2, batchSize: 1, settleMs: 1, ttlMs: 30_000,
+    }, "auto");
+    try {
+      h.client.mount(list);
+      await h.flush();
+      vi.useFakeTimers();
+      const calls = vi.spyOn(h.client, "demand").mockReturnValue({
+        status: { get: () => ({ state: "completed" }), subscribe: () => () => {} },
+        done: Promise.resolve({ state: "completed", reason: "budget" }),
+      } as unknown as ReturnType<typeof h.client.demand>);
+      sweep.update("a", "a2", []);
+      await vi.advanceTimersByTimeAsync(10);
+      sweep.setMode("observe");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(calls).toHaveBeenCalledTimes(1);
+      sweep.update("a", "a3", []);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(calls).toHaveBeenCalledTimes(2);
+    } finally { sweep.dispose(); vi.useRealTimers(); await h.dispose(); }
+  });
+
+  it("resumes a rate-limited pass without another frame or route update", async () => {
+    const h = grouped();
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 1, maxRows: 2, batchSize: 2, pipeline: 2, targetBatchBytes: 4000,
+      maxBytesPerSecond: 2000, settleMs: 1, ttlMs: 30_000,
+    }, "observe");
+    try {
+      h.client.mount(list);
+      await h.flush();
+      const calls = vi.spyOn(h.client, "demand");
+      sweep.update("a", "a2", []);
+      await vi.waitFor(() => expect(sweep.inspect()?.transfers).toBe(2), { timeout: 2500 });
+      expect(calls.mock.calls.map(([, p]) => p?.["__uivm_route.taskId"])).toEqual([["a1"], ["a3"]]);
+      expect(sweep.inspect()?.estimatedBytes).toBeGreaterThan(0);
+    } finally { sweep.dispose(); await h.dispose(); }
   });
 
   it("credits the actual batch member once even when navigating back and accounts for unused members", async () => {

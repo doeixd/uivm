@@ -1809,6 +1809,7 @@ export function createServer(config: ServerConfig): IvmServer {
     readonly transport: Transport;
     readonly connId?: string;
     readonly finalizers: Map<string, () => void>;
+    atomicKeys?: Set<string>;
     closed: boolean;
   }
   const connectionScopes = new Map<string, ConnectionScope>();
@@ -2467,6 +2468,14 @@ export function createServer(config: ServerConfig): IvmServer {
 
   const MAX_ACK_CACHE = 512;
   const recentAcks = new Map<string, DeltaFrame>();
+  // Keep causal metadata separate from the receipt. Cut IDs belong only to
+  // this connection. A retry must still pass receipt and authorization checks.
+  const atomicInclusions = new Map<string, { until: number; cuts: readonly string[]; owner?: Set<string> }>();
+  function forgetInclusion(id: string) {
+    atomicInclusions.get(id)?.owner?.delete(id);
+    atomicInclusions.delete(id);
+  }
+  let inclusionOverflowUntil = 0;
 
   interface MutationWork {
     readonly run: () => Promise<unknown>;
@@ -3227,7 +3236,29 @@ export function createServer(config: ServerConfig): IvmServer {
             (!before || isRowVisible(table, meta, before, effectiveSession)) &&
             (!row || isRowVisible(table, meta, row, effectiveSession)) &&
             await checkAuthorize(table, meta, op!, key, row ?? before, effectiveSession));
-        sendAck(msg.clientSeq, "@atomic", wire.operationId, true, { outcome, affected }, msg.clientId, target);
+        const token = (target?.scope?.generation ?? 0) + ":" +
+          JSON.stringify([targetKeyOf(target), msg.clientId, scope, wire.operationId]);
+        if (outcome === "applied" && affected.length) {
+          // Cut references have the same lifetime as eligible retries. Throughput
+          // on unrelated clients must not evict them from the small ack cache.
+          const now = Date.now();
+          for (const [id, entry] of atomicInclusions) {
+            if (entry.until >= now) break;
+            forgetInclusion(id);
+          }
+          if (atomicInclusions.size >= 65536) {
+            forgetInclusion(atomicInclusions.keys().next().value!);
+            inclusionOverflowUntil = now + 330_000;
+          }
+          const owner = target?.scope && (target.scope.atomicKeys ??= new Set());
+          owner?.add(token);
+          atomicInclusions.set(token, { until: now + 330_000, cuts: affected, ...(owner && { owner }) });
+        } else if (outcome === "duplicate" && !atomicInclusions.has(token) && Date.now() < inclusionOverflowUntil) {
+          send({ type: "frame", frame: { cutId: "@resync", watermark: lsn, deltas: [] } },
+            "critical", undefined, target);
+        }
+        sendAck(msg.clientSeq, "@atomic", wire.operationId, true,
+          { outcome, affected: atomicInclusions.get(token)?.cuts ?? affected }, msg.clientId, target);
       } catch (error) {
         sendAck(msg.clientSeq, "@atomic", "", false, error, msg.clientId, target);
       }
@@ -3941,6 +3972,8 @@ export function createServer(config: ServerConfig): IvmServer {
     for (const key of recentAcks.keys()) {
       if (key.startsWith(ackPrefix)) recentAcks.delete(key);
     }
+    for (const key of scope.atomicKeys ?? []) atomicInclusions.delete(key);
+    scope.atomicKeys?.clear();
     const fns = [...scope.finalizers.values()].reverse();
     scope.finalizers.clear();
     for (const fn of fns) {
@@ -4818,6 +4851,7 @@ export function createServer(config: ServerConfig): IvmServer {
       for (const shared of sharedArrangements.values()) shared.cleanup();
       sharedArrangements.clear();
       recentAcks.clear();
+      atomicInclusions.clear();
       lastRowWriter.clear();
       for (const table of tables.values()) table.cleanup();
     },

@@ -15,6 +15,8 @@ export interface DetailSweepOptions {
   targetBatchBytes?: number;
   /** Estimated detail payload budget per pass, including in-flight batches. */
   maxBytes?: number;
+  /** One-second burst allowance for predicted detail payloads across route changes. */
+  maxBytesPerSecond?: number;
   settleMs: number;
   ttlMs: number;
 }
@@ -40,7 +42,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     throw new TypeError("Detail sweep requires a scoped index and primary-key detail with direct includes");
   }
   const capacity = options.pipeline ?? 1;
-  for (const n of [options.maxScopes, options.maxRows, options.batchSize, options.ttlMs, capacity, options.targetBatchBytes ?? 1, options.maxBytes ?? 1]) {
+  for (const n of [options.maxScopes, options.maxRows, options.batchSize, options.ttlMs, capacity, options.targetBatchBytes ?? 1, options.maxBytes ?? 1, options.maxBytesPerSecond ?? 1]) {
     if (!Number.isSafeInteger(n) || n <= 0) throw new RangeError("Expected a positive detail sweep budget");
   }
   if (!Number.isSafeInteger(options.settleMs) || options.settleMs < 0 ||
@@ -48,7 +50,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     throw new RangeError("Invalid detail sweep timing");
   }
   const mounts = registry, scope = scopeParam, id = idParam, group = groupParam;
-  const adaptive = warm || options.maxBytes !== undefined
+  const adaptive = warm || options.maxBytes !== undefined || options.maxBytesPerSecond !== undefined
     ? createAdaptiveSweep(client, mounts, detail.name, group.key, id.key, options, warm ?? "observe")
     : undefined;
   type Runtime = NonNullable<ReturnType<typeof mounts.get>>;
@@ -62,15 +64,16 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   let timer: ReturnType<typeof setTimeout> | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
   const jobs = new Map<PreloadHandle, string>();
-  const retries = new Set<ReturnType<typeof setTimeout>>();
+  const retries: Array<{ run(): void; at: number; rows: number }> = [];
   let batchSize = options.batchSize;
   let disposed = false;
   const attempted = new Set<string>();
   const indexes = new Set<string>();
   let remaining = options.maxRows;
+  let stopped = false;
   let cooldown = 0;
   function schedule(ms: number) {
-    if (disposed || timer || jobs.size >= capacity || !active || remaining <= 0) return;
+    if (disposed || timer || jobs.size >= capacity || !active || (!retries.length && remaining <= 0)) return;
     timer = setTimeout(() => {
       timer = undefined;
       advance();
@@ -78,7 +81,6 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   }
   function run(view: typeof list, params: Record<string, unknown>, retry = true, distances: number[] = []) {
     const keys = params[id.key] as string[] | undefined;
-    if (adaptive && keys && keys.length > adaptive.capacity()) { remaining = 0; return; }
     const finish = keys && adaptive?.reserve(String(params[group.key]), keys, distances);
     const handle = client.demand(view, params, {
       priority: "idle", ttlMs: options.ttlMs, reason: view === list ? "index" : "sweep",
@@ -95,17 +97,16 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       if (!jobs.delete(handle)) return;
       finish?.(result.state === "completed", handle.status.get().bytes);
       renewAfterExpiry();
+      if (stopped) return;
       if (result.state === "completed" && result.reason === "budget") {
+        stopped = true;
+        retries.length = 0;
         remaining = 0;
         return;
       }
       if (result.state === "failed" && retry) {
-        const retryTimer = setTimeout(() => {
-          retries.delete(retryTimer);
-          if (disposed) return;
-          run(view, params, false, distances);
-        }, 1000);
-        retries.add(retryTimer);
+        retries.push({ at: Date.now() + 1000, rows: keys?.length ?? 0, run: () => run(view, params, false, distances) });
+        schedule(1000);
         return;
       }
       const { bytes, loadedRows } = handle.status.get();
@@ -118,9 +119,17 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     }
   }
   function advance() {
-    if (retries.size || jobs.size >= capacity) return;
-    if (adaptive?.paused()) return;
-    if (adaptive && !adaptive.capacity()) return;
+    if (stopped || jobs.size >= capacity || adaptive?.paused()) return;
+    const retry = retries[0];
+    if (retry && retry.at > Date.now()) return schedule(retry.at - Date.now());
+    if (adaptive && adaptive.capacity() < (retry?.rows ?? 1)) {
+      const ms = adaptive.delay(retry?.rows);
+      if (ms !== undefined) schedule(ms);
+      // If the request no longer fits, keep going with smaller batches.
+      else if (retry && !jobs.size) { retries.shift(); schedule(0); }
+      return;
+    }
+    if (retry) return retries.shift()!.run();
     const live = [...mounts.values()];
     // Let the existing adjacent/intent policy finish its higher-priority wave.
     if (live.some(r => r.view.name === detail.name && matches(r, group.key, scopes[0]!) &&
@@ -143,8 +152,9 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       }
       let batch: string[] = [];
       let distances: number[] = [];
+      let blocked = false;
       const take = (key: string | undefined, distance: number) => {
-        if (!key || known.has(key) || jobs.size >= capacity) return;
+        if (blocked || !key || known.has(key) || jobs.size >= capacity) return;
         const token = JSON.stringify([project, key]);
         if (attempted.has(token) || remaining <= 0) return;
         attempted.add(token);
@@ -155,14 +165,14 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
           run(detail, { [group.key]: project, [id.key]: batch }, true, distances);
           batch = [];
           distances = [];
-          if (adaptive && !adaptive.capacity()) remaining = 0;
+          if (adaptive && !adaptive.capacity()) blocked = true;
         }
       };
       const ranges = at > -1 && adaptive?.farFirst() ? [[1, 4], [13, keys.length], [4, 13]] as const : [[0, keys.length]] as const;
       for (const [lo, hi] of ranges) for (let i = lo; i < hi && remaining > 0; i++) {
         if (at < 0) take(keys[i], -1);
         else if (i) { take(keys[at - i], i); take(keys[at + i], i); }
-        if (jobs.size >= capacity) return;
+        if (blocked || jobs.size >= capacity) return;
       }
       if (batch.length) return run(detail, { [group.key]: project, [id.key]: batch }, true, distances);
       if ([...jobs.values()].includes(project)) return;
@@ -181,16 +191,19 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     if (event.type === "session:reset") {
       reset();
       signature = active = "";
+      cooldown = 0;
+      batchSize = options.batchSize;
+      scopes = [];
     }
   });
   function reset() {
     clearTimeout(renewal);
     clearTimeout(timer);
     timer = undefined;
-    for (const retry of retries) clearTimeout(retry);
-    retries.clear();
+    retries.length = 0;
     for (const job of jobs.keys()) job.release();
     jobs.clear();
+    adaptive?.cancel();
     attempted.clear();
     indexes.clear();
     remaining = options.maxRows;
@@ -200,6 +213,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     // Revisit expired batches on a long-lived page. A suspended request
     // retains its scheduler position until it can finish.
     renewal = setTimeout(() => {
+      if (jobs.size || retries.length) return renewAfterExpiry();
       attempted.clear();
       indexes.clear();
       start();
@@ -207,12 +221,20 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   }
   function start() {
     if (disposed || !active) return;
+    stopped = false;
     remaining = adaptive?.begin() ?? options.maxRows;
     schedule(options.settleMs);
     renewAfterExpiry();
   }
   return {
     inspect: () => adaptive?.snapshot(),
+    setMode(mode: AdaptiveMode) {
+      if (adaptive) {
+        const limit = adaptive.setMode(mode);
+        if (!stopped) remaining = limit - attempted.size;
+      }
+      resume();
+    },
     update(project: string, key: string, available: readonly string[]) {
       const next = [...new Set([project, ...available])].slice(0, options.maxScopes);
       const token = JSON.stringify([next, key]);

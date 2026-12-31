@@ -9,7 +9,9 @@ import type { ClientMessage } from "./transport.js";
 type View = ViewDef<any, any>;
 type Row = Readonly<Record<string, unknown>>;
 type Parts = NonNullable<NonNullable<Extract<ClientMessage, { type: "subscribe" }>["projectionReuse"]>["parts"]>;
-type Rule = { relation: ListDetailDef; fields: string[] };
+// Preview rows use the target's output names. The wire carries physical
+// columns before the client's select runs, even if both selects use aliases.
+type Rule = { relation: ListDetailDef; columns: Map<string, string> };
 type Grant = { epoch: string; names: string[]; token: string; keys: Set<string>; ref: WeakRef<Mount> };
 type Offer = { source: WeakRef<Mount>; revision: string; fields: string[]; rule: Rule };
 type Selection = { key: string; base: Row; offers: Offer[]; provenance: Record<string, { view: string; cutId: string }> };
@@ -30,11 +32,14 @@ const byteLength = (value: unknown) => encoder.encode(JSON.stringify(value)).len
 
 // Charge the request, the marker and an allowance for the source grants. A small
 // local preview should not cost an extra packet or increase the first response.
-function savesBytes(key: string, row: Row, parts: Parts) {
+function savesBytes(key: string, row: Row, parts: Parts, outputs?: Map<string, string>) {
   const fields = parts.flatMap(p => p.fields);
   // UTF-16 length is a lower bound for JSON string bytes. Avoid serializing
   // potentially very large strings a second time to estimate transfer costs.
-  const saved = fields.reduce((n, f) => n + (typeof row[f] === "string" ? row[f].length : 0), 0);
+  const saved = fields.reduce((n, f) => {
+    const value = row[outputs?.get(f) ?? f];
+    return n + (typeof value === "string" ? value.length : 0);
+  }, 0);
   if (saved < 256) return false;
   const overhead = byteLength({ projectionReuse: { key, parts } }) +
     byteLength([key, "@compose", ...fields]) + parts.reduce((n, p) => n + byteLength(p.revision), 32);
@@ -45,6 +50,7 @@ function savesBytes(key: string, row: Row, parts: Parts) {
 export class CompositionRules {
   readonly sources = new Map<View, Set<View>>();
   readonly targets = new Map<View, Map<View, Rule>>();
+  readonly outputs = new Map<View, Map<string, string>>();
 
   constructor(definitions: readonly ProjectionComposition[]) {
     for (const { target, sources } of definitions) {
@@ -55,15 +61,22 @@ export class CompositionRules {
       if (!b?.simpleTarget || b.root.scope || b.root.customKey ||
           target.plan.server.includes.length || target.plan.client.includes.length ||
           target.plan.params.some(p => b.fields.get(p.serverColumn) !== p.serverColumn) ||
-          [...b.fields].some(([name, column]) => name !== column || !safe(name))) continue;
+          [...b.fields].some(([name, column]) => !column || !safe(column) || !safe(name))) continue;
+      const outputs = new Map<string, string>();
+      for (const [name, column] of b.fields) outputs.set(column!, name);
+      // One omitted column must have exactly one value to restore.
+      if (outputs.size !== b.fields.size) continue;
+      this.outputs.set(target, outputs);
       for (const source of sources) {
         const a = projections.get(source.plan);
         const relation = inferListDetail(source, target);
         if (!relation || !a || a.root !== b.root || a.opaque || source.plan.server.includes.length ||
             source.plan.client.includes.length || source === target) continue;
-        const fields = relation.projection.fields.filter(f => a.fields.get(f) === f && b.fields.get(f) === f);
-        if (!fields.includes(target.plan.rootKeyColumn) || fields.length > maxFields) continue;
-        rules.set(source, { relation, fields });
+        // inferListDetail proves source lineage, including aliases. Never
+        // infer compatibility from the output names alone.
+        const columns = new Map(relation.projection.fields.map(f => [f, b.fields.get(f)!]));
+        if (!columns.has(target.plan.rootKeyColumn) || columns.size > maxFields) continue;
+        rules.set(source, { relation, columns });
         let targets = this.sources.get(source);
         if (!targets) this.sources.set(source, targets = new Set());
         targets.add(target);
@@ -96,7 +109,8 @@ export class CompositionRules {
       const rule = base && rules.get(base.view);
       if (!base || !rule || !part.revision.startsWith('["compose1",')) return frame;
       for (const field of part.fields) {
-        if (!rule.fields.includes(field) || omitted.has(field) || isIdentity(target, field) ||
+        const output = this.outputs.get(target)?.get(field);
+        if (output === undefined || !rule.columns.has(output) || omitted.has(field) || isIdentity(target, field) ||
             !Object.hasOwn(row, field) || !Object.hasOwn(base.row, field) ||
             !scalar(row[field]) || !Object.is(row[field], base.row[field])) return frame;
         omitted.add(field);
@@ -184,7 +198,7 @@ export class CompositionClient {
         if (!row) continue;
         if (grant.epoch !== this.latest?.epoch) return;
         const fields: string[] = [];
-        for (const f of rule.fields) {
+        for (const [f, column] of rule.columns) {
           if (!scalar(row[f])) continue;
           if (Object.hasOwn(base, f)) {
             if (!Object.is(row[f], base[f])) return;
@@ -192,7 +206,7 @@ export class CompositionClient {
           }
           base[f] = row[f];
           provenance[f] = Object.freeze({ view: view.name, cutId: source.cutId });
-          if (!isIdentity(target, f)) fields.push(f);
+          if (!isIdentity(target, column)) fields.push(column);
         }
         if (fields.length) offers.push({ source: ref, revision: grant.token, fields, rule });
       }
@@ -215,8 +229,18 @@ export class CompositionClient {
   request(target: Mount) {
     const selection = this.select(target.view, target.params());
     if (!selection) return;
-    const parts = selection.offers.map(({ source, revision, fields }) => ({ source: source.deref()!.cutId, revision, fields }));
-    if (!savesBytes(selection.key, selection.base, parts)) return;
+    const outputs = this.rules.outputs.get(target.view);
+    let parts = selection.offers.map(({ source, revision, fields }) => ({ source: source.deref()!.cutId, revision, fields }));
+    if (!savesBytes(selection.key, selection.base, parts, outputs)) {
+      // Metadata for small donors can outweigh a medium-sized column. Try
+      // one bounded subset, without narrowing the passive preview. Only
+      // retained donors become dependencies of the in-flight response.
+      if (parts.length < 2) return;
+      const useful = parts.map(p => savesBytes(selection.key, selection.base, [p], outputs));
+      parts = parts.filter((_, i) => useful[i]);
+      if (!parts.length || !savesBytes(selection.key, selection.base, parts, outputs)) return;
+      selection.offers = selection.offers.filter((_, i) => useful[i]);
+    }
     this.pending.set(target, selection);
     return { key: selection.key, parts };
   }
@@ -239,9 +263,11 @@ export class CompositionClient {
           !rule.relation.projection.matches(row, params, "detail")) return null;
       const current = read(mount, rule, selection.key, params);
       if (!current) return null;
-      for (const f of fields) {
-        if (!omitted.delete(f) || Object.hasOwn(row, f) || !Object.is(current[f], selection.base[f])) return null;
-        row[f] = current[f];
+      for (const column of fields) {
+        const output = this.rules.outputs.get(target.view)?.get(column);
+        if (output === undefined || !omitted.delete(column) || Object.hasOwn(row, column) ||
+            !Object.is(current[output], selection.base[output])) return null;
+        row[column] = current[output];
       }
     }
     if (omitted.size) return null;

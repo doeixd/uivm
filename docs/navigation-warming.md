@@ -77,16 +77,51 @@ const warming = bindNavigationWarming(client, {
   warm: "observe",
   sweep: {
     maxScopes: 3, maxRows: 160, batchSize: 16, pipeline: 2,
-    maxBytes: 256 * 1024, targetBatchBytes: 32 * 1024,
+    maxBytes: 256 * 1024, maxBytesPerSecond: 64 * 1024,
+    targetBatchBytes: 32 * 1024,
     settleMs: 1500, ttlMs: 120_000,
   },
 })
 ```
 
-Call `warming.update(match, allowedScopes)` on route changes. Read `warming.inspect()` for a passive summary. Switch `warm` to `"auto"` to apply suggestions. Omit it to keep fixed ordering. In all modes the declared route family, allowed scopes, pipeline and row limit still apply. The estimated byte limit applies if supplied, even during observation.
+Call `warming.update(match, allowedScopes)` on route changes. Read `warming.inspect()` for a passive summary. Call `warming.setMode("auto")` to apply suggestions or `warming.setMode("observe")` to return to fixed ordering and lookahead. Switching modes on an instrumented sweep preserves samples, existing requests and their byte reservations. Omit it to keep fixed ordering. In all modes the declared route family, allowed scopes, pipeline and row limit still apply. Both byte limits apply if supplied, even during observation.
 
 - The policy tracks cold first-frame latency, warm visits, hover conversions, cost and adoption by distance within the session. Reusing one member credits that member once. Unused members are counted on cut disposal. Resetting the session clears observations.
 - Automatic mode reduces lookahead after repeated waste or high cost. It waits at least five seconds between learned adjustments. With enough completed samples in both distance bands it can prioritize farther rows in the current project. The closest three neighbors and the current project still come first. Limited device memory or a slow connection can restrict the sweep to one batch. Hidden tabs and data saver pause new automatic sweeps.
-- `maxBytes` reserves estimated detail payload bytes before dispatch, including in-flight batches. A response can exceed its estimate. Index reads and sidebar queries use the scheduler's separate limits. SSE measurements count UTF-8 event data before compression, excluding headers. Other transports use estimates. Use server windows for hard response limits.
+- `maxBytes` reserves estimated detail payload bytes before dispatch, including in-flight batches. A response can exceed its estimate. Index reads and sidebar queries use the scheduler's separate limits. Use server windows for hard response limits.
+- `maxBytesPerSecond` reserves up to a second of estimated detail traffic at once. Unused capacity refills over time. In-flight work keeps its reservation, and an oversized response delays the next batch. Changing routes preserves the debit for cancelled requests. Set the rate above the largest expected single-row cost or the sweep will stop when even one row cannot fit. Use the client scheduler's `background.maxBytesPerSecond` to also throttle other speculative reads.
+- In `warming.inspect()`, `payloadBytes` counts measured UTF-8 SSE event data before compression, excluding headers. `estimatedBytes` counts transfers without SSE measurements using scheduler byte estimates or the original reservation. Both totals are session-local. `spent` and `reserved` describe only the current pass.
 
 Pulse keeps the fixed policy by default. In the example directory, set `MODES=both,observe,auto`, `STEPS=4`, `STEP_WAIT=8000` and `DELAY=2000` before running `npm run bench:navigation`. Repeat with `DELAY=0`. Use multiple rounds before comparing latency percentiles. Four steps in a fresh session exercise the cold-start policy and cannot demonstrate a learned improvement.
+
+### Pulse browser comparison
+
+This local Chrome run used a confirmed project list, 120 ms hover dwell, two fresh sessions per mode and four consecutive steps per session. The comparison holds preview reuse and sidebar warming constant. `reuse` disables detail warming, `observe` runs fixed warming with telemetry, and `auto` enables adaptation. Run in `examples/fullstack-vite-plus` with Chrome installed.
+
+```powershell
+$env:CHANNEL = "chrome"
+$env:MODES = "reuse,observe,auto"
+$env:ROUNDS = "2"
+$env:STEPS = "4"
+$env:STEP_WAIT = "1800"
+$env:REPORT_JSON = "1"
+foreach ($delay in 0, 2000) {
+  $env:DELAY = "$delay"
+  npm run bench:navigation
+}
+```
+
+Times are p50 / p95 milliseconds, using nearest rank. With only two first clicks and eight steps per condition, p95 is the slowest observation. Other columns give the range across sessions. Tests were running on the same machine, so small timing differences may be noise.
+
+| Delay | Mode | First editable | Step visible | Step editable | SSE bytes | Fetch/XHR | Peak parked bytes | End cuts | Unclaimed |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | reuse | 58 / 69 | 17 / 24 | 34 / 49 | 166272 | 12 | 24804 | 15 | — |
+| 0 | observe | 61 / 82 | 25 / 33 | 25 / 33 | 545474–567368 | 40–41 | 360278–362040 | 34 | 356 |
+| 0 | auto | 60 / 74 | 21 / 34 | 21 / 34 | 545511–567406 | 40–41 | 360305–362066 | 34 | 356 |
+| 2000 | reuse | 3931 / 3982 | 19 / 30 | 2048 / 2077 | 295608–295624 | 13 | 24796–24800 | 15 | — |
+| 2000 | observe | 1876 / 1945 | 20 / 31 | 31 / 1798 | 300959–300981 | 31–32 | 25357–25363 | 17 | 0 |
+| 2000 | auto | 1910 / 1917 | 25 / 33 | 33 / 1781 | 300937 | 32 | 25351 | 17 | 0 |
+
+SSE bytes count event data received by Chrome across the session. Fetch/XHR counts include foreground requests. Parked bytes are the scheduler's estimated cache size sampled at navigation boundaries. Unclaimed members are still available from sweep batches at the end of the session. They may be used later. No tracked members expired unused during these short runs.
+
+At 2 s delay, fixed warming delivered a 31 ms median to editable detail on a step, but its slowest step still took 1,798 ms. At zero delay, the run without detail warming used under a third of the SSE bytes and showed the header sooner. Keep the fixed policy as Pulse's default. These samples do not establish a repeatable automatic-policy win at equal cost.

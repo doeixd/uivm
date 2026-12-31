@@ -102,13 +102,22 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
       job.handle.release();
     }
   }
-  function cancel() {
-    clearTimeout(timer);
+  function cancel(clearTimer = true) {
+    if (clearTimer) clearTimeout(timer);
     for (const job of jobs.values()) job.handle.release();
     jobs.clear();
   }
+  const off = client.subscribeEvents(event => {
+    if (event.type !== "session:reset") return;
+    // A reset listener may have already requested a cooldown in this turn.
+    // Retain the barrier but drop every scope and job from the previous session.
+    latest = undefined;
+    cancel(false);
+  });
   return {
     inspect: () => sweep ? sweep.inspect() : undefined,
+    /** Change an instrumented sweep without dropping its budget or restarting live reads. */
+    setMode(mode: "auto" | "observe") { if (sweep) sweep.setMode(mode); },
     update,
     clear({ cooldownMs }: { cooldownMs: number }) {
       if (disposed) return;
@@ -116,6 +125,6 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
       if (sweep) sweep.clear({ cooldownMs });
       timer = setTimeout(() => { timer = undefined; if (latest) update(...latest); }, cooldownMs);
     },
-    dispose() { disposed = true; cancel(); if (sweep) sweep.dispose(); },
+    dispose() { disposed = true; off(); cancel(); if (sweep) sweep.dispose(); },
   };
 }

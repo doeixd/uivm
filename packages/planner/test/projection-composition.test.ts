@@ -40,12 +40,13 @@ afterEach(async () => { for (const fn of cleanup.splice(0)) await fn(); });
 
 async function fixture(options: {
   binary?: boolean; baseline?: boolean; scoped?: boolean; small?: boolean; hold?: boolean; mixed?: boolean;
+  title?: string;
   transform?: (s: Subscribe) => Subscribe;
 } = {}) {
   const reuse = createProjectionReuse([], { compose: [{ sources: [identity, metadata, assignment, aliased], target: detail }] });
   const h = createMemoryHarness({
     views: [identity, metadata, assignment, detail, aliased], tables: [issues],
-    initialData: { issues: [{ ...issue, title: options.small ? "Fix login" : issue.title }] },
+    initialData: { issues: [{ ...issue, title: options.title ?? (options.small ? "Fix login" : issue.title) }] },
     client: { projectionReuse: reuse },
     server: {
       ...(!options.baseline ? { projectionReuse: reuse } : {}),
@@ -102,6 +103,73 @@ async function fixture(options: {
 }
 
 describe("projection composition", () => {
+  it.each(["headline", ""] as const)("maps alias %j through the preview, wire and exact select", async alias => {
+    const labels = view("labels", {
+      from: { issues },
+      query: (q, t) => q.from({ i: t.issues }).select(({ i }) => ({ id: i.id, caption: i.title })),
+    });
+    const article = view("article", {
+      from: { issues }, params: { id: param.string() },
+      query: (q, t, p) => q.from({ i: t.issues }).where(({ i }) => eq(i.id, p.id))
+        .select(({ i }) => ({ id: i.id, [alias]: i.title, rank: i.priority, body: i.description })),
+    });
+    const projectionReuse = createProjectionReuse([], { compose: [{ sources: [labels, metadata], target: article }] });
+    const h = createMemoryHarness({
+      views: [labels, metadata, article], tables: [issues], initialData: { issues: [issue] },
+      client: { projectionReuse }, server: { projectionReuse },
+    });
+    cleanup.push(() => h.dispose());
+    const frames: DeltaFrame[] = [];
+    const send = h.transport.server.send;
+    h.transport.server.send = msg => {
+      if (msg.type === "frame") frames.push(msg.frame);
+      send(msg);
+    };
+    h.client.mount(labels);
+    h.client.mount(metadata);
+    await h.flush();
+    expect(h.client.coverage(article, params)).toMatchObject({
+      preview: { id: "42", [alias]: issue.title, rank: "high" }, missing: ["body"],
+      fieldSources: { [alias]: { view: "labels" }, rank: { view: "metadata" } },
+    });
+    const actual = h.client.mount(article, { params });
+    await h.flush();
+    const frame = frames.find(f => f.cutId === actual.cutId)!;
+    expect(frame.deltas[0]?.path).toEqual(["42", "@compose", "title", "priority"]);
+    expect(stringifyDeltaFrame(frame)).not.toContain(issue.title);
+    expect(actual.first()).toEqual({ id: "42", [alias]: issue.title, rank: "high", body: "Body" });
+    await h.client.tx.patch(issues, "42", { title: "New headline" }).settled;
+    await h.flush();
+    expect(actual.first()?.[alias]).toEqual("New headline");
+  });
+
+  it("keeps duplicate target aliases and deceptive source names on the exact path", async () => {
+    const duplicate = view("duplicate", {
+      from: { issues }, params: { id: param.string() },
+      query: (q, t, p) => q.from({ i: t.issues }).where(({ i }) => eq(i.id, p.id))
+        .select(({ i }) => ({ id: i.id, title: i.title, headline: i.title })),
+    });
+    const projectionReuse = createProjectionReuse([], { compose: [
+      { sources: [identity], target: duplicate },
+      { sources: [aliased], target: detail },
+    ] });
+    const h = createMemoryHarness({
+      views: [identity, aliased, duplicate, detail], tables: [issues], initialData: { issues: [issue] },
+      client: { projectionReuse }, server: { projectionReuse },
+    });
+    cleanup.push(() => h.dispose());
+    h.client.mount(identity);
+    h.client.mount(aliased);
+    await h.flush();
+    expect(h.client.coverage(duplicate, params).preview).toBeUndefined();
+    expect(h.client.coverage(detail, params).preview).toBeUndefined();
+    const a = h.client.mount(duplicate, { params });
+    const b = h.client.mount(detail, { params });
+    await h.flush();
+    expect(a.first()).toMatchObject({ title: issue.title, headline: issue.title });
+    expect(b.first()).toEqual(issue);
+  });
+
   it("provides a passive, typed, partial read from compatible sources including a real null", async () => {
     const h = await fixture({ small: true });
     const before = h.client.activeCuts();
@@ -119,6 +187,20 @@ describe("projection composition", () => {
     await h.flush();
     expect(h.requests()[0]?.projectionReuse).toBeUndefined();
     expect(target.first()?.description).toBe("Body");
+  });
+
+  it("retains a useful subset when all donor references together would cost too much", async () => {
+    const title = "m".repeat(640);
+    const h = await fixture({ title, hold: true });
+    expect(h.client.coverage(detail, params).preview).toMatchObject({ title, priority: "high", assignee: null });
+    const target = h.open();
+    await h.flush();
+    expect(h.requests()[0]?.projectionReuse?.parts?.map(part => part.fields)).toEqual([["title"]]);
+    h.b.dispose();
+    h.release();
+    await h.flush();
+    expect(h.requests()).toHaveLength(1);
+    expect(target.first()).toEqual({ ...issue, title });
   });
 
   it.each([false, true])("reconstructs the authorized first row and keeps live updates (binary %s)", async binary => {

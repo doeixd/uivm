@@ -75,7 +75,7 @@ const targets = [
     entry: fromRoot("packages/uivm/dist/warming.js"),
     external: [],
     // Observation, estimated reservations and adaptive ranking are optional.
-    maxGzipKb: 5.25,
+    maxGzipKb: 5.5,
   },
   {
     name: "@doeixd/uivm/persistence (own code)",

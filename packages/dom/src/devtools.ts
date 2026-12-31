@@ -255,7 +255,7 @@ export interface DevtoolsInspectSnapshot {
   readonly warming?: readonly {
     view: string; mode: string; reason: string; limit: number; proposed: number;
     hits: number; visits: number; hovers: number; conversions: number;
-    payloadBytes: number; reserved: number; remainingBytes?: number; bytesPerRow: number;
+    payloadBytes: number; estimatedBytes?: number; reserved: number; remainingBytes?: number; bytesPerRow: number;
     buckets: Record<string, { samples: number; used: number }>;
   }[];
   /** Last observed metadata only. Inspecting must never read through a resolver. */
@@ -1127,7 +1127,8 @@ export function mountDevtools(
                   c.plan.placement !== "local" && ["Server", describeHalf(c.plan.server, c.plan.serverAggregate) ?? "All rows"],
                   (c.plan.placement !== "server" || Boolean(cli)) && ["Browser", cli ?? "All rows"],
                   c.role && ["Role", c.role],
-                  c.demand && ["Demand", `${c.demand.priority} · ${c.demand.visible}/${c.demand.owners} visible`],
+                  c.demand && ["Demand", `${c.demand.priority} · ${c.demand.priority === "critical"
+                    ? "pending destination" : c.demand.visible ? "visible owner" : "all offscreen"} · ${c.demand.visible}/${c.demand.owners} visible`],
                   (c.stats.mirrorRows > 0 || c.stats.nestedEntries > 0) && ["Cached", `${c.stats.mirrorRows} mirror · ${c.stats.nestedEntries} nested`],
                 ]),
               ];
@@ -1202,6 +1203,7 @@ export function mountDevtools(
             ["Warm visits", w.hits + " / " + w.visits],
             ["Hover conversions", w.conversions + " / " + w.hovers],
             ["SSE payload", w.payloadBytes ? fmtBytes(w.payloadBytes) : "Unmeasured"],
+            w.estimatedBytes !== undefined && ["Estimated payload", fmtBytes(w.estimatedBytes)],
             ["Est. per row", fmtBytes(w.bytesPerRow)],
             ["Reserved", fmtBytes(w.reserved)],
             w.remainingBytes !== undefined && ["Remaining", fmtBytes(w.remainingBytes)],

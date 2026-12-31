@@ -48,6 +48,71 @@ function viewport() {
 }
 
 describe("mounted view demand", () => {
+  it("shares the latest viewport observation with a later owner of the same element", () => {
+    const io = viewport();
+    const { client, snapshot } = fixture();
+    const mounted = client.mount(list);
+    const el = document.createElement("div");
+    const first = bindViewDemand(mounted);
+    first.observeVisibility(el);
+    io.emit(el, false);
+    vi.advanceTimersByTime(101);
+    const second = bindViewDemand(mounted);
+    second.observeVisibility(el);
+    vi.advanceTimersByTime(101);
+    expect(snapshot()).toEqual({ owners: 2, visible: 0, priority: "background" });
+    expect(io.watch).toHaveBeenCalledOnce();
+    first.dispose();
+    expect(io.stop).not.toHaveBeenCalled();
+    io.emit(el, true);
+    expect(snapshot()?.priority).toBe("user-visible");
+    second.dispose();
+    expect(io.stop).toHaveBeenCalledOnce();
+    mounted.dispose();
+  });
+
+  it("returns to viewport priority when nested navigation scopes cancel before the first frame", () => {
+    const io = viewport();
+    const { client, snapshot, send } = fixture();
+    const release = client.acquireForegroundHold("navigation", "critical");
+    const scope = client.enterPriorityScope("critical");
+    const hook = createSolidHooks(client, { demand: "auto" }).useView(list, { parkMs: 0 });
+    const el = document.createElement("div");
+    hook.observeVisibility(el);
+    io.emit(el, false);
+    vi.advanceTimersByTime(101);
+    expect(snapshot()?.priority).toBe("critical");
+    release();
+    release();
+    expect(snapshot()?.priority).toBe("critical");
+    scope.release();
+    expect(hook.ready()).toBe(false);
+    expect(snapshot()?.priority).toBe("background");
+    io.emit(el, true);
+    expect(snapshot()?.priority).toBe("user-visible");
+    expect(send.mock.calls.filter(([m]) => m.type === "subscribe")).toHaveLength(1);
+    expect(send.mock.calls.map(([m]) => m.type === "setPriority" && m.priority).filter(Boolean))
+      .toEqual(["critical", "background", "user-visible"]);
+    hook.dispose();
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+  });
+
+  it("does not leak a pending destination or its scope across a session change", () => {
+    const { client, snapshot } = fixture();
+    const scope = client.enterPriorityScope("critical");
+    const release = client.acquireForegroundHold("navigation", "critical");
+    client.resetSession();
+    expect(scope.active).toBe(false);
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+    const hook = createSolidHooks(client, { demand: "auto" }).useView(list, { parkMs: 0 });
+    expect(snapshot()?.priority).toBe("user-visible");
+    release();
+    scope.release();
+    expect(client.inspect().scheduler.holdCount).toBe(1);
+    hook.dispose();
+    expect(client.inspect().scheduler.holdCount).toBe(0);
+  });
+
   it("uses one observer and one physical read, delaying only downward viewport changes", () => {
     const io = viewport();
     const { client, snapshot, send } = fixture();
@@ -112,7 +177,14 @@ describe("mounted view demand", () => {
     expect(io.stop).toHaveBeenCalledOnce();
     io.emit(el, true);
     expect(b.snapshot()).toBeUndefined();
+    setProject("three");
+    flush();
+    expect(b.snapshot()?.priority).toBe("user-visible");
+    io.emit(el, false);
+    vi.advanceTimersByTime(110);
+    expect(b.snapshot()?.priority).toBe("background");
     stop();
+    expect(io.stop).toHaveBeenCalledTimes(2);
   });
 
   it("respects consumers with no visibility signals sharing the same mounted result", () => {
@@ -155,6 +227,25 @@ describe("mounted view demand", () => {
     mounted.dispose();
   });
 
+  it("reuses a mounted read for later hover demand before and after readiness", async () => {
+    const h = createMemoryHarness({ views: [list], tables: db, initialData: { tasks: [{ id: "a", project: "one" }] } });
+    try {
+      const sent = vi.spyOn(h.transport.client, "send");
+      const hook = createSolidHooks(h.client, { demand: "auto" }).useView(list, { parkMs: 0 });
+      const hover = () => h.client.demand(list, undefined, { priority: "user-visible", reason: "hover" });
+      expect(hook.ready()).toBe(false);
+      const early = hover();
+      expect(early.status.get().state).toBe("promoted");
+      early.release();
+      await h.flush();
+      expect(hook.ready()).toBe(true);
+      expect(await hover().done).toEqual({ state: "promoted" });
+      expect(sent.mock.calls.filter(([m]) => m.type === "subscribe")).toHaveLength(1);
+      hook.dispose();
+      expect(h.client.activeCuts()).toBe(0);
+    } finally { await h.dispose(); }
+  });
+
   it("adopts an in-flight destination without a second subscribe and relinquishes critical priority at readiness", async () => {
     const h = createMemoryHarness({ views: [list], tables: db, initialData: { tasks: [{ id: "a", project: "one" }] } });
     try {
@@ -167,12 +258,22 @@ describe("mounted view demand", () => {
       const next = h.client.demand(list, undefined, { priority: "user-visible", reason: "hover" });
       await vi.waitFor(() => expect(deliver).toBeDefined());
       const release = h.client.acquireForegroundHold("navigation", "critical");
-      const handle = createSolidHooks(h.client, { demand: "auto" }).useView(list, { parkMs: 0 });
+      const hooks = createSolidHooks(h.client, { demand: "auto" });
+      const handle = hooks.useView(list, { parkMs: 0 });
+      const second = hooks.useView(list, { parkMs: 0 });
+      expect(h.client.inspect().activeCuts[0]?.demand?.owners).toBe(2);
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      next.release();
+      second.dispose();
+      expect(h.client.inspect().activeCuts[0]?.demand?.owners).toBe(1);
       expect(h.client.inspect().activeCuts[0]?.demand?.priority).toBe("critical");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       setTimeout(deliver!, 2000);
       vi.advanceTimersByTime(1999);
       expect(handle.ready()).toBe(false);
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
       vi.advanceTimersByTime(1);
       vi.useRealTimers();
       release();
@@ -182,6 +283,8 @@ describe("mounted view demand", () => {
       expect(h.client.inspect().activeCuts[0]?.demand?.priority).toBe("user-visible");
       expect(sent.mock.calls.filter(([m]) => m.type === "subscribe")).toHaveLength(1);
       handle.dispose();
+      expect(h.client.inspect().scheduler.jobs).toHaveLength(0);
+      expect(h.client.activeCuts()).toBe(0);
     } finally { await h.dispose(); }
   });
 

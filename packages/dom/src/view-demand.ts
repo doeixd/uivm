@@ -6,9 +6,10 @@ interface Target {
 }
 
 type Listener = (visible: boolean) => void;
+type Group = Set<Listener> & { visible?: boolean };
 const observers = new WeakMap<Document, {
   observer: IntersectionObserver;
-  listeners: Map<Element, Set<Listener>>;
+  listeners: Map<Element, Group>;
 }>();
 
 function observe(el: Element, notify: Listener) {
@@ -17,9 +18,14 @@ function observe(el: Element, notify: Listener) {
   if (!doc || !Observer) return;
   let pool = observers.get(doc);
   if (!pool) {
-    const listeners = new Map<Element, Set<Listener>>();
+    const listeners = new Map<Element, Group>();
     const observer = new Observer(entries => {
-      for (const e of entries) listeners.get(e.target)?.forEach(fn => fn(e.isIntersecting));
+      for (const e of entries) {
+        const group = listeners.get(e.target);
+        if (!group) continue;
+        group.visible = e.isIntersecting;
+        group.forEach(fn => fn(e.isIntersecting));
+      }
     });
     observers.set(doc, pool = { listeners, observer });
   }
@@ -30,6 +36,8 @@ function observe(el: Element, notify: Listener) {
     observer.observe(el);
   }
   group.add(notify);
+  // A second owner receives no initial browser event for an observed element.
+  if (group.visible === false) notify(false);
   return () => {
     if (!group.delete(notify) || group.size) return;
     observer.unobserve(el);
@@ -46,38 +54,49 @@ export function createViewDemand(initial: Target) {
   let visible = true, disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let off: (() => void) | undefined;
-  function dispose() {
-    if (disposed) return;
-    disposed = true;
+  let watch: (() => void) | undefined;
+  // Session reset retires this lease. A surviving hook may later bind a new read.
+  function release() {
     clearTimeout(timer);
     off?.();
     off = undefined;
-    current?.setDemand?.(dispose);
+    current?.setDemand?.(release);
     current = undefined;
+    visible = true;
+  }
+  function dispose() {
+    disposed = true;
+    watch = undefined;
+    release();
   }
   function retarget(next?: Target) {
     if (disposed || current === next || typeof document === "undefined") return;
-    current?.setDemand?.(dispose);
+    current?.setDemand?.(release);
     current = next;
-    current?.setDemand?.(dispose, visible);
+    current?.setDemand?.(release, visible);
+    if (current && !off) watch?.();
   }
   function set(next: boolean) {
     if (disposed || next === visible) return;
     visible = next;
-    current?.setDemand?.(dispose, visible);
+    current?.setDemand?.(release, visible);
   }
   function observeVisibility(el: Element) {
     if (disposed) return;
     off?.();
     clearTimeout(timer);
     set(true);
-    const stop = off = observe(el, next => {
-      clearTimeout(timer);
-      if (next) set(true);
-      else timer = setTimeout(() => set(false), 100);
-    });
+    const start = watch = () => {
+      off = observe(el, next => {
+        clearTimeout(timer);
+        if (next) set(true);
+        else timer = setTimeout(() => set(false), 100);
+      });
+    };
+    start();
     return () => {
-      if (off !== stop) return;
+      if (watch !== start) return;
+      watch = undefined;
       clearTimeout(timer);
       off?.();
       off = undefined;

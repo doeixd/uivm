@@ -1134,12 +1134,14 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.#visibleOwners += visible ? 1 : previous ? -1 : 0;
     if (visible === undefined) this.#owners?.delete(owner);
     else (this.#owners ??= new Map()).set(owner, visible);
-    this.#syncDemand();
+    this.syncDemand();
   }
 
-  #syncDemand() {
+  syncDemand() {
+    const pending = !!this.#owners?.size && this.#_lVal;
+    const navigating = this.#client.navigating(this, pending);
     const next = !this.#owners?.size ? "user-visible" :
-      this.#_lVal && this.#client.navigating() ? "critical" :
+      pending && navigating ? "critical" :
       this.#visibleOwners ? "user-visible" : "background";
     if (next !== this.#ownerPriority) this.sendPriority(this.#ownerPriority = next);
   }
@@ -1147,6 +1149,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   #releaseDemand() {
     if (!this.#owners) return;
     for (const end of [...this.#owners.keys()]) tryCall(end);
+    if (this.#ownerPriority === "critical") this.#client.navigating(this, false);
     this.#owners = undefined;
     this.#visibleOwners = 0;
     this.#ownerPriority = "user-visible";
@@ -2224,7 +2227,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
 
   #setLoading(next: boolean): void {
     if (this.#_lVal !== next) notifySet(this.#_lLs, (this.#_lVal = next));
-    if (this.#owners?.size) this.#syncDemand();
+    if (this.#owners?.size) this.syncDemand();
   }
 
   #setHasMore(next: boolean): void {
@@ -3268,6 +3271,13 @@ class ClientRuntime implements IvmClient {
           return runtime as SchedulerCutRuntime;
         },
         hasForegroundLease: (cutId) => this.#_fg.has(cutId),
+        hasForegroundRead: (view, params) => {
+          for (const r of this.mounts.exact(view, params)) {
+            if (r.view === view && this.#_fg.has(r.cutId) && r.detailPhase() !== "failed" &&
+                r.windowLimit() === view.plan.server.limit?.count) return true;
+          }
+          return false;
+        },
         canonicalKey: (viewName, params) => this.#preloadKey(viewName, params),
       },
       config.scheduler,
@@ -3742,7 +3752,7 @@ class ClientRuntime implements IvmClient {
     return this.#_fg.has(cutId);
   }
 
-  navigating() { return this.#scheduler.navigating(); }
+  navigating(target: MountRuntime, pending: boolean) { return this.#scheduler.navigating(target, pending); }
 
   warmMountedWindow(runtime: MountRuntime, options: WarmWindowOptions): PreloadHandle {
     return this.#scheduler.scheduleMountedWarm(runtime as SchedulerCutRuntime, options);

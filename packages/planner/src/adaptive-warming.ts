@@ -29,6 +29,17 @@ export function createAdaptiveSweep(
   hints = networkHints,
 ) {
   const cap = options.maxBytes ?? Infinity;
+  // The scheduler throttles measured traffic across all reads. Admit a detail
+  // request only if its predicted cost also fits this binding's own allowance.
+  const rate = options.maxBytesPerSecond ?? Infinity;
+  let credit = rate, updated = Date.now(), estimatedBytes = 0;
+  function available() {
+    if (rate === Infinity) return rate;
+    const now = Date.now();
+    credit = Math.min(rate - reserved, credit + Math.max(0, now - updated) * rate / 1000);
+    updated = now;
+    return credit;
+  }
   const baseline = Math.max(1, Math.ceil((options.targetBatchBytes ?? 2048 * options.batchSize) / options.batchSize));
   let cost = baseline, latency = 0, reserved = 0, spent = 0, transfers = 0, measured = 0;
   let visits = 0, hits = 0, partial = 0, hovers = 0, conversions = 0, failures = 0;
@@ -37,7 +48,7 @@ export function createAdaptiveSweep(
   let epoch = 0;
   const cold = new Map<string, number>();
   const entries = new Map<string, Map<string, Bucket>>();
-  type Reservation = { keys: Map<string, Bucket>; bytes?: number; cut?: string };
+  type Reservation = { keys: Map<string, Bucket>; estimate: number; bytes?: number; cut?: string };
   const requests = new Map<string, Reservation>();
   const token = (project: unknown, keys: readonly unknown[]) => JSON.stringify([project, keys]);
   function outcome(b: Bucket, used: boolean) {
@@ -53,6 +64,8 @@ export function createAdaptiveSweep(
   }
   function reset() {
     epoch++;
+    credit = rate;
+    estimatedBytes = 0;
     model = stats();
     entries.clear();
     requests.clear();
@@ -111,18 +124,29 @@ export function createAdaptiveSweep(
   });
   const snapshot = () => ({
     view, mode, reason, limit, proposed, visits, hits, partial, hovers, conversions,
+    unclaimedMembers: Array.from(entries.values()).reduce((n, keys) => n + keys.size, 0),
     coldMs: Math.round(latency), bytesPerRow: Math.ceil(cost), payloadBytes: measured,
-    transfers, failures, reserved, spent, remainingBytes: Number.isFinite(cap) ? Math.max(0, cap - spent - reserved) : undefined,
+    estimatedBytes, transfers, failures, reserved, spent, remainingBytes: Number.isFinite(cap) ? Math.max(0, cap - spent - reserved) : undefined,
     buckets: Object.fromEntries(Object.entries(model).map(([k, v]) => [k, { ...v }])),
   });
   const stop = observeWarm(client, { view, snapshot, hover(key) {
     hovers++;
     lastHover = { id: key, time: Date.now() };
   } });
-  function begin() {
+  function cancel() {
     epoch++;
+    // Released jobs may already be in transit. Keep their debit across route changes.
+    available();
+    for (const { bytes, estimate } of requests.values()) {
+      if (bytes === undefined) continue;
+      measured += bytes;
+      credit -= Math.max(0, bytes - estimate);
+    }
     reserved = spent = 0;
     requests.clear();
+  }
+  function begin() {
+    cancel();
     const values = Object.values(model);
     const count = values.reduce((n, b) => n + b.samples, 0);
     const used = values.reduce((n, b) => n + b.used, 0);
@@ -136,7 +160,7 @@ export function createAdaptiveSweep(
       const waste = count >= 8 && used / count < 0.25;
       const expensive = cost > 2 * baseline && latency < 200;
       const abandoned = hovers >= 8 && conversions / hovers < 0.1 && hits < visits / 2;
-      const reduce = waste || (transfers >= 4 && (expensive || abandoned || failures > transfers / 2));
+      const reduce = waste || (transfers >= 4 && (expensive || abandoned)) || (failures >= 3 && failures > transfers / 2);
       proposed = reduce ? Math.max(1, Math.floor((proposed || options.maxRows) / 2))
         : Math.min(options.maxRows, (proposed || options.maxRows) + options.batchSize);
       reason = reduce ? "low adoption or high cost" : count >= 8 ? "useful prefetches" : "collecting observations";
@@ -150,26 +174,42 @@ export function createAdaptiveSweep(
     return b.samples < 8 ? 0 : b.probability * (latency || 1) / (b.cost || cost);
   }
   return {
-    begin, snapshot,
+    begin, snapshot, cancel,
+    setMode(next: AdaptiveMode) {
+      mode = next;
+      return limit = mode === "auto" && proposed ? proposed : options.maxRows;
+    },
     farFirst() {
       return mode === "auto" && model.near.samples >= 8 && model.far.samples >= 8 &&
         score(13) > score(4) * 1.25;
     },
     capacity() {
-      const n = Math.max(0, Math.floor((cap - spent - reserved) / Math.ceil(cost)));
-      if (!n) reason = "pass byte budget";
-      return n;
+      const budget = cap - spent - reserved;
+      const bytes = available();
+      if (budget < Math.ceil(cost)) reason = "pass byte budget";
+      else if (bytes < Math.ceil(cost)) reason = "detail rate limit";
+      return Math.max(0, Math.floor(Math.min(budget, bytes) / Math.ceil(cost)));
+    },
+    delay(rows = 1) {
+      const bytes = rows * Math.ceil(cost);
+      if (bytes <= Math.min(rate - reserved, cap - spent - reserved)) {
+        return Math.min(2_147_483_647, Math.ceil((bytes - available()) * 1000 / rate));
+      }
     },
     reserve(project: string, keys: readonly string[], distances: readonly number[]) {
       const name = token(project, keys), pass = epoch, estimate = keys.length * Math.ceil(cost);
-      const request: Reservation = { keys: new Map(keys.map((key, i) => [key, bucket(distances[i]!)])) };
+      const request: Reservation = { estimate, keys: new Map(keys.map((key, i) => [key, bucket(distances[i]!)])) };
       requests.set(name, request);
+      credit = available() - estimate;
       reserved += estimate;
       return (completed: boolean, estimated?: number) => {
         if (epoch !== pass || !requests.delete(name)) return;
+        available();
         reserved -= estimate;
         const bytes = request.bytes ?? (estimated || estimate);
         spent += bytes;
+        credit += estimate - bytes;
+        if (request.bytes === undefined) estimatedBytes += bytes;
         if (request.bytes !== undefined) measured += request.bytes;
         if (!completed) { failures++; return; }
         if (!request.cut) return;

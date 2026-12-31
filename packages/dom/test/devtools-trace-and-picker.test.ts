@@ -933,7 +933,7 @@ describe("Passive observation invariant & Vite DevTools Kit read-only adapter (Â
       warming: [{
         view: "issueDetail", mode: "observe", reason: "low adoption or high cost",
         limit: 64, proposed: 32, hits: 2, visits: 3, hovers: 10, conversions: 2,
-        payloadBytes: 300, reserved: 0, bytesPerRow: 100, remainingBytes: 1000,
+        payloadBytes: 300, estimatedBytes: 100, reserved: 0, bytesPerRow: 100, remainingBytes: 1000,
         buckets: { near: { samples: 12, used: 2 } },
       }],
       atomicOperations: [{
@@ -947,6 +947,7 @@ describe("Passive observation invariant & Vite DevTools Kit read-only adapter (Â
       const policy = root.querySelector("[data-uivm-warming]")!;
       expect(policy.textContent).toContain("low adoption or high cost");
       expect(policy.textContent).toContain("suggested 32");
+      expect(policy.textContent).toContain("Estimated payload");
       root.querySelector<HTMLButtonElement>('[data-uivm-devtools-tab="state"]')!.click();
       const ops = root.querySelector("[data-uivm-atomic-operations]")!;
       expect(ops.textContent).toContain("uncertain");

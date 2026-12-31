@@ -250,6 +250,63 @@ describe("atomic integer operations", () => {
     } finally { client.dispose(); follower.close(); leader.close(); await h.dispose(); }
   });
 
+  it("keeps an optimistic value when a duplicate acknowledgement overtakes its inclusion frame", async () => {
+    const h = fixture();
+    try {
+      const page = h.client.mount(all);
+      await h.flush();
+      const send = h.transport.server.send.bind(h.transport.server);
+      const held: Parameters<typeof send>[0][] = [];
+      const outgoing = vi.spyOn(h.transport.client, "send");
+      let lose = true;
+      vi.spyOn(h.transport.server, "send").mockImplementation(message => {
+        if (message.type === "frame" && message.frame.atomicOperationId) held.push(message);
+        else if (lose && message.type === "frame" && message.frame.cutId === "@ack") lose = false;
+        else send(message);
+      });
+      const tx = h.client.tx.atomic(counters, "a", { count: atomic.add(1) });
+      await h.flush();
+      expect(held).toHaveLength(1);
+      // Turn over the fast ack cache without adding client-side optimistic edits.
+      const request = outgoing.mock.calls.find(([m]) => m.type === "mutateBatch")![0];
+      for (let i = 0; i < 512; i++) {
+        const edit = structuredClone(request) as any;
+        edit.clientSeq += i + 1;
+        edit.ops[0].key = edit.ops[0].row.operationId = Date.now() + ":" + crypto.randomUUID();
+        edit.ops[0].row.steps[0].key = "b";
+        h.transport.client.send(edit);
+      }
+      await h.flush();
+      await vi.waitFor(() => expect(held).toHaveLength(513), { timeout: 4500 });
+      expect(page.value("a")?.count).toBe(6);
+      await tx.retry();
+      expect(page.value("a")?.count).toBe(6);
+      for (const frame of held) send(frame);
+      await h.flush();
+      expect(page.value("a")?.count).toBe(6);
+      expect(page.rows.get("a")?.waiting).toBe(false);
+    } finally { await h.dispose(); }
+  });
+
+  it("does not report a committed deletion as rejected if its row can no longer be authorized", async () => {
+    const h = createMemoryHarness({ tables: db, views: [all], initialData, server: {
+      authorize: ({ op, row }) => op !== "delete" || (row as Counter | undefined)?.cost === 10,
+    } });
+    try {
+      const page = h.client.mount(all);
+      await h.flush();
+      const tx = h.client.tx.batch(b => {
+        b.atomic(counters, "a", { count: atomic.add(1) });
+        b.delete(counters, "b");
+      });
+      await tx;
+      await expect(tx.retry!().settled).rejects.toThrow();
+      expect(h.client.inspect().atomicOperations[0]?.state).toBe("uncertain");
+      expect(page.value("a")?.count).toBe(6);
+      expect(page.value("b")).toBeUndefined();
+    } finally { await h.dispose(); }
+  });
+
   it("resolves a lost acknowledgement by replaying the same operation with no mounted rows", async () => {
     const h = fixture();
     try {
@@ -446,6 +503,59 @@ describe("atomic integer operations", () => {
       } finally { await next.dispose(); }
     } finally { await h.dispose(); sqlite.close(); }
   });
+
+  it.each(["before commit", "after commit", "after broadcast"])(
+    "recovers the same mixed intent after a SQLite restart %s", async point => {
+      const sqlite = new DatabaseSync(":memory:");
+      const adapter = () => createSqlitePersistence(sqlite, { counters: { columns: [
+        { prop: "id", primary: true }, { prop: "count", sqlType: "INTEGER" },
+        { prop: "cost", sqlType: "INTEGER" }, { prop: "version", sqlType: "INTEGER" },
+      ] } }, { autoMigrate: true });
+      const first = adapter();
+      first.seedIfEmpty(initialData);
+      const start = (persistence: ReturnType<typeof adapter>) => createMemoryHarness({
+        tables: db, views: [all], initialData: persistence.loadInitial(), server: { persistence },
+      });
+      const h = start(first);
+      try {
+        const page = h.client.mount(all);
+        await h.flush();
+        const sent = vi.spyOn(h.transport.client, "send");
+        const commit = first.atomic!.commit.bind(first.atomic);
+        vi.spyOn(first.atomic!, "commit").mockImplementation((receipt, changes) => {
+          if (point === "before commit") throw new Error("interrupted before commit");
+          const outcome = commit(receipt, changes);
+          if (point === "after commit") throw new Error("interrupted before publication");
+          return outcome;
+        });
+        const send = h.transport.server.send.bind(h.transport.server);
+        vi.spyOn(h.transport.server, "send").mockImplementation(message => {
+          if (message.type !== "frame" || message.frame.cutId !== "@ack") send(message);
+        });
+        const tx = h.client.tx.batch(b => {
+          b.atomic(counters, "a", { count: atomic.add(-1) });
+          b.insert(counters, { id: "split", count: 1, cost: 7 });
+        });
+        const pending = tx.settled.catch(() => {});
+        await h.flush();
+        expect(page.value("a")?.count).toBe(point === "after broadcast" ? 4 : 5);
+        expect(first.atomic!.read("counters", "a")?.count).toBe(point === "before commit" ? 5 : 4);
+        const original = sent.mock.calls.find(([m]) => m.type === "mutateBatch")![0];
+        await h.dispose();
+        await pending;
+        const next = start(adapter());
+        try {
+          const live = next.client.mount(all);
+          await next.flush();
+          next.transport.client.send(original);
+          await next.flush();
+          expect(live.value("a")).toMatchObject({ count: 4, version: 2 });
+          expect(live.value("split")).toMatchObject({ count: 1, version: 1 });
+          expect(sqlite.prepare("SELECT * FROM __uivm_atomic_v1").all()).toHaveLength(1);
+        } finally { await next.dispose(); }
+      } finally { await h.dispose(); sqlite.close(); }
+    },
+  );
 
   it("rechecks authorized SQLite rows under the write lock and preserves independent changes", async () => {
     const sqlite = new DatabaseSync(":memory:");

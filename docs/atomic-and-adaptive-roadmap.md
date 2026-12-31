@@ -11,6 +11,17 @@
 
 Start the demand instrumentation and projection compatibility tests in parallel with the counter fixture. Keep the scheduler independent of the mutation protocol. Composition can ship before lifecycle integration if it passes its own correctness tests. Run adaptive decisions in observation mode until both read paths report trustworthy outcomes.
 
+## Implementation status on main
+
+| Area | Available now | Rollout limit |
+| --- | --- | --- |
+| Atomic writes | Single-row additions and [mixed transactions](atomic-mutations.md#split-a-counter-into-two-rows), retry receipts, transition checks and recovery tests for SQLite | One live authority. Ordinary edits must use distinct rows. No offline replay. |
+| Component demand | [Solid and h ownership](component-demand.md), priority changes, cancellation, shared visibility and exact foreground reuse | Opt in and supply a ref for viewport state. Overlapping critical scopes share priority until readiness or final release. |
+| Composition | [Read-only previews, column aliases and first-frame complements](projection-composition.md) with measured offer costs | Public direct columns on one table with a shared confirmed snapshot. Exact subscriptions still establish membership. |
+| Adaptive warming | [Observation and automatic policies](navigation-warming.md#tune-speculative-detail-loading), distance ranking, lookahead, measured batch sizes, byte reservations, cancellation and rate limits | Pulse keeps fixed ordering. The scheduler caps concurrency. Predicted bytes cannot enforce a strict response limit. |
+
+The sections below describe the design and acceptance criteria. Keep the deferred guarantees separate from current API support.
+
 ## 1. Make increments reliable first
 
 The existing ordered mutation path and recent acknowledgement cache in [server.ts](../packages/planner/src/server.ts) can coordinate one process. A retry after cache eviction or a restart needs a durable record of the original outcome. Existing `tx.batch` groups edits, but sending two replacements computed from the same old value can still lose a click.

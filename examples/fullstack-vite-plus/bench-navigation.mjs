@@ -73,18 +73,34 @@ async function sample(browser, url, mode) {
     page.setDefaultTimeout(12000);
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Network.enable");
-    let bytes = 0;
+    let bytes = 0, apiRequests = 0, requestBodyBytes = 0;
+    cdp.on("Network.requestWillBeSent", ({ type, request }) => {
+      if (type !== "Fetch" && type !== "XHR") return;
+      apiRequests++;
+      if (request.postData) requestBodyBytes += Buffer.byteLength(request.postData);
+    });
+    // Sample outside the click-to-ready window. Sampling every frame would
+    // distort the measurement by running the inspector in the render path.
+    let peakParkedBytes = 0;
+    const sampleCache = async () => {
+      const metrics = await page.evaluate(() => window.pulseMetrics());
+      peakParkedBytes = Math.max(peakParkedBytes, metrics.parkedBytes);
+      return metrics;
+    };
     cdp.on("Network.eventSourceMessageReceived", e => { bytes += Buffer.byteLength(e.data); });
     await page.addInitScript(mode => sessionStorage.setItem("pulse:comparison", mode), mode);
     await page.goto(new URL("/projects/p-core/issues", url).href, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => window.pulseCuts && document.querySelector("[data-open-issue]"));
     if (!early) await page.waitForFunction(() => window.pulseConfirmed());
+    await sampleCache();
     const initialBytes = bytes;
+    const initialRequests = apiRequests;
     const first = await measureClick(page, page.locator("[data-open-issue]").first());
     await page.waitForTimeout(delay + 300);
     first.sseBytes = bytes;
     first.afterListBytes = bytes - initialBytes;
     if (steps && stepWait) await page.waitForTimeout(stepWait);
+    await sampleCache();
     const cutsBefore = await page.evaluate(() => window.pulseCuts());
     const repeat = [];
     const heapBefore = steps ? await retainedHeap(cdp) : undefined;
@@ -93,9 +109,14 @@ async function sample(browser, url, mode) {
       await page.locator("[data-issue-stepper]").waitFor();
       if (await arrows[direction].isDisabled()) direction = 1 - direction;
       repeat.push(await measureClick(page, arrows[direction]));
+      await sampleCache();
     }
     if (steps) await page.waitForTimeout(delay + 300);
-    const resources = await page.evaluate(() => window.pulseMetrics());
+    const resources = await sampleCache();
+    resources.peakSampledParkedBytes = peakParkedBytes;
+    resources.apiRequests = apiRequests;
+    resources.requestsAfterList = apiRequests - initialRequests;
+    resources.requestBodyBytes = requestBodyBytes;
     resources.sessionSseBytes = bytes;
     if (steps) {
       resources.activeCutsDelta = resources.activeCuts - cutsBefore;
@@ -147,6 +168,7 @@ try {
         console.log(mode, result.first, result.resources);
       }
     }
+    if (process.env.REPORT_JSON === "1") console.log("RESULT " + JSON.stringify({ delay, steps, rounds, samples }));
     report("List to detail", runs => runs.map(r => r.first));
     if (steps) report("Stepper navigation", runs => runs.flatMap(r => r.repeat));
     report("Session resources after navigation", runs => runs.map(r => r.resources));

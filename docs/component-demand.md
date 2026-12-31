@@ -30,6 +30,8 @@ The factory also accepts a client accessor. Changing the client or query paramet
 | Tab becomes hidden | The scheduler pauses further speculative dispatch by default. Critical work and explicit priority dependencies can continue. |
 | Last hook unmounts | The hook releases its interest. Existing `parkMs`, `maxParked` and client cache budgets control retention. Use `parkMs: 0` to dispose immediately. |
 
+If a navigation is cancelled before the first frame, a component that still needs the read immediately resumes its viewport priority. Overlapping critical scopes keep the pending read critical until the last scope ends or the data arrives. A session reset retires the old navigation scopes and visibility bindings. When a surviving hook switches parameters or clients, it starts observing its element again.
+
 Viewport tracking changes scheduling priority. It keeps the underlying subscription live so scrolling away cannot invalidate an editor or interrupt a pending write. An in-flight response can finish after the tab hides. The observer is shared per document and disconnected when its last element leaves. SSR creates no viewport observers. Browsers without IntersectionObserver treat a mounted card as visible.
 
 ## HTML-shaped TypeScript
@@ -49,6 +51,8 @@ function IssueCard(issueId: string) {
 
 ## Explicit requests
 
+An eager request for an identical foreground read returns a `promoted` handle, even while the mount is waiting for its first frame. Releasing the handle leaves the component's subscription intact. Use the component's readiness signal to tell when the data arrives.
+
 ```ts
 const interest = client.demand(issueDetail, { issueId }, { reason: "viewport" })
 interest.setPriority("user-visible")
@@ -56,4 +60,4 @@ interest.setPriority("background")
 interest.release()
 ```
 
-`setPriority` can raise or lower this request. `promote` only raises it. Other owners keep their priority and deadlines. In DevTools, open **Queries → Execution → Demand** to check the winning priority and number of visible owners. The scheduler records promotions, demotions and suspensions for explicit requests. See [navigation warming](navigation-warming.md) for budgets, shared batches and adjacent reads.
+`setPriority` can raise or lower this request. `promote` only raises it. Other owners keep their priority and deadlines. In DevTools, open **Queries → Execution → Demand** to check the winning priority, its reason and the number of visible owners. For example, `critical · pending destination · 0/2 visible` means navigation still needs that read even though both components are offscreen. The scheduler records promotions, demotions and suspensions for explicit requests. See [navigation warming](navigation-warming.md) for budgets, shared batches and adjacent reads.

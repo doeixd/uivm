@@ -160,7 +160,10 @@ export async function runAtomic(wire: AtomicWire, authority: string | undefined,
     }
     if (closed()) throw invalid("@atomic", "", "Closed authority");
     if (prior) {
-      if (rejection === "unauthorized" || rejection === "missing") fail(rejection, failedTarget);
+      // A target may have been deleted by this very transaction. A failed
+      // access check today cannot establish that the original write failed.
+      if (rejection === "unauthorized" || rejection === "missing")
+        throw new Error("Cannot verify atomic outcome with current access");
       fail(prior.rejection, prior.failedTarget);
       return "duplicate";
     }
