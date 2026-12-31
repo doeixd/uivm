@@ -671,29 +671,22 @@ describe("Codex demo fixes regression suite (Pulse UI, SQLite, Cloudflare Worker
     expect(proxy499.status).toBe(499);
   });
 
-  it("6. P1: Narrowed detail neighbor prefetch ([-1, 1]) and cross-project ownership enforcement on IssueDetailPage", async () => {
-    const env = setupApp("/projects/p-core/issues/solid-5792");
+  it("6. P1: Three neighbors on either side and cross-project ownership enforcement on IssueDetailPage", async () => {
+    const env = setupApp("/projects/p-core/issues/solid-5791");
     await env.transport.idle();
-    await wait(50);
+    await wait(100);
     flush();
 
-    // Count distinct issueDetail subscriptions opened on idle detail page load:
-    // current issue + [-1, +1] = at most 3 total (down from 33!).
-    const detailSubIds = new Set(
-      env.transport.sentByClient
-        .filter((m): m is Extract<ClientMessage, { type: "subscribe" }> =>
-          m.type === "subscribe" && m.view === "issueDetail",
-        )
-        .map((m) => {
-          const entry = Object.entries(m.params).find(
-            ([k]) => k === "issueId" || k.endsWith(".issueId"),
-          );
-          const vals = entry?.[1] as readonly unknown[] | undefined;
-          return String(vals?.[0] ?? "");
-        }),
+    const subscriptions = env.transport.sentByClient.filter(
+      (m): m is Extract<ClientMessage, { type: "subscribe" }> =>
+        m.type === "subscribe" && m.view === "issueDetail",
     );
-    expect(detailSubIds.size).toBeLessThanOrEqual(3);
-    expect(detailSubIds.has("solid-5792")).toBe(true);
+    const neighbors = subscriptions.filter(m => !Object.values(m.params).some(v => v.includes("solid-5791")));
+    expect(subscriptions).toHaveLength(7);
+    expect(neighbors).toHaveLength(6);
+    expect(neighbors.every(m => m.priority === "user-visible")).toBe(true);
+    expect(neighbors.map(m => Object.values(m.params).flat().find(id => String(id).startsWith("solid-"))))
+      .toEqual(["solid-5792", "solid-5790", "solid-5796", "solid-5789", "solid-5798", "solid-5786"]);
 
     // The mounted p-core list contains this key. A p-ssr deep link must never reuse it.
     env.transport.holdServerFrames = true;

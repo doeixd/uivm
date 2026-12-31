@@ -31,6 +31,7 @@ export interface WarmPolicy {
     readonly viewport?: { readonly settleMs: number };
     readonly touch?: { readonly visible: number; readonly settleMs: number };
     readonly adjacent?: {
+      readonly priority?: WarmRequest["priority"];
       readonly before: number;
       readonly after: number;
       readonly extraInDirection?: number;
@@ -130,17 +131,18 @@ export function evaluateWarmPolicy(policy: WarmPolicy, input: WarmPolicyInput): 
   const adjacent = policy.detail?.adjacent;
   const at = active === undefined ? -1 : input.activeIndex ?? order.indexOf(active);
   if (at >= 0 && (adjacent || policy.adjacent)) {
+    const priority = adjacent?.priority ?? "background";
     const before = count(adjacent?.before ?? policy.adjacent);
     const after = count(adjacent?.after ?? policy.adjacent);
     if (direction && !due(direction.since + count(adjacent?.decayMs, 2500))) {
       const extent = (direction.delta === 1 ? after : before) + count(adjacent?.extraInDirection);
       for (let i = 1; i <= Math.min(extent, max, order.length); i++) {
-        add(order[at + direction.delta * i], "predicted", i === 1 ? "user-visible" : "background");
+        add(order[at + direction.delta * i], "predicted", i === 1 ? "user-visible" : priority);
       }
     }
     for (let i = 1; i <= Math.min(Math.max(before, after), max, order.length); i++) {
-      if (i <= before) add(order[at - i], "adjacent", "background");
-      if (i <= after) add(order[at + i], "adjacent", "background");
+      if (i <= before) add(order[at - i], "adjacent", priority);
+      if (i <= after) add(order[at + i], "adjacent", priority);
     }
   }
   const viewport = policy.detail?.viewport;

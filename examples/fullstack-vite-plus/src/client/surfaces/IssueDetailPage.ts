@@ -335,18 +335,12 @@ export const IssueDetailPage = defineSurface(
       nav.active(ids[index]);
     });
 
-    const promoteStepperNeighbor = (direction: -1 | 1, immediate: boolean) => {
+    const stepperIntent = (direction: -1 | 1, kind: "hover" | "focus", entering: boolean) => {
       const pos = getSiblingPosition();
       const targetId = direction === -1 ? pos.prevId : pos.nextId;
       if (!targetId || !pos.projectId) return;
-      nav.intent(targetId, immediate ? "focus" : "hover");
-    };
-
-    const cancelStepperNeighbor = (direction: -1 | 1) => {
-      const pos = getSiblingPosition();
-      const targetId = direction === -1 ? pos.prevId : pos.nextId;
-      if (!targetId || !pos.projectId) return;
-      nav.cancelIntent(targetId);
+      if (entering) nav.intent(targetId, kind);
+      else nav.cancelIntent(targetId, kind);
     };
 
     const stepperPosition = () => h.span({
@@ -377,6 +371,37 @@ export const IssueDetailPage = defineSurface(
         );
       }
     };
+
+    const stepperButton = (direction: -1 | 1) => {
+      const prev = direction === -1;
+      return h.button({
+        type: "button",
+        class: "stepper-btn",
+        ...(prev ? { "data-prev-issue": "true" } : { "data-next-issue": "true" }),
+        "aria-label": prev ? "Previous issue" : "Next issue",
+        title: prev ? "Previous issue (k — hold to scan)" : "Next issue (j — hold to scan)",
+        disabled: () => !(prev ? getSiblingPosition().prevId : getSiblingPosition().nextId),
+        onPointerEnter: (e) => {
+          if (e.pointerType === "mouse") stepperIntent(direction, "hover", true);
+        },
+        onPointerLeave: (e) => {
+          if (e.pointerType === "mouse") stepperIntent(direction, "hover", false);
+        },
+        onFocus: () => stepperIntent(direction, "focus", true),
+        onBlur: () => stepperIntent(direction, "focus", false),
+        onClick: () => stepSibling(direction),
+      }, ChevronLeftIcon(12));
+    };
+    const renderStepper = () => h.show(
+      () => {
+        const pos = getSiblingPosition();
+        return pos.total > 1 && pos.index >= 0;
+      },
+      () => h.div(
+        { class: "detail-stepper", "data-issue-stepper": "true" },
+        stepperButton(-1), stepperPosition(), stepperButton(1),
+      ),
+    );
 
     const scopedCommentDraft = Object.assign(
       () => {
@@ -507,55 +532,7 @@ export const IssueDetailPage = defineSurface(
         ),
         h.span({ class: "crumb-sep" }, "/"),
         h.span({ class: "issue-key" }, () => summary().key),
-        h.show(
-          () => {
-            const pos = getSiblingPosition();
-            return pos.total > 1 && pos.index >= 0;
-          },
-          () =>
-            h.div(
-              { class: "detail-stepper", "data-issue-stepper": "true" },
-              h.button(
-                {
-                  type: "button",
-                  class: "stepper-btn",
-                  "data-prev-issue": "true",
-                  "aria-label": "Previous issue",
-                  disabled: () => !getSiblingPosition().prevId,
-                  onPointerEnter: (pe) => {
-                    if (pe.pointerType === "mouse") promoteStepperNeighbor(-1, false);
-                  },
-                  onPointerLeave: (pe) => {
-                    if (pe.pointerType === "mouse") cancelStepperNeighbor(-1);
-                  },
-                  onFocus: () => promoteStepperNeighbor(-1, true),
-                  onBlur: () => cancelStepperNeighbor(-1),
-                  onClick: () => stepSibling(-1),
-                },
-                ChevronLeftIcon(12),
-              ),
-              stepperPosition(),
-              h.button(
-                {
-                  type: "button",
-                  class: "stepper-btn",
-                  "data-next-issue": "true",
-                  "aria-label": "Next issue",
-                  disabled: () => !getSiblingPosition().nextId,
-                  onPointerEnter: (pe) => {
-                    if (pe.pointerType === "mouse") promoteStepperNeighbor(1, false);
-                  },
-                  onPointerLeave: (pe) => {
-                    if (pe.pointerType === "mouse") cancelStepperNeighbor(1);
-                  },
-                  onFocus: () => promoteStepperNeighbor(1, true),
-                  onBlur: () => cancelStepperNeighbor(1),
-                  onClick: () => stepSibling(1),
-                },
-                ChevronLeftIcon(12),
-              ),
-            ),
-        ),
+        renderStepper(),
         h.span(
           { class: "sync-tag breadcrumb-sync" },
           h.span({ class: "sync-dot waiting" }),
@@ -628,57 +605,7 @@ export const IssueDetailPage = defineSurface(
             ),
             h.span({ class: "crumb-sep" }, "/"),
             h.span({ class: "issue-key" }, () => issue().key),
-            h.show(
-              () => {
-                const pos = getSiblingPosition();
-                return pos.total > 1 && pos.index >= 0;
-              },
-              () =>
-                h.div(
-                  { class: "detail-stepper", "data-issue-stepper": "true" },
-                  h.button(
-                    {
-                      type: "button",
-                      class: "stepper-btn",
-                      "data-prev-issue": "true",
-                      "aria-label": "Previous issue",
-                      title: "Previous issue (k — hold to scan)",
-                      disabled: () => !getSiblingPosition().prevId,
-                      onPointerEnter: (pe) => {
-                        if (pe.pointerType === "mouse") promoteStepperNeighbor(-1, false);
-                      },
-                      onPointerLeave: (pe) => {
-                        if (pe.pointerType === "mouse") cancelStepperNeighbor(-1);
-                      },
-                      onFocus: () => promoteStepperNeighbor(-1, true),
-                      onBlur: () => cancelStepperNeighbor(-1),
-                      onClick: () => stepSibling(-1),
-                    },
-                    ChevronLeftIcon(12),
-                  ),
-                  stepperPosition(),
-                  h.button(
-                    {
-                      type: "button",
-                      class: "stepper-btn",
-                      "data-next-issue": "true",
-                      "aria-label": "Next issue",
-                      title: "Next issue (j — hold to scan)",
-                      disabled: () => !getSiblingPosition().nextId,
-                      onPointerEnter: (pe) => {
-                        if (pe.pointerType === "mouse") promoteStepperNeighbor(1, false);
-                      },
-                      onPointerLeave: (pe) => {
-                        if (pe.pointerType === "mouse") cancelStepperNeighbor(1);
-                      },
-                      onFocus: () => promoteStepperNeighbor(1, true),
-                      onBlur: () => cancelStepperNeighbor(1),
-                      onClick: () => stepSibling(1),
-                    },
-                    ChevronLeftIcon(12),
-                  ),
-                ),
-            ),
+            renderStepper(),
             h.span(
               { class: "sync-tag breadcrumb-sync" },
               h.span({

@@ -527,10 +527,17 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     const nextBtn = env.container.querySelector("[data-next-issue]") as HTMLButtonElement;
     expect(nextBtn).toBeTruthy();
 
-    // Hover next stepper button -> promotes next issue at user-visible
+    // Hover signals immediate intent, even if the neighbor is already warm.
+    const hasIntent = (kind: "focus" | "hover") => env.client.inspect().listDetails?.bindings
+      .some(binding => binding.leases.some(lease => lease.reasons.includes(kind)));
     nextBtn.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
-    await wait(60);
+    expect(hasIntent("hover")).toBe(true);
+    nextBtn.dispatchEvent(new FocusEvent("focus"));
+    nextBtn.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+    expect(hasIntent("hover")).toBe(false);
+    expect(hasIntent("focus")).toBe(true);
     await env.transport.idle();
+    expect(getDetailSubMessagesFor(nextFilteredId!)).toHaveLength(1);
 
     // Step forward with `j` from Issue 1 -> Issue 2
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));

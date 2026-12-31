@@ -9,7 +9,6 @@ const detail = {
   hover: { dwellMs: 50 },
   focus: true,
   touch: { visible: 6, settleMs: 350 },
-  adjacent: { before: 1, after: 1, extraInDirection: 2, decayMs: 2500 },
 };
 const budget = { concurrent: 2, maxDetailLeases: 6, respectSaveData: true, pauseWhenHidden: true };
 const common = {
@@ -33,6 +32,14 @@ export const issueNavigation = defineListDetail({
 
 // Once on detail, the live sibling index supplies the same header projection.
 export const siblingNavigation = defineListDetail({
-  ...common, list: projectIssueIndexView, warm: warm && defineWarmPolicy({ detail, budget }),
+  ...common, list: projectIssueIndexView,
+  warm: warm && defineWarmPolicy({
+    detail: {
+      ...detail,
+      hover: { dwellMs: 0 },
+      adjacent: { before: 3, after: 3, priority: "user-visible" },
+    },
+    budget,
+  }),
 });
 export type IssuePreview = PreviewOf<typeof issueNavigation>;
