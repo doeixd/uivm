@@ -30,6 +30,9 @@ export const issueNavigation = defineListDetail({
   }),
 });
 
+// The app shell supplies the available projects. Index rows supply all issue IDs.
+export const detailSweep = { maxRows: 400, batchSize: 24, settleMs: 1500, ttlMs: 30 * 60_000 };
+
 // Once on detail, the live sibling index supplies the same header projection.
 export const siblingNavigation = defineListDetail({
   ...common, list: projectIssueIndexView,
@@ -40,6 +43,7 @@ export const siblingNavigation = defineListDetail({
       adjacent: { before: 3, after: 3, priority: "user-visible" },
     },
     budget,
+    retain: { ttlMs: detailSweep.ttlMs },
   }),
 });
 export type IssuePreview = PreviewOf<typeof issueNavigation>;

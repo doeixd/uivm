@@ -12,6 +12,14 @@ Pulse is an issue tracker built with [UIVM](../../README.md), Solid 2, Vite+, Dr
 
 The hosted demo uses a shared database. Use a local copy for the write experiments below.
 
+### What loads while you read an issue
+
+Open a middle issue and watch the Scheduler in DevTools. The three neighbors in each direction get user-visible priority. After 1.5 seconds on the same issue and once nearby reads settle, Pulse uses idle time to fetch the remaining threads in order of distance. It finishes the current project before following the sidebar to other projects. A filtered stepper follows the filter, while background discovery uses the full project index.
+
+Each idle request carries up to 24 issue IDs from one project. Opening a warmed issue displays its fields and its own comments immediately while the exact subscription confirms them. Changing routes cancels outstanding sweep work. Completed batches stay available for up to 30 minutes, subject to cache eviction.
+
+Tune [the batch and row limits](src/shared/issue-navigation.ts) and [the project limit](src/shared/routes.ts) to fit your data. Pulse allows 400 additional issues across up to three projects per pass. The scheduler pauses idle reads for hidden tabs, data saver, and foreground work. A row limit cannot bound the size of a single comment thread.
+
 ## Run locally
 
 Use Node.js 24 or later and npm. Run the first four commands from the directory where you want to clone the repository. Pulse links to `../../packages/uivm`, so build the workspace before installing the example.

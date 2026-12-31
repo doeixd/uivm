@@ -71,6 +71,12 @@ const targets = [
     maxGzipKb: 11.25,
   },
   {
+    name: "@doeixd/uivm/warming (own code)",
+    entry: fromRoot("packages/uivm/dist/warming.js"),
+    external: [],
+    maxGzipKb: 2.5,
+  },
+  {
     name: "@doeixd/uivm/solid (own code)",
     entry: fromRoot("packages/dom/dist/solid.js"),
     external: [/^solid-js(\/.*)?$/, /^effect(\/.*)?$/],

@@ -1,4 +1,6 @@
 import { untrack } from "solid-js";
+import { bindDetailSweep } from "@doeixd/uivm/warming";
+import { detailSweep, siblingNavigation } from "../shared/issue-navigation.js";
 import type { IvmClient, PreloadHandle } from "@doeixd/uivm/client";
 import { pulseHierarchy, pulseRoutes } from "../shared/routes.js";
 import type { PulseRouter } from "./services.js";
@@ -66,6 +68,9 @@ export const pulseScheduler = {
 /** Warm the next route layer without making its data a route dependency.
  * Keep ownership above the outlet so switching surfaces can adopt in-flight reads. */
 export function workspaceWarming(client: IvmClient, router: PulseRouter, projects: () => readonly string[]) {
+  const sweep = siblingNavigation.warm && bindDetailSweep(client, siblingNavigation, {
+    ...detailSweep, maxScopes: projectLimit,
+  });
   // Retain only an expiry after completion. A handle captures its live runtime.
   const jobs = new Map<string, PreloadHandle | number>();
   const ttlMs = 120_000;
@@ -74,7 +79,10 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
   function update() {
     const match = router.current();
     const ids = projects().slice(0, projectLimit);
-    if (disposed || timer || match.notFound) return;
+    if (disposed) return;
+    if (sweep) sweep.update(match.id === "issueDetail" ? match.params.projectId ?? "" : "",
+      match.params.issueId ?? "", ids);
+    if (timer || match.notFound) return;
     const required = new Set(match.chain.flatMap(layer => layer.route.views ?? []).map(view => view.name));
     const current = match.chain.some(layer => layer.route.path.includes(":projectId")) ? match.params.projectId : undefined;
     const wanted = new Set<string>();
@@ -131,11 +139,12 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
   return {
     update,
     clear({ cooldownMs }: { cooldownMs: number }) {
+      if (sweep) sweep.clear({ cooldownMs });
       clearTimeout(timer);
       timer = setTimeout(() => { timer = undefined; update(); }, cooldownMs);
       cancel();
     },
-    dispose() { disposed = true; clearTimeout(timer); cancel(); },
+    dispose() { disposed = true; clearTimeout(timer); cancel(); if (sweep) sweep.dispose(); },
   };
 }
 

@@ -182,6 +182,52 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     env.transport.flushAll();
   };
 
+  it("warms outward, then other projects in batches and opens an editable thread before its response", async () => {
+    const env = setup("/projects/p-compiler/issues");
+    await waitFor(() => env.container.querySelectorAll("[data-issue-row]").length === 10);
+    const rows = [...env.container.querySelectorAll<HTMLElement>("[data-issue-row]")];
+    const ids = rows.map(row => row.dataset.issueRow!);
+    rows[4]!.click();
+    const reads = () => subscriptions(env, "issueDetail");
+    const requested = (sub: ReturnType<typeof reads>[number]) =>
+      Object.entries(sub.params).find(([name]) => name.endsWith(".issueId"))![1];
+    await waitFor(() => reads().length >= 7);
+    expect(new Set(reads().flatMap(requested))).toEqual(new Set(ids.slice(1, 8)));
+    expect(reads().filter(sub => sub.priority === "user-visible")).toHaveLength(6);
+    await waitFor(() => reads().length >= 8, 5000);
+    expect(requested(reads()[7]!)).toEqual([ids[0], ids[8], ids[9]]);
+    expect(reads()[7]!.priority).toBe("idle");
+    await waitFor(() => env.client.inspect().activeCuts.filter(c =>
+      c.view === "issueDetail" && c.freshness === "live").reduce((n, c) => n + c.confirmedRows, 0) >= 361, 12000);
+    expect(reads().length).toBeLessThan(30);
+    expect(reads().every(sub => requested(sub).length <= 24)).toBe(true);
+    env.transport.holdServerFrames = true;
+    env.router.navigate("issueDetail", { projectId: "p-core", issueId: "solid-5798" });
+    await waitFor(() => env.container.querySelectorAll("[data-comment-id]").length === 2 &&
+      env.container.querySelector<HTMLTextAreaElement>("[data-detail-title]")?.readOnly === false);
+    release(env);
+  }, 20_000);
+
+  it("keeps the sweep behind delayed neighbors and cancels an in-flight batch when leaving detail", async () => {
+    const env = setup("/projects/p-core/issues/solid-5791",
+      msg => holdWarm(msg) && msg.type === "frame" && msg.frame.cutId.includes("issueDetail"));
+    const batches = () => subscriptions(env, "issueDetail").filter(sub => sub.priority === "idle");
+    await waitFor(() => subscriptions(env, "issueDetail").filter(sub => sub.priority === "user-visible").length === 2);
+    await wait(2000);
+    expect(batches()).toHaveLength(0);
+    env.transport.holdPredicate = msg => msg.type === "frame" && batches().some(sub => sub.cutId === msg.frame.cutId);
+    env.transport.flushAll();
+    await waitFor(() => batches().length === 1 && env.transport.heldServerFrames.length > 0);
+    expect(subscriptions(env, "issueDetail").filter(sub => sub.priority === "user-visible")).toHaveLength(6);
+    const batch = batches()[0]!;
+    env.router.navigate("issues", { projectId: "p-core" });
+    await waitFor(() => env.transport.sentByClient.some(m => m.type === "unsubscribe" && m.cutId === batch.cutId));
+    release(env);
+    await wait(150);
+    expect(batches()).toHaveLength(1);
+    expect(env.client.inspect().activeCuts.some(c => c.cutId === batch.cutId)).toBe(false);
+  }, 10_000);
+
   it("waits for the measured foreground list even when sidebar projects are live", async () => {
     const env = setup("/", msg => msg.type === "frame" &&
       subscriptions(env, "projectIssues", "p-core").some(sub => sub.cutId === msg.frame.cutId));

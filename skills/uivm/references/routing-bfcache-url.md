@@ -215,6 +215,27 @@ export const clientRouterDef = sharedRouterDef.withSurfaces(
 
 ---
 
+### Warming a scoped list beyond the adjacent rows
+
+For small datasets, install one optional sweep in the browser app shell alongside the usual `bindListDetail` binding. Use a complete, unpaginated index with a string primary key and one scope parameter. Its detail view must select by the same scope and primary key. Direct child includes are supported. The sweep infers the parameter names from both plans.
+
+```ts
+import { bindDetailSweep } from "@doeixd/uivm/warming";
+
+const sweep = bindDetailSweep(client, siblingNavigation, {
+  maxScopes: 3, maxRows: 400, batchSize: 24, settleMs: 1500, ttlMs: 30 * 60_000,
+});
+// Run on route or sidebar membership changes. Pass empty IDs outside detail.
+effect(() => {
+  const match = router.current();
+  sweep.update(match.id === "issueDetail" ? match.params.projectId ?? "" : "",
+    match.params.issueId ?? "", sidebarProjects.values().map(p => p.id));
+});
+onCleanup(() => sweep.dispose());
+```
+
+The active index must be mounted by the page. The sweep reads outward from the active row, then warms the remaining scopes in supplied order. Pass only authorized scope IDs. The limits apply to extra detail keys per pass and include the active project in the scope count. Index reads and nested records can be larger. Use scheduler byte limits and server authorization as well. An exact foreground subscription reconciles the selected thread even when a confirmed batch supplies its initial rows.
+
 ### Restoring data after a reload
 
 Install the optional mirror before mounting any surfaces. Pick a small set of public, JSON-compatible views. Mirror data can include server columns used by the client query even when the UI hides those columns.

@@ -107,6 +107,10 @@
       "types": "./dist/solid-compiler.d.ts",
       "import": "./dist/solid-compiler.js"
     },
+    "./warming": {
+      "types": "./dist/warming.d.ts",
+      "import": "./dist/warming.js"
+    },
     "./persistence": {
       "types": "./dist/persistence.d.ts",
       "import": "./dist/persistence.js"
