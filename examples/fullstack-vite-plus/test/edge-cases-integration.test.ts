@@ -1,13 +1,10 @@
+import { openLiveSse } from "./live-sse.js";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  createSseTransport,
-  type EventSourceLike,
-} from "@doeixd/uivm/client";
 import { activeKeyedListCount, flush, mount } from "@doeixd/uivm/dom";
 import { toNodeHandler } from "@doeixd/uivm/server";
 import { createPulseRuntime, type PulseServerRuntime } from "../src/server/runtime.js";
@@ -56,70 +53,6 @@ afterEach(async () => {
   }
 });
 
-/**
- * Real HTTP EventSource adapter backed by Node `fetch()` against a live TCP
- * HTTP server running `toNodeHandler(runtime.handler)`.
- */
-function createHttpEventSourceCtor(baseUrl: string) {
-  return class HttpEventSource implements EventSourceLike {
-    readonly listeners = new Map<string, Set<(e: any) => void>>();
-    readonly abort = new AbortController();
-    readyState = 0;
-
-    constructor(public readonly url: string) {
-      void this.pump();
-    }
-
-    private async pump() {
-      try {
-        const fullUrl = this.url.startsWith("http") ? this.url : `${baseUrl}${this.url}`;
-        const res = await fetch(fullUrl, { signal: this.abort.signal });
-        this.readyState = 1;
-        this.emit("open", {});
-        const reader = res.body!.getReader();
-        const decoder = new TextDecoder();
-        let buf = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const blocks = buf.split("\n\n");
-          buf = blocks.pop() ?? "";
-          for (const block of blocks) {
-            let id: string | undefined;
-            const dataLines: string[] = [];
-            for (const line of block.split("\n")) {
-              if (line.startsWith("id: ")) id = line.slice(4);
-              else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
-            }
-            if (dataLines.length > 0) {
-              this.emit("message", { data: dataLines.join("\n"), lastEventId: id });
-            }
-          }
-        }
-      } catch {
-        /* aborted or closed */
-      }
-    }
-
-    emit(type: string, event: any) {
-      for (const fn of [...(this.listeners.get(type) ?? [])]) fn(event);
-    }
-    addEventListener(type: string, fn: (e: any) => void) {
-      let set = this.listeners.get(type);
-      if (!set) this.listeners.set(type, (set = new Set()));
-      set.add(fn);
-    }
-    removeEventListener(type: string, fn: (e: any) => void) {
-      this.listeners.get(type)?.delete(fn);
-    }
-    close() {
-      this.readyState = 2;
-      this.abort.abort();
-    }
-  };
-}
-
 async function startLiveHttpRuntime() {
   const dir = mkdtempSync(join(tmpdir(), "pulse-edge-"));
   tempDirs.push(dir);
@@ -149,13 +82,7 @@ function mountLiveClient(
   initialPath: string,
   clientId: string,
 ) {
-  const HttpES = createHttpEventSourceCtor(baseUrl);
-  const sse = createSseTransport({
-    url: `${baseUrl}/api/uivm/events`,
-    controlUrl: `${baseUrl}/api/uivm/control`,
-    eventSourceCtor: HttpES,
-    fetch,
-  });
+  const { sse, closeSse } = openLiveSse(baseUrl);
   const client = pulseDb.createClient({
     transport: sse,
     views: pulseClientRouterDef.views,
@@ -179,8 +106,8 @@ function mountLiveClient(
   document.body.appendChild(rootEl);
   const handle = mount(rootEl, () => createPulseApp(client, router, controls));
 
-  const dispose = () => {
-    sse.close();
+  const dispose = async () => {
+    await closeSse();
     handle.unmount();
     router.dispose();
     client.dispose();
@@ -425,7 +352,7 @@ describe("Pulse full-stack edge-case & integration suite", () => {
     expect(ssrJson.tables["__agg:issueCommentCounts"]).toBeUndefined();
 
     // Teardown verifies zero leaked keyed lists
-    app.dispose();
+    await app.dispose();
     expect(activeKeyedListCount()).toBe(0);
   });
 

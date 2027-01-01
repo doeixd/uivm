@@ -1,3 +1,4 @@
+import { openLiveSse } from "./live-sse.js";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -6,9 +7,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createOfflineTransport,
-  createSseTransport,
   type BroadcastChannelLike,
-  type EventSourceLike,
 } from "@doeixd/uivm/client";
 import { activeKeyedListCount, flush, mount } from "@doeixd/uivm/dom";
 import { toNodeHandler } from "@doeixd/uivm/server";
@@ -52,80 +51,17 @@ afterEach(async () => {
   }
 });
 
-/**
- * Real HTTP EventSource adapter backed by Node `fetch()` against a live TCP
- * HTTP server running `runtime.handleNodeRequest`.
- */
-function createHttpEventSourceCtor(baseUrl: string) {
-  return class HttpEventSource implements EventSourceLike {
-    readonly listeners = new Map<string, Set<(e: any) => void>>();
-    readonly abort = new AbortController();
-    readyState = 0;
-
-    constructor(public readonly url: string) {
-      void this.pump();
-    }
-
-    private async pump() {
-      try {
-        const fullUrl = this.url.startsWith("http") ? this.url : `${baseUrl}${this.url}`;
-        const res = await fetch(fullUrl, { signal: this.abort.signal });
-        this.readyState = 1;
-        this.emit("open", {});
-        const reader = res.body!.getReader();
-        const decoder = new TextDecoder();
-        let buf = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const blocks = buf.split("\n\n");
-          buf = blocks.pop() ?? "";
-          for (const block of blocks) {
-            let id: string | undefined;
-            const dataLines: string[] = [];
-            for (const line of block.split("\n")) {
-              if (line.startsWith("id: ")) id = line.slice(4);
-              else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
-            }
-            if (dataLines.length > 0) {
-              this.emit("message", { data: dataLines.join("\n"), lastEventId: id });
-            }
-          }
-        }
-      } catch {
-        /* aborted or closed */
-      }
-    }
-
-    emit(type: string, event: any) {
-      for (const fn of [...(this.listeners.get(type) ?? [])]) fn(event);
-    }
-    addEventListener(type: string, fn: (e: any) => void) {
-      let set = this.listeners.get(type);
-      if (!set) this.listeners.set(type, (set = new Set()));
-      set.add(fn);
-    }
-    removeEventListener(type: string, fn: (e: any) => void) {
-      this.listeners.get(type)?.delete(fn);
-    }
-    close() {
-      this.readyState = 2;
-      this.abort.abort();
-    }
-  };
-}
-
-async function startLiveHttpRuntime() {
+async function startLiveHttpRuntime(beforeControl?: () => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "pulse-int-"));
   tempDirs.push(dir);
   const dbPath = join(dir, "pulse.db");
   const runtime: PulseServerRuntime = createPulseRuntime({ dbPath });
 
   const nodeHandler = toNodeHandler(runtime.handler);
-  const httpServer = createHttpServer((req, res) =>
-    nodeHandler(req as Parameters<typeof nodeHandler>[0], res),
-  );
+  const httpServer = createHttpServer(async (req, res) => {
+    if (beforeControl && req.url === "/api/uivm/control") await beforeControl();
+    return nodeHandler(req as Parameters<typeof nodeHandler>[0], res);
+  });
 
   await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
   const { port } = httpServer.address() as AddressInfo;
@@ -142,6 +78,31 @@ async function startLiveHttpRuntime() {
 }
 
 describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
+  it("finishes a pending control POST before closing its live SSE transport", async () => {
+    let received = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const { baseUrl } = await startLiveHttpRuntime(() => {
+      received = true;
+      return gate;
+    });
+    const { sse, closeSse } = openLiveSse(baseUrl);
+    try {
+      sse.send({ type: "setPriority", cutId: "teardown", priority: "background" });
+      await waitFor(() => received);
+      expect(received).toBe(true);
+      const closing = closeSse();
+      await Promise.resolve();
+      expect(sse.status).toBe("open");
+      release();
+      await closing;
+      expect(sse.status).toBe("closed");
+    } finally {
+      release();
+      await closeSse();
+    }
+  });
+
   it("serves SSR JSON, live SSE cuts, RBAC role API, and rejects malformed control requests over real TCP HTTP", async () => {
     const { baseUrl, runtime } = await startLiveHttpRuntime();
 
@@ -181,7 +142,6 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
 
   it("synchronizes two independent browser clients in real time over HTTP SSE + BroadcastChannel + Offline Replay", async () => {
     const { baseUrl, dbPath, runtime } = await startLiveHttpRuntime();
-    const HttpES = createHttpEventSourceCtor(baseUrl);
 
     // Shared in-memory BroadcastChannel hub simulating two tabs of the same origin
     const hubs = new Map<string, Set<MockChannel>>();
@@ -214,12 +174,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     }
 
     const makeClientApp = (initialPath: string, tabId: string) => {
-      const sse = createSseTransport({
-        url: `${baseUrl}/api/uivm/events`,
-        controlUrl: `${baseUrl}/api/uivm/control`,
-        eventSourceCtor: HttpES,
-        fetch,
-      });
+      const { sse, closeSse } = openLiveSse(baseUrl);
       const offline = createOfflineTransport(sse);
       const client = pulseDb.createClient({
         transport: offline,
@@ -250,9 +205,9 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
       document.body.appendChild(rootEl);
       const handle = mount(rootEl, () => createPulseApp(client, router, controls));
 
-      cleanups.push(() => {
+      cleanups.push(async () => {
         // Close transport before client.dispose() so post-test teardown doesn't fire stray POSTs after httpServer closes
-        sse.close();
+        await closeSse();
         offline.close();
         handle.unmount();
         router.dispose();
@@ -336,14 +291,8 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
 
   it("creates a new project via h.portal modal on OverviewPage and navigates into it cleanly", async () => {
     const { baseUrl, runtime } = await startLiveHttpRuntime();
-    const HttpES = createHttpEventSourceCtor(baseUrl);
 
-    const sse = createSseTransport({
-      url: `${baseUrl}/api/uivm/events`,
-      controlUrl: `${baseUrl}/api/uivm/control`,
-      eventSourceCtor: HttpES,
-      fetch,
-    });
+    const { sse, closeSse } = openLiveSse(baseUrl);
     const client = pulseDb.createClient({
       transport: sse,
       views: pulseClientRouterDef.views,
@@ -358,8 +307,8 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     const rootEl = document.createElement("div");
     document.body.appendChild(rootEl);
     const handle = mount(rootEl, () => createPulseApp(client, router, controls));
-    cleanups.push(() => {
-      sse.close();
+    cleanups.push(async () => {
+      await closeSse();
       handle.unmount();
       router.dispose();
       client.dispose();
@@ -389,7 +338,7 @@ describe("Pulse full-stack HTTP + SSE + multi-client integration tests", () => {
     expect(runtime.repo.counts().projects).toBe(4);
     expect(rootEl.querySelectorAll("[data-nav-project]").length).toBe(4);
 
-    sse.close();
+    await closeSse();
     handle.unmount();
     expect(activeKeyedListCount()).toBe(0);
   });
