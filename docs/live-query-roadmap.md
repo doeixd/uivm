@@ -23,7 +23,9 @@ The [initial Pulse comparison](navigation-warming.md#pulse-browser-comparison) f
 
 ## Delivery sequence
 
-Use the [Pulse latency plan](pulse-latency-plan.md) for the two-second delay scenarios, parallel workstreams, and rollout criteria. Its milestones reuse the PR numbers below.
+Use the [Pulse latency plan](pulse-latency-plan.md) for the two-second delay scenarios, parallel workstreams, and rollout criteria. The PR numbers below identify shared contracts. Pulse sequences smaller portions of them by user journey.
+
+After the baseline, develop read decisions (11–13), scheduling (12–13) and the single-row queue from 19 in parallel. Use the explicit dependency graph from 17 to test one bounded route bundle before compiler inference. Keep full workspace synchronization experimental until it beats bounded demand at the same resource limits. Durable writes still require the storage and recovery work in 14–16.
 
 Continue the [first nine PRs](atomic-and-adaptive-roadmap.md). Each row is a reviewable change with a fallback. Work in the same phase can run in parallel once its dependencies are available.
 

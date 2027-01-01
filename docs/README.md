@@ -22,7 +22,7 @@ The [agent skill](../skills/uivm/SKILL.md) and application developers share thes
 
 ## Design and roadmap
 
-- [Pulse under a two-second delay](pulse-latency-plan.md) turns the live-query roadmap into implementation steps and browser acceptance tests.
+- [Pulse under a two-second delay](pulse-latency-plan.md) sequences the shared read planner, scheduling, optimistic writes and server dependency graph. Start with the [baseline](pulse-latency-plan.md#phase-1-establish-a-reproducible-baseline) and compare results against the [release gates](pulse-latency-plan.md#release-gates).
 
 - [Atomic writes, demand, projection reuse and warming](atomic-and-adaptive-roadmap.md) tracks the first nine changes and current limitations.
 - [Live query execution and recovery](live-query-roadmap.md) lays out proposed PRs 10–22, their dependencies and release tests.
