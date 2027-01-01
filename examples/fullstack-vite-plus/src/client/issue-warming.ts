@@ -19,7 +19,7 @@ interface Navigation {
 }
 
 // Six small project reads plus one shared count query fit in the same wave.
-// Detail threads still have their own two-slot budget in issue-navigation.ts.
+// List warming and the six detail neighbors have separate limits in issue-navigation.ts.
 const projectLimit = pulseHierarchy.sidebarLimit;
 
 export const pulseScheduler = {

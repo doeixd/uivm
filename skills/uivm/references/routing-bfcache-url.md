@@ -234,7 +234,7 @@ effect(() => {
 onCleanup(() => sweep.dispose());
 ```
 
-The active index must be mounted by the page. The sweep reads outward from the active row, then warms the remaining scopes in supplied order. Pass only authorized scope IDs. The limits apply to extra detail keys per pass and include the active project in the scope count. Index reads and nested records can be larger. Use scheduler byte limits and server authorization as well. An exact foreground subscription reconciles the selected thread even when a confirmed batch supplies its initial rows.
+Keep the binding above the detail outlet and mount the active index on the page. Pass the new detail key to the existing binding on each step. Keep the active scope and ordered scope list stable to preserve in-flight batches and pass limits. Leaving detail or changing those scopes resets the pass. With `pipeline: 1` the sweep waits for pending neighbors. Higher values let it request disjoint keys concurrently. The sweep reads outward from the active row, then warms the remaining scopes in supplied order. Pass only authorized scope IDs. The limits apply to extra detail keys per pass and include the active project in the scope count. Index reads and nested records can be larger. Use scheduler byte limits and server authorization as well. An exact foreground subscription reconciles the selected thread even when a confirmed batch supplies its initial rows.
 
 ### Restoring data after a reload
 

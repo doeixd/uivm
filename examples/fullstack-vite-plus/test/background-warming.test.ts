@@ -208,20 +208,22 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     release(env);
   }, 20_000);
 
-  it("keeps the sweep behind delayed neighbors and cancels an in-flight batch when leaving detail", async () => {
+  it("pipelines disjoint batches behind six delayed neighbors and cancels on leaving detail", async () => {
     const env = setup("/projects/p-core/issues/solid-5791",
       msg => holdWarm(msg) && msg.type === "frame" && msg.frame.cutId.includes("issueDetail"));
     const batches = () => subscriptions(env, "issueDetail").filter(sub => sub.priority === "idle");
-    await waitFor(() => subscriptions(env, "issueDetail").filter(sub => sub.priority === "user-visible").length === 2);
-    await wait(2000);
+    const neighbors = () => subscriptions(env, "issueDetail").filter(sub => sub.priority === "user-visible");
+    await waitFor(() => neighbors().length === 6);
     expect(batches()).toHaveLength(0);
-    env.transport.holdPredicate = msg => msg.type === "frame" && batches().some(sub => sub.cutId === msg.frame.cutId);
-    env.transport.flushAll();
-    await waitFor(() => batches().length === 3 && env.transport.heldServerFrames.length >= 3);
-    expect(subscriptions(env, "issueDetail").filter(sub => sub.priority === "user-visible")).toHaveLength(6);
+    await waitFor(() => batches().length === 3 && env.transport.heldServerFrames.length >= 9, 5000);
+    expect(neighbors()).toHaveLength(6);
     const pending = batches();
     const keys = pending.flatMap(m => Object.values(m.params).find(values => values.length > 1)!);
     expect(new Set(keys).size).toBe(72);
+    for (const sub of neighbors()) {
+      const ids = Object.entries(sub.params).find(([name]) => name.endsWith(".issueId"))![1];
+      expect(keys).not.toContain(ids[0]);
+    }
     env.router.navigate("issues", { projectId: "p-core" });
     await waitFor(() => pending.every(batch => env.transport.sentByClient.some(m =>
       m.type === "unsubscribe" && m.cutId === batch.cutId)));
@@ -267,7 +269,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
       expect(second.container.querySelector("[data-issue-stepper]")?.textContent).toContain("1 / 299");
       const reads = subscriptions(second, "issueDetail");
       expect(reads.filter(m => Object.values(m.params).some(v => v.includes("solid-5798")))).toHaveLength(1);
-      expect(reads.filter(m => m.priority === "user-visible")).toHaveLength(2);
+      expect(reads.filter(m => m.priority === "user-visible")).toHaveLength(3);
       await waitFor(() => second.transport.heldServerFrames.length > 0);
       release(second);
       await waitFor(() => second.client.inspect().activeCuts.some(c => c.view === "issueDetail" && c.freshness === "live"));
@@ -479,6 +481,36 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     await Promise.all([old, send("setPriority")]);
     expect(sent).toHaveLength(3);
     expect(sent[2]).toEqual({ type: "setPriority" });
+  });
+
+  it("batches idle frames without blocking foreground reads or crossing resets", async () => {
+    vi.useFakeTimers();
+    try {
+      const sent: unknown[] = [];
+      const post = createPulseControlFetch(async (_url, init) => {
+        if (!init?.signal?.aborted) sent.push(JSON.parse(String(init?.body)));
+        return new Response();
+      });
+      const read = (cutId: string, priority = "idle", signal?: AbortSignal) =>
+        post("/control", { method: "POST", body: JSON.stringify({ type: "subscribe", priority, cutId }), signal });
+      const session = new AbortController();
+      const old = read("old", "idle", session.signal);
+      session.abort();
+      const first = read("first");
+      await vi.advanceTimersByTimeAsync(20);
+      const second = read("second");
+      await read("now", "critical");
+      expect(sent).toEqual([expect.objectContaining({ cutId: "now" })]);
+      await vi.advanceTimersByTimeAsync(60);
+      await Promise.all([old, first, second]);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toEqual([
+        expect.objectContaining({ cutId: "first" }),
+        expect.objectContaining({ cutId: "second" }),
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("isolates demo roles and delay lanes by client", async () => {
@@ -726,11 +758,11 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     expect(header()?.readOnly).toBe(true);
     expect(env.container.querySelector('[data-issue-comments-loading="true"]')).toBeTruthy();
     expect(env.container.querySelectorAll("[data-comment-id]")).toHaveLength(0);
-    // A ready sibling index allows the first pair of neighbors to start
+    // A ready sibling index allows the first three successors to start
     // alongside the cold destination, even while its comments are blocked.
     const details = subscriptions("issueDetail");
-    expect(details).toHaveLength(3);
-    expect(details.filter(m => m.type === "subscribe" && m.priority === "user-visible")).toHaveLength(2);
+    expect(details).toHaveLength(4);
+    expect(details.filter(m => m.type === "subscribe" && m.priority === "user-visible")).toHaveLength(3);
     expect(details.filter(m => m.type === "subscribe" && Object.values(m.params)
       .some(values => values.includes("solid-5798")))).toHaveLength(1);
     expect("previewIssue" in env.client.db.ui.get()).toBe(false);

@@ -96,14 +96,21 @@ function count(n: number | undefined, fallback = 0): number {
   return n === undefined ? fallback : Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
 }
 
+type Interest = { priority: WarmRequest["priority"]; reasons: Reason[] };
+function include(interest: Interest, priority: Interest["priority"], reason: Reason) {
+  if (!interest.reasons.includes(reason)) interest.reasons.push(reason);
+  if (priority === "user-visible") interest.priority = priority;
+}
+
 /** Pure and clock-independent. One request per key even if multiple gestures overlap. */
 export function evaluateWarmPolicy(policy: WarmPolicy, input: WarmPolicyInput): WarmDecision {
-  const { order, active, now, intents, visible, direction } = input;
+  const { order, active, now, intents, visible, direction, completeListSize, listSince } = input;
+  const { detail } = policy;
   if (input.blockedUntil !== undefined && now < input.blockedUntil) {
     return { requests: [], wakeAt: input.blockedUntil };
   }
   const max = count(policy.budget?.maxDetailLeases, 8);
-  const wants = new Map<string, { id: string; priority: WarmRequest["priority"]; reasons: Reason[] }>();
+  const wants = new Map<string, Interest & { id: string }>();
   let wakeAt: number | undefined;
   const due = (at: number) => {
     if (at <= now) return true;
@@ -113,23 +120,19 @@ export function evaluateWarmPolicy(policy: WarmPolicy, input: WarmPolicyInput): 
   const add = (id: string | undefined, reason: Reason, priority: WarmRequest["priority"]) => {
     if (id === undefined || id === active) return;
     const existing = wants.get(id);
-    if (existing) {
-      if (!existing.reasons.includes(reason)) existing.reasons.push(reason);
-      if (priority === "user-visible") existing.priority = priority;
-    } else if (wants.size < max) {
-      wants.set(id, { id, priority, reasons: [reason] });
-    }
+    if (existing) include(existing, priority, reason);
+    else if (wants.size < max) wants.set(id, { id, priority, reasons: [reason] });
   };
 
-  if (intents?.focus && (policy.detail?.focus ?? policy.focus)) add(intents.focus.id, "focus", "user-visible");
-  const hoverMs = policy.detail?.hover?.dwellMs ?? policy.hoverMs;
+  if (intents?.focus && (detail?.focus ?? policy.focus)) add(intents.focus.id, "focus", "user-visible");
+  const hoverMs = detail?.hover?.dwellMs ?? policy.hoverMs;
   if (intents?.hover && hoverMs !== undefined && due(intents.hover.since + count(hoverMs))) {
     add(intents.hover.id, "hover", "user-visible");
   }
-  const touch = policy.detail?.touch;
+  const touch = detail?.touch;
   if (touch && intents?.touch) add(intents.touch.id, "touch", "user-visible");
 
-  const adjacent = policy.detail?.adjacent;
+  const adjacent = detail?.adjacent;
   const at = active === undefined ? -1 : input.activeIndex ?? order.indexOf(active);
   if (at >= 0 && (adjacent || policy.adjacent)) {
     const priority = adjacent?.priority ?? "background";
@@ -146,28 +149,26 @@ export function evaluateWarmPolicy(policy: WarmPolicy, input: WarmPolicyInput): 
       if (i <= after) add(order[at + i], "adjacent", priority);
     }
   }
-  const viewport = policy.detail?.viewport;
+  const viewport = detail?.viewport;
   const visibility = viewport ?? touch;
   if (visibility && visible?.ids.length) {
     const ids = due(visible.since + count(visibility.settleMs)) ? visible.ids : visible.retained ?? [];
     const limit = viewport ? max : count(touch?.visible);
     for (const id of ids.slice(0, limit)) add(id, viewport ? "viewport" : "touch", "background");
   }
-  const small = policy.detail?.smallList;
-  if (small && input.completeListSize !== undefined && input.completeListSize > 0 &&
-      input.completeListSize <= count(small.maxRows) && order.length <= input.completeListSize &&
-      input.listSince !== undefined && due(input.listSince + count(small.settleMs))) {
+  const small = detail?.smallList;
+  if (small && completeListSize && completeListSize <= count(small.maxRows) && order.length <= completeListSize &&
+      listSince !== undefined && due(listSince + count(small.settleMs))) {
     for (const id of order) {
       if (wants.size >= max) break;
       add(id, "small-list", "background");
     }
   }
   const near = policy.list?.nearEnd ?? (policy.ahead ? { rows: 8, prefetchMore: policy.ahead } : undefined);
-  const tail = near && order.length ? order.slice(-Math.min(order.length, count(near.rows))) : [];
   const nearEnd = near && near.rows > 0 && (at >= order.length - near.rows && at >= 0 ||
-    visible?.ids.some(id => tail.includes(id)));
+    visible?.ids.some(id => order.includes(id, -count(near.rows))));
   const window = policy.list?.window;
-  const ready = window && input.listSince !== undefined && due(input.listSince + count(window.settleMs));
+  const ready = window && listSince !== undefined && due(listSince + count(window.settleMs));
   return {
     requests: [...wants.values()],
     wakeAt,
@@ -232,6 +233,8 @@ type Lease = {
   reasons: readonly Reason[];
 };
 
+const pending = (state: string) => state === "running" || state === "queued" || state === "suspended";
+
 const cooldowns = new WeakMap<IvmClient, WeakMap<ViewDef<any, any>, number>>();
 
 function canonicalKey(params: Query): string {
@@ -256,9 +259,7 @@ export function bindListDetail<
   const policy = definition.warm || undefined;
   const browser = typeof document !== "undefined" &&
     !(globalThis as Record<PropertyKey, unknown>)[Symbol.for("uivm.ssr.active")];
-  const connection = typeof navigator !== "undefined"
-    ? (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection
-    : undefined;
+  const connection = (globalThis.navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } })?.connection;
   const order = options.order ?? (() => list.rows.keys());
   const orderSource: BindListDetailOptions<Row>["orderSource"] =
     options.orderSource ?? (options.order ? undefined : list.rows);
@@ -316,7 +317,14 @@ export function bindListDetail<
     windowLease?.cancel(reason);
     windowLease = undefined;
     prefetchedAt = undefined;
-    for (const lease of leases.values()) lease.handle.cancel(reason);
+    for (const { handle, reasons } of leases.values()) {
+      // The outgoing surface can dispose before the incoming owner mounts in
+      // the same turn. Let that owner join an already dispatched neighbor.
+      // No grace for queued work, scope changes or an explicit cache clear.
+      if (reason === "disposed" && reasons.includes("adjacent") && handle.status().inFlight)
+        setTimeout(() => handle.cancel(reason), 0);
+      else handle.cancel(reason);
+    }
     leases.clear();
   }
   function resetSignals() {
@@ -350,7 +358,7 @@ export function bindListDetail<
     const small = policy.detail?.smallList;
     const coverage = small ? list.coverage() : undefined;
     const completeListSize = coverage?.complete && !list.hasMore() ? list.count() : undefined;
-    const smallList = small && completeListSize !== undefined && completeListSize <= count(small.maxRows);
+    const smallList = small && completeListSize && completeListSize <= count(small.maxRows);
     const hasInterest = smallList || active !== undefined || visible?.ids.length || gestures.some(kind => intents[kind]);
     const sequence = hasInterest ? snapshot() : undefined;
     const ids = sequence?.ids ?? [];
@@ -389,7 +397,7 @@ export function bindListDetail<
     // a row cap nor a measured byte count proves a bound on a future comments frame.
     if (policy.detail?.bulk) blocked = "bulk-byte-ceiling-unsupported";
     watched.clear();
-    const desired = new Map<string, WarmRequest & { params: Query }>();
+    const desired = new Map<string, Interest & { params: Query }>();
     for (const request of decision.requests) {
       if (!sequence?.positions.has(request.id)) continue;
       watched.add(request.id);
@@ -399,24 +407,30 @@ export function bindListDetail<
       if (client.hasForegroundCut(definition.detail, params)) continue;
       const key = canonicalKey(params);
       const prev = desired.get(key);
-      if (!prev) desired.set(key, { ...request, params });
-      else desired.set(key, {
-        ...prev, reasons: [...new Set([...prev.reasons, ...request.reasons])],
-        priority: request.priority === "user-visible" ? request.priority : prev.priority,
-      });
+      if (!prev) desired.set(key, { params, priority: request.priority, reasons: [...request.reasons] });
+      else for (const reason of request.reasons) include(prev, request.priority, reason);
     }
     let bytes = 0;
     let running = 0;
+    // Adjacent keys can share one sweep batch. Charge its bytes once.
+    const charged = new Set<string>();
+    const account = (handle: PreloadHandle) => {
+      const status = handle.status();
+      if (status.bytes) {
+        const key = handle.cutId?.() ?? handle.id;
+        if (!charged.has(key)) bytes += status.bytes;
+        charged.add(key);
+      }
+      if (!pending(status.state)) return false;
+      running++;
+      return true;
+    };
     // Keep completed demands without rescheduling them on every unrelated row change.
     for (const [key, lease] of leases) {
       if (!desired.has(key)) {
         lease.handle.cancel("obsolete");
         leases.delete(key);
-      } else {
-        const status = lease.handle.status();
-        bytes += status.bytes ?? 0;
-        if (status.state === "queued" || status.state === "running" || status.state === "suspended") running++;
-      }
+      } else account(lease.handle);
     }
     const budget = policy.budget?.maxBufferedBytes ?? Infinity;
     for (const [key, request] of desired) {
@@ -436,7 +450,7 @@ export function bindListDetail<
       if (running >= concurrency) {
         // Preempt speculation rather than making focus wait for a background page.
         const victim = request.priority === "user-visible" && [...leases].find(([, l]) =>
-          l.priority === "background" && ["running", "queued", "suspended"].includes(l.handle.status().state));
+          l.priority === "background" && pending(l.handle.status().state));
         if (!victim) continue;
         victim[1].handle.cancel("higher-priority-intent");
         leases.delete(victim[0]);
@@ -447,7 +461,9 @@ export function bindListDetail<
         priority: request.priority, ttlMs, deadlineMs: handoffMs,
       });
       leases.set(key, { handle, priority: request.priority, reasons: request.reasons });
-      running++;
+      // A live batch or parked hit has already settled. Fill the remaining
+      // slots now without a separate reconciliation for each cache hit.
+      if (!account(handle)) continue;
       void handle.done.then(() => {
         if (!disposed && leases.get(key)?.handle === handle) reconcile();
       });

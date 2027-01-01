@@ -90,6 +90,8 @@ export interface PreloadHandle {
   (): void;
   readonly id: string;
   readonly status: LiveValue<WarmStatus>;
+  /** Physical subscription shared by scheduled jobs, when dispatched. */
+  cutId?(): string | undefined;
   pause(): void;
   /** Raise this consumer's priority without creating a second job. */
   promote(priority?: Priority): void;
@@ -750,9 +752,13 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     traceJob(j, "failed", code);
   };
 
-  const recompPrio = (c: CutRec) => {
+  const bestPriority = (c: CutRec) => {
     let best: Priority | undefined;
     for (const j of c.jobs) if (!j.done && !j.paused) best = best ? maxPriority(best, j.ePrio) : j.ePrio;
+    return best;
+  };
+  const recompPrio = (c: CutRec) => {
+    const best = bestPriority(c);
     if (!best) return;
     c.prio = best;
     if (c.idleH && priorityRank(best) > 0) clrIdle(c);
@@ -763,8 +769,16 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     }
   };
 
-  const detachCut = (c: CutRec) => {
+  const newCut = (k: string, v: CutRec["v"], p: Params, prio: Priority): CutRec => ({
+    k, v, p, gen, jobs: new Set(), cRows: 0, exh: false, ch: 0, b: 0,
+    prio, prom: false, pk: false, maxTtl: 0, disp: false,
+  });
+  const releaseMembers = (c: CutRec) => {
     if (c.members) for (const k of c.members) delIf(members, k, c);
+    c.members = undefined;
+  };
+  const detachCut = (c: CutRec) => {
+    releaseMembers(c);
     clrIdle(c);
     clrPkT(c);
     delIf(active, c.k, c);
@@ -838,6 +852,8 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
         c.sPrio = "background";
       }
     }
+    // Confirmed members now live in the coverage index.
+    releaseMembers(c);
     c.pk = true;
     c.pkExp = clk.now() + ttl;
     c.pkT = clk.setTimeout(() => {
@@ -863,23 +879,20 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   const cutPrioNow = (c: CutRec, ret?: number): Priority | undefined => {
     if (c.disp || c.prom || c.fl || c.gen !== gen) return undefined;
     if (c.brw && c.rt?.confirmedWindowState?.().hasConfirmedFrame === false) return undefined;
-    const el = eligJobs(c);
-    if (!el.length) return undefined;
-    let best = el[0]!.ePrio;
-    for (let i = 1; i < el.length; i++) best = maxPriority(best, el[i]!.ePrio);
+    const best = bestPriority(c);
+    if (!best) return;
     if (!isForegroundPriority(best) && bgGrants.size >= bgConc) return undefined;
     return blockPrio(best, ret) ? undefined : best;
   };
 
   const settleAfter = (c: CutRec, reqId?: number) => {
-    let maxTtl = c.maxTtl, anyDone = c.maxTtl > 0;
+    let anyDone = c.maxTtl > 0;
     const ret = retIfB();
     for (const j of [...c.jobs]) {
       if (j.done) continue;
       if (reqId !== undefined) traceJob(j, "confirmed", undefined, reqId);
       if (c.exh || (j.tgt !== undefined && c.cLim !== undefined && c.cLim >= j.tgt)) {
         const rsn: "target" | "exhausted" = c.exh ? "exhausted" : "target";
-        maxTtl = Math.max(maxTtl, j.ttl);
         c.maxTtl = Math.max(c.maxTtl, j.ttl);
         anyDone = true;
         settle(j, { state: "completed", reason: rsn }, mkStatus(j, "completed", false, undefined, { bytes: c.b }));
@@ -892,7 +905,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     }
     if (c.jobs.size === 0) {
       if (c.brw) detachBrw(c);
-      else if (anyDone) parkOrDrop(c, maxTtl);
+      else if (anyDone) parkOrDrop(c, c.maxTtl);
       else disposeCut(c, false);
     } else if (!queue.includes(c)) {
       queue.push(c);
@@ -901,19 +914,15 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   };
 
   const dispatch = (c: CutRec, prio: Priority) => {
-    const el = eligJobs(c);
-    if (!el.length) return;
     const now = clk.now();
-    const exp = el.filter((j) => j.strat === "expand");
-    if (exp.length > 0 && (!c.rt || c.brw) && isWinUnsup()) {
-      for (const j of exp) {
+    if ((!c.rt || c.brw) && isWinUnsup()) {
+      for (const j of eligJobs(c)) if (j.strat === "expand") {
         if (!c.brw && j.fb === "eager") j.strat = "eager";
         else failJob(j, "capability", NO_WIN);
       }
-      if (!eligJobs(c).length) return finishEmptyCut(c);
     }
-
     const act = eligJobs(c);
+    if (!act.length) return finishEmptyCut(c);
     const actExp = act.filter((j) => j.strat === "expand");
     const useExp = actExp.length > 0;
     let tgt: number | undefined;
@@ -1006,13 +1015,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       c.ch += 1;
       c.more = false;
       c.exh = true;
-      let maxTtl = 0;
-      for (const j of [...c.jobs]) {
-        maxTtl = Math.max(maxTtl, j.ttl);
-        settle(j, { state: "completed", reason: "exhausted" }, mkStatus(j, "completed", false));
-      }
-      parkOrDrop(c, maxTtl);
-      schedPump();
+      settleAfter(c);
     }
   };
 
@@ -1039,8 +1042,8 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
         const p = { ...first.p, [key]: parts.map(c => c.p[key]![0]) };
         const k = host.canonicalKey(first.v.name, p);
         if (active.has(k) || parked.has(k)) continue;
-        const merged: CutRec = { k, v: first.v, p, gen, jobs: new Set(), members: parts.map(c => c.k),
-          cRows: 0, exh: false, ch: 0, b: 0, prio: first.prio, prom: false, pk: false, maxTtl: 0, disp: false };
+        const merged = newCut(k, first.v, p, first.prio);
+        merged.members = parts.map(c => c.k);
         for (const part of parts) {
           for (const job of part.jobs) {
             job.cut = merged;
@@ -1076,7 +1079,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
         victims.sort((a, b) => b.b - a.b);
         for (const c of victims) {
           if (ret < maxBuf) break;
-          if (eligJobs(c).some((j) => isForegroundPriority(j.ePrio))) continue;
+          if (isForegroundPriority(bestPriority(c) ?? "idle")) continue;
           const b = c.b;
           for (const j of [...c.jobs]) {
             if (j.done) continue;
@@ -1174,16 +1177,10 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     const c = j.cut;
     settle(j, { state: "cancelled", reason: rsn }, mkStatus(j, "cancelled", false));
     traceJob(j, "cancelled", rsn);
-    if (c.brw) {
-      if (c.jobs.size === 0) {
-        detachBrw(c);
-        schedPump();
-      } else recompPrio(c);
-      return;
-    }
-    if (c.prom || (c.rt && host.hasForegroundLease(c.rt.cutId))) return;
+    if (!c.brw && (c.prom || (c.rt && host.hasForegroundLease(c.rt.cutId)))) return;
     if (c.jobs.size === 0 && !c.pk) {
-      if (c.maxTtl > 0 && c.rt) parkOrDrop(c, c.maxTtl);
+      if (c.brw) detachBrw(c);
+      else if (c.maxTtl > 0 && c.rt) parkOrDrop(c, c.maxTtl);
       else disposeCut(c, true);
       schedPump();
     } else recompPrio(c);
@@ -1255,6 +1252,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     const handle: PreloadHandle = Object.assign(() => cancelFn("manual"), {
       id,
       status: statusLive,
+      cutId: () => j.cut.rt?.cutId,
       promote: (priority: Priority = "user-visible") => {
         if (priorityRank(priority) > priorityRank(j.ePrio)) setPriority(priority);
       },
@@ -1294,10 +1292,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       j.abOff = () => signal.removeEventListener("abort", onAb);
     }
     if (dlMs !== undefined && Number.isFinite(dlMs) && dlMs >= 0) {
-      j.dlT = clk.setTimeout(() => {
-        j.dlT = undefined;
-        if (!j.done) cancelJob(j, "deadline");
-      }, dlMs);
+      j.dlT = clk.setTimeout(() => cancelJob(j, "deadline"), dlMs);
     }
 
     if (c.rt && !c.fl && !c.brw && (c.exh || (tgt !== undefined && c.cLim !== undefined && c.cLim >= tgt))) {
@@ -1501,11 +1496,6 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
         if (msg) return imm("failed", { state: "failed", error: new WarmError("capability", msg) }, "capability");
       }
 
-      const owner = members.get(k);
-      if (owner && !active.has(k) && !parked.has(k) && strat === "eager" && tgt === undefined &&
-          !isForegroundPriority(rPrio) && !owner.disp && !owner.prom) {
-        if (!owner.pk) return attachJob(owner, id, now, rPrio, strat, chunk, tgt, ttl, 0, fb, opts.signal, opts.deadlineMs, opts.demandReason);
-      }
       const exPk = parked.get(k);
       let c = active.get(k), remTtl = 0;
       if (!c && exPk && !exPk.disp && exPk.gen === gen) {
@@ -1516,9 +1506,20 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
         exPk.maxTtl = Math.max(exPk.maxTtl, remTtl);
         active.set(k, (c = exPk));
       }
+      if (!c && strat === "eager" && tgt === undefined && rPrio !== "critical") {
+        const owner = members.get(k);
+        if (owner?.v === view && !owner.prom) c = owner;
+      }
       if (!c) {
-        c = { k, v: view, p: params, gen, jobs: new Set(), cRows: 0, exh: false, ch: 0, b: 0, prio: rPrio, prom: false, pk: false, maxTtl: 0, disp: false };
+        c = newCut(k, view, params, rPrio);
         active.set(k, c);
+        // A moving adjacent ring may enter a still-running sweep. Share its
+        // physical request just like coalesced keys, with independent leases.
+        const key = opts.demandReason === "sweep" && batchIdentity(view.plan)?.key;
+        if (key && params[key] && params[key]!.length > 1) {
+          c.members = params[key]!.map(value => host.canonicalKey(view.name, { ...params, [key]: [value] }));
+          for (const member of c.members) members.set(member, c);
+        }
       }
       return attachJob(c, id, now, rPrio, strat === "expand" && isWinUnsup() && fb === "eager" ? "eager" : strat, chunk, tgt, ttl, remTtl, fb, opts.signal, opts.deadlineMs, opts.demandReason);
     },

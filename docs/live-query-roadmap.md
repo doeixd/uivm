@@ -4,7 +4,7 @@
 
 A developer should be able to ask for an issue once and let UIVM decide which data to show, which work to share, and which bytes still need to cross the network. The same decisions should be visible in DevTools and reproducible under test.
 
-**First checkpoint on main.** [Passive read decisions and navigation traces](read-tracing.md) cover the initial observation work in PRs 10 and 11. The [Pulse traces](read-tracing.md#one-confirmed-hit-and-one-slow-step) compare a confirmed hit and a pending preload. The planner reports recommendations only. Window expansion, grouping, cross-layer timing and changes to dispatch remain proposed.
+**First checkpoint on main.** [Passive read decisions and navigation traces](read-tracing.md) cover the initial observation work in PRs 10 and 11. The [Pulse traces](read-tracing.md#one-confirmed-hit-and-one-slow-step) compare a confirmed hit and a pending preload. The planner reports recommendations only. PR 12 now keeps detail warming continuous across sibling navigation. Compatible adjacent requests can share an in-flight batch. General planner-driven grouping, window expansion and cross-layer timing remain proposed.
 
 ## Start with a failing journey
 
@@ -112,7 +112,7 @@ Use memory as the reference adapter and IndexedDB for browser transactions. Keep
 
 ## 3. Keep warming progress as the user moves
 
-Today [navigation warming](navigation-warming.md) derives candidate scopes from route definitions and restarts the sweep when the active issue changes. Change [detail-sweep.ts](../packages/planner/src/detail-sweep.ts) to retain progress per route family, authorized scope, index identity and order. Track keys, not positions. Moving the center should change priorities without invalidating completed work.
+[Navigation warming](navigation-warming.md) now derives candidate scopes from route definitions. Within a binding, [the sweep](../packages/planner/src/detail-sweep.ts) keeps reservations, retries and pending work when the active key changes within the same ordered scopes. Compatible adjacent leases share a physical batch and its byte charge. Critical navigation still establishes an exact subscription. The next step is to infer more of the policy from route and index declarations.
 
 ```ts
 // Proposed route shorthand, compiled into the existing warming binding.

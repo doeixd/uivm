@@ -61,7 +61,22 @@ warming.update(router.current(), sidebarProjects.values().map(p => p.id));
 warming.dispose();
 ```
 
-Pulse leaves the nearest three neighbors in each direction to its higher-priority list/detail policy. Once settled, the sweep walks outward from the active issue and waits for the current project before exploring another. A navigation change cancels the old sweep. Hidden tabs, data saver and foreground work can pause dispatch.
+Pulse requests up to three neighbors on either side at user-visible priority. After a 350 ms settling period, the idle sweep can fill three slots with disjoint batches while those reads are pending. It walks outward and waits for the current project before exploring another. Hidden tabs, data saver and foreground work can pause dispatch.
+
+Moving between details in the same ordered set of projects keeps the pass alive. The next slot uses the new center. Outstanding batches, retries and budget reservations survive the move. An adjacent read can join a compatible pending batch, while an opened detail still gets its own live subscription. Leaving detail, switching the active project or changing the ordered scopes resets the pass.
+
+Pulse groups idle SSE control subscriptions for up to 80 ms so consecutive idle callbacks can share a POST. Foreground reads and promotions skip this window. Only confirmed data can skip the initial wait for editable fields. A preview can show the title earlier.
+
+To check the boundary, run this from `examples/fullstack-vite-plus` with Chrome installed (shell syntax shown for Bash).
+
+```sh
+CHANNEL=chrome MODES=both,auto DELAY=2000 DWELL=0 STEP_WAIT=2500 \
+  STEP_PATH=++++--++-- RAPID=1 CHECK_HITS=all HIT_MS=250 ROUNDS=2 npm run bench:navigation
+```
+
+The first three forward steps exercise adjacent reads. The fourth reaches beyond that range. The reversals test reuse while exact subscriptions are still catching up. The gate requires confirmed coverage and editable fields within 250 ms on every step. To observe interruptions instead, set `STEP_WAIT=0 CHECK_HITS=0`. Rapid navigation can leave a preview before its detail arrives. Those interrupted reads do not count as confirmed hits.
+
+In a local Chrome run with the two-second delay, both fixed and automatic warming confirmed all 20 steps per mode. Click-to-edit took 13–32 ms across the 40 steps. With no settling time in a separate fixed-mode run, nine previews were interrupted and the last issue took 1,079 ms to become editable. Timings depend on the machine and available coverage.
 
 `pipeline` limits simultaneous idle requests. `targetBatchBytes` adjusts subsequent row counts from observed retained bytes per row. A single large thread or index can exceed that target. Use server query limits for strict response bounds. Inspect the Scheduler in DevTools for current priority, pause reasons, cache occupancy, and recent outcomes.
 

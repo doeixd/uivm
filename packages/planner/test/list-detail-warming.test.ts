@@ -88,6 +88,23 @@ describe("list/detail policy", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+  it("charges two completed adjacent leases on the same batch only once", () => {
+    const { nav, preload } = setup({
+      detail: { adjacent: { before: 2, after: 2 } },
+      budget: { concurrent: 1, maxBufferedBytes: 150 },
+    });
+    const make = preload.getMockImplementation()!;
+    preload.mockImplementation(() => {
+      const handle = make();
+      handle.complete();
+      return { ...handle, cutId: () => Number(handle.id) < 2 ? "shared" : "other",
+        status: () => ({ state: "completed", bytes: 100 }) };
+    });
+    nav.active("c");
+    expect(preload).toHaveBeenCalledTimes(3);
+    nav.dispose();
+  });
+
   it("merges independent reasons, favors direction, decays and handles a missing anchor", () => {
     const input = {
       order, active: "c", direction: { delta: 1 as const, since: 0 },
@@ -313,6 +330,56 @@ describe("list/detail policy", () => {
     expect(preload).toHaveBeenCalledTimes(2);
     next.dispose();
   });
+});
+
+it("keeps overlapping in-flight neighbors across a sibling remount and releases the far edge", async () => {
+  const tickets = table<Row>("tickets");
+  const list = view("ticketIndex", {
+    from: { tickets },
+    query: (q, t) => q.from({ t: t.tickets }).select(({ t }) => ({ id: t.id, projectId: t.projectId })),
+  });
+  const detail = view("ticketDetail", {
+    from: { tickets }, params: { ticketId: param.string() },
+    query: (q, t, p) => q.from({ t: t.tickets }).where(({ t }) => eq(t.id, p.ticketId))
+      .select(({ t }) => ({ id: t.id, projectId: t.projectId })),
+  });
+  const relation = defineListDetail({
+    list, detail, params: row => ({ ticketId: row.id }),
+    warm: { detail: { adjacent: { before: 3, after: 3, priority: "user-visible" } }, budget: { concurrent: 6 } },
+  });
+  const ids = [...order, "g", "h"];
+  const h = createMemoryHarness({
+    views: [list, detail], tables: [tickets], initialData: { tickets: ids.map(id => ({ id, projectId: "p" })) },
+  });
+  try {
+    const source = h.client.mount(list);
+    await h.flush();
+    const send = h.transport.server.send.bind(h.transport.server);
+    const held: Parameters<typeof send>[0][] = [];
+    vi.spyOn(h.transport.server, "send").mockImplementation(message => held.push(message));
+    const reads: string[] = [];
+    h.transport.server.onMessage(m => {
+      if (m.type === "subscribe" && m.view === detail.name) reads.push(String(Object.values(m.params)[0]?.[0]));
+    });
+    const bind = () => h.client.bindListDetail(relation, { list: source, order: () => ids });
+    const first = bind();
+    first.active("d");
+    await h.flush();
+    expect(reads.sort()).toEqual(["a", "b", "c", "e", "f", "g"]);
+    first.prepare("e");
+    first.dispose();
+    await Promise.resolve();
+    const next = bind();
+    next.active("e");
+    await h.flush();
+    expect(reads.sort()).toEqual(ids);
+    expect(h.client.inspect().activeCuts.filter(c => c.view === detail.name)).toHaveLength(7);
+    for (const frame of held) send(frame);
+    await h.flush();
+    expect(h.client.coverage(detail, { ticketId: "f" }).state).toBe("complete");
+    next.dispose();
+    source.dispose();
+  } finally { await h.dispose(); }
 });
 
 it("shares one physical detail request across owners and foreground adoption", async () => {

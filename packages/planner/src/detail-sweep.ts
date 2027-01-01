@@ -131,9 +131,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     }
     if (retry) return retries.shift()!.run();
     const live = [...mounts.values()];
-    // Let the existing adjacent/intent policy finish its higher-priority wave.
-    if (live.some(r => r.view.name === detail.name && matches(r, group.key, scopes[0]!) &&
-        r.params()[id.key]?.length === 1 && r.detailPhase() === "waiting")) return;
+
     for (const project of scopes) {
       const index = live.find(r => r.view.name === list.name && matches(r, scope.key, project) && confirmed(r));
       if (!index) {
@@ -146,8 +144,15 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       const at = project === scopes[0] ? keys.indexOf(active) : -1;
       if (project === scopes[0] && at < 0) return;
       const known = new Set<unknown>();
+      // Sequential sweeps wait for neighbors. Pipelined sweeps can fill
+      // spare slots, but must skip keys already traveling on another read.
+      let waiting = false;
       for (const r of live) {
-        if (r.view.name !== detail.name || !matches(r, group.key, project) || !confirmed(r)) continue;
+        if (r.view !== detail || !matches(r, group.key, project)) continue;
+        if (r.detailPhase() === "waiting") {
+          if (capacity === 1) return;
+          waiting = true;
+        } else if (!confirmed(r)) continue;
         for (const key of r.params()[id.key] ?? []) known.add(key);
       }
       let batch: string[] = [];
@@ -175,7 +180,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
         if (blocked || jobs.size >= capacity) return;
       }
       if (batch.length) return run(detail, { [group.key]: project, [id.key]: batch }, true, distances);
-      if ([...jobs.values()].includes(project)) return;
+      if (waiting || [...jobs.values()].includes(project)) return;
     }
   }
   // A cancelled or failed adjacent read may never deliver a frame.
@@ -237,8 +242,16 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     },
     update(project: string, key: string, available: readonly string[]) {
       const next = [...new Set([project, ...available])].slice(0, options.maxScopes);
-      const token = JSON.stringify([next, key]);
-      if (token === signature) return;
+      // Recenter within the same allowed projects. The next free slot
+      // uses the latest order, retaining leases, deadlines and byte debits.
+      const token = JSON.stringify(next);
+      if (token === signature && active && key) {
+        if (active !== key) {
+          active = key;
+          schedule(0);
+        }
+        return;
+      }
       signature = token;
       reset();
       scopes = next;

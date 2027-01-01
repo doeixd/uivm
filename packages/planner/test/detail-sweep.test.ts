@@ -64,7 +64,7 @@ describe("detail sweep", () => {
     }
   });
 
-  it("keeps a scheduler budget stop across mode changes until the next pass", async () => {
+  it("keeps a scheduler budget stop across mode and center changes until the next pass", async () => {
     const h = grouped();
     const sweep = bindDetailSweep(h.client, nav, {
       maxScopes: 1, maxRows: 2, batchSize: 1, settleMs: 1, ttlMs: 30_000,
@@ -83,6 +83,9 @@ describe("detail sweep", () => {
       await vi.advanceTimersByTimeAsync(10);
       expect(calls).toHaveBeenCalledTimes(1);
       sweep.update("a", "a3", []);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(calls).toHaveBeenCalledTimes(1);
+      sweep.clear({ cooldownMs: 0 });
       await vi.advanceTimersByTimeAsync(10);
       expect(calls).toHaveBeenCalledTimes(2);
     } finally { sweep.dispose(); vi.useRealTimers(); await h.dispose(); }
@@ -135,6 +138,159 @@ describe("detail sweep", () => {
     });
   }
   const one = { team: "a", taskId: "a1" }, two = { team: "a", taskId: "a2" };
+
+  // Let real demand, scheduler, wire and mirror code run. Delay only the detail
+  // frames so we can move the center at precise points during a slow response.
+  async function delayedSweep(options: { pipeline?: number; maxRows?: number; ttlMs?: number } = {}) {
+    vi.useFakeTimers();
+    const h = createMemoryHarness({ tables: [tasks], views: [list, detail], initialData: {
+      tasks: Array.from({ length: 9 }, (_, i) => ({ id: "a" + (i + 1), team: "a" })),
+    }, client: { scheduler: { background: { concurrency: 3, resumeDelayMs: 0 }, clock: {
+      now: () => Date.now(),
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
+    } } } });
+    h.client.mount(list);
+    await vi.advanceTimersByTimeAsync(50);
+    const requests: { cut: string; ids: readonly unknown[] }[] = [];
+    const released: string[] = [];
+    const request = h.transport.client.send.bind(h.transport.client);
+    const reply = h.transport.server.send.bind(h.transport.server);
+    vi.spyOn(h.transport.client, "send").mockImplementation(msg => {
+      if (msg.type === "subscribe" && msg.view === detail.name)
+        requests.push({ cut: msg.cutId, ids: msg.params["__uivm_route.taskId"]! });
+      if (msg.type === "unsubscribe") released.push(msg.cutId);
+      request(msg);
+    });
+    vi.spyOn(h.transport.server, "send").mockImplementation(msg => {
+      if (msg.type === "frame" && requests.some(r => r.cut === msg.frame.cutId))
+        setTimeout(() => reply(msg), 2000);
+      else reply(msg);
+    });
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 1, maxRows: 8, batchSize: 2, settleMs: 100, ttlMs: 30_000,
+      ...options,
+    }, "observe");
+    return {
+      client: h.client, sweep, requests, released,
+      batches: () => requests.map(r => r.ids),
+      move: (id: string) => sweep.update("a", id, []),
+      async dispose() { sweep.dispose(); vi.useRealTimers(); await h.dispose(); },
+    };
+  }
+
+  it("keeps the original 2 s batch through rapid reversals and continues from the newest center", async () => {
+    const s = await delayedSweep({ maxRows: 4 });
+    try {
+      s.move("a4");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(s.batches()).toEqual([["a3", "a5"]]);
+      const reservation = s.sweep.inspect()!.reserved;
+      expect(reservation).toBeGreaterThan(0);
+      for (const id of ["a6", "a4", "a6"]) {
+        s.move(id);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(s.released).not.toContain(s.requests[0]!.cut);
+        expect(s.sweep.inspect()!.reserved).toBe(reservation);
+      }
+      expect(s.requests).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(s.client.coverage(detail, { team: "a", taskId: "a3" })).toMatchObject({
+        source: "batch", state: "complete", freshness: "live",
+      });
+      expect(s.batches()).toEqual([["a3", "a5"], ["a7", "a4"]]);
+      s.move("a8");
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(s.sweep.inspect()).toMatchObject({ transfers: 2, reserved: 0 });
+      expect(s.requests).toHaveLength(2);
+    } finally { await s.dispose(); }
+  });
+
+  it("pipes the next wave behind an adjacent read without duplicating its 2 s request", async () => {
+    const s = await delayedSweep({ pipeline: 2, maxRows: 4 });
+    try {
+      const adjacent = s.client.demand(detail, { team: "a", taskId: "a5" }, { priority: "user-visible" });
+      await vi.advanceTimersByTimeAsync(20);
+      s.move("a4");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(s.batches()).toEqual([["a5"], ["a3", "a2"], ["a6", "a1"]]);
+      expect(s.sweep.inspect()!.transfers).toBe(0);
+      s.move("a5");
+      await vi.advanceTimersByTimeAsync(1800);
+      expect(s.requests).toHaveLength(3);
+      expect(s.sweep.inspect()).toMatchObject({ transfers: 2, reserved: 0 });
+      expect(s.client.coverage(detail, { team: "a", taskId: "a6" })).toMatchObject({
+        source: "batch", state: "complete", freshness: "live",
+      });
+      adjacent.release();
+    } finally { await s.dispose(); }
+  });
+
+  it("joins an adjacent owner to a 2 s sweep member only in the same scope", async () => {
+    const s = await delayedSweep();
+    try {
+      const batch = s.client.demand(detail, { team: "a", taskId: ["a1", "a2"] }, {
+        priority: "idle", reason: "sweep",
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(s.batches()).toEqual([["a1", "a2"]]);
+      const adjacent = s.client.demand(detail, two, { priority: "user-visible", reason: "adjacent" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(s.requests).toHaveLength(1);
+      const owner = (id: string) => s.client.inspect().scheduler.jobs.find(job => job.id === id);
+      expect(owner(adjacent.id)).toMatchObject({
+        cutId: s.requests[0]!.cut, effectivePriority: "user-visible", demandReason: "adjacent",
+      });
+      const other = s.client.demand(detail, { ...two, team: "b" }, {
+        priority: "user-visible", reason: "adjacent",
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(s.batches()).toEqual([["a1", "a2"], ["a2"]]);
+      expect(owner(other.id)?.cutId).toBe(s.requests[1]!.cut);
+      adjacent.release();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(adjacent.status.get().state).toBe("cancelled");
+      expect(owner(batch.id)?.cutId).toBe(s.requests[0]!.cut);
+      expect(s.released).not.toContain(s.requests[0]!.cut);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(batch.status.get().state).toBe("completed");
+      expect(s.client.coverage(detail, two)).toMatchObject({ source: "batch", freshness: "live", state: "complete" });
+      expect(s.client.coverage(detail, { ...two, team: "b" }).state).toBe("empty");
+      expect(s.requests).toHaveLength(2);
+    } finally { await s.dispose(); }
+  });
+
+  it("renews an expired pass from the latest center after its 2 s response", async () => {
+    const s = await delayedSweep({ maxRows: 2, ttlMs: 4000 });
+    try {
+      s.move("a4");
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(s.batches()).toEqual([["a3", "a5"]]);
+      s.move("a6");
+      await vi.advanceTimersByTimeAsync(3200);
+      expect(s.requests).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(s.batches()).toEqual([["a3", "a5"], ["a5", "a7"]]);
+      expect(s.released).toContain(s.requests[0]!.cut);
+    } finally { await s.dispose(); }
+  });
+
+  it.each(["leave", "reset"] as const)("ignores late 2 s frames after %s and never revives old work", async reason => {
+    const s = await delayedSweep({ pipeline: 2 });
+    try {
+      s.move("a4");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(s.requests).toHaveLength(2);
+      s.move("a6");
+      if (reason === "reset") s.client.resetSession();
+      else s.sweep.update("", "", []);
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(s.released).toEqual(expect.arrayContaining(s.requests.map(r => r.cut)));
+      expect(s.sweep.inspect()).toMatchObject({ transfers: 0, reserved: 0 });
+      expect(s.client.coverage(detail, { team: "a", taskId: "a3" }).source).not.toBe("batch");
+      expect(s.requests).toHaveLength(2);
+    } finally { await s.dispose(); }
+  });
 
   it("resumes when an adjacent demand is released without a frame", async () => {
     const h = grouped();

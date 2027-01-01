@@ -7,25 +7,38 @@ const early = process.env.EARLY === "1";
 const rounds = Number(process.env.ROUNDS ?? 5);
 const delay = Number(process.env.DELAY ?? 500);
 const dwell = Number(process.env.DWELL ?? 120);
-const steps = Number(process.env.STEPS ?? 0);
+// STEP_PATH=++++--++ RAPID=1 DWELL=0 DELAY=2000 STEP_WAIT=4500 CHECK_HITS=1
+// '+' advances, '-' reverses. Explicit paths never bounce at a boundary.
+const path = process.env.STEP_PATH ?? "";
+const steps = path.length || Number(process.env.STEPS ?? 0);
+const rapid = process.env.RAPID === "1";
+const checkHits = process.env.CHECK_HITS ?? "0";
+const hitMs = Number(process.env.HIT_MS ?? 500);
 const stepWait = Number(process.env.STEP_WAIT ?? 0);
 const modes = [...new Set((process.env.MODES ?? "off,reuse,warm,both").split(",").map(s => s.trim()))];
+if (/[^+-]/.test(path)) throw Error("STEP_PATH accepts only + and -");
+if (!["0", "1", "all"].includes(checkHits) || (checkHits !== "0" && !steps) || !Number.isSafeInteger(hitMs) || hitMs < 1)
+  throw Error("Use CHECK_HITS=0, 1 or all with steps and a positive HIT_MS");
 if (![rounds, delay, dwell, steps, stepWait].every(Number.isSafeInteger) || rounds < 1 || delay < 0 || delay > 2000 || dwell < 0 || steps < 0 || stepWait < 0)
   throw Error("Use positive ROUNDS, DELAY between 0 and 2000 and nonnegative DWELL (ms), STEP_WAIT (ms) and STEPS");
 if (modes.some(mode => !["off", "reuse", "warm", "both", "observe", "auto"].includes(mode)))
   throw Error("MODES must be a comma-separated subset of off,reuse,warm,both,observe,auto");
 
-async function measureClick(page, control) {
-  await control.evaluate(el => {
+async function measureClick(page, control, allowInterrupt = false) {
+  await control.evaluate((el, interrupt) => {
     const title = el.dataset.openIssue ? el.textContent.trim() : undefined;
     const previous = location.pathname;
     const result = window.sample = { peakCuts: window.pulseCuts() };
-    let start, trace;
+    let start, trace, targetId, confirmed;
     // The preview may swap its controls for live ones during hover.
     document.addEventListener("click", event => {
       start = performance.now();
       const target = event.target.closest("[data-open-issue],[data-trace-target]") ?? el;
-      trace = window.pulseTrace(target.dataset.openIssue ?? target.dataset.traceTarget);
+      targetId = target.dataset.openIssue ?? target.dataset.traceTarget;
+      trace = window.pulseTrace(targetId);
+      // A live batch can supply the editor while an exact read is pending.
+      const { state, freshness } = window.pulseLastTrace().decision;
+      confirmed = state === "complete" && freshness === "live";
     }, { capture: true, once: true });
     const visible = node => node?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     const editable = node => !node.readOnly && !node.matches(":disabled") && !node.closest("[inert]");
@@ -38,7 +51,7 @@ async function measureClick(page, control) {
         // During a hold the URL already names the next issue. Count only its
         // own controls, never the previous issue's still-editable editor.
         const key = screen?.querySelector(".breadcrumb .issue-key")?.textContent.trim().toLowerCase();
-        if (key === location.pathname.split("/").at(-1) && visible(header) &&
+        if (key === targetId && key === location.pathname.split("/").at(-1) && visible(header) &&
             (title === undefined || header.value.trim() === title)) {
           if (result.header === undefined) { result.header = ms; trace.mark("visible"); }
           if (editable(header) && result.edit === undefined) { result.edit = ms; trace.mark("editable"); }
@@ -46,20 +59,21 @@ async function measureClick(page, control) {
           if (visible(input) && editable(input)) result.comments ??= ms;
         }
       }
-      if (result.edit === undefined || result.comments === undefined) requestAnimationFrame(frame);
-      else {
-        trace.finish();
-        result.trace = window.pulseLastTrace();
-      }
+      // Rapid paths move on from an unconfirmed preview without waiting for its
+      // delayed frame. Still measure every confirmed hit and the final step.
+      if (result.edit !== undefined && result.comments !== undefined) trace.finish();
+      else if (interrupt && !confirmed && result.header !== undefined) trace.cancel();
+      else return requestAnimationFrame(frame);
+      result.trace = window.pulseLastTrace();
     }
     frame();
-  });
+  }, allowInterrupt);
   if (dwell) {
     await control.hover();
     await page.waitForTimeout(dwell);
   }
   await control.click();
-  await page.waitForFunction(() => window.sample.edit !== undefined && window.sample.comments !== undefined);
+  await page.waitForFunction(() => window.sample.trace !== undefined);
   return page.evaluate(() => window.sample);
 }
 
@@ -104,19 +118,26 @@ async function sample(browser, url, mode) {
     const initialBytes = bytes;
     const initialRequests = apiRequests;
     const first = await measureClick(page, page.locator("[data-open-issue]").first());
-    await page.waitForTimeout(delay + 300);
+    // A rapid path must not silently gain a full API round trip of warming.
+    if (!rapid || !steps) await page.waitForTimeout(delay + 300);
     first.sseBytes = bytes;
     first.afterListBytes = bytes - initialBytes;
     if (steps && stepWait) await page.waitForTimeout(stepWait);
     await sampleCache();
     const cutsBefore = await page.evaluate(() => window.pulseCuts());
     const repeat = [];
-    const heapBefore = steps ? await retainedHeap(cdp) : undefined;
+    const heapBefore = steps && !rapid ? await retainedHeap(cdp) : undefined;
     const arrows = [page.locator("[data-next-issue]"), page.locator("[data-prev-issue]")];
     for (let i = 0, direction = 0; i < steps; i++) {
       await page.locator("[data-issue-stepper]").waitFor();
-      if (await arrows[direction].isDisabled()) direction = 1 - direction;
-      repeat.push(await measureClick(page, arrows[direction]));
+      if (path) direction = path[i] === "+" ? 0 : 1;
+      if (await arrows[direction].isDisabled()) {
+        if (path) throw Error(`STEP_PATH reaches a disabled control at step ${i + 1} (${path[i]})`);
+        direction = 1 - direction;
+      }
+      const step = await measureClick(page, arrows[direction], rapid && i + 1 < steps);
+      step.trace.direction = direction === 0 ? "+" : "-";
+      repeat.push(step);
       await sampleCache();
     }
     if (steps) await page.waitForTimeout(delay + 300);
@@ -126,8 +147,8 @@ async function sample(browser, url, mode) {
     resources.requestsAfterList = apiRequests - initialRequests;
     resources.requestBodyBytes = requestBodyBytes;
     resources.sessionSseBytes = bytes;
-    if (steps) {
-      resources.activeCutsDelta = resources.activeCuts - cutsBefore;
+    if (steps) resources.activeCutsDelta = resources.activeCuts - cutsBefore;
+    if (steps && !rapid) {
       const heap = await retainedHeap(cdp);
       if (heap !== undefined && heapBefore !== undefined) {
         resources.retainedHeapBytes = heap;
@@ -145,6 +166,26 @@ async function sample(browser, url, mode) {
 }
 
 const samples = Object.fromEntries(modes.map(m => [m, []]));
+const failures = [];
+function summarizeSteps(mode, round, repeat) {
+  let hits = 0;
+  const rows = repeat.map(({ trace, header, edit }, index) => {
+    const { action, source, state, freshness } = trace.decision;
+    const hit = state === "complete" && freshness === "live";
+    const label = `${mode} round ${round} step ${index + 1}`;
+    if (hit) {
+      hits++;
+      if (checkHits !== "0" && !(edit <= hitMs))
+        failures.push(`${label} confirmed ${source} took ${edit} ms (limit ${hitMs} ms)`);
+    } else if (checkHits === "all") failures.push(`${label} expected a confirmed hit, got ${action} (${source})`);
+    return { step: index + 1, direction: trace.direction, action, source, observed: trace.observed,
+      visibleMs: header, frameMs: trace.ms.frame === undefined ? undefined : Math.round(trace.ms.frame),
+      editableMs: edit, outcome: trace.outcome };
+  });
+  if (checkHits === "1" && !hits) failures.push(`${mode} round ${round} had no confirmed steps`);
+  console.log(`${mode} round ${round} confirmed ${hits}/${repeat.length} steps`);
+  console.table(rows);
+}
 function report(title, observations) {
   console.log(title);
   console.table(modes.flatMap(mode => {
@@ -167,18 +208,21 @@ try {
     onClose: () => runtime.close(),
   });
   try {
-    console.log({ rounds, delay, dwell, early, steps, stepWait, modes });
+    const config = { rounds, delay, dwell, early, steps, stepWait, modes, path, rapid, checkHits, hitMs };
+    console.log(config);
     for (let r = 0; r < rounds; r++) {
       for (let i = 0; i < modes.length; i++) {
         const mode = modes[(i + r) % modes.length];
         const result = await sample(browser, server.url, mode);
         samples[mode].push(result);
         console.log(mode, result.first, result.resources);
+        if (steps) summarizeSteps(mode, r + 1, result.repeat);
       }
     }
-    if (process.env.REPORT_JSON === "1") console.log("RESULT " + JSON.stringify({ delay, steps, rounds, samples }));
+    if (process.env.REPORT_JSON === "1") console.log("RESULT " + JSON.stringify({ ...config, samples, failures }));
     report("List to detail", runs => runs.map(r => r.first));
     if (steps) report("Stepper navigation", runs => runs.flatMap(r => r.repeat));
     report("Session resources after navigation", runs => runs.map(r => r.resources));
+    if (failures.length) throw Error(failures.join("\n"));
   } finally { await server.close(); }
 } finally { await browser.close(); }

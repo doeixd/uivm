@@ -11,22 +11,27 @@ export function createPulseControlFetch(send: typeof fetch = fetch): typeof fetc
     response: Promise<Response>;
     signal?: AbortSignal | null;
   };
-  let pending: Batch | undefined;
+  // Idle callbacks run on separate frames. Group them without delaying
+  // foreground reads or priority promotions behind the idle window.
+  const lanes: { immediate?: Batch; idle?: Batch } = {};
   return (url, init) => {
     const body = init?.body;
     if (typeof body !== "string" || init?.method !== "POST") return send(url, init);
-    const { type } = JSON.parse(body);
+    const { type, priority } = JSON.parse(body);
     if (type !== "subscribe" && type !== "setPriority") return send(url, init);
 
+    const lane = type === "subscribe" && priority === "idle" ? "idle" : "immediate";
+    let pending = lanes[lane];
     const key = JSON.stringify([url, init.headers, init.credentials]);
     if (!pending || pending.key !== key || pending.signal?.aborted || pending.bodies.length >= 32) {
       const bodies: string[] = [];
-      const response = Promise.resolve().then(() => {
-        if (pending?.bodies === bodies) pending = undefined;
+      const ready = lane === "idle" ? new Promise<void>(resolve => setTimeout(resolve, 80)) : Promise.resolve();
+      const response = ready.then(() => {
+        if (lanes[lane]?.bodies === bodies) delete lanes[lane];
         return send(url, { ...init, body: bodies.length === 1 ? body : "[" + bodies.join(",") + "]" });
       });
       // The SSE client aborts all in-flight reads together on reset/close.
-      pending = { key, bodies, response, signal: init.signal };
+      lanes[lane] = pending = { key, bodies, response, signal: init.signal };
     }
     pending.bodies.push(body);
     return pending.response;
