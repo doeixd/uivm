@@ -37,6 +37,7 @@ try {
       await page.goto(new URL("/projects/p-compiler/issues", server.url).href, { waitUntil: "domcontentloaded" });
       await page.locator("[data-open-issue]").first().waitFor();
       await checkWidth();
+      assert.equal(await page.locator(".mobile-status-pill").count(), 0);
       await page.locator('.mobile-topbar [aria-label="Open command palette"]').tap();
       await page.locator(".palette-input").waitFor();
       await page.keyboard.press("Escape");

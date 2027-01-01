@@ -582,29 +582,31 @@ export function createPulseApp(
       ),
       h.div(
         { class: "mobile-topbar-right" },
-        h.span(
-          {
-            class: () => ({
-              "mobile-status-pill": true,
-              offline: !client.status().online,
-              delayed: client.status().online && runtimeState().apiDelayMs > 0,
-            }),
-          },
-          h.span({
-            class: () => ({
-              "status-dot": true,
-              online: client.status().online,
-              offline: !client.status().online,
-            }),
-          }),
-          h.span(() => {
+        h.show(
+          () => {
             const st = client.status();
-            const delay = runtimeState().apiDelayMs;
             if (!st.online) return "Offline";
-            if (st.pendingMutations > 0) return `Saving`;
-            if (delay > 0) return delay >= 1000 && delay % 1000 === 0 ? `+${delay / 1000}s` : `+${delay}ms`;
-            return "Live";
-          }),
+            if (st.pendingMutations > 0) return "Saving";
+            const delay = runtimeState().apiDelayMs;
+            if (delay > 0) return delay % 1000 === 0 ? `+${delay / 1000}s` : `+${delay}ms`;
+          },
+          (label) => h.span(
+            {
+              class: () => ({
+                "mobile-status-pill": true,
+                offline: !client.status().online,
+                delayed: client.status().online && runtimeState().apiDelayMs > 0,
+              }),
+            },
+            h.span({
+              class: () => ({
+                "status-dot": true,
+                online: client.status().online,
+                offline: !client.status().online,
+              }),
+            }),
+            label,
+          ),
         ),
         h.button(
           {
