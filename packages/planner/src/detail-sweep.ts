@@ -136,14 +136,22 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     }
     const live = [...mounts.values()];
 
+    let indexing = false;
     for (const project of scopes) {
       const index = live.find(r => r.view.name === list.name && matches(r, scope.key, project) && confirmed(r));
       if (!index) {
-        if (project === scopes[0] || jobs.size) return;
-        if (indexes.has(project)) continue;
-        indexes.add(project);
-        return run(list, { [scope.key]: project });
+        if (project === scopes[0]) return;
+        // Fill spare slots with scoped indexes together, but never let a
+        // faster later index take the earlier project's detail budget.
+        if (!indexes.has(project)) {
+          indexes.add(project);
+          run(list, { [scope.key]: project });
+          if (jobs.size >= capacity) return;
+        }
+        if ([...jobs.values()].includes(project)) indexing = true;
+        continue;
       }
+      if (indexing) return;
       const keys = index.rows.keys();
       const at = project === scopes[0] ? keys.indexOf(active) : -1;
       if (project === scopes[0] && at < 0) return;
@@ -189,7 +197,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       if (waiting || [...jobs.values()].includes(project)) return;
     }
     // A complete walk left only removed or already covered keys.
-    retries.clear();
+    if (!indexing) retries.clear();
   }
   // A cancelled or failed adjacent read may never deliver a frame.
   const wake = (r: Runtime) => { if (r.view === detail) schedule(50); };

@@ -33,7 +33,7 @@ export const issueNavigation = defineListDetail({
 
 // The app shell supplies the available projects. Index rows supply all issue IDs.
 export const detailSweep = {
-  maxRows: 400, batchSize: 24, pipeline: 3, targetBatchBytes: 48 * 1024,
+  maxRows: 400, batchSize: 48, pipeline: 3, targetBatchBytes: 48 * 1024,
   settleMs: 350, ttlMs: 30 * 60_000,
 };
 

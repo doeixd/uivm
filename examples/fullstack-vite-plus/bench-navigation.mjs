@@ -96,9 +96,18 @@ async function sample(browser, url, mode) {
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Network.enable");
     let bytes = 0, apiRequests = 0, requestBodyBytes = 0;
+    let controlPosts = 0, controlMessages = 0, largestBatch = 0;
     cdp.on("Network.requestWillBeSent", ({ type, request }) => {
       if (type !== "Fetch" && type !== "XHR") return;
       apiRequests++;
+      if (request.postData && new URL(request.url).pathname === "/api/uivm/control") {
+        const messages = [JSON.parse(request.postData)].flat();
+        controlPosts++;
+        controlMessages += messages.length;
+        largestBatch = Math.max(largestBatch, messages.length);
+        if (process.env.TRACE_BATCHES === "1")
+          console.log("POST", Date.now(), messages.map(m => [m.type, m.view, m.priority].filter(Boolean).join("/")).join(" "));
+      }
       if (request.postData) requestBodyBytes += Buffer.byteLength(request.postData);
     });
     // Sample outside the click-to-ready window. Sampling every frame would
@@ -144,6 +153,7 @@ async function sample(browser, url, mode) {
     const resources = await sampleCache();
     resources.peakSampledParkedBytes = peakParkedBytes;
     resources.apiRequests = apiRequests;
+    Object.assign(resources, { controlPosts, controlMessages, largestBatch });
     resources.requestsAfterList = apiRequests - initialRequests;
     resources.requestBodyBytes = requestBodyBytes;
     resources.sessionSseBytes = bytes;

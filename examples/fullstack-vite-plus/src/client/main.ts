@@ -23,7 +23,10 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     router: pulseBrowserRouterDef,
     views: [...pulseBrowserRouterDef.views, projectIssueDetailsView],
     sse: {
-      fetch: createPulseControlFetch(),
+      fetch: createPulseControlFetch(fetch, (cut, params): boolean => {
+        const read = client.coverage(issueDetailView, params);
+        return read.pendingCutId === cut && read.source === "batch" && read.editable;
+      }),
       url: `/api/uivm/events${clientQuery}`,
       controlUrl: `/api/uivm/control${clientQuery}`,
       headers: { "x-pulse-client-id": pulseClientId },

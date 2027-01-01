@@ -199,8 +199,11 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     expect(reads()[7]!.priority).toBe("idle");
     await waitFor(() => env.client.inspect().activeCuts.filter(c =>
       c.view === "issueDetail" && c.freshness === "live").reduce((n, c) => n + c.confirmedRows, 0) >= 361, 12000);
-    expect(reads().length).toBeLessThan(30);
-    expect(reads().every(sub => requested(sub).length <= 24)).toBe(true);
+    const requestedIds = reads().flatMap(requested);
+    expect(new Set(requestedIds).size).toBe(361);
+    expect(requestedIds).toHaveLength(361);
+    expect(reads().length).toBeLessThan(20);
+    expect(reads().every(sub => requested(sub).length <= 48)).toBe(true);
     env.transport.holdServerFrames = true;
     env.router.navigate("issueDetail", { projectId: "p-core", issueId: "solid-5798" });
     await waitFor(() => env.container.querySelectorAll("[data-comment-id]").length === 2 &&
@@ -219,7 +222,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     expect(neighbors()).toHaveLength(6);
     const pending = batches();
     const keys = pending.flatMap(m => Object.values(m.params).find(values => values.length > 1)!);
-    expect(new Set(keys).size).toBe(72);
+    expect(new Set(keys).size).toBe(144);
     for (const sub of neighbors()) {
       const ids = Object.entries(sub.params).find(([name]) => name.endsWith(".issueId"))![1];
       expect(keys).not.toContain(ids[0]);
@@ -481,6 +484,42 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     await Promise.all([old, send("setPriority")]);
     expect(sent).toHaveLength(3);
     expect(sent[2]).toEqual({ type: "setPriority" });
+  });
+
+  it("batches covered editors across steps without delaying a cold read, promotion or write", async () => {
+    vi.useFakeTimers();
+    try {
+      const sent: unknown[] = [];
+      const post = createPulseControlFetch(async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)));
+        return new Response();
+      }, cut => cut.startsWith("live"));
+      const send = (message: object) => post("/control", { method: "POST", body: JSON.stringify(message) });
+      const read = (cutId: string) => ({ type: "subscribe", view: "issueDetail", cutId });
+      const first = send(read("live1"));
+      await vi.advanceTimersByTimeAsync(70);
+      const next = send(read("live2"));
+      const promote = { type: "setPriority", priority: "user-visible", cutId: "other" };
+      const write = { type: "action" };
+      await Promise.all([send(read("cold")), send(promote), send(write)]);
+      expect(sent).toEqual([write, [read("cold"), promote]]);
+      await vi.advanceTimersByTimeAsync(50);
+      await Promise.all([first, next]);
+      expect(sent[2]).toEqual([read("live1"), read("live2")]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("bounds cleanup batches and keeps them separate from reads and other clients", async () => {
+    const sent: string[][] = [];
+    const post = createPulseControlFetch(async (_url, init) => {
+      sent.push([JSON.parse(String(init?.body))].flat().map(m => m.cutId));
+      return new Response();
+    });
+    const send = (cutId: string, clientId = "a", type = "unsubscribe") =>
+      post("/control", { method: "POST", body: JSON.stringify({ type, cutId, clientId }) });
+    const ids = Array.from({ length: 33 }, (_, i) => String(i));
+    await Promise.all([...ids.map(id => send(id)), send("other", "b"), send("read", "b", "subscribe")]);
+    expect(sent).toEqual([ids.slice(0, 32), ["32"], ["other"], ["read"]]);
   });
 
   it("batches idle frames without blocking foreground reads or crossing resets", async () => {

@@ -220,6 +220,46 @@ describe("detail sweep", () => {
     } finally { sweep.dispose(); vi.useRealTimers(); await h.dispose(); }
   });
 
+  it("pipelines secondary indexes but reserves the remaining detail budget in scope order", async () => {
+    const h = createMemoryHarness({ tables: [tasks], views: [list, detail], initialData: {
+      tasks: ["a1", "b1", "c1", "d1"].map(id => ({ id, team: id[0]! })),
+    }, client: { scheduler: { background: { concurrency: 2, resumeDelayMs: 0 }, clock: {
+      now: () => Date.now(),
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
+    } } } });
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 3, maxRows: 1, batchSize: 1, pipeline: 2, settleMs: 1, ttlMs: 30_000,
+    });
+    try {
+      h.client.mount(list);
+      await h.flush();
+      vi.useFakeTimers();
+      const send = h.transport.client.send.bind(h.transport.client);
+      const reply = h.transport.server.send.bind(h.transport.server);
+      let slow = "";
+      vi.spyOn(h.transport.client, "send").mockImplementation(msg => {
+        if (msg.type === "subscribe" && msg.params["__uivm_route.team"]?.[0] === "b" && msg.view === list.name)
+          slow = msg.cutId;
+        send(msg);
+      });
+      vi.spyOn(h.transport.server, "send").mockImplementation(msg => {
+        if (msg.type === "frame" && msg.frame.cutId === slow) setTimeout(() => reply(msg), 2000);
+        else reply(msg);
+      });
+      const calls = vi.spyOn(h.client, "demand");
+      sweep.update("a", "a1", ["b", "c", "d"]);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(calls.mock.calls.map(([, params]) => params)).toEqual([
+        { "__uivm_route.team": "b" }, { "__uivm_route.team": "c" },
+      ]);
+      expect(slow).not.toBe("");
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(calls).toHaveBeenCalledTimes(3);
+      expect(calls.mock.calls[2]?.[1]).toEqual({ "__uivm_route.team": "b", "__uivm_route.taskId": ["b1"] });
+    } finally { sweep.dispose(); vi.useRealTimers(); await h.dispose(); }
+  });
+
   function grouped() {
     return createMemoryHarness({
       tables: [tasks], views: [list, detail],

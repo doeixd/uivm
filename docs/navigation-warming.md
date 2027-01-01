@@ -50,9 +50,9 @@ const warming = bindNavigationWarming(client, {
   destinations: ["project", "issues"],
   navigation: siblingNavigation,
   sweep: {
-    maxScopes: 3, maxRows: 400, batchSize: 24,
+    maxScopes: 3, maxRows: 400, batchSize: 48,
     pipeline: 3, targetBatchBytes: 48 * 1024,
-    settleMs: 1500, ttlMs: 30 * 60_000,
+    settleMs: 350, ttlMs: 30 * 60_000,
   },
 });
 // Run on route or sidebar membership changes.
@@ -61,13 +61,15 @@ warming.update(router.current(), sidebarProjects.values().map(p => p.id));
 warming.dispose();
 ```
 
-Pulse requests up to three neighbors on either side at user-visible priority. After a 350 ms settling period, the idle sweep can fill three slots with disjoint batches while those reads are pending. It walks outward and waits for the current project before exploring another. Hidden tabs, data saver and foreground work can pause dispatch.
+Pulse requests up to three neighbors on either side at user-visible priority. After a 350 ms settling period, the idle sweep can fill three slots with disjoint batches while those reads are pending. It walks outward and waits for the current project before exploring another. The remaining project indexes can share spare pipeline slots. When indexes arrive out of order, the earlier project still gets first use of the detail budget. Hidden tabs, data saver and foreground work can pause dispatch.
 
 Moving between details in the same ordered set of projects keeps the pass alive. The next slot uses the new center. Outstanding batches, retries and budget reservations survive the move. An adjacent read can join a compatible pending batch, while an opened detail still gets its own live subscription. Leaving detail, switching the active project or changing the ordered scopes resets the pass. During a cache-clear cooldown, route changes still update the scope. A session reset drops the old scope and preserves the remaining cooldown.
 
 A failed sweep read starts a one-second backoff. Before retrying, the sweep walks the latest confirmed index from the current center. It skips removed keys, pending neighbors and confirmed details. A project index loaded during backoff also satisfies the sweep. Each failed key gets at most one retry per pass. The retry keeps its original row reservation and must still fit the current byte budget. Foreground navigation remains available during backoff.
 
-Pulse groups idle SSE control subscriptions for up to 80 ms so consecutive idle callbacks can share a POST. Foreground reads and promotions skip this window. Only confirmed data can skip the initial wait for editable fields. A preview can show the title earlier.
+Pulse groups idle SSE subscriptions for up to 80 ms. When a live batch already supplies an editable issue, Pulse can group that cut's exact subscription with other covered steps for up to 120 ms. This delays exact confirmation. Cold reads, previews, explicit promotions and writes skip both windows. Disconnect cleanup uses separate same-turn batches. Each POST holds at most 32 controls for one connection and client.
+
+The navigation benchmark reports `controlPosts`, `controlMessages`, and `largestBatch` separately from request and SSE bytes. Set `TRACE_BATCHES=1` to print message types, views and priorities per POST. To cross the first three neighbors and compare a longer run, use `STEP_WAIT=20000 STEP_PATH=++++++++++++++++++++++++++++++------` with the command below.
 
 To check the boundary, run this from `examples/fullstack-vite-plus` with Chrome installed (shell syntax shown for Bash).
 
