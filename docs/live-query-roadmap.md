@@ -23,6 +23,8 @@ The [initial Pulse comparison](navigation-warming.md#pulse-browser-comparison) f
 
 ## Delivery sequence
 
+Use the [Pulse latency plan](pulse-latency-plan.md) for the two-second delay scenarios, parallel workstreams, and rollout criteria. Its milestones reuse the PR numbers below.
+
 Continue the [first nine PRs](atomic-and-adaptive-roadmap.md). Each row is a reviewable change with a fallback. Work in the same phase can run in parallel once its dependencies are available.
 
 | Phase | PR | Deliverable | Depends on | Exit test |
