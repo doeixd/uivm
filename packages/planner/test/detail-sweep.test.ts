@@ -309,6 +309,34 @@ describe("detail sweep", () => {
     };
   }
 
+  it("keeps the sweep moving during 2 s live-batch confirmation, including Back, but respects cold reads", async () => {
+    const s = await delayedSweep();
+    try {
+      s.move("a4");
+      await vi.advanceTimersByTimeAsync(2200);
+      expect(s.batches()).toEqual([["a3", "a5"], ["a2", "a6"]]);
+      const open = (taskId: string) => s.client.mount(detail, { params: { team: "a", taskId } });
+      const first = open("a3");
+      expect(first.loading()).toBe(false);
+      expect(s.client.inspect().scheduler.holdCount).toBe(0);
+      s.client.park(first, { ttlMs: 30_000 });
+      const back = open("a3");
+      expect(back.loading()).toBe(false);
+      expect(s.client.inspect().scheduler.holdCount).toBe(0);
+      s.move("a3");
+      await vi.advanceTimersByTimeAsync(1950);
+      expect(s.batches()).toContainEqual(["a4", "a1"]);
+      const cold = open("a9");
+      expect(cold.loading()).toBe(true);
+      expect(s.client.inspect().scheduler.holdCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1990);
+      expect(s.batches()).not.toContainEqual(["a7", "a8"]);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(s.client.inspect().scheduler.holdCount).toBe(0);
+      expect(s.batches()).toContainEqual(["a7", "a8"]);
+    } finally { await s.dispose(); }
+  });
+
   it("keeps the original 2 s batch through rapid reversals and continues from the newest center", async () => {
     const s = await delayedSweep({ maxRows: 4 });
     try {

@@ -1443,6 +1443,15 @@ describe("DevTools Scheduler panel, Navigation lane & TraceEvent v1 preload/tran
     expect(text).toContain("4.0KB");
     expect(text).toContain("512B");
 
+    // A hold gates new work. A dispatched batch can still be progressing.
+    const background = snap.scheduler!.jobs![1]!;
+    Object.assign(background, { inFlight: true });
+    dt.refresh();
+    expect(root.textContent).toContain("Background work active");
+    Object.assign(background, { effectivePriority: "critical" });
+    dt.refresh();
+    expect(root.textContent).toContain("Background work idle");
+
     const detail = root.querySelector("[data-uivm-devtools-list-detail]")?.textContent;
     expect(detail).toContain("projectIssues → issueDetail");
     expect(detail).toContain("title, assignee");

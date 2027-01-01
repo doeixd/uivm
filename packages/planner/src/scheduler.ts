@@ -514,8 +514,9 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   const bgConc = integer(cfg.background?.concurrency, 1);
   const defChunk = integer(cfg.background?.chunkSize, 25);
   const resDelay = integer(cfg.background?.resumeDelayMs, 150, 0);
-  const maxBps = cfg.background?.maxBytesPerSecond && cfg.background.maxBytesPerSecond > 0 ? cfg.background.maxBytesPerSecond : Infinity;
-  const maxBuf = cfg.background?.maxBufferedBytes && cfg.background.maxBufferedBytes > 0 ? cfg.background.maxBufferedBytes : Infinity;
+  const positive = (n?: number) => n && n > 0 ? n : Infinity;
+  const maxBps = positive(cfg.background?.maxBytesPerSecond);
+  const maxBuf = positive(cfg.background?.maxBufferedBytes);
   const pauseHidden = cfg.idle?.pauseWhenHidden ?? true;
   const respectSave = cfg.idle?.respectSaveData ?? true;
   const maxViews = integer(cfg.cache?.maxViews, 12);

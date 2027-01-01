@@ -143,7 +143,7 @@ import {
 } from "./commands-and-tracking.js";
 import type { LocalPersistenceHandle } from "./sync.js";
 import { canonicalParams } from "./canonical-params.js";
-import { CoverageIndex, queryCoverage, seedBatch, batch as confirmedBatch, type QueryCoverage } from "./coverage.js";
+import { CoverageIndex, queryCoverage, seedBatch, liveBatch, type QueryCoverage } from "./coverage.js";
 import { observers as warmObservers, payloads, type WarmObserver } from "./warming-signals.js";
 export type { QueryCoverage } from "./coverage.js";
 import type { BatchMutationOp, ClientMessage, ServerMessage, Transport } from "./transport.js";
@@ -2239,7 +2239,11 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   #setHold(slot: "sub" | "param" | "page", reason: string, priority: Priority = "user-visible"): void {
-    this.#holds[slot]?.();
+    this.#dropHold(slot);
+    // An exact read backed by a live batch is revalidation. Keep the
+    // subscription, but let other work progress while its frame is pending.
+    if (slot === "sub" && !this.#_awP &&
+        liveBatch(this.#client.mounts, this.view, this.params())) return;
     this.#holds[slot] = this.#client.acquireForegroundHold(reason, priority);
   }
 
@@ -4621,9 +4625,9 @@ class ClientRuntime implements IvmClient {
       }
       const view = this.#resolveView(viewOrName);
       const effectiveParams = this.normalizeViewParams(view, params);
-      const source = confirmedBatch(this.mounts, view, effectiveParams)?.source;
+      const source = liveBatch(this.mounts, view, effectiveParams)?.source;
       if (!options?.signal?.aborted && options?.strategy !== "expand" &&
-          source?.coverage().freshness === "live" && this.#scheduler.retainBatch(source.cutId, options?.ttlMs)) {
+          source && this.#scheduler.retainBatch(source.cutId, options?.ttlMs)) {
         return this.#scheduler.createSettledHandle(view, "completed", { state: "completed", reason: "exhausted" });
       }
       return this.#scheduler.schedulePreload(view, effectiveParams, options);

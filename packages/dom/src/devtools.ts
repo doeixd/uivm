@@ -1175,9 +1175,13 @@ export function mountDevtools(
       ]);
       if (sch) {
         const cache = sch.cache;
-        const paused = jobs.length > 0 && jobs.every(j => (j.status ?? j).state === "suspended");
+        const background = jobs.filter(j => j.effectivePriority === "idle" || j.effectivePriority === "background");
+        const paused = background.length > 0 && background.every(j => {
+          const status = j.status ?? j;
+          return status.state === "suspended" && !status.inFlight;
+        });
         append(frag, div("u-st", [
-          div("u-tp", [sp(holds.length || paused ? "u-nm u-wn" : "u-nm", holds.length || paused ? join("Background work paused", holds.join(", ")) : jobs.length ? "Background work active" : "Background work idle"), sp("u-dm u-m", plural(jobs.length, "job"))]),
+          div("u-tp", [sp(paused ? "u-nm u-wn" : "u-nm", paused ? join("Background work paused", holds.join(", ")) : background.length ? "Background work active" : "Background work idle"), sp("u-dm u-m", plural(jobs.length, "job"))]),
           div("u-sg2", [
             statCell("Used", fmtBytes(m?.prefetchedBytesUsed)),
             statCell("Unused", fmtBytes(m?.unusedBytesEvicted ?? m?.prefetchedBytesWasted)),

@@ -27,7 +27,9 @@ export const pulseScheduler = {
   background: {
     concurrency: 2 * projectLimit + 1,
     chunkSize: 50,
-    resumeDelayMs: 100,
+    // The scheduler already prioritizes foreground work. Repeated steps
+    // should not restart a quiet period after each navigation.
+    resumeDelayMs: 0,
     maxBytesPerSecond: 512 * 1024,
     maxBufferedBytes: 12 * 1024 * 1024,
   },

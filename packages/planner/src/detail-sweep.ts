@@ -162,8 +162,12 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       for (const r of live) {
         if (r.view !== detail || !matches(r, group.key, project)) continue;
         if (r.detailPhase() === "waiting") {
-          if (capacity === 1) return;
-          waiting = true;
+          // Hydrated exact reads already have rows. Genuine foreground
+          // holds still gate dispatch in the scheduler.
+          if (!r.detailHydrated()) {
+            if (capacity === 1) return;
+            waiting = true;
+          }
         } else if (!confirmed(r)) continue;
         for (const key of r.params()[id.key] ?? []) known.add(key);
       }

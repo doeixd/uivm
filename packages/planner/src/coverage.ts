@@ -106,12 +106,17 @@ export function batch(mounts: CoverageIndex, view: View, params: Params):
   }
 }
 
+export function liveBatch(mounts: CoverageIndex, view: View, params: Params) {
+  const hit = batch(mounts, view, params);
+  return hit?.source.coverage().freshness === "live" ? hit : undefined;
+}
+
 /** Only copy the requested confirmed thread. The new exact subscription
  * remains responsible for reconciliation, freshness and subsequent writes. */
 export function seedBatch(mounts: CoverageIndex, target: Runtime) {
   if (!target.loading.get() || target.detailPhysical() !== target) return;
-  const hit = batch(mounts, target.view, target.params());
-  if (!hit || hit.source.coverage().freshness !== "live") return;
+  const hit = liveBatch(mounts, target.view, target.params());
+  if (!hit) return;
   const { row, source } = hit;
   const tables = new Map([[target.plan.root, [row]]]);
   for (const child of target.plan.server.includes) {
