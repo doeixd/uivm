@@ -169,18 +169,18 @@ const samples = Object.fromEntries(modes.map(m => [m, []]));
 const failures = [];
 function summarizeSteps(mode, round, repeat) {
   let hits = 0;
-  const rows = repeat.map(({ trace, header, edit }, index) => {
+  const rows = repeat.map(({ trace, header, edit, comments }, index) => {
     const { action, source, state, freshness } = trace.decision;
     const hit = state === "complete" && freshness === "live";
     const label = `${mode} round ${round} step ${index + 1}`;
     if (hit) {
       hits++;
-      if (checkHits !== "0" && !(edit <= hitMs))
-        failures.push(`${label} confirmed ${source} took ${edit} ms (limit ${hitMs} ms)`);
+      if (checkHits !== "0" && !(edit <= hitMs && comments <= hitMs))
+        failures.push(`${label} confirmed ${source} editor ${edit} ms, comments ${comments} ms (limit ${hitMs} ms)`);
     } else if (checkHits === "all") failures.push(`${label} expected a confirmed hit, got ${action} (${source})`);
     return { step: index + 1, direction: trace.direction, action, source, observed: trace.observed,
       visibleMs: header, frameMs: trace.ms.frame === undefined ? undefined : Math.round(trace.ms.frame),
-      editableMs: edit, outcome: trace.outcome };
+      editableMs: edit, commentsMs: comments, outcome: trace.outcome };
   });
   if (checkHits === "1" && !hits) failures.push(`${mode} round ${round} had no confirmed steps`);
   console.log(`${mode} round ${round} confirmed ${hits}/${repeat.length} steps`);

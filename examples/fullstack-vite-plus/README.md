@@ -141,7 +141,7 @@ To deploy your own instance, configure the following before using Wrangler.
 
 1. In [`cloudflare/wrangler.jsonc`](cloudflare/wrangler.jsonc), choose your own Worker name and D1 database name and ID. Keep the `DB` and `PULSE_ROOM` binding names expected by the Worker.
 2. Deploy the Worker with `wrangler deploy --config cloudflare/wrangler.jsonc`. Set `API_ORIGIN` in the Pages function to your deployed Worker URL. The checked-in URL points to the public demo.
-3. Leave `VITE_STATIC_DEMO` unset. For the public Pulse demo, set `VITE_ENABLE_DEVTOOLS=true` before running `npm run build`. Check that the build lists a `devtools-*.js` chunk. Leave the flag unset for deployments that should hide the inspector.
+3. Leave `VITE_STATIC_DEMO` unset. For the public Pulse demo, set `VITE_ENABLE_DEVTOOLS=true` before running `npm run build`. Open the built app and check that the UIVM button opens the inspector. Vite can include DevTools in the main bundle because Pulse also imports the read tracer. Leave the flag unset for deployments that should hide the inspector.
 4. Deploy from this directory with `wrangler pages deploy dist --project-name YOUR_PAGES_PROJECT`. This includes the adjacent `functions/` directory.
 5. Open an issue and check that the event stream stays connected and control requests succeed. On the public demo, open the bottom-right DevTools launcher and verify the Queries tab shows live rows.
 

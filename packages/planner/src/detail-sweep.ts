@@ -204,7 +204,7 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     if (event.type === "session:reset") {
       reset();
       signature = active = "";
-      cooldown = 0;
+      // Keep an explicit cache-clear barrier across session changes.
       batchSize = options.batchSize;
       scopes = [];
     }

@@ -63,7 +63,7 @@ warming.dispose();
 
 Pulse requests up to three neighbors on either side at user-visible priority. After a 350 ms settling period, the idle sweep can fill three slots with disjoint batches while those reads are pending. It walks outward and waits for the current project before exploring another. Hidden tabs, data saver and foreground work can pause dispatch.
 
-Moving between details in the same ordered set of projects keeps the pass alive. The next slot uses the new center. Outstanding batches, retries and budget reservations survive the move. An adjacent read can join a compatible pending batch, while an opened detail still gets its own live subscription. Leaving detail, switching the active project or changing the ordered scopes resets the pass.
+Moving between details in the same ordered set of projects keeps the pass alive. The next slot uses the new center. Outstanding batches, retries and budget reservations survive the move. An adjacent read can join a compatible pending batch, while an opened detail still gets its own live subscription. Leaving detail, switching the active project or changing the ordered scopes resets the pass. During a cache-clear cooldown, route changes still update the scope. A session reset drops the old scope and preserves the remaining cooldown.
 
 A failed sweep read starts a one-second backoff. Before retrying, the sweep walks the latest confirmed index from the current center. It skips removed keys, pending neighbors and confirmed details. A project index loaded during backoff also satisfies the sweep. Each failed key gets at most one retry per pass. The retry keeps its original row reservation and must still fit the current byte budget. Foreground navigation remains available during backoff.
 
@@ -76,7 +76,7 @@ CHANNEL=chrome MODES=both,auto DELAY=2000 DWELL=0 STEP_WAIT=2500 \
   STEP_PATH=++++--++-- RAPID=1 CHECK_HITS=all HIT_MS=250 ROUNDS=2 npm run bench:navigation
 ```
 
-The first three forward steps exercise adjacent reads. The fourth reaches beyond that range. The reversals test reuse while exact subscriptions are still catching up. The gate requires confirmed coverage and editable fields within 250 ms on every step. To observe interruptions instead, set `STEP_WAIT=0 CHECK_HITS=0`. Rapid navigation can leave a preview before its detail arrives. Those interrupted reads do not count as confirmed hits.
+The first three forward steps exercise adjacent reads. The fourth reaches beyond that range. The reversals test reuse while exact subscriptions are still catching up. The gate requires confirmed coverage on every step. Both the issue editor and the comment input must be editable within 250 ms. To observe interruptions instead, set `STEP_WAIT=0 CHECK_HITS=0`. Rapid navigation can leave a preview before its detail arrives. Those interrupted reads do not count as confirmed hits.
 
 In a local Chrome run with the two-second delay, both fixed and automatic warming confirmed all 20 steps per mode. Click-to-edit took 13–32 ms across the 40 steps. With no settling time in a separate fixed-mode run, nine previews were interrupted and the last issue took 1,079 ms to become editable. Timings depend on the machine and available coverage.
 

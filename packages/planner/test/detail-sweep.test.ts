@@ -18,6 +18,40 @@ const detail = view("task", {
 const nav = defineListDetail({ list, detail, params: row => ({ team: row.team, taskId: row.id }) });
 
 describe("detail sweep", () => {
+  it("leaves detail during a cache cooldown without restarting the old project's sweep", async () => {
+    const h = grouped();
+    const route = { id: "task", path: "/:team/:taskId", views: [detail] };
+    const binding = bindNavigationWarming(h.client, {
+      routes: [route], destinations: [], navigation: nav,
+      sweep: { maxScopes: 1, maxRows: 2, batchSize: 1, settleMs: 1, ttlMs: 30_000 },
+    });
+    const match = { id: "task", chain: [{ route }], params: { team: "a", taskId: "a2" } } as Parameters<typeof binding.update>[0];
+    try {
+      h.client.mount(list);
+      await h.flush();
+      vi.useFakeTimers();
+      const calls = vi.spyOn(h.client, "demand");
+      binding.update(match, ["a"]);
+      binding.clear({ cooldownMs: 100 });
+      await vi.advanceTimersByTimeAsync(50);
+      binding.update({ ...match, notFound: true }, []);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(calls).not.toHaveBeenCalled();
+      binding.update(match, ["a"]);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(calls).toHaveBeenCalled();
+      binding.clear({ cooldownMs: 100 });
+      h.client.resetSession();
+      h.client.mount(list);
+      calls.mockClear();
+      binding.update(match, ["a"]);
+      await vi.advanceTimersByTimeAsync(80);
+      expect(calls).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(calls).toHaveBeenCalled();
+    } finally { binding.dispose(); vi.useRealTimers(); await h.dispose(); }
+  });
+
   it("drops previous scopes on reset without bypassing an active cooldown", async () => {
     const h = grouped();
     const route = { id: "tasks", path: "/:team", views: [list] };

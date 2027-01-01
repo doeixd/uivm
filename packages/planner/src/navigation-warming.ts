@@ -51,10 +51,12 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
     if (disposed) return;
     const ids = available.slice(0, policy.sweep.maxScopes);
     latest = [match, ids];
-    if (timer) return;
+    // The sweep enforces its own cooldown. Keep its scope current so its
+    // timer cannot resume the previous route before the sidebar timer fires.
     const current = !match.notFound && match.chain.some(layer => layer.route.path.split("/").includes(":" + scope))
       ? match.params[scope!] : undefined;
     if (sweep) sweep.update(current ?? "", details.has(match.id) ? match.params[identity!] ?? "" : "", ids);
+    if (timer) return;
     const required = new Set(match.chain.flatMap(layer => layer.route.views ?? []).map(v => v.name));
     const wanted = new Set<string>();
     function warm(view: string, owner?: string) {
