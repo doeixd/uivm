@@ -1,3 +1,4 @@
+import { untrack } from "solid-js";
 import type { IvmClient } from "@doeixd/uivm/client";
 import { bindHotkeys, effect, h, onCleanup, row } from "@doeixd/uivm/dom";
 import { routerLink, routerOutlet } from "@doeixd/uivm/router";
@@ -158,20 +159,33 @@ export function createPulseApp(
   const closeSidebar = () => {
     if (uiState.get().sidebarOpen) uiState.set({ sidebarOpen: false });
   };
-  const toggleSidebar = () => {
+  let menuTrigger: HTMLElement | undefined;
+  let menuClose: HTMLElement | undefined;
+  const toggleSidebar = (event: MouseEvent) => {
+    if (event.currentTarget instanceof HTMLElement) menuTrigger = event.currentTarget;
     uiState.update((prev) => ({ ...prev, sidebarOpen: !prev.sidebarOpen }));
   };
 
   // Auto-close mobile drawer whenever the route changes
   effect(() => {
     router.current();
-    closeSidebar();
+    // Reading uiState here would make opening the drawer close it again.
+    untrack(closeSidebar);
   });
 
-  // Lock body scroll while mobile drawer is open
+  let drawerOpen = false;
+  const drawerVisible = () => uiState().sidebarOpen;
   effect(() => {
     if (typeof document === "undefined") return;
-    document.body.classList.toggle("drawer-open", uiState().sidebarOpen);
+    const open = drawerVisible();
+    if (drawerOpen === open) return;
+    drawerOpen = open;
+    document.body.classList.toggle("drawer-open", open);
+    const target = open ? menuClose : menuTrigger;
+    if (!open) menuTrigger = undefined;
+    queueMicrotask(() => {
+      if (target?.isConnected && drawerOpen === open) target.focus({ preventScroll: true });
+    });
   });
 
   // Auto-close mobile drawer if viewport grows past 768px
@@ -545,7 +559,7 @@ export function createPulseApp(
 
     // Native-style sticky mobile top bar (hidden on desktop > 768px)
     h.header(
-      { class: "mobile-topbar" },
+      { class: "mobile-topbar", inert: drawerVisible },
       h.div(
         { class: "mobile-topbar-left" },
         h.button(
@@ -554,6 +568,7 @@ export function createPulseApp(
             class: "mobile-icon-btn",
             "aria-label": "Open navigation menu",
             "aria-expanded": () => (uiState().sidebarOpen ? "true" : "false"),
+            "aria-controls": "pulse-sidebar",
             "data-mobile-menu-toggle": "true",
             onClick: toggleSidebar,
           },
@@ -629,13 +644,15 @@ export function createPulseApp(
         "mobile-drawer-backdrop": true,
         open: uiState().sidebarOpen,
       }),
-      "aria-hidden": () => (uiState().sidebarOpen ? "false" : "true"),
+      "aria-hidden": "true",
       onClick: closeSidebar,
     }),
 
     // Persistent left sidebar (slides in as a native drawer on mobile <= 768px)
     h.aside(
       {
+        id: "pulse-sidebar",
+        "aria-label": "Workspace navigation",
         class: () => ({
           sidebar: true,
           open: uiState().sidebarOpen,
@@ -655,6 +672,7 @@ export function createPulseApp(
         h.button(
           {
             type: "button",
+            ref: el => { menuClose = el; },
             class: "mobile-icon-btn sidebar-close-btn",
             "aria-label": "Close navigation menu",
             onClick: closeSidebar,
@@ -848,11 +866,11 @@ export function createPulseApp(
     ),
 
     // Main content column hosting declarative nested router outlet
-    h.main({ class: "main" }, outlet.el),
+    h.main({ class: "main", inert: drawerVisible }, outlet.el),
 
     // Native-style mobile bottom tab bar (hidden on desktop > 768px)
     h.nav(
-      { class: "mobile-tabbar", "aria-label": "Primary mobile navigation" },
+      { class: "mobile-tabbar", inert: drawerVisible, "aria-label": "Primary mobile navigation" },
       h.a(
         {
           class: "mobile-tab",
@@ -896,6 +914,8 @@ export function createPulseApp(
             "mobile-tab": true,
             active: uiState().sidebarOpen,
           }),
+          "aria-expanded": () => drawerVisible() ? "true" : "false",
+          "aria-controls": "pulse-sidebar",
           onClick: toggleSidebar,
         },
         MenuIcon(18),

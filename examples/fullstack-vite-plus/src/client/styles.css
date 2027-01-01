@@ -2672,15 +2672,33 @@ h1:focus,
     border-right: 1px solid var(--border);
     border-bottom: none;
     box-shadow: var(--shadow-modal);
+    visibility: hidden;
+    overscroll-behavior: contain;
     transform: translateX(-104%);
-    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s 200ms;
   }
 
   .sidebar.open {
+    visibility: visible;
+    transition-delay: 0s;
     transform: translateX(0);
   }
 
+  body.drawer-open [data-uivm-devtools] {
+    visibility: hidden;
+  }
+
+  /* On short screens scroll the entire drawer, keeping close within reach. */
+  .sidebar-body {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+
   .sidebar-header {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--bg-sidebar);
     justify-content: space-between;
     gap: 8px;
   }
@@ -2690,7 +2708,7 @@ h1:focus,
   }
 
   .nav-item {
-    min-height: 38px;
+    min-height: 44px;
     padding: 7px 10px;
     font-size: 13.5px;
   }
@@ -2701,7 +2719,7 @@ h1:focus,
 
   .role-seg-btn,
   .theme-toggle-btn {
-    min-height: 28px;
+    min-height: 34px;
     padding: 0 9px;
     font-size: 12px;
   }
@@ -2709,7 +2727,7 @@ h1:focus,
   /* Main content clears fixed bottom tab bar */
   .main {
     flex: 1;
-    padding-bottom: calc(58px + env(safe-area-inset-bottom));
+    padding-bottom: calc(96px + env(safe-area-inset-bottom));
   }
 
   /* Remove duplicate desktop project sub-header on mobile (bottom tab bar + h1 cover it) */
@@ -3030,6 +3048,10 @@ h1:focus,
     gap: 6px;
   }
 
+  .comment-composer-input {
+    min-width: 0;
+  }
+
   .comment-composer .btn {
     height: 34px;
     flex-shrink: 0;
@@ -3117,6 +3139,32 @@ h1:focus,
   [data-uivm-devtools][data-open="false"] {
     bottom: calc(58px + env(safe-area-inset-bottom)) !important;
     right: 10px !important;
+  }
+}
+
+@media (max-width: 420px) {
+  .comment-composer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .comment-composer-input {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    width: 100%;
+    min-height: 40px;
+  }
+
+  .comment-composer .author-input {
+    width: 100%;
+    min-width: 0;
+    height: 34px;
+  }
+}
+
+@media (max-width: 768px) and (prefers-reduced-motion: reduce) {
+  .sidebar, .mobile-drawer-backdrop {
+    transition: none;
   }
 }
 

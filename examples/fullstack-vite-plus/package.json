@@ -12,6 +12,7 @@
     "start": "node --conditions=browser src/server/prod.ts",
     "check": "vp check",
     "test": "vp test run",
+    "test:mobile": "vp build && node --conditions=browser --import tsx check-mobile.mjs",
     "lint": "vp lint",
     "fmt": "vp fmt"
   },

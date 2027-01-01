@@ -166,4 +166,6 @@ npx tsc --noEmit   # Type-check the example
 npm run check      # Run Vite+ checks
 ```
 
+Run `npm run test:mobile` with Playwright Chromium installed, or set `CHANNEL=chrome` to use installed Chrome. It builds Pulse and checks touch navigation, project switching, focus, Back, rotation and narrow issue layouts against an in-memory server.
+
 Start with the [full-stack tests](test/fullstack.test.ts) for user flows and [HTTP and SSE tests](test/integration.test.ts) for transport behavior. The [warming](test/background-warming.test.ts), [pagination](test/issues-pagination-ux.test.ts), and [navigation](test/issue4-acceptance.test.ts) suites cover loading states, cached navigation, and delayed responses. See [all demo tests](test/) for additional regression cases.
