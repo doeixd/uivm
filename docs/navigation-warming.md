@@ -65,6 +65,8 @@ Pulse requests up to three neighbors on either side at user-visible priority. Af
 
 Moving between details in the same ordered set of projects keeps the pass alive. The next slot uses the new center. Outstanding batches, retries and budget reservations survive the move. An adjacent read can join a compatible pending batch, while an opened detail still gets its own live subscription. Leaving detail, switching the active project or changing the ordered scopes resets the pass.
 
+A failed sweep read starts a one-second backoff. Before retrying, the sweep walks the latest confirmed index from the current center. It skips removed keys, pending neighbors and confirmed details. A project index loaded during backoff also satisfies the sweep. Each failed key gets at most one retry per pass. The retry keeps its original row reservation and must still fit the current byte budget. Foreground navigation remains available during backoff.
+
 Pulse groups idle SSE control subscriptions for up to 80 ms so consecutive idle callbacks can share a POST. Foreground reads and promotions skip this window. Only confirmed data can skip the initial wait for editable fields. A preview can show the title earlier.
 
 To check the boundary, run this from `examples/fullstack-vite-plus` with Chrome installed (shell syntax shown for Bash).

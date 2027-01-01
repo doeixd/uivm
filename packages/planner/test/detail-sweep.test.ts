@@ -130,6 +130,62 @@ describe("detail sweep", () => {
     } finally { sweep.dispose(); await h.dispose(); }
   });
 
+  it("replans a failed batch after a removal, foreground adoption and reversal without renewing its row budget", async () => {
+    const h = createMemoryHarness({ tables: [tasks], views: [list, detail], initialData: {
+      tasks: ["a1", "a2", "a3", "a4", "a5", "a6", "a7"].map(id => ({ id, team: "a" })),
+    } });
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 1, maxRows: 4, batchSize: 4, settleMs: 1, ttlMs: 30_000,
+    });
+    try {
+      h.client.mount(list);
+      await h.flush();
+      vi.useFakeTimers();
+      const calls = vi.spyOn(h.client, "demand").mockReturnValue({
+        status: { get: () => ({ state: "failed" }), subscribe: () => () => {} },
+        done: Promise.resolve({ state: "failed", error: new Error("offline") }),
+      } as unknown as ReturnType<typeof h.client.demand>);
+      sweep.update("a", "a4", []);
+      await vi.advanceTimersByTimeAsync(20);
+      const batches = () => calls.mock.calls.map(([, params]) => params?.["__uivm_route.taskId"]);
+      expect(batches()).toEqual([["a3", "a5", "a2", "a6"]]);
+      h.server.delete(tasks, "a3");
+      h.client.mount(detail, { params: { team: "a", taskId: "a5" } });
+      sweep.update("a", "a7", []);
+      await vi.advanceTimersByTimeAsync(970);
+      expect(calls).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(batches()[1]).toEqual(["a6", "a2"]);
+      sweep.update("a", "a1", []);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(calls).toHaveBeenCalledTimes(2);
+    } finally { sweep.dispose(); vi.useRealTimers(); await h.dispose(); }
+  });
+
+  it("uses a project index mounted during backoff instead of retrying the failed index", async () => {
+    const h = grouped();
+    const sweep = bindDetailSweep(h.client, nav, {
+      maxScopes: 2, maxRows: 4, batchSize: 4, settleMs: 1, ttlMs: 30_000,
+    });
+    try {
+      h.client.mount(list);
+      h.client.mount(detail, { params: one });
+      h.client.mount(detail, { params: { team: "a", taskId: "a3" } });
+      await h.flush();
+      vi.useFakeTimers();
+      const calls = vi.spyOn(h.client, "demand").mockReturnValueOnce({
+        status: { get: () => ({ state: "failed" }), subscribe: () => () => {} },
+        done: Promise.resolve({ state: "failed", error: new Error("offline") }),
+      } as unknown as ReturnType<typeof h.client.demand>);
+      sweep.update("a", "a2", ["b"]);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(calls.mock.calls[0]?.[0]).toBe(list);
+      h.client.mount(list, { params: { team: "b" } });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(calls).toHaveBeenCalledTimes(1);
+    } finally { sweep.dispose(); vi.useRealTimers(); await h.dispose(); }
+  });
+
   function grouped() {
     return createMemoryHarness({
       tables: [tasks], views: [list, detail],

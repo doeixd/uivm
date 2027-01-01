@@ -112,7 +112,7 @@ Use memory as the reference adapter and IndexedDB for browser transactions. Keep
 
 ## 3. Keep warming progress as the user moves
 
-[Navigation warming](navigation-warming.md) now derives candidate scopes from route definitions. Within a binding, [the sweep](../packages/planner/src/detail-sweep.ts) keeps reservations, retries and pending work when the active key changes within the same ordered scopes. Compatible adjacent leases share a physical batch and its byte charge. Critical navigation still establishes an exact subscription. The next step is to infer more of the policy from route and index declarations.
+[Navigation warming](navigation-warming.md) now derives candidate scopes from route definitions. Within a binding, [the sweep](../packages/planner/src/detail-sweep.ts) keeps reservations, retries and pending work when the active key changes within the same ordered scopes. Compatible adjacent leases share a physical batch and its byte charge. Critical navigation still establishes an exact subscription. Failed reads now recheck the current index, order and coverage after backoff. The next step is to infer more of the policy from route and index declarations.
 
 ```ts
 // Proposed route shorthand, compiled into the existing warming binding.

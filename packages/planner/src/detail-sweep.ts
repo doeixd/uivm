@@ -64,7 +64,9 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   let timer: ReturnType<typeof setTimeout> | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
   const jobs = new Map<PreloadHandle, string>();
-  const retries: Array<{ run(): void; at: number; rows: number }> = [];
+  // Replan failed keys against the latest index, order and live reads.
+  const retries = new Set<string>(), failed = new Set<string>();
+  let retryAt = 0;
   let batchSize = options.batchSize;
   let disposed = false;
   const attempted = new Set<string>();
@@ -73,19 +75,20 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   let stopped = false;
   let cooldown = 0;
   function schedule(ms: number) {
-    if (disposed || timer || jobs.size >= capacity || !active || (!retries.length && remaining <= 0)) return;
+    if (disposed || timer || jobs.size >= capacity || !active || (!retries.size && remaining <= 0)) return;
     timer = setTimeout(() => {
       timer = undefined;
       advance();
     }, Math.max(ms, cooldown - Date.now()));
   }
-  function run(view: typeof list, params: Record<string, unknown>, retry = true, distances: number[] = []) {
+  function run(view: typeof list, params: Record<string, unknown>, distances: number[] = []) {
     const keys = params[id.key] as string[] | undefined;
     const finish = keys && adaptive?.reserve(String(params[group.key]), keys, distances);
     const handle = client.demand(view, params, {
       priority: "idle", ttlMs: options.ttlMs, reason: view === list ? "index" : "sweep",
     });
-    jobs.set(handle, String(params[view === list ? scope.key : group.key]));
+    const project = String(params[keys ? group.key : scope.key]);
+    jobs.set(handle, project);
     // Reading done during a scoped foreground hold would promote speculation.
     const observe = ({ state }: ReturnType<typeof handle.status.get>) => {
       if (state === "running" || state === "queued" || state === "suspended") return;
@@ -100,14 +103,19 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       if (stopped) return;
       if (result.state === "completed" && result.reason === "budget") {
         stopped = true;
-        retries.length = 0;
+        retries.clear();
         remaining = 0;
         return;
       }
-      if (result.state === "failed" && retry) {
-        retries.push({ at: Date.now() + 1000, rows: keys?.length ?? 0, run: () => run(view, params, false, distances) });
-        schedule(1000);
-        return;
+      if (result.state === "failed") {
+        for (const key of keys ?? [null]) {
+          const token = JSON.stringify([project, key]);
+          if (failed.has(token)) continue;
+          failed.add(token);
+          if (key === null) indexes.delete(project);
+          else retries.add(token);
+          retryAt = Date.now() + 1000;
+        }
       }
       const { bytes, loadedRows } = handle.status.get();
       if (view === detail && options.targetBatchBytes && bytes && loadedRows && result.state === "completed") {
@@ -120,16 +128,12 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   }
   function advance() {
     if (stopped || jobs.size >= capacity || adaptive?.paused()) return;
-    const retry = retries[0];
-    if (retry && retry.at > Date.now()) return schedule(retry.at - Date.now());
-    if (adaptive && adaptive.capacity() < (retry?.rows ?? 1)) {
-      const ms = adaptive.delay(retry?.rows);
+    if (retryAt > Date.now()) return schedule(retryAt - Date.now());
+    if (adaptive && !adaptive.capacity()) {
+      const ms = adaptive.delay();
       if (ms !== undefined) schedule(ms);
-      // If the request no longer fits, keep going with smaller batches.
-      else if (retry && !jobs.size) { retries.shift(); schedule(0); }
       return;
     }
-    if (retry) return retries.shift()!.run();
     const live = [...mounts.values()];
 
     for (const project of scopes) {
@@ -161,27 +165,31 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       const take = (key: string | undefined, distance: number) => {
         if (blocked || !key || known.has(key) || jobs.size >= capacity) return;
         const token = JSON.stringify([project, key]);
-        if (attempted.has(token) || remaining <= 0) return;
-        attempted.add(token);
-        remaining--;
+        if (!retries.delete(token)) {
+          if (attempted.has(token) || remaining <= 0) return;
+          attempted.add(token);
+          remaining--;
+        }
         batch.push(key);
         distances.push(distance);
         if (batch.length >= Math.min(batchSize, adaptive?.capacity() ?? Infinity)) {
-          run(detail, { [group.key]: project, [id.key]: batch }, true, distances);
+          run(detail, { [group.key]: project, [id.key]: batch }, distances);
           batch = [];
           distances = [];
           if (adaptive && !adaptive.capacity()) blocked = true;
         }
       };
       const ranges = at > -1 && adaptive?.farFirst() ? [[1, 4], [13, keys.length], [4, 13]] as const : [[0, keys.length]] as const;
-      for (const [lo, hi] of ranges) for (let i = lo; i < hi && remaining > 0; i++) {
+      for (const [lo, hi] of ranges) for (let i = lo; i < hi && (remaining > 0 || retries.size); i++) {
         if (at < 0) take(keys[i], -1);
         else if (i) { take(keys[at - i], i); take(keys[at + i], i); }
         if (blocked || jobs.size >= capacity) return;
       }
-      if (batch.length) return run(detail, { [group.key]: project, [id.key]: batch }, true, distances);
+      if (batch.length) return run(detail, { [group.key]: project, [id.key]: batch }, distances);
       if (waiting || [...jobs.values()].includes(project)) return;
     }
+    // A complete walk left only removed or already covered keys.
+    retries.clear();
   }
   // A cancelled or failed adjacent read may never deliver a frame.
   const wake = (r: Runtime) => { if (r.view === detail) schedule(50); };
@@ -205,22 +213,25 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
     clearTimeout(renewal);
     clearTimeout(timer);
     timer = undefined;
-    retries.length = 0;
     for (const job of jobs.keys()) job.release();
     jobs.clear();
     adaptive?.cancel();
+    clearPass();
+  }
+  function clearPass() {
     attempted.clear();
     indexes.clear();
-    remaining = options.maxRows;
+    retries.clear();
+    failed.clear();
+    retryAt = 0;
   }
   function renewAfterExpiry() {
     clearTimeout(renewal);
     // Revisit expired batches on a long-lived page. A suspended request
     // retains its scheduler position until it can finish.
     renewal = setTimeout(() => {
-      if (jobs.size || retries.length) return renewAfterExpiry();
-      attempted.clear();
-      indexes.clear();
+      if (jobs.size || retryAt > Date.now()) return renewAfterExpiry();
+      clearPass();
       start();
     }, options.ttlMs);
   }
