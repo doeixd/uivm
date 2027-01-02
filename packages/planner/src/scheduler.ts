@@ -138,6 +138,8 @@ export interface ClientSchedulerConfig {
     readonly concurrency?: number;
     readonly chunkSize?: number;
     readonly resumeDelayMs?: number;
+    /** Allow one background grant during ordinary user-visible subscriptions. */
+    readonly progressDuringSubscribe?: boolean;
     readonly maxBytesPerSecond?: number;
     readonly maxBufferedBytes?: number;
   };
@@ -372,7 +374,6 @@ export type AdoptionOutcome =
     };
 
 interface Grant {
-  readonly id: number;
   readonly reqId: number;
   readonly rLim?: number;
   readonly prevLim?: number;
@@ -439,6 +440,7 @@ interface HoldRec {
   readonly rsn: string;
   readonly prio: Priority;
   readonly wp: boolean;
+  readonly subscription: boolean;
 }
 
 interface Destination {
@@ -460,7 +462,7 @@ export interface PreloadScheduler {
   recordServerCapabilities(capabilities: readonly string[] | undefined): void;
   noteScheduledWindowsSupported(): void;
   isScheduledWindowsUnsupported(): boolean;
-  acquireHold(reason: string, priority?: Priority, isWithPriority?: boolean): () => void;
+  acquireHold(reason: string, priority?: Priority, isWithPriority?: boolean, subscription?: boolean): () => void;
   enterPriorityScope(priority: Priority): PriorityScopeHandle;
   withPriority<T>(priority: Priority, fn: () => T): T;
   onOnlineChange(online: boolean): void;
@@ -511,6 +513,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   const clk = cfg.clock ?? defaultSchedulerClock;
   const integer = (n: number | undefined, fallback: number, min = 1) =>
     n !== undefined && Number.isFinite(n) ? Math.max(min, Math.floor(n)) : fallback;
+  const overlap = cfg.background?.progressDuringSubscribe;
   const bgConc = integer(cfg.background?.concurrency, 1);
   const defChunk = integer(cfg.background?.chunkSize, 25);
   const resDelay = integer(cfg.background?.resumeDelayMs, 150, 0);
@@ -522,7 +525,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   const maxViews = integer(cfg.cache?.maxViews, 12);
   const maxCacheB = cfg.cache?.maxBytes && cfg.cache.maxBytes > 0 ? cfg.cache.maxBytes : 32_000_000;
 
-  let gen = 0, jobSeq = 0, holdSeq = 0, grantSeq = 0, disposed = false, pumpSched = false;
+  let gen = 0, jobSeq = 0, holdSeq = 0, disposed = false, pumpSched = false;
   let resT: unknown, refT: unknown, visOff: (() => void) | undefined;
   let lastRef = clk.now();
   let tokens = Number.isFinite(maxBps) ? Math.max(maxBps, 64_000) : Infinity;
@@ -548,14 +551,14 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   const holds = new Map<string, HoldRec>();
   const destinations = new Set<Destination>();
   let navigation = 0, session = 0;
-  const bgGrants = new Map<number, Grant>();
+  const bgGrants = new Set<Grant>();
   const trace: SchedulerTraceEntry[] = [];
 
-  const isHidden = () => pauseHidden && typeof document !== "undefined" && document.visibilityState === "hidden";
+  const isHidden = () => pauseHidden && globalThis.document?.visibilityState === "hidden";
   const isSaveData = () =>
     respectSave &&
     (globalThis.navigator as { readonly connection?: { readonly saveData?: boolean } } | undefined)?.connection?.saveData === true;
-  const isWinUnsup = () => winUnsup || (caps !== undefined && !caps.has(SCHEDULED_WINDOWS_CAPABILITY));
+  const isWinUnsup = () => winUnsup || (caps?.has(SCHEDULED_WINDOWS_CAPABILITY) === false);
   const expandCapErr = (v: ViewDef<any, any>, allowEager: boolean) =>
     v.plan.serverAggregate || (v as { opaque?: boolean }).opaque === true
       ? `View "${v.name}" does not support "expand".`
@@ -616,7 +619,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   const relGrant = (c: CutRec): Grant | undefined => {
     const g = c.fl;
     c.fl = undefined;
-    if (g) bgGrants.delete(g.id);
+    if (g) bgGrants.delete(g);
     return g;
   };
   const isOwned = (c: CutRec) => (c.brw ? Boolean(c.rt && borrowed.get(c.rt.cutId) === c) : active.get(c.k) === c);
@@ -668,7 +671,9 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     // Critical destination work and explicit dependencies must remain runnable.
     if (prio === "user-visible" && isHidden() && !activeWpHold()) return "hidden";
     if (isForegroundPriority(prio)) return undefined;
-    if (holds.size > 0 || resT !== undefined) return "foreground";
+    if (resT !== undefined || holds.size && !(overlap &&
+      !bgGrants.size &&
+      [...holds.values()].every(h => h.subscription))) return "foreground";
     if (isHidden()) return "hidden";
     if (isSaveData()) return "budget";
     if (Number.isFinite(maxBps)) {
@@ -873,9 +878,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   };
 
   const eligJobs = (c: CutRec) => {
-    const out: JobRec[] = [];
-    for (const j of c.jobs) if (!j.done && !j.paused) out.push(j);
-    return out;
+    return [...c.jobs].filter(j => !j.done && !j.paused);
   };
   const cutPrioNow = (c: CutRec, ret?: number): Priority | undefined => {
     if (c.disp || c.prom || c.fl || c.gen !== gen) return undefined;
@@ -967,7 +970,6 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       ? pending.requestId : c.rt!.nextWindowRequestId();
 
     const g: Grant = compactObj({
-      id: ++grantSeq,
       reqId,
       rLim: lim !== undefined && (init || lim > 0) ? lim : undefined,
       prevLim: c.cLim,
@@ -976,7 +978,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       win,
     }) as Grant;
     c.fl = g;
-    if (isBg) bgGrants.set(g.id, g);
+    if (isBg) bgGrants.add(g);
 
     try {
       if (init) {
@@ -1100,15 +1102,17 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       let bestI = -1, bestR = -1, bestP: Priority = "idle";
       for (let i = queue.length - 1; i >= 0; i--) {
         const c = queue[i]!;
-        if (c.disp || c.prom || c.jobs.size === 0) queue.splice(i, 1);
-      }
-      for (let i = 0; i < queue.length; i++) {
-        const c = queue[i]!;
+        if (c.disp || c.prom || !c.jobs.size) {
+          queue.splice(i, 1);
+          if (bestI >= 0) bestI--;
+          continue;
+        }
         if (c.idleH) continue;
         const p = cutPrioNow(c, ret);
         if (!p) continue;
         const r = priorityRank(p);
-        if (r > bestR) {
+        // Reverse scan, so the oldest eligible cut wins equal priority.
+        if (r >= bestR) {
           bestR = r;
           bestI = i;
           bestP = p;
@@ -1117,7 +1121,6 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       if (bestI < 0) break;
       const c = queue.splice(bestI, 1)[0]!;
       if (bestP === "idle") {
-        if (c.idleH) break;
         const g = gen;
         const runIdle = () => {
           c.idleH = undefined;
@@ -1173,10 +1176,12 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       done: Promise.resolve(res),
     });
   };
+  const settleCancelled = (j: JobRec, reason: string) =>
+    settle(j, { state: "cancelled", reason }, mkStatus(j, "cancelled", false));
   const cancelJob = (j: JobRec, rsn: string) => {
     if (j.done) return;
     const c = j.cut;
-    settle(j, { state: "cancelled", reason: rsn }, mkStatus(j, "cancelled", false));
+    settleCancelled(j, rsn);
     traceJob(j, "cancelled", rsn);
     if (!c.brw && (c.prom || (c.rt && host.hasForegroundLease(c.rt.cutId)))) return;
     if (c.jobs.size === 0 && !c.pk) {
@@ -1263,7 +1268,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
         if (j.done || j.paused) return;
         j.paused = true;
         recompPrio(j.cut);
-        setSt(j, { ...j.st, state: "suspended", reason: "manual", inFlight: Boolean(j.cut.fl) });
+        setSt(j, mkStatus(j, "suspended", !!c.fl, "manual"));
         traceJob(j, "suspended", "manual");
       },
       resume: () => {
@@ -1271,11 +1276,10 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
         j.paused = false;
         recompPrio(j.cut);
         const b = blockJob(j);
-        if (b) setSt(j, { ...j.st, state: "suspended", reason: b, inFlight: Boolean(j.cut.fl) });
-        else {
-          setSt(j, { ...j.st, state: j.cut.fl ? "running" : "queued", inFlight: Boolean(j.cut.fl) });
+        setSt(j, mkStatus(j, b ? "suspended" : c.fl ? "running" : "queued", !!c.fl, b));
+        if (!b) {
           traceJob(j, "resumed");
-          if (!queue.includes(j.cut)) queue.push(j.cut);
+          if (!queue.includes(c)) queue.push(c);
           schedPump();
         }
       },
@@ -1314,14 +1318,15 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     return handle;
   };
 
-  const acquireHold = (rsn: string, prio: Priority = "user-visible", wp = false) => {
+  const acquireHold = (rsn: string, prio: Priority = "user-visible", wp = false, subscription = false) => {
     if (disposed) return () => {};
     const id = `hold:${++holdSeq}`;
-    holds.set(id, { rsn, prio, wp });
+    holds.set(id, { rsn, prio, wp, subscription });
     const critical = prio === "critical" && (wp || rsn === "navigation");
     if (critical) navigation++;
     clrResT();
-    clrAllIdle();
+    if (subscription && overlap) schedPump();
+    else clrAllIdle();
     refreshSusp();
     let rel = false;
     return () => {
@@ -1332,7 +1337,10 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       // which actually borrowed priority, and only on the last release.
       if (critical && --navigation === 0) for (const cut of destinations) cut.syncDemand();
       if (holds.size === 0) schedResume();
-      else refreshSusp();
+      else {
+        refreshSusp();
+        if (overlap) schedPump();
+      }
     };
   };
 
@@ -1353,7 +1361,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
     const c = borrowed.get(cutId);
     if (!c) return;
     for (const j of [...c.jobs]) {
-      settle(j, { state: "cancelled", reason }, mkStatus(j, "cancelled", false));
+      settleCancelled(j, reason);
       traceJob(j, "cancelled", reason);
     }
     detachBrw(c);
@@ -1374,7 +1382,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       refT = undefined;
     }
     clrAllIdle();
-    for (const j of [...jobs.values()]) settle(j, { state: "cancelled", reason }, mkStatus(j, "cancelled", false));
+    for (const j of [...jobs.values()]) settleCancelled(j, reason);
     jobs.clear();
     for (const c of [...borrowed.values()]) detachBrw(c);
     borrowed.clear();
@@ -1400,7 +1408,7 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
   };
   connection?.addEventListener?.("change", onDataChange);
 
-  if (pauseHidden && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  if (pauseHidden && typeof globalThis.document?.addEventListener === "function") {
     const onVis = () => {
       if (disposed) return;
       refreshSusp();
@@ -1544,7 +1552,11 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
 
       let c = borrowed.get(rt.cutId);
       if (!c || c.disp || c.gen !== gen) {
-        c = compactObj({ k: `borrowed:${rt.cutId}`, v, p: rt.params(), gen, brw: true, rt, jobs: new Set(), cLim: curLim, cRows: rt.confirmedRowCount(), more: ws?.hasMore, exh: ws?.exhausted ?? false, ch: 0, b: 0, prio, prom: false, pk: false, maxTtl: 0, disp: false }) as unknown as CutRec;
+        c = compactObj({
+          ...newCut(`borrowed:${rt.cutId}`, v, rt.params(), prio),
+          brw: true, rt, cLim: curLim, cRows: rt.confirmedRowCount(),
+          more: ws?.hasMore, exh: ws?.exhausted ?? false,
+        }) as unknown as CutRec;
         borrowed.set(rt.cutId, c);
       } else {
         if (curLim !== undefined) c.cLim = Math.max(c.cLim ?? 0, curLim);
@@ -1713,12 +1725,8 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
       }
       if (ex) evictPk(k, ex, false);
       const c: CutRec = compactObj({
-        k,
-        v: rt.view,
-        p: rt.params(),
-        gen,
+        ...newCut(k, rt.view, rt.params(), "background"),
         rt,
-        jobs: new Set(),
         confirmedAtPark: meta?.confirmedLimit,
         cLim: meta ? meta.confirmedLimit : rt.windowLimit(),
         rLim: meta?.requestedLimit ?? rt.windowLimit(),
@@ -1727,12 +1735,9 @@ function createSchedulerImpl(host: SchedulerHost, cfg: ClientSchedulerConfig = {
         exh: meta?.exhausted ?? false,
         ch: 1,
         b: meta?.bytes ?? Math.max(256, rt.confirmedRowCount() * 256),
-        prio: "background",
         sPrio: "user-visible",
-        prom: false,
         pk: true,
         maxTtl: ttl,
-        disp: false,
       }) as unknown as CutRec;
       insertPk(c, ttl, maxOv);
     },

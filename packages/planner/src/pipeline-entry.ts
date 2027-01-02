@@ -1,3 +1,5 @@
+export * from "./pipeline/intent-queue.js";
+export * from "./pipeline/authorized-prefix.js";
 export {
   LatencyOverflowError,
   createLatency,

@@ -7,7 +7,8 @@ import { createReadTracer, planRead } from "@doeixd/uivm/devtools"
 
 const destination = { projectId: "p-core", issueId: "solid-5791" }
 const evidence = client.coverage(issueDetail, destination)
-const decision = planRead(evidence)
+const decision = planRead(evidence, issueDetail.plan)
+console.log(decision.display, decision.gaps, decision.request)
 console.log(decision.action, decision.reason, decision.missing)
 
 const traces = createReadTracer(client, { limit: 32 })
@@ -32,6 +33,10 @@ Read `traces.snapshot()` for a detached copy of the latest visits. Starting a ne
 | `subscribe` | Projection alone, restoration, failure, stale or absent evidence | The target still needs confirmation. |
 
 `coverage.pendingCutId` identifies an in-flight exact request when a different source is reported. A preview's `cutId` still identifies its donor. The recorder excludes both IDs, raw parameter values, URLs and row contents from snapshots. Decisions include declared missing field names. Coverage is point-in-time evidence and confers no editing permission.
+
+Pass the target plan to include relation and ordered-window gaps. For example, a live batch member can supply every editor field while `request` still says `"exact"` to establish ongoing ownership. A projection with a title alone can display that title while `gaps.membership` remains true. `editorReady` describes evidence for rendering. The server must still authorize and version the write.
+
+The tracer records a smaller decision at the start of a visit. Compare its `confirmed` field with `settled?.confirmed` after finishing to distinguish a hit at intent from coverage acquired during navigation. The finish sample describes the current cache. It does not timestamp the first exact frame.
 
 The observed path records a foreground mount, preload adoption, batch seed or parameter change. A frame timestamp means the client received a frame, before rendering or confirmation. Measured bytes cover attributed frames only. Check `unmeasuredFrames` before interpreting a zero byte count. With no frame before completion, a confirmed hit may have rendered entirely from a live source. The interval before a frame can include queuing, transport and server execution. This tracer does not separate those costs.
 

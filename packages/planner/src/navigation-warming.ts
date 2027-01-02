@@ -2,7 +2,7 @@ import type { IvmClient } from "./client.js";
 import type { ListDetailDef } from "./list-detail.js";
 import type { RouteDef, RouteIdOf, RouteMatch } from "./router.js";
 import type { PreloadHandle } from "./scheduler.js";
-import { bindDetailSweep, type DetailSweepOptions } from "./detail-sweep.js";
+import { bindDetailSweep, onTerminal, type DetailSweepOptions } from "./detail-sweep.js";
 
 type Route = RouteDef<any, any, any, any, any>;
 export interface NavigationPolicy<Routes extends readonly Route[]> {
@@ -83,12 +83,9 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
         previous?.handle.release();
         // Observing .done inside a transition means it is a foreground
         // dependency. Sidebar reads are independent, so watch passively.
-        const settled = ({ state }: ReturnType<typeof handle.status.get>) => {
-          if (state === "running" || state === "queued" || state === "suspended") return;
+        onTerminal(handle, () => {
           if (jobs.get(key)?.handle === handle) jobs.delete(key);
-        };
-        handle.status.subscribe(settled);
-        settled(handle.status.get());
+        });
       } catch { /* Speculation must never prevent a foreground mount. */ }
     }
     if (!match.notFound) {

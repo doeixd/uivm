@@ -1,3 +1,4 @@
+import { createLookahead } from "./lookahead.js";
 import { untrack } from "solid-js";
 import { bindNavigationWarming } from "@doeixd/uivm/warming";
 import { detailSweep, siblingNavigation, sweepMode } from "../shared/issue-navigation.js";
@@ -30,6 +31,7 @@ export const pulseScheduler = {
     // The scheduler already prioritizes foreground work. Repeated steps
     // should not restart a quiet period after each navigation.
     resumeDelayMs: 0,
+    progressDuringSubscribe: sweepMode === "auto",
     maxBytesPerSecond: 512 * 1024,
     maxBufferedBytes: 12 * 1024 * 1024,
   },
@@ -38,13 +40,13 @@ export const pulseScheduler = {
 
 /** Warm the next route layer without making its data a route dependency.
  * Keep ownership above the outlet so switching surfaces can adopt in-flight reads. */
-export function workspaceWarming(client: IvmClient, router: PulseRouter, projects: () => readonly string[]) {
+export function workspaceWarming(client: IvmClient, router: PulseRouter, projects: () => readonly string[], predict?: (scope: string, active: string, coldMs: number) => readonly string[]) {
   const warming = bindNavigationWarming(client, {
     routes: pulseRoutes,
     destinations: pulseHierarchy.sidebar,
     navigation: siblingNavigation,
     warm: sweepMode,
-    sweep: { ...detailSweep, maxScopes: projectLimit },
+    sweep: { ...detailSweep, maxScopes: projectLimit, ...(predict && { predict }) },
   });
   return { ...warming, update() {
     const match = router.current(), ids = projects();
@@ -56,6 +58,7 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
  * Per-view timers, demand and leases belong to bindListDetail. */
 export interface IssueWarmingCoordinator {
   readonly enabled: boolean;
+  readonly lookahead?: ReturnType<typeof createLookahead>;
   attach(nav: Navigation): () => void;
   shouldAllowStepRepeat(isRepeat: boolean, intervalMs?: number): boolean;
   onClearCache(cooldownMs?: number): void;
@@ -71,10 +74,12 @@ export const NOOP_WARMING_COORDINATOR: IssueWarmingCoordinator = {
 };
 
 export function createIssueWarmingCoordinator(client: IvmClient, _router: PulseRouter): IssueWarmingCoordinator {
+  const lookahead = sweepMode === "auto" ? createLookahead() : undefined;
   const bindings = new Set<Navigation>();
   let cooldownUntil = 0;
   let lastStep = -Infinity;
   const onClearCache = (cooldownMs = 750) => {
+    lookahead?.reset();
     cooldownUntil = Date.now() + cooldownMs;
     for (const nav of bindings) nav.clear({ cooldownMs });
   };
@@ -83,6 +88,7 @@ export function createIssueWarmingCoordinator(client: IvmClient, _router: PulseR
   });
   return {
     enabled: true,
+    ...(lookahead && { lookahead }),
     attach(nav) {
       bindings.add(nav);
       const remaining = cooldownUntil - Date.now();

@@ -1,31 +1,32 @@
 import type { IvmClient, Params, QueryCoverage, ViewDef } from "@doeixd/uivm-planner/client";
 
-type Evidence = Pick<QueryCoverage, "state" | "source" | "freshness" | "missing" | "pendingCutId">;
+export type Evidence<F extends string> =
+  Pick<QueryCoverage<F>, "state" | "source" | "freshness" | "missing" | "pendingCutId"> &
+  Partial<Pick<QueryCoverage<F>, "fields" | "editable">>;
 
-/** A recommendation only. Neither an authorization check nor a lease. */
-export function planRead({ state, source, freshness, missing, pendingCutId }: Evidence) {
-  const decision = (action: "adopt" | "join" | "seed" | "subscribe", reason: string) =>
-    ({ action, reason, state, source, freshness, missing: [...missing] } as const);
-  if (state === "failed") return decision("subscribe", "failed read");
-  if (pendingCutId || (source === "exact" && state === "loading")) return decision("join", "exact read in flight");
-  if (freshness === "live") {
-    if (source === "exact" && (state === "empty" || state === "complete"))
-      return decision("adopt", state === "empty" ? "confirmed empty" : "confirmed exact");
-    if (source === "batch" && state === "complete")
-      return decision("seed", "confirmed batch member");
-  }
-  if (state === "absent") return decision("subscribe", "no coverage");
-  if (source === "hydration") return decision("subscribe", "preview needs confirmation");
-  if (source === "projection" || source === "composition")
-    return decision("subscribe", "preview fields only");
-  return decision("subscribe", freshness === "stale" ? "stale source" : "incomplete source");
+export function recommendRead<F extends string>(
+  { state, source, freshness, missing, pendingCutId }: Evidence<F>,
+) {
+  const exact = source === "exact";
+  const joined = state !== "failed" && (!!pendingCutId || (exact && state === "loading"));
+  const confirmed = (exact || source === "batch") && freshness === "live" &&
+    state === "complete" && !missing.length;
+  const empty = exact && freshness === "live" && state === "empty";
+  const adopted = exact && (confirmed || empty);
+  return {
+    state, source, freshness, missing: [...missing], confirmed: confirmed || empty,
+    action: joined ? "join" : adopted ? "adopt" : confirmed ? "seed" : "subscribe",
+    reason: joined ? "exact read in flight" : empty ? "confirmed empty" :
+      confirmed ? "confirmed " + source : state === "partial" ? "preview needs confirmation" : state,
+  } as const;
 }
 
 type Stage = "mount" | "frame" | "visible" | "editable" | "complete";
 type Trace = {
   id: number;
   generation: number;
-  decision: ReturnType<typeof planRead>;
+  decision: ReturnType<typeof recommendRead>;
+  settled?: ReturnType<typeof recommendRead>;
   observed?: "batch" | "preload" | "mount" | "params";
   ms: Partial<Record<Stage, number>>;
   frames: number;
@@ -83,22 +84,23 @@ export function createReadTracer(client: IvmClient, options: { limit?: number; n
     }
   });
   return {
-    begin(view: ViewDef<any, any>, params: Readonly<Record<string, Scalar>> = {}) {
+    begin(view: ViewDef<any, any>, input: Readonly<Record<string, Scalar>> = {}) {
       if (disposed) throw new Error("Read tracer disposed");
       const started = now();
+      const params = { ...input };
       const keys = new Set<string>();
       const expected = view.plan.params.map(({ key, column }) => {
         const name = Object.hasOwn(params, key) ? key : column;
         const value = params[name];
         if (!Object.hasOwn(params, name) || !(typeof value === "string" || typeof value === "boolean" ||
-            (typeof value === "number" && Number.isFinite(value)))) throw new TypeError("Missing scalar " + key);
+            Number.isFinite(value))) throw new TypeError("Missing scalar " + key);
         keys.add(name);
         return { key, value };
       });
-      if (Object.keys(params).some(k => !keys.has(k))) throw new TypeError("Unexpected trace parameter");
+      if (Object.keys(params).length !== keys.size) throw new TypeError("Unexpected trace parameter");
       const coverage = client.coverage(view, params);
       cancel();
-      const trace: Trace = { id: ++sequence, generation, decision: planRead(coverage), ms: {},
+      const trace: Trace = { id: ++sequence, generation, decision: recommendRead(coverage), ms: {},
         outcome: "active", frames: 0, measuredBytes: 0, unmeasuredFrames: 0 };
       if (history.length === limit) history.shift();
       history.push(trace);
@@ -111,6 +113,7 @@ export function createReadTracer(client: IvmClient, options: { limit?: number; n
         finish() {
           if (active?.trace !== trace) return;
           mark("complete");
+          trace.settled = recommendRead(client.coverage(view, params));
           trace.outcome = "finished";
           active = undefined;
         },

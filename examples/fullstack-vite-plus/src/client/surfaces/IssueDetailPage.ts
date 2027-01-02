@@ -362,6 +362,7 @@ export const IssueDetailPage = defineSurface(
       const targetId = ids[index + delta];
       if (!targetId) return;
 
+      req.services.warming.lookahead?.step(projectId, ids, index, delta);
       nav.direction(delta);
       req.state.ui.set({ focusedIssueId: targetId });
       // While the index loads we may only have ordered IDs from the previous list.

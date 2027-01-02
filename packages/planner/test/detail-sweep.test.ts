@@ -271,11 +271,11 @@ describe("detail sweep", () => {
 
   // Let real demand, scheduler, wire and mirror code run. Delay only the detail
   // frames so we can move the center at precise points during a slow response.
-  async function delayedSweep(options: { pipeline?: number; maxRows?: number; ttlMs?: number } = {}) {
+  async function delayedSweep(options: { pipeline?: number; maxRows?: number; ttlMs?: number; predict?: () => string[] } = {}, progressDuringSubscribe = false) {
     vi.useFakeTimers();
     const h = createMemoryHarness({ tables: [tasks], views: [list, detail], initialData: {
       tasks: Array.from({ length: 9 }, (_, i) => ({ id: "a" + (i + 1), team: "a" })),
-    }, client: { scheduler: { background: { concurrency: 3, resumeDelayMs: 0 }, clock: {
+    }, client: { scheduler: { background: { concurrency: 3, resumeDelayMs: 0, progressDuringSubscribe }, clock: {
       now: () => Date.now(),
       setTimeout: (fn, ms) => setTimeout(fn, ms),
       clearTimeout: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
@@ -308,6 +308,35 @@ describe("detail sweep", () => {
       async dispose() { sweep.dispose(); vi.useRealTimers(); await h.dispose(); },
     };
   }
+
+  it("bounds prediction to eligible distinct members of the current scope and pass", async () => {
+    const s = await delayedSweep({ predict: () => ["b1", "a4", "a9", "a9", "a8"], maxRows: 3 });
+    try {
+      s.move("a4");
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(s.batches()).toEqual([["a9", "a8"], ["a3"]]);
+    } finally { await s.dispose(); }
+  });
+
+  it("allows one speculative batch alongside a 2 s subscription only after navigation releases", async () => {
+    const s = await delayedSweep({ pipeline: 3 }, true);
+    try {
+      const release = s.client.acquireForegroundHold("navigation", "critical");
+      const explicit = s.client.acquireForegroundHold("foreground-subscribe");
+      s.client.mount(detail, { params: { team: "a", taskId: "a4" } });
+      s.move("a4");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(s.batches()).toEqual([["a4"]]);
+      release();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(s.batches()).toEqual([["a4"]]);
+      explicit();
+      await vi.advanceTimersByTimeAsync(1250);
+      expect(s.batches()).toEqual([["a4"], ["a3", "a5"]]);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(s.batches()).toHaveLength(4);
+    } finally { await s.dispose(); }
+  });
 
   it("keeps the sweep moving during 2 s live-batch confirmation, including Back, but respects cold reads", async () => {
     const s = await delayedSweep();

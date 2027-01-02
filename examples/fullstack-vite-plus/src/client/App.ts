@@ -527,7 +527,9 @@ export function createPulseApp(
   options?.onOutlet?.(outlet);
 
   if (warming.enabled && typeof window !== "undefined") {
-    const workspace = workspaceWarming(client, router, () => sidebarProjects.values().map(p => p.id));
+    const { lookahead } = warming;
+    const workspace = workspaceWarming(client, router, () => sidebarProjects.values().map(p => p.id),
+      lookahead && ((scope, active, coldMs) => lookahead.predict(scope, active, coldMs || runtimeState.get().apiDelayMs)));
     onCleanup(warming.attach(workspace));
     effect(workspace.update);
   }

@@ -1,8 +1,20 @@
 # Pulse under a two-second delay
 
-**Proposed implementation plan.** The first user-facing milestone is to open a cold project, select any of its first ten issues, and edit it after one delayed response. Once the workspace is warm, moving through issues should feel the same with the delay on or off.
+**Implementation in progress.** The first user-facing milestone is to open a cold project, select any of its first ten issues, and edit it after one delayed response. Once the workspace is warm, moving through issues should feel the same with the delay on or off.
 
 The [live-query roadmap](live-query-roadmap.md) owns the shared contracts and PR numbers. Pulse is the first integration and test fixture. Keep issue counts, resource limits and interaction choices in the demo. Keep planning, execution, persistence and correctness rules in UIVM.
+
+## Implementation status
+
+| Area | Available on the branch | Still needed |
+| --- | --- | --- |
+| Replay | Fixed-rate Chrome inputs, fresh contexts, per-target readiness, cancellations and hit accounting | Physical request IDs and exact confirmation timing |
+| Read decisions | [Passive planner](read-tracing.md) and completion recheck | Revision-aware acquisition and comparison with the authorized result |
+| Scheduling | Automatic benchmark mode protects ±3, orders extra sweep candidates by speed and allows one speculative grant during ordinary subscriptions | Server fairness, separate delay admission, competing-client traces and rollout evidence |
+| Writes | [Per-entity queue](../packages/planner/src/pipeline/intent-queue.ts) with versioned acknowledgments, rebase, rejection and retry | Versioned Pulse write endpoint, comment integration and durable replay |
+| Server graph | [Bounded prefix selection](../packages/planner/src/pipeline/authorized-prefix.ts) and stable creation-time/ID ordering across the Pulse page, index and bulk details | Authorized server execution, framing, negotiation and exact fallback on the client |
+
+The one-exchange cold milestone remains open. The prefix resolver accepts an already authorized page. Its caller must independently authorize the child rows, check the scope and revision at handoff, and request exact reads for omitted members. Pulse still loads the list and a cold detail separately.
 
 ## Starting point
 
@@ -52,7 +64,30 @@ CHANNEL=chrome MODES=both,auto DELAY=2000 DWELL=0 STEP_WAIT=2500 \
   TRACE_BATCHES=1 REPORT_JSON=1 ROUNDS=2 npm run bench:navigation
 ```
 
-**First PR.** Extend the [benchmark](../examples/fullstack-vite-plus/bench-navigation.mjs) and [read traces](read-tracing.md) without changing dispatch. Record a monotonic intent ID, target key, coverage at intent, decision, wait reason, physical request ID, issue header, editable title, editable comment input and live confirmation. Record route commits and paints separately. Include the commit, fixture, limits, random seed and browser version in the report. Redact data and user identifiers in exported traces.
+### Cold start and warmed navigation checks
+
+Run the [benchmark](../examples/fullstack-vite-plus/bench-navigation.mjs) from the same directory. The first command checks the driver against a fake browser clock. The loop measures a fresh document and then a warmed stepper in each sample.
+
+```sh
+node --test bench/check-driver.mjs
+for delay in 0 2000; do
+  CHANNEL=chrome MODES=both,auto COLD=1 DELAY=$delay DWELL=0 \
+    PACE_MS=200 STEPS=100 STEP_WAIT=2500 MIN_HIT_RATE=.95 \
+    REPORT_JSON=1 ROUNDS=3 npm run bench:navigation
+done
+```
+
+- **Cold document.** Every sample opens a new browser context. `COLD=1` also recreates the in-memory server and its arrangements. Chrome and Node processes stay running. In each JSON sample, compare `load.ttfbMs`, `listVisibleMs`, `firstControlMs`, `firstSseMs` and `listConfirmedMs` from navigation start. Check that the list becomes visible and confirmed. A visible SSR row alone cannot establish confirmation. By default the first click waits for list confirmation. Repeat with `EARLY=1` to click as soon as the benchmark and a row are available. Confirmation can then be absent from the list observations.
+- **First detail.** Inspect `first.trace.decision` to distinguish a preview from an already covered target. Compare `first.header`, `edit` and `comments` from the click. For compatible previews check header p95 under 50 ms across runs. Verify the controls belong to the destination and compare [coverage evidence](read-tracing.md) with the enabled controls. DOM readiness alone cannot establish an exact live subscription.
+- **Warmed stepper.** After the first detail's editors are ready, wait 2.5 s. The browser schedules ten forward and two reverse button clicks per cycle, truncated at 100. Each deadline is independent of editor readiness. Timings include scheduling lag. The command fails on dropped inputs, a final timeout or fewer than 95 completed hits in any sample. Check both editor p95s under 50 ms for confirmed hits separately. The console percentiles include all observed values and omit missing timings. Use `repeat` and `counts` in the JSON to inspect cancellations and misses. A hit needs complete live coverage at dispatch and both controls ready before abandonment. A live batch can qualify. Check `trace.decision.source` before interpreting the hit count.
+
+Repeat with `STEP_WAIT=0` for immediate stepping or `STEP_SEED=42` for reproducible adjacent direction changes. Remove `MIN_HIT_RATE` when characterizing the cold path. An explicit `STEP_PATH` replaces the generated sequence. Paced inputs use DOM clicks without pointer hover. Use the serial smoke check above for Playwright pointer clicks. The driver records per-sample intent IDs, anonymous target numbers, history writes and animation-frame visibility. History writes and frame callbacks approximate navigation and rendering. Neither measures physical display time.
+
+**One local baseline.** Chrome 159.0.8154.113, `p-core`, mode `both`, 2,000 ms delay, existing benchmark bundle with checkout at `c07954f` and the new driver. The first visible list row appeared at 578 ms and confirmation at 2,801 ms. The first detail header appeared 45 ms after the click and both editors became usable after 1,970 ms. After preparation, 100 of 100 paced steps completed with live coverage at dispatch (97 batch, 3 exact), zero drops or cancellations and 32 ms p95 for both editors. This single sample establishes a comparison point. Rebuild and repeat before making a release decision.
+
+### Remaining measurement work
+
+Correlate physical request IDs with logical waits without exporting raw identifiers. Record exact confirmation separately from editor readiness, capture resource limits and keep row values and user identifiers out of reports. The seeded adjacent walk still needs a separate nonadjacent jump scenario.
 
 Track a cold document load from navigation start, including SSR and connection setup. Separately track an in-app project open on an established connection with no coverage for that project. Reset storage and shared server arrangements between cold runs. Draw the critical path from actual message dependencies. A control POST carrying several subscriptions can still trigger sequential work.
 
@@ -66,6 +101,17 @@ Track a cold document load from navigation start, including SSR and connection s
 | Mobile | Test constrained bandwidth, CPU throttling, touch cancellation, Save-Data and reduced motion | Scroll interception, unbounded speculative work or input stalls |
 
 Use 0 and 2,000 ms fixed-delay controls. Separately add seeded ±500 ms jitter, 2% transient failures and reordered **independent** responses. Preserve causal ordering within a stream. First reproduce failures under a fake clock, then run the browser. Pair runs with identical input traces and budgets. Compare disabled, fixed, observe and automatic policies with projection reuse held constant. The existing smoke command does not cover this matrix.
+
+### Paired development runs
+
+Three rounds per mode in Chrome 159 on `p-core`, 2,000 ms delay and 2,500 ms preparation. Each round used a fresh context and server, 100 steps spaced 200 ms apart, and the same reversal pattern. Timing includes dispatch lag. The table aggregates warmed editor times over 300 steps per mode. Transfer and control counts are per-session medians.
+
+| Mode | Confirmed steps | Editor p95 | First cold editor median | SSE bytes | Control POSTs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed with reuse | 300/300 | 40 ms | 1,990 ms | 558,768 | 139 |
+| Automatic with reuse | 300/300 | 39 ms | 1,911 ms | 428,542 | 142 |
+
+The automatic policy transferred fewer bytes during these sessions and issued slightly more POSTs. This test did not independently verify coverage of the whole workspace. Other tests ran concurrently on the development machine. Keep the fixed default until an isolated comparison measures mixed hits, full coverage and expiry costs. Both modes still pay roughly a second delayed round trip for the cold editor.
 
 ## Phase 2A. Share one coverage decision
 
@@ -100,7 +146,23 @@ Reserve up to three keys on either side in the current filtered order. Keep thes
 
 After consecutive steps, try a forward range of `clamp(3, 16, ceil(stepsPerSecond * coldLatencySeconds) + 2)`. At five steps per second and two seconds of latency this gives 12 ahead, including the three nearest, so only nine are extra. Exclude cache hits from cold latency. Recenter on reversal, decay to ±3 after 2.5 seconds without input and stop at project boundaries. Replay keyboard, stepper and touch traces. Check that a fast reversal can immediately use all three previous neighbors even when every lease is occupied.
 
+Pulse enables prediction and `scheduler.background.progressDuringSubscribe` only in the automatic comparison build. Prediction samples consecutive steps in the same direction and project. It uses the measured cold duration, falling back to the selected API delay before the first measurement. The sweep checks up to 16 hints against the current index before spending its remaining allowance. Explicit holds block even if their display name matches an internal subscription.
+
 ## Phase 2C. Keep writes responsive
+
+The opt-in queue is available from `@doeixd/uivm/pipeline`. A server adapter must echo the operation ID, check the expected version, and return the authoritative row with an increased version. Resolve uncertain delivery before settling the write. A rejected promise represents a definitive rejection.
+
+```ts
+const edits = createIntentQueue<Issue, Partial<Pick<Issue, "status" | "priority">>>(client, {
+  apply: (issue, patch) => ({ ...issue, ...patch }),
+  write: ({ key, expectedVersion, operationId, intent }) =>
+    saveIssue({ id: key, expectedVersion, operationId, patch: intent }),
+})
+edits.confirm(issue.id, { version, value: issue })
+const snapshot = edits.watch(issue.id)
+edits.enqueue(issue.id, { priority: "high" })
+console.log(snapshot.get()?.value.priority)
+```
 
 Maintain a per-entity queue above route lifetime. Render the confirmed base plus ordered pending intents. Apply field edits and temporary comments immediately. Attach operation IDs, expected versions and acknowledgments so a late frame cannot erase a newer edit. Navigation never waits for a save.
 

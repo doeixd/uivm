@@ -20,11 +20,11 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/solid-compiler](#doeixduivmsolid-compiler) | 74 | Solid JSX compilation and field demand analysis |
 | [@doeixd/uivm/drizzle](#doeixduivmdrizzle) | 133 | Drizzle tables, SQLite persistence, and `createD1Persistence` |
 | [@doeixd/uivm/rpc](#doeixduivmrpc) | 12 | `IvmRpcGroup` and `createTransportFromRpcClient` |
-| [@doeixd/uivm/devtools](#doeixduivmdevtools) | 47 | Element picker, live query inspection, and trace recording |
+| [@doeixd/uivm/devtools](#doeixduivmdevtools) | 48 | Element picker, live query inspection, and trace recording |
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
 | [@doeixd/uivm/warming](#doeixduivmwarming) | 6 | Route-aware warming and scoped batches of detail queries |
 | [@doeixd/uivm/persistence](#doeixduivmpersistence) | 18 | Collection mirrors, route snapshots, and incremental memory and IndexedDB adapters |
-| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 31 | Transport observers, latency simulation, and offline behavior |
+| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 39 | Transport observers, latency simulation, and offline behavior |
 | [@doeixd/uivm/protocol](#doeixduivmprotocol) | 60 | Packet types, message schemas, validation, and decoding |
 | [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
 | [@doeixd/uivm/transports](#doeixduivmtransports) | 41 | SSE, WebSocket, and MessagePort clients |
@@ -1977,6 +1977,7 @@ Element picker, live query inspection, and trace recording.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
+| `ReadDecision` | **type** | Result of `planRead`, including displayable fields, missing membership and relations, editor readiness and the exact read still needed. |
 | `createReadTracer` | **function** | Track a single destination at a time with bounded session-local history and explicit visible and editable marks. |
 | `planRead` | **function** | Recommend an acquisition strategy from passive coverage without dispatching a request. |
 | `mountDevtools` | **function** · `(client: DevtoolsClientLike, options?: MountDevtoolsOptions) => DevtoolsHandle` | Mounts the zero-dep floating DevTools overlay (Views, State, Activity, Scheduler & Navigation lanes, Element Picker, Trace Profiler). |
@@ -2080,6 +2081,14 @@ Transport observers, latency simulation, and offline behavior.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
+| `AuthorizedPrefix` | **Interface** | Server-owned ordered page, scope and revision guard, independent child authorization, matching and encoding callbacks. |
+| `resolveAuthorizedPrefix` | **function** | Select up to ten authorized members by default, with a 128 KiB encoded-part budget. Returns partial results or a safe fallback. |
+| `IntentBase` | **Interface** | Authoritative value and numeric version for one entity. |
+| `PendingIntent` | **Interface** | Edit paired with a unique operation ID. |
+| `IntentWrite` | **Interface** | Pending edit plus entity key and expected version at dispatch. |
+| `IntentSnapshot` | **Interface** | Confirmed base, optimistic value, pending edits and rejected drafts. |
+| `IntentQueue` | **Interface** | Confirm, watch, enqueue, retry, dismiss or evict keyed edits. |
+| `createIntentQueue` | **function** | Serialize edits per key above route lifetime. Requires a pure reducer and a versioned write adapter that reconciles uncertain delivery. |
 | `DelayControlOptions` | **Interface** | `interface DelayControlOptions { readonly lane?: string \| ((ctx: ControlContext) => string \| undefined); readonly bypass?: (message: ClientMessage, ctx:…` |
 | `DelayTransportCapabilities` | **Interface** | `interface DelayTransportCapabilities { dropPending(reason?: unknown): number; setOfflineReplay(enabled: boolean): void; setConnected(connected: boolean…` |
 | `DelayTransportOptions` | **Interface** | `interface DelayTransportOptions { readonly lane?: string \| ((message: ClientMessage \| ServerMessage) => string \| undefined); readonly bypass?: (message…` |

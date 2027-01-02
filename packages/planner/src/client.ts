@@ -2244,7 +2244,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     // subscription, but let other work progress while its frame is pending.
     if (slot === "sub" && !this.#_awP &&
         liveBatch(this.#client.mounts, this.view, this.params())) return;
-    this.#holds[slot] = this.#client.acquireForegroundHold(reason, priority);
+    this.#holds[slot] = this.#client.acquireForegroundHold(reason, priority, slot === "sub" && priority === "user-visible");
   }
 
   #dropHold(slot: "sub" | "param" | "page"): void {
@@ -3794,8 +3794,8 @@ class ClientRuntime implements IvmClient {
     return false;
   }
 
-  acquireForegroundHold(reason: string, priority: Priority = "user-visible"): () => void {
-    return this.#scheduler.acquireHold(reason, priority, false);
+  acquireForegroundHold(reason: string, priority: Priority = "user-visible", subscription = false): () => void {
+    return this.#scheduler.acquireHold(reason, priority, false, subscription);
   }
 
   enterPriorityScope(priority: Priority): PriorityScopeHandle {

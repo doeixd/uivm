@@ -3,6 +3,15 @@ import type { ListDetailDef } from "./list-detail.js";
 import type { PreloadHandle } from "./scheduler.js";
 import { createAdaptiveSweep, type AdaptiveMode } from "./adaptive-warming.js";
 
+/** Observing .done during a scoped hold would promote speculative work. */
+export function onTerminal(handle: PreloadHandle, callback: () => void) {
+  const observe = ({ state }: ReturnType<typeof handle.status.get>) => {
+    if (state !== "running" && state !== "queued" && state !== "suspended") callback();
+  };
+  handle.status.subscribe(observe);
+  observe(handle.status.get());
+}
+
 export interface DetailSweepOptions {
   /** Includes the active scope. */
   maxScopes: number;
@@ -17,6 +26,8 @@ export interface DetailSweepOptions {
   maxBytes?: number;
   /** One-second burst allowance for predicted detail payloads across route changes. */
   maxBytesPerSecond?: number;
+  /** Optional hints in stepper order. Only current index members are eligible. */
+  predict?: (scope: string, active: string, coldMs: number) => readonly string[];
   settleMs: number;
   ttlMs: number;
 }
@@ -39,15 +50,15 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
       idParam.serverAlias !== plan.rootAlias || groupParam.serverAlias !== plan.rootAlias ||
       plan.server.includes.some(c => c.parentAlias !== plan.rootAlias || c.table === plan.root) ||
       new Set(plan.server.includes.map(c => c.table)).size !== plan.server.includes.length) {
-    throw new TypeError("Detail sweep requires a scoped index and primary-key detail with direct includes");
+    throw new TypeError("Expected scoped index and keyed detail");
   }
   const capacity = options.pipeline ?? 1;
   for (const n of [options.maxScopes, options.maxRows, options.batchSize, options.ttlMs, capacity, options.targetBatchBytes ?? 1, options.maxBytes ?? 1, options.maxBytesPerSecond ?? 1]) {
-    if (!Number.isSafeInteger(n) || n <= 0) throw new RangeError("Expected a positive detail sweep budget");
+    if (!Number.isSafeInteger(n) || n <= 0) throw new RangeError("Invalid sweep budget");
   }
   if (!Number.isSafeInteger(options.settleMs) || options.settleMs < 0 ||
-      options.settleMs > 2_147_483_647 || options.ttlMs > 2_147_483_647) {
-    throw new RangeError("Invalid detail sweep timing");
+      Math.max(options.settleMs, options.ttlMs) > 2_147_483_647) {
+    throw new RangeError("Invalid sweep budget");
   }
   const mounts = registry, scope = scopeParam, id = idParam, group = groupParam;
   const adaptive = warm || options.maxBytes !== undefined || options.maxBytesPerSecond !== undefined
@@ -83,19 +94,13 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   }
   function run(view: typeof list, params: Record<string, unknown>, distances: number[] = []) {
     const keys = params[id.key] as string[] | undefined;
-    const finish = keys && adaptive?.reserve(String(params[group.key]), keys, distances);
+    const project = String(params[keys ? group.key : scope.key]);
+    const finish = keys && adaptive?.reserve(project, keys, distances);
     const handle = client.demand(view, params, {
       priority: "idle", ttlMs: options.ttlMs, reason: view === list ? "index" : "sweep",
     });
-    const project = String(params[keys ? group.key : scope.key]);
     jobs.set(handle, project);
-    // Reading done during a scoped foreground hold would promote speculation.
-    const observe = ({ state }: ReturnType<typeof handle.status.get>) => {
-      if (state === "running" || state === "queued" || state === "suspended") return;
-      void handle.done.then(settle);
-    };
-    handle.status.subscribe(observe);
-    observe(handle.status.get());
+    onTerminal(handle, () => void handle.done.then(settle));
     function settle(result: Awaited<PreloadHandle["done"]>) {
       if (!jobs.delete(handle)) return;
       finish?.(result.state === "completed", handle.status.get().bytes);
@@ -191,6 +196,10 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
           if (adaptive && !adaptive.capacity()) blocked = true;
         }
       };
+      if (at >= 0) for (const key of options.predict?.(project, active, adaptive?.coldMs() ?? 0).slice(0, 16) ?? []) {
+        const pos = keys.indexOf(key);
+        if (pos >= 0 && pos !== at) take(key, Math.abs(pos - at));
+      }
       const ranges = at > -1 && adaptive?.farFirst() ? [[1, 4], [13, keys.length], [4, 13]] as const : [[0, keys.length]] as const;
       for (const [lo, hi] of ranges) for (let i = lo; i < hi && (remaining > 0 || retries.size); i++) {
         if (at < 0) take(keys[i], -1);
@@ -207,8 +216,8 @@ export function bindDetailSweep(client: IvmClient, definition: ListDetailDef, op
   const wake = (r: Runtime) => { if (r.view === detail) schedule(50); };
   access.terminal.add(wake);
   const resume = () => { if (active && !adaptive?.paused()) schedule(0); };
-  const doc = adaptive && typeof document !== "undefined" ? document : undefined;
-  const connection = adaptive && typeof navigator !== "undefined" ? (navigator as Navigator & { connection?: EventTarget }).connection : undefined;
+  const doc = adaptive && globalThis.document;
+  const connection = adaptive && (globalThis.navigator as Navigator & { connection?: EventTarget })?.connection;
   doc?.addEventListener("visibilitychange", resume);
   connection?.addEventListener?.("change", resume);
   const off = client.subscribeEvents(event => {

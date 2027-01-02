@@ -105,6 +105,18 @@ describe("list/detail policy", () => {
     nav.dispose();
   });
 
+  it("protects both sets of three neighbors under a six-lease cap", () => {
+    const order = Array.from({ length: 25 }, (_, i) => String(i));
+    for (const delta of [-1, 1] as const) {
+      const { requests } = evaluateWarmPolicy({
+        detail: { adjacent: { before: 3, after: 3, extraInDirection: 13, priority: "user-visible" } },
+        budget: { maxDetailLeases: 6, concurrent: 6 },
+      }, { order, active: "12", now: 100, direction: { delta, since: 0 } });
+      expect(requests.map(r => Number(r.id)).sort((a, b) => a - b)).toEqual([9, 10, 11, 13, 14, 15]);
+      expect(requests.every(r => r.priority === "user-visible")).toBe(true);
+    }
+  });
+
   it("merges independent reasons, favors direction, decays and handles a missing anchor", () => {
     const input = {
       order, active: "c", direction: { delta: 1 as const, since: 0 },

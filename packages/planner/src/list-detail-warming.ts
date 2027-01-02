@@ -139,7 +139,9 @@ export function evaluateWarmPolicy(policy: WarmPolicy, input: WarmPolicyInput): 
     const before = count(adjacent?.before ?? policy.adjacent);
     const after = count(adjacent?.after ?? policy.adjacent);
     if (direction && !due(direction.since + count(adjacent?.decayMs, 2500))) {
-      const extent = (direction.delta === 1 ? after : before) + count(adjacent?.extraInDirection);
+      const forward = direction.delta === 1;
+      const opposite = forward ? Math.min(before, at) : Math.min(after, order.length - at - 1);
+      const extent = Math.min(Math.max(1, max - opposite), (forward ? after : before) + count(adjacent?.extraInDirection));
       for (let i = 1; i <= Math.min(extent, max, order.length); i++) {
         add(order[at + direction.delta * i], "predicted", i === 1 ? "user-visible" : priority);
       }

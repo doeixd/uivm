@@ -12,12 +12,12 @@ const stats = () => ({ adjacent: initial(), near: initial(), far: initial(), oth
 const smooth = (old: number, next: number) => old ? old * 0.8 + next * 0.2 : next;
 
 export function networkHints() {
-  const nav = typeof navigator !== "undefined" ? navigator as Navigator & {
+  const nav = globalThis.navigator as Navigator & {
     connection?: { effectiveType?: string; saveData?: boolean }; deviceMemory?: number;
-  } : undefined;
+  } | undefined;
   return {
     constrained: (nav?.deviceMemory ?? 8) <= 2 || /2g/.test(nav?.connection?.effectiveType ?? ""),
-    paused: !!nav?.connection?.saveData || (typeof document !== "undefined" && document.hidden),
+    paused: !!nav?.connection?.saveData || !!globalThis.document?.hidden,
   };
 }
 
@@ -32,7 +32,7 @@ export function createAdaptiveSweep(
   // The scheduler throttles measured traffic across all reads. Admit a detail
   // request only if its predicted cost also fits this binding's own allowance.
   const rate = options.maxBytesPerSecond ?? Infinity;
-  let credit = rate, updated = Date.now(), estimatedBytes = 0;
+  let credit: number, updated = Date.now(), estimatedBytes: number;
   function available() {
     if (rate === Infinity) return rate;
     const now = Date.now();
@@ -41,10 +41,10 @@ export function createAdaptiveSweep(
     return credit;
   }
   const baseline = Math.max(1, Math.ceil((options.targetBatchBytes ?? 2048 * options.batchSize) / options.batchSize));
-  let cost = baseline, latency = 0, reserved = 0, spent = 0, transfers = 0, measured = 0;
-  let visits = 0, hits = 0, partial = 0, hovers = 0, conversions = 0, failures = 0;
-  let model = stats(), lastHover: { id: string; time: number } | undefined;
-  let limit = options.maxRows, proposed = limit, reason = "collecting observations", adjusted = -Infinity;
+  let cost: number, latency: number, reserved: number, spent: number, transfers: number, measured: number;
+  let visits: number, hits: number, partial: number, hovers: number, conversions: number, failures: number;
+  let model: ReturnType<typeof stats>, lastHover: { id: string; time: number } | undefined;
+  let limit: number, proposed: number, reason: string, adjusted: number;
   let epoch = 0;
   const cold = new Map<string, number>();
   const entries = new Map<string, Map<string, Bucket>>();
@@ -77,6 +77,7 @@ export function createAdaptiveSweep(
     reason = "collecting observations";
     lastHover = undefined;
   }
+  reset();
   const unsubscribe = client.subscribeEvents(event => {
     if (event.type === "session:reset") return reset();
     if (event.type === "cut:dispose") return retire(event.cutId);
@@ -147,9 +148,11 @@ export function createAdaptiveSweep(
   }
   function begin() {
     cancel();
-    const values = Object.values(model);
-    const count = values.reduce((n, b) => n + b.samples, 0);
-    const used = values.reduce((n, b) => n + b.used, 0);
+    let count = 0, used = 0;
+    for (const b of Object.values(model)) {
+      count += b.samples;
+      used += b.used;
+    }
     const { constrained, paused } = hints();
     // Change lookahead only at pass boundaries, never cancel foreground work.
     if (paused || constrained) {
@@ -169,19 +172,17 @@ export function createAdaptiveSweep(
     limit = mode === "auto" && !paused ? proposed : options.maxRows;
     return limit;
   }
-  function score(distance: number) {
-    const b = model[bucket(distance)];
-    return b.samples < 8 ? 0 : b.probability * (latency || 1) / (b.cost || cost);
-  }
+  // Both buckets share the same latency estimate, so compare adoption per byte.
+  const score = (b: ReturnType<typeof initial>) => b.probability / (b.cost || cost);
   return {
-    begin, snapshot, cancel,
+    begin, snapshot, cancel, coldMs: () => latency,
     setMode(next: AdaptiveMode) {
       mode = next;
       return limit = mode === "auto" && proposed ? proposed : options.maxRows;
     },
     farFirst() {
       return mode === "auto" && model.near.samples >= 8 && model.far.samples >= 8 &&
-        score(13) > score(4) * 1.25;
+        score(model.far) > score(model.near) * 1.25;
     },
     capacity() {
       const budget = cap - spent - reserved;
@@ -190,8 +191,8 @@ export function createAdaptiveSweep(
       else if (bytes < Math.ceil(cost)) reason = "detail rate limit";
       return Math.max(0, Math.floor(Math.min(budget, bytes) / Math.ceil(cost)));
     },
-    delay(rows = 1) {
-      const bytes = rows * Math.ceil(cost);
+    delay() {
+      const bytes = Math.ceil(cost);
       if (bytes <= Math.min(rate - reserved, cap - spent - reserved)) {
         return Math.min(2_147_483_647, Math.ceil((bytes - available()) * 1000 / rate));
       }
@@ -210,7 +211,7 @@ export function createAdaptiveSweep(
         spent += bytes;
         credit += estimate - bytes;
         if (request.bytes === undefined) estimatedBytes += bytes;
-        if (request.bytes !== undefined) measured += request.bytes;
+        else measured += bytes;
         if (!completed) { failures++; return; }
         if (!request.cut) return;
         transfers++;

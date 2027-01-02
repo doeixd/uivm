@@ -78,6 +78,7 @@ export const projectIssuesView = view("projectIssues", {
       .where(({ issues: i }) => eq(i.projectId, p.projectId))
       .select(({ issues: i }) => IssueRowFragment.select(q, i, t))
       .orderBy(({ issues: i }) => i.createdAt, "desc")
+      .orderBy(({ issues: i }) => i.id, "asc")
       .limit(25),
 });
 
@@ -91,7 +92,8 @@ export const projectIssueIndexView = view("projectIssueIndex", {
       .from({ issues: t.issues })
       .where(({ issues: i }) => eq(i.projectId, p.projectId))
       .select(({ issues: i }) => IssueRowFragment.select(q, i, t))
-      .orderBy(({ issues: i }) => i.createdAt, "desc"),
+      .orderBy(({ issues: i }) => i.createdAt, "desc")
+      .orderBy(({ issues: i }) => i.id, "asc"),
 });
 
 /** Client-derived filtered full-project sibling index for IssueDetailPage stepper (0 server round-trips on filter changes). */
@@ -193,5 +195,6 @@ export const projectIssueDetailsView = view("projectIssueDetails", {
       .where(({ issues: i }) => eq(i.projectId, p.projectId))
       .select(({ issues: i }) => IssueDetailFragment.select(q, i, t))
       .orderBy(({ issues: i }) => i.createdAt, "desc")
+      .orderBy(({ issues: i }) => i.id, "asc")
       .limit(400),
 });

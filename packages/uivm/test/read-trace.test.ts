@@ -27,6 +27,7 @@ it("observes an exact read through pending, confirmed, empty and disposal withou
     first.finish();
     expect(recorder.snapshot()[0]).toMatchObject({
       decision: { action: "subscribe" }, observed: "mount", outcome: "finished", frames: 1,
+      settled: { action: "adopt", confirmed: true },
     });
     expect(live.first()?.title).toBe("private title");
     const count = send.mock.calls.length;
@@ -60,7 +61,11 @@ it("joins an exact read even while the list supplies a preview", async () => {
     const live = h.client.mount(detail, { params: target });
     const evidence = h.client.coverage(detail, target);
     expect(evidence).toMatchObject({ source: "projection", pendingCutId: live.cutId });
-    expect(planRead(evidence).action).toBe("join");
+    expect(planRead(evidence)).toMatchObject({
+      action: "join", owner: "pending", request: "none", editorReady: false,
+      display: { membership: "preview", fields: expect.arrayContaining(["title"]) },
+      gaps: { membership: true },
+    });
     await h.flush();
     expect(planRead(h.client.coverage(detail, target)).action).toBe("adopt");
   } finally { await h.dispose(); }
@@ -151,8 +156,56 @@ it("replays a slow navigation with an unrelated cut, superseded marks and late e
 
 it("uses live batch evidence for seeding only and never promotes stale data", () => {
   const coverage = { source: "batch", state: "complete", freshness: "live", missing: [] } as const;
-  expect(planRead(coverage).action).toBe("seed");
+  expect(planRead(coverage)).toMatchObject({
+    action: "seed", owner: "none", request: "exact", display: { membership: "confirmed" },
+  });
   expect(planRead({ ...coverage, freshness: "stale" }).action).toBe("subscribe");
   expect(planRead({ ...coverage, source: "composition" }).action).toBe("subscribe");
   expect(planRead({ ...coverage, source: "exact", state: "failed" }).action).toBe("subscribe");
+});
+
+it("distinguishes confirmed empty results from unknown membership and missing ranges", () => {
+  const plan = {
+    ...detail.plan,
+    server: { ...detail.plan.server, limit: { count: 10, overscan: 0 }, includes: [{ field: "comments" }] },
+  } as typeof detail.plan;
+  const evidence = { source: "exact", state: "complete", freshness: "live",
+    fields: ["id", "comments"], missing: [], editable: true } as const;
+  expect(planRead({ ...evidence, state: "empty", fields: [] }, plan)).toMatchObject({
+    action: "adopt", display: { membership: "empty", fields: [] }, editorReady: false,
+    gaps: { membership: false, orderedWindow: false, relations: [] },
+  });
+  for (const source of ["composition", "projection", "hydration"] as const) {
+    expect(planRead({ ...evidence, source }, plan)).toMatchObject({
+      action: "subscribe", request: "exact", editorReady: false, display: { membership: "preview" },
+      gaps: { membership: true, orderedWindow: true, relations: ["comments"] },
+    });
+  }
+  expect(planRead({ ...evidence, missing: ["comments"] }, plan)).toMatchObject({
+    action: "subscribe", editorReady: false, display: { fields: ["id"] },
+    gaps: { relations: ["comments"] },
+  });
+});
+
+it("rechecks a fixed target at completion after eviction without acquiring a replacement", async () => {
+  const h = createMemoryHarness({ tables: db, views: [detail],
+    initialData: { issues: [{ ...target, title: "private title" }] } });
+  const trace = createReadTracer(h.client);
+  try {
+    const params = { ...target };
+    const visit = trace.begin(detail, params);
+    params.id = "other";
+    const other = h.client.mount(detail, { params });
+    await h.flush();
+    const send = vi.spyOn(h.transport.client, "send");
+    visit.finish();
+    expect(trace.snapshot()[0]?.settled).toMatchObject({ state: "absent", action: "subscribe" });
+    expect(send).not.toHaveBeenCalled();
+    const active = trace.begin(detail, params);
+    other.dispose();
+    await h.flush();
+    active.finish();
+    expect(trace.snapshot()[1]).toMatchObject({ outcome: "cancelled" });
+    expect(trace.snapshot()[1]?.settled).toBeUndefined();
+  } finally { trace.dispose(); await h.dispose(); }
 });
