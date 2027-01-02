@@ -490,6 +490,8 @@ interest.release();
 
 Two consumers can share the request. Releasing one leaves the other in place. The [navigation guide](docs/navigation-warming.md) shows how to batch nearby reads, discover other projects, and limit speculative work. For reuse after a live query is disposed, see [incremental route persistence](docs/route-persistence.md).
 
+On a cold page the browser may not know any IDs yet. [Register a list and detail bundle](docs/navigation-warming.md#start-a-detail-group-without-ssr) to let the server select the first ten authorized rows and start their live details and comments in the same round trip. Pulse uses this path with or without SSR.
+
 ### Queue an edit and replay it
 
 In `tasks.ts`, wrap the client side of the transport. Replace the existing `client` declaration and leave the server unchanged.

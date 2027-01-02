@@ -4,6 +4,7 @@ interface ImportMetaEnv {
   readonly MODE: string;
   readonly VITE_STATIC_DEMO?: string;
   readonly VITE_PULSE_PREFIX?: string;
+  readonly VITE_PULSE_BUNDLE?: string;
   readonly VITE_ENABLE_DEVTOOLS?: string;
 }
 

@@ -1,4 +1,6 @@
 import { orderedControl, demoClientId } from "./services.js";
+import { issueBundle } from "../shared/issue-bundle.js";
+import { createIssueBundleClient } from "./issue-bundle.js";
 /**
  * Self-contained browser demo runtime for static hosts (e.g. Cloudflare Pages).
  *
@@ -35,6 +37,7 @@ export function bootstrapStaticDemo(): void {
 
   const server = createServer({
     views: [...pulseRouterDef.views, projectIssueDetailsView],
+    bundles: [issueBundle],
     tables: pulseDb,
     initialData: {
       projects: SEED_PROJECTS,
@@ -77,15 +80,18 @@ export function bootstrapStaticDemo(): void {
     }),
   );
 
+  const bundle = createIssueBundleClient();
   const client = pulseDb.createClient({
-    transport,
+    transport: bundle ? bundle.wrap(transport) : transport,
     views: [...pulseBrowserRouterDef.views, projectIssueDetailsView],
     broadcast: `pulse:demo:local:${pulseClientId}`,
     scheduler: pulseScheduler,
   });
 
+  bundle?.bind(client);
   const router = pulseBrowserRouterDef.createClientRouter(client);
   const warming = createIssueWarmingCoordinator(client, router);
+  if (bundle) warming.attach({ clear: bundle.cancelPending, dispose: bundle.cancelPending });
 
   client.db.theme.set({
     mode: document.documentElement.dataset.theme === "light" ? "light" : "dark",

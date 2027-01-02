@@ -24,7 +24,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
 | [@doeixd/uivm/warming](#doeixduivmwarming) | 6 | Route-aware warming and scoped batches of detail queries |
 | [@doeixd/uivm/persistence](#doeixduivmpersistence) | 18 | Collection mirrors, route snapshots, and incremental memory and IndexedDB adapters |
-| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 39 | Transport observers, latency simulation, and offline behavior |
+| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 42 | Live bundles, transport observers, latency simulation, and offline behavior |
 | [@doeixd/uivm/protocol](#doeixduivmprotocol) | 60 | Packet types, message schemas, validation, and decoding |
 | [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
 | [@doeixd/uivm/transports](#doeixduivmtransports) | 41 | SSE, WebSocket, and MessagePort clients |
@@ -2081,6 +2081,9 @@ Transport observers, latency simulation, and offline behavior.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
+| `BundleDefinition` | **Interface** | Registered scoped list and detail views, their parameter mapping, and prefix limits. |
+| `defineBundle` | **function** | Validate one ordered list and one keyed detail view. Register the result in server.bundles alongside the views. |
+| `createBundleClient` | **function** | Wrap the transport before creating the client and bind the client before mounting. Eligible parent subscriptions can seed independently authorized live children. |
 | `AuthorizedPrefix` | **Interface** | Server-owned ordered page, scope and revision guard, independent child authorization, matching and encoding callbacks. |
 | `resolveAuthorizedPrefix` | **function** | Select up to ten authorized members by default, with a 128 KiB encoded-part budget. Returns partial results or a safe fallback. |
 | `IntentBase` | **Interface** | Authoritative value and numeric version for one entity. |

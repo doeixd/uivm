@@ -1,5 +1,7 @@
 export * from "./pipeline/intent-queue.js";
 export * from "./pipeline/authorized-prefix.js";
+export * from "./pipeline/define-bundle.js";
+export { createBundleClient } from "./pipeline/bundle-client.js";
 export {
   LatencyOverflowError,
   createLatency,

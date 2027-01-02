@@ -1,11 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { installDriver, countSteps, stepPath, confirmedHit, firstFailure } from "./bench/driver.mjs";
+import { readFileSync } from "node:fs";
+import { installDriver, countSteps, stepPath, confirmedHit, firstFailure, clientOnlyHandler } from "./bench/driver.mjs";
 import { resolve } from "node:path";
 import { chromium } from "playwright";
 import { startNodeServer } from "@doeixd/uivm/node";
 import { createPulseRuntime } from "./src/server/runtime.ts";
 
 const early = process.env.EARLY === "1";
+// NO_SSR=1 COLD=1 MODES=bundle FIRST_INDEX=9 DWELL=0 DELAY=2000 CHECK_FIRST_MS=250
+const noSsr = process.env.NO_SSR === "1";
+const listPath = "/projects/p-core/issues";
 const rounds = Number(process.env.ROUNDS ?? 5);
 const delay = Number(process.env.DELAY ?? 500);
 const dwell = Number(process.env.DWELL ?? 120);
@@ -34,8 +38,8 @@ if (!["0", "1", "all"].includes(checkHits) || (checkHits !== "0" && !steps) || !
   throw Error("Use CHECK_HITS=0, 1 or all with steps and a positive HIT_MS");
 if (![rounds, delay, dwell, steps, stepWait].every(Number.isSafeInteger) || rounds < 1 || delay < 0 || delay > 2000 || dwell < 0 || steps < 0 || stepWait < 0)
   throw Error("Use positive ROUNDS, DELAY between 0 and 2000 and nonnegative DWELL (ms), STEP_WAIT (ms) and STEPS");
-if (modes.some(mode => !["off", "reuse", "warm", "both", "observe", "auto", "prefix"].includes(mode)))
-  throw Error("MODES must be a comma-separated subset of off,reuse,warm,both,observe,auto,prefix");
+if (modes.some(mode => !["off", "reuse", "warm", "both", "observe", "auto", "prefix", "bundle"].includes(mode)))
+  throw Error("MODES must be a comma-separated subset of off,reuse,warm,both,observe,auto,prefix,bundle");
 const seed = process.env.STEP_SEED === undefined ? undefined : Number(process.env.STEP_SEED);
 if (seed !== undefined && (explicitPath || !steps || !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff))
   throw Error("Use STEP_SEED with STEPS and a 32-bit unsigned seed");
@@ -101,9 +105,11 @@ async function sample(browser, url, mode) {
       bytes += Buffer.byteLength(e.data);
     });
     await page.addInitScript(installDriver, mode);
-    await page.goto(new URL("/projects/p-core/issues", url).href, { waitUntil: "domcontentloaded" });
+    await page.goto(new URL(listPath, url).href, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => window.pulseCuts && document.querySelector("[data-open-issue]"));
-    if (!early) await page.waitForFunction(() => window.pulseConfirmed());
+    // Without SSR the rows already came from the server. Never wait for
+    // detail coverage or a second list frame before testing the first click.
+    if (!early && !noSsr) await page.waitForFunction(() => window.pulseConfirmed());
     await sampleCache();
     const initialBytes = bytes;
     const initialRequests = apiRequests;
@@ -204,10 +210,13 @@ function report(title, observations) {
   }));
 }
 async function startServer() {
+  const staticDir = resolve("node_modules/.pulse-bench");
+  const shell = noSsr ? readFileSync(resolve(staticDir, "index.html"), "utf8") : undefined;
   const runtime = createPulseRuntime({ dbPath: ":memory:", initialDelayMs: delay });
   return startNodeServer({
-    host: "127.0.0.1", port: 0, staticDir: resolve("node_modules/.pulse-bench"),
-    handler: runtime.handler, ssr: runtime.ssr,
+    host: "127.0.0.1", port: 0, staticDir,
+    handler: noSsr ? clientOnlyHandler(runtime.handler, listPath, shell) : runtime.handler,
+    ssr: noSsr ? undefined : runtime.ssr,
     getExtra: () => ({ role: runtime.getRole(), apiDelayMs: runtime.getDelayMs() }),
     onClose: () => runtime.close(),
   });
@@ -218,7 +227,7 @@ try {
   try {
     let commit;
     try { commit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { commit = "unknown"; }
-    const config = { commit, browser: browser.version(), fixture: "p-core", cold, paceMs, seed, minHitRate,
+    const config = { commit, browser: browser.version(), fixture: "p-core", cold, noSsr, paceMs, seed, minHitRate,
       rounds, delay, dwell, early, firstIndex, checkFirstMs, steps, stepWait, modes, path, rapid, checkHits, hitMs };
     console.log(config);
     for (let r = 0; r < rounds; r++) {

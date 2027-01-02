@@ -28,6 +28,13 @@ export type ClientMessage =
       readonly params: Record<string, readonly unknown[]>;
       readonly paramEpoch?: number;
       readonly planFingerprint?: string;
+      /** Optional server-registered detail prefix. Peers may ignore the offer. */
+      readonly bundle?: {
+        readonly cutId: string;
+        readonly detail: string;
+        readonly first?: number;
+        readonly maxBytes?: number;
+      };
       /** Empty on a source offer, otherwise an exact confirmed baseline hint. */
       readonly projectionReuse?: {
         readonly source?: string;

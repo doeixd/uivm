@@ -4,6 +4,56 @@ For component-owned priority and viewport tracking, see [component demand](compo
 
 Use `client.coverage(view, params)` to inspect a destination without retaining it. A projection can populate a header. A live batch can supply a complete thread. A storage preview can be stale. The exact subscription reconciles membership and removals when its first frame arrives. `editable` describes the available data. The server authorizes writes independently.
 
+## Start a detail group without SSR
+
+A cold browser does not know which issue IDs to preload. Give the server a scoped, ordered list and the corresponding keyed detail view. The server sends the list as usual and uses its authorized rows to start a live detail group. The browser can receive both frames after one outbound subscription, even if the document had no data.
+
+```ts
+// shared.ts
+import { defineBundle } from "@doeixd/uivm/pipeline"
+
+export const pageBundle = defineBundle({
+  list: projectIssuesView,
+  detail: issueDetailView,
+  first: 10,
+  maxBytes: 128 * 1024,
+})
+```
+
+```ts
+// server.ts
+const server = createServer({
+  tables: db,
+  views: [projectIssuesView, issueDetailView],
+  bundles: [pageBundle],
+  initialData,
+})
+```
+
+```ts
+// browser.ts
+import { createBundleClient } from "@doeixd/uivm/pipeline"
+
+const pages = createBundleClient(pageBundle, {
+  enabled: () => !hasLocalFilters(),
+  ttlMs: 120_000,
+  timeoutMs: 10_000,
+})
+const browser = createBrowserClient(db, {
+  views: [projectIssuesView, issueDetailView],
+  wrapTransport: pages.wrap,
+})
+pages.bind(browser.client)
+const list = browser.client.mount(projectIssuesView, { params: { projectId: "p-core" } })
+```
+
+Use one binding per client. For an existing transport pass `pages.wrap(transport)` to `db.createClient` and call `pages.bind(client)` before mounting. Put this wrapper outside any artificial delay stage. The [Pulse static example](../examples/fullstack-vite-plus/src/client/static-demo.ts) uses the same server and client code with an in-memory transport.
+
+- **Supported shape.** Both views select directly from the same table and expose the primary key and scope column. The list has one scope parameter. Project the sort columns and end the order with the unique primary key. The detail binds that scope plus its primary key and may include direct, unwindowed children. See the [Pulse views](../examples/fullstack-vite-plus/src/shared/views.ts).
+- **Limits.** The default is ten rows and 128 KiB for the serialized first child frame. The maximum count is 100. The lower of the client and server limits wins. The cap applies after executing the query and excludes subsequent live deltas. Oversize or incomplete groups are discarded as a unit. No partial thread is admitted as complete.
+- **Ownership.** The parent and child are separate live reads on the same connection. The child runs under the parent's session and normal read scopes. Its first frame can be newer than the parent. Opening an issue still establishes an exact subscription. Inspect `client.coverage(issueDetailView, params)` to distinguish a confirmed batch hit from a preview.
+- **Fallback.** A server without a matching registration ignores the offer. Unconfirmed offers time out. Changing parent parameters or leaving before delivery cancels pending work. Call `pages.cancelPending()` on an explicit cache clear. Confirmed groups live in the bounded parked cache until eviction, reset or expiry. A click before delivery can still take a cold read.
+
 ## Share and prioritize a request
 
 When several live queries contain different fields of the same row, [combine confirmed projections](projection-composition.md) for a read-only preview and an optional smaller first frame.

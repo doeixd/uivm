@@ -8,6 +8,8 @@ import {
 } from "@tanstack/db";
 import { Deferred, Effect, Exit, Fiber, Queue } from "effect";
 import { protectAtomic, runAtomic } from "./atomic-server.js";
+import type { BundleDefinition } from "./pipeline/define-bundle.js";
+import { boundedBundleFrame, bundleParams, limitBundle } from "./pipeline/server-bundle.js";
 import { memoryAtomicStore } from "./atomic-store.js";
 import type { AtomicWire } from "./atomic.js";
 import {
@@ -176,6 +178,8 @@ export interface ServerConfig {
   /** Optional server-side transport. May be omitted at creation and attached later via `server.attachTransport(...)`. */
   readonly transport?: Transport;
   readonly views: readonly ViewDef<any, any>[];
+  /** Opt-in, server-owned ordered parent to live detail subscriptions. */
+  readonly bundles?: readonly BundleDefinition[];
   readonly tables:
     | readonly AnyTableSource[]
     | { readonly tableList: readonly AnyTableSource[] };
@@ -1765,7 +1769,8 @@ export function createServer(config: ServerConfig): IvmServer {
     readonly targetKey: string;
     readonly cutKey?: string;
     readonly bytes?: number;
-    readonly onSent?: () => void;
+    /** Drops still release permits, but cannot start dependent subscriptions. */
+    readonly onSent?: (delivered?: boolean) => void;
   }
 
   const maxQueueSize = Math.max(1, config.maxQueueSize ?? 1000);
@@ -1801,6 +1806,9 @@ export function createServer(config: ServerConfig): IvmServer {
     window: { requestId: number; limit: number } | undefined;
   }
   const pendingSubscribes = new Map<string, PendingSubscribe>();
+  // Both endpoints can cancel until the parent frame is delivered. After
+  // handoff the client owns the child just like any independent subscription.
+  const bundleReservations = new Map<string, () => void>();
   let scopeSeq = 0;
 
   interface ConnectionScope {
@@ -1858,7 +1866,7 @@ export function createServer(config: ServerConfig): IvmServer {
 
   const deliverMessage = (message: ServerMessage, target?: OutboundTarget) => {
     if (target?.transport) {
-      if (!attachedTransports.has(target.transport)) return;
+      if (!attachedTransports.has(target.transport)) return false;
       try {
         const routing = getTransportRouting(target.transport);
         if (routing) {
@@ -1867,9 +1875,9 @@ export function createServer(config: ServerConfig): IvmServer {
           target.transport.send(message);
         }
       } catch {
-        /* transport closed */
+        return false;
       }
-      return;
+      return true;
     }
     for (const attached of [...attachedTransports.keys()]) {
       try {
@@ -1961,8 +1969,8 @@ export function createServer(config: ServerConfig): IvmServer {
       if (foregroundOutbound.length > 0) {
         const item = foregroundOutbound.shift()!;
         bumpTargetCount(item.targetKey, -1);
-        deliverMessage(item.message, item.target);
-        item.onSent?.();
+        const delivered = deliverMessage(item.message, item.target);
+        item.onSent?.(delivered);
         continue;
       }
       // Background outbound: honor server background byte budget
@@ -1985,8 +1993,8 @@ export function createServer(config: ServerConfig): IvmServer {
       if (Number.isFinite(maxBgBytesPerSec)) {
         bgByteTokens -= bgItem.bytes ?? 0;
       }
-      deliverMessage(bgItem.message, bgItem.target);
-      bgItem.onSent?.();
+      const delivered = deliverMessage(bgItem.message, bgItem.target);
+      bgItem.onSent?.(delivered);
     }
   };
 
@@ -4061,7 +4069,8 @@ export function createServer(config: ServerConfig): IvmServer {
       : undefined;
     const ownerKey = ownerConnId !== undefined ? `${tid}\u0000${ownerConnId}` : `${tid}\u0000*`;
 
-    if (msg.type === "subscribe") {
+    // Deferred children inherit this connection, never the current SSE request.
+    const subscribe = (msg: Extract<ClientMessage, { type: "subscribe" }>, maxBytes?: number) => {
       if (typeof msg.cutId !== "string" || typeof msg.view !== "string") return;
       const view = viewsByName.get(msg.view);
       if (!view) return;
@@ -4076,7 +4085,29 @@ export function createServer(config: ServerConfig): IvmServer {
       ) {
         return;
       }
+      bundleReservations.get(cutKey)?.();
+      const childId = msg.bundle?.cutId;
+      const detailName = msg.bundle?.detail;
+      const registered = !msg.window && !msg.paramEpoch && !msg.projectionReuse && !msg.planFingerprint &&
+        typeof childId === "string" && /^bundle:[\w-]{1,128}$/.test(childId) &&
+        childId !== msg.cutId && config.bundles?.find(b =>
+          b.list === view && b.detail.name === detailName && viewsByName.get(detailName) === b.detail);
+      const bundle = registered && msg.bundle && limitBundle(registered, msg.bundle);
+      let releaseBundle: (() => void) | undefined;
+      if (bundle && childId) {
+        const childKey = makeCutKey(sourceTransport, ownerConnId, childId);
+        if (!cuts.has(childKey) && !pendingSubscribes.has(childKey) && !bundleReservations.has(childKey)) {
+          releaseBundle = () => {
+            if (bundleReservations.get(cutKey) !== releaseBundle) return;
+            bundleReservations.delete(cutKey);
+            bundleReservations.delete(childKey);
+          };
+          bundleReservations.set(cutKey, releaseBundle);
+          bundleReservations.set(childKey, releaseBundle);
+        }
+      }
       registerConnectionFinalizer(sourceTransport, ownerConnId, `epoch:${cutKey}`, () => {
+        releaseBundle?.();
         cancelQueuedTasksForCut(cutKey);
         dropOutboundForCut(cutKey);
         pendingSubscribes.delete(cutKey);
@@ -4123,6 +4154,7 @@ export function createServer(config: ServerConfig): IvmServer {
         const compiledView = useCompiled ? compiledViewsByName.get(view.name) : undefined;
         const rootTable = tables.get(plan.root);
         if (!rootTable) {
+          releaseBundle?.();
           releasePermit();
           return;
         }
@@ -4162,6 +4194,40 @@ export function createServer(config: ServerConfig): IvmServer {
           ? config.projectionReuse : undefined;
         const isSource = reuse?.isSource(view);
         let transformInitial: ((frame: DeltaFrame) => DeltaFrame) | undefined;
+        let onSent: (delivered?: boolean) => void = releasePermit;
+        if (maxBytes !== undefined) {
+          transformInitial = frame => boundedBundleFrame(frame, maxBytes);
+          onSent = delivered => {
+            releasePermit();
+            // Explicit drops (no delivery attempt) belong to the caller's
+            // unsubscribe, replacement or connection teardown path.
+            if (delivered !== false || closed || target?.scope?.closed || cuts.get(cutKey) !== sessionCut) return;
+            // A failed handoff cannot leave a live stream without a baseline.
+            // Do not interfere with newer subscriptions reusing the same ID.
+            cuts.delete(cutKey);
+            dropOutboundForCut(cutKey);
+            sessionCut.dispose();
+            unregisterConnectionFinalizer(sourceTransport, ownerConnId, `cut:${cutKey}`);
+            if (!pendingSubscribes.has(cutKey)) {
+              unregisterConnectionFinalizer(sourceTransport, ownerConnId, `epoch:${cutKey}`);
+            }
+            scheduleSubsetEviction();
+          };
+        } else if (bundle && childId && releaseBundle) {
+          let parentFrame: DeltaFrame | undefined;
+          transformInitial = frame => (parentFrame = frame);
+          onSent = delivered => {
+            releasePermit();
+            if (!releaseBundle || bundleReservations.get(cutKey) !== releaseBundle) return;
+            releaseBundle();
+            if (!delivered || !parentFrame || closed || target?.scope?.closed || cuts.get(cutKey) !== sessionCut) return;
+            const params = bundleParams(bundle, cleanParams, parentFrame);
+            if (params) subscribe({
+              type: "subscribe", cutId: childId, view: bundle.detail.name,
+              params, priority: "background",
+            }, bundle.maxBytes);
+          };
+        }
         if (reuse && !isSource && hint && clientId) {
           const { source, revision, key } = hint;
           if (hint.parts && typeof key === "string" && reuse.composition) {
@@ -4255,21 +4321,26 @@ export function createServer(config: ServerConfig): IvmServer {
           priority: effectivePriority,
           transformInitial,
           ...(windowSpec ? { window: windowSpec } : {}),
-          onSent: releasePermit,
+          onSent,
         });
       };
       scheduleOrRunCutTask(cutKey, sourceTransport, ownerConnId, clientKey, priority, (release, rank) => {
         try {
           executeSubscribe(release, rank);
         } catch (error) {
+          releaseBundle?.();
           release();
           cuts.get(cutKey)?.dispose();
           cuts.delete(cutKey);
           unregisterConnectionFinalizer(sourceTransport, ownerConnId, `cut:${cutKey}`);
           unregisterConnectionFinalizer(sourceTransport, ownerConnId, `epoch:${cutKey}`);
-          throw error;
+          if (maxBytes === undefined) throw error;
+          scheduleSubsetEviction();
         }
       });
+    };
+    if (msg.type === "subscribe") {
+      subscribe(msg);
     } else if (msg.type === "updateParams") {
       if (typeof msg.cutId !== "string") return;
       const cutKey = makeCutKey(sourceTransport, ownerConnId, msg.cutId);
@@ -4278,6 +4349,7 @@ export function createServer(config: ServerConfig): IvmServer {
       if (pending) {
         const epoch = msg.paramEpoch ?? pending.epoch;
         if (epoch < pending.epoch) return;
+        bundleReservations.get(cutKey)?.();
         const limit = msg.limit ?? pending.window?.limit;
         const requestId = epoch > pending.epoch ? 0 : pending.window?.requestId ?? 0;
         pending.epoch = epoch;
@@ -4287,6 +4359,7 @@ export function createServer(config: ServerConfig): IvmServer {
       }
       if (cut) {
         if (msg.paramEpoch !== undefined && msg.paramEpoch < cut.getParamEpoch()) return;
+        bundleReservations.get(cutKey)?.();
         const cleanParams = sanitizeParams(msg.params);
         emitEvent({
           type: "cut:updateParams",
@@ -4357,6 +4430,7 @@ export function createServer(config: ServerConfig): IvmServer {
     } else if (msg.type === "unsubscribe") {
       if (typeof msg.cutId !== "string") return;
       const cutKey = makeCutKey(sourceTransport, ownerConnId, msg.cutId);
+      bundleReservations.get(cutKey)?.();
       cancelQueuedTasksForCut(cutKey);
       dropOutboundForCut(cutKey);
       pendingSubscribes.delete(cutKey);

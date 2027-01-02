@@ -31,6 +31,7 @@ import {
 import { pulseRouterDef } from "../src/shared/routes.js";
 import { comments, issues, pulseDb } from "../src/shared/tables.js";
 import { projectIssueDetailsView } from "../src/shared/views.js";
+import { issueBundle } from "../src/shared/issue-bundle.js";
 
 export type DemoRole = "admin" | "member";
 
@@ -152,6 +153,7 @@ export class PulseRoom {
     // `persist` (NOT `loadSubset`) so cuts never trigger redundant full D1 table scans!
     this.server = createServer({
       views: [...pulseRouterDef.views, projectIssueDetailsView],
+      bundles: [issueBundle],
       tables: pulseDb,
       persistence: { persist: (ops) => persistence.persist(ops) },
       initialData,

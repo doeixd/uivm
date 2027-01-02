@@ -2,7 +2,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { installDriver, countSteps, stepPath, firstFailure } from "./driver.mjs";
+import { installDriver, countSteps, stepPath, firstFailure, clientOnlyHandler } from "./driver.mjs";
+
+test("client-only document drops SSR markers and leaves the API on the real handler", async () => {
+  const shell = '<!--uivm-ssr--><script src="/entry.js"></script><div id="app" data-uivm-ssr="true"><!--uivm-ssr-html--></div>';
+  const api = { tryHandle: req => req };
+  const handler = clientOnlyHandler(api, "/issues", shell);
+  const response = handler(new Request("https://pulse.test/issues"));
+  assert.equal(await response.text(), '<script src="/entry.js"></script><div id="app"></div>');
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  for (const req of [new Request("https://pulse.test/events"), new Request("https://pulse.test/control", { method: "POST" })])
+    assert.equal(handler(req), req);
+  assert.throws(() => clientOnlyHandler(api, "/issues", shell + "__UIVM_SSR__"));
+  assert.throws(() => clientOnlyHandler(api, "/issues", shell + "<a data-open-issue>"));
+});
 
 test("first-click gate requires a confirmed issue and both editors within budget", () => {
   const hit = { state: "complete", source: "batch", confirmed: true };

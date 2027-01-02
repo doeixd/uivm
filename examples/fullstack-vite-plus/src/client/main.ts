@@ -1,4 +1,5 @@
 import { renderedPrefix, warmPagePrefix } from "./page-prefix.js";
+import { createIssueBundleClient } from "./issue-bundle.js";
 import { prefixEnabled } from "../shared/issue-navigation.js";
 import { createPulseControlFetch } from "./control-fetch.js";
 import { persistRouteData } from "@doeixd/uivm/router";
@@ -21,7 +22,9 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
   const clientQuery = `?clientId=${encodeURIComponent(pulseClientId)}`;
 
   // One-call browser bootstrap: SSE + persistent offline queue + BroadcastChannel + SSR hydration + router!
+  const bundle = createIssueBundleClient();
   const browser = createBrowserClient(pulseDb, {
+    ...(bundle && { wrapTransport: bundle.wrap }),
     router: pulseBrowserRouterDef,
     views: [...pulseBrowserRouterDef.views, projectIssueDetailsView],
     sse: {
@@ -42,6 +45,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     },
   });
   const { client, router, ssrExtra, setOnline } = browser;
+  bundle?.bind(client);
   // Only public reads. Keep viewer-specific state and optimistic writes out.
   const reload = persistRouteData(client, {
     key: `pulse:reload:v1:${pulseClientId}`,
@@ -52,6 +56,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     restore: !browser.ssr,
   });
   const warming = createIssueWarmingCoordinator(client, router);
+  if (bundle) warming.attach({ clear: bundle.cancelPending, dispose: bundle.cancelPending });
 
   // Start before the lazy route module and hydration mount. The rendered order
   // reflects local filters. Snapshot membership limits which hints we accept.

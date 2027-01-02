@@ -12,7 +12,24 @@ The [live-query roadmap](live-query-roadmap.md) owns the shared contracts and PR
 | Read decisions | [Passive planner](read-tracing.md) and completion recheck | Revision-aware acquisition and comparison with the authorized result |
 | Scheduling | Automatic benchmark mode protects ±3, orders extra sweep candidates by speed and allows one speculative grant during ordinary subscriptions | Server fairness, separate delay admission, competing-client traces and rollout evidence |
 | Writes | [Per-entity queue](../packages/planner/src/pipeline/intent-queue.ts) with versioned acknowledgments, rebase, rejection and retry | Versioned Pulse write endpoint, comment integration and durable replay |
-| Server graph | [Bounded prefix selection](../packages/planner/src/pipeline/authorized-prefix.ts) and stable creation-time/ID ordering across the Pulse page, index and bulk details | Authorized server execution, framing, negotiation and exact fallback on the client |
+| Server graph | [One ordered page to one live detail group](navigation-warming.md#start-a-detail-group-without-ssr), server-authorized execution and exact fallback with or without SSR | Multi-level graphs, revision-aligned progressive parts and selective overflow recovery |
+
+### Cold page without SSR
+
+Pulse registers [one list and detail pair](../examples/fullstack-vite-plus/src/shared/issue-bundle.ts) on its Node, Worker and in-memory servers. Opening a project sends an optional child offer with the list subscription. The server sends the page first and derives the child IDs from those authorized rows. It independently evaluates detail and comment scopes for the same connection. One list request can therefore produce two live frames without waiting for another request from the browser. Their revisions can differ.
+
+The [client binding](../packages/planner/src/pipeline/bundle-client.ts) accepts a complete child frame into the parked cache. The selected issue gets its normal exact subscription. Older peers, unsupported filters, cancellations, failures and payloads over the first-frame budget fall back to ordinary navigation. The browser does not infer an empty thread from missing coverage.
+
+From the example directory, run the client-only benchmark against the real HTTP and SSE server. It serves an empty shell and clicks as soon as the list is usable. It does not wait for the bundle to finish.
+
+```sh
+for index in 0 4 9; do
+  CHANNEL=chrome MODES=bundle NO_SSR=1 COLD=1 DELAY=2000 DWELL=0 \
+    FIRST_INDEX=$index CHECK_FIRST_MS=250 ROUNDS=3 npm run bench:navigation
+done
+```
+
+With Chrome 159 and the p-core fixture all nine clicks found live coverage. Median click-to-editor times were 49, 49 and 61 ms for the first, fifth and tenth issues. A single control run with `MODES=both` took 2,034 ms for the tenth issue. These timings exclude the initial list wait. The [static transport test](../examples/fullstack-vite-plus/test/issue-bundle.test.ts) checks all ten keys, a nonmember, scoped comments and the number of requests under a fake clock.
 
 ### Cold SSR page experiment
 
@@ -29,7 +46,7 @@ done
 
 The gate requires a confirmed hit at click and both editors enabled within the limit. It never waits for prefix readiness. The default click follows list confirmation. `EARLY=1` exercises the separate race where someone clicks before list confirmation. In three local cold samples per position, the median click-to-editor times for the first, fifth and tenth issues were 71, 86 and 80 ms respectively. Both editors met the 250 ms limit in all nine runs. The earlier component-mount prototype missed one of three first-issue clicks.
 
-The one-exchange cold milestone remains open. The prefix resolver accepts an already authorized page. Its caller must independently authorize the child rows, check the scope and revision at handoff, and request exact reads for omitted members. The SSR experiment overlaps two subscriptions in the same delay window. It does not combine them into a single server response, enforce a byte cap on a future comments frame or accelerate a first visit without SSR hints.
+This older SSR experiment overlaps two browser subscriptions. It remains available for comparison. The default bundle handles cold pages without SSR hints and caps the first detail frame. The separate [prefix resolver](../packages/planner/src/pipeline/authorized-prefix.ts) is for callers that encode individual parts and provide their own revision and authorization checks.
 
 ## Starting point
 

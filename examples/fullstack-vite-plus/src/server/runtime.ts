@@ -28,6 +28,7 @@ import { ExpiringClientMap, extractClientId, sessionClientIdOf } from "../shared
 import { pulseRouterDef } from "../shared/routes.js";
 import { comments, issues, pulseDb } from "../shared/tables.js";
 import { projectIssueDetailsView } from "../shared/views.js";
+import { issueBundle } from "../shared/issue-bundle.js";
 import { createPulseApp } from "../client/App.js";
 import {
   pulseClientRouterDef,
@@ -87,6 +88,7 @@ export function createPulseRuntime(options?: {
 
   const server = createServer({
     views: [...pulseRouterDef.views, projectIssueDetailsView],
+    bundles: [issueBundle],
     tables: pulseDb,
     persistence: { persist: (ops) => repo.persistence.persist(ops) },
     initialData: repo.persistence.loadInitial(),

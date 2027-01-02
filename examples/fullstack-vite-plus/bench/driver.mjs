@@ -1,3 +1,14 @@
+// Serve the unrendered Vite entry at the actual route. Bypass server rendering
+// entirely so no SSR query can seed the server arrangements before the client.
+export function clientOnlyHandler(api, path, shell) {
+  if (!shell.includes("<!--uivm-ssr-html-->") || /__UIVM_SSR__|data-open-issue/.test(shell))
+    throw Error("NO_SSR needs the unrendered Pulse index.html");
+  const html = shell.replace(' data-uivm-ssr="true"', "").replace(/<!--uivm-ssr(?:-head|-html)?-->/g, "");
+  return req => req.method === "GET" && new URL(req.url).pathname === path
+    ? new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } })
+    : api.tryHandle(req);
+}
+
 // Serialized by Playwright. Keep the clock, inputs and observations in the
 // page so round trips to Node never throttle the scheduled input stream.
 export function installDriver(mode) {

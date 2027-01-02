@@ -133,7 +133,13 @@ npx tsx@4 --conditions=browser src/server/prod.ts
 
 Open [localhost:4173](http://localhost:4173). The `tsx` runner resolves the source tree’s `.js` imports to TypeScript files. The current `npm start` script runs plain Node and can fail with `ERR_MODULE_NOT_FOUND` for `src/server/runtime.js`. The browser build alone does not compile that server module.
 
-### Experiment with the first ten issues
+### Open the first ten issues without a second delay
+
+Pulse requests a [live detail group](../../docs/navigation-warming.md#start-a-detail-group-without-ssr) alongside the project page by default. The server selects up to ten IDs from the authorized page and streams their details and comments over the existing connection. This works in the static demo and with SSR disabled. The list still pays the configured delay. An early click, an active local filter or an oversized first frame can still need a cold read.
+
+Set `VITE_PULSE_BUNDLE=false` to disable this path. To test it against an empty HTML shell run `CHANNEL=chrome MODES=bundle NO_SSR=1 FIRST_INDEX=9 CHECK_FIRST_MS=250 COLD=1 DELAY=2000 DWELL=0 ROUNDS=3 npm run bench:navigation`.
+
+### Compare the SSR-only experiment
 
 Set `VITE_PULSE_PREFIX=true` when starting or building the SSR demo to request the first ten rendered issue details and comments alongside list confirmation. Pulse checks the rendered IDs against the hydrated project before starting the batch. The selected issue still opens its own live query. This experiment is off by default and requires a server-rendered issue list. The static demo has no SSR page to draw IDs from.
 
