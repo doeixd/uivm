@@ -247,7 +247,7 @@ For the launch fixture, verify the first ten eligible issues actually fit the re
 
 ## Phase 4A. Show useful fields as they become available
 
-**Available now.** [Read retries](navigation-warming.md#retry-a-discussion-without-reloading-the-issue) operate on one failed subscription. Independent views can retry separately. Pulse keeps the exact issue and its nested discussion together, so its Retry action revalidates both. The local comment draft and pins survive read failures. Lower-level retries for a single include inside a combined subscription remain open.
+**Available now.** [Read retries](navigation-warming.md#retry-a-discussion-without-reloading-the-issue) operate on one failed subscription. Independent views can retry separately. Pulse normally reads the issue and discussion together. On failure, Retry uses `mountDetailParts` to start independent reads in parallel. Subsequent retries target only the failed part. The local comment draft, editor selection and pins survive discussion retries. This is application-level recovery with separately registered views. In-place recovery of arbitrary nested includes within the original server subscription remains open.
 
 Render the route, breadcrumb, stepper and compatible title, status, priority and assignee immediately. Reserve space for the description and comments. Give each missing section its own loading, error and retry state. Preserve focus, scroll and draft text during reconciliation. Enable editing only with the authority and revision required by that operation.
 

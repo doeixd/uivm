@@ -1,6 +1,7 @@
 export * from "./pipeline/intent-queue.js";
 export * from "./pipeline/authorized-prefix.js";
 export * from "./pipeline/define-bundle.js";
+export { mountDetailParts } from "./pipeline/detail-parts.js";
 export { createBundleClient, type BundlePartEvent } from "./pipeline/bundle-client.js";
 export {
   LatencyOverflowError,

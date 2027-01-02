@@ -9,6 +9,7 @@ import {
 } from "@doeixd/uivm/client";
 import {
   IssueDetailFragment,
+  IssueDiscussionFragment,
   IssueRowFragment,
   ProjectCardFragment,
 } from "./fragments.js";
@@ -179,6 +180,16 @@ export const issueBodyView = view("issueBody", {
   query: (q, t, p) => q.from({ issues: t.issues })
     .where(({ issues: i }) => and(eq(i.projectId, p.projectId), eq(i.id, p.issueId)))
     .select(({ issues: i }) => IssueBodyFragment.select(q, i, t)),
+});
+
+/** Load the thread for one scoped issue without resending its body. */
+export const issueDiscussionView = view("issueDiscussion", {
+  from: { issues, comments },
+  params: { projectId: param.string("p-core"), issueId: param.string("") },
+  wireProjection: "minimal",
+  query: (q, t, p) => q.from({ issues: t.issues })
+    .where(({ issues: i }) => and(eq(i.projectId, p.projectId), eq(i.id, p.issueId)))
+    .select(({ issues: i }) => IssueDiscussionFragment.select(q, i, t)),
 });
 
 /** Parameterized single-row cut: full detail + comments thread scoped to `:projectId` + `:issueId`. */

@@ -73,6 +73,13 @@ describe("UIVM static analyzer on real Pulse fixture", () => {
       expect.arrayContaining(["author", "body", "createdAt", "id", "issueId"]),
     );
 
+    const discussion = graph.nodes.find(n => n.kind === "fragment" && n.name === "IssueDiscussionFragment");
+    expect(discussion?.metadata.selectedFields).toEqual(["id", "projectId"]);
+    const comments = detailFrag!.metadata.includes![0]!;
+    expect(discussion?.metadata.includes).toMatchObject([{
+      field: "comments", on: comments.on, orderBy: comments.orderBy, projectedFields: comments.projectedFields,
+    }]);
+
     // Views, derived views & derived values
     expect(byKind("view")).toEqual(
       expect.arrayContaining([

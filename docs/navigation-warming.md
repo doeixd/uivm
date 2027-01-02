@@ -138,37 +138,40 @@ Use one preview row for the entire read-only summary. An unavailable `comments` 
 The retry boundary is a subscription. When issue text and discussion need independent retries, use two views scoped to the same project and issue. Have the discussion view project the issue key and include its comments. Mount both immediately so the discussion can start while the body loads.
 
 ```ts
-const params = { projectId: "p-core", issueId: "42" }
-const issue = client.mount(issueBodyView, { params })
-const thread = client.mount(discussionView, { params })
-const discussion = client.resolveViewDetail(discussionView, {
-  target: thread,
-  params: () => params,
-})
+import { mountDetailParts } from "@doeixd/uivm/pipeline"
+
+const group = mountDetailParts(client, {
+  body: issueBodyView,
+  discussion: issueDiscussionView,
+}, () => ({ projectId: props.projectId, issueId: props.issueId }))
+
+const issue = group.parts.body.read
+const discussion = group.parts.discussion.read
 
 function readComments() {
+  if (!group.matches() || !issue.value()) return { state: "hidden" } as const
   const coverage = discussion.coverage()
   if (coverage.reason === "target-failed") {
     return { state: "failed", retry: discussion.retry } as const
   }
-  if (coverage.reason === "empty") return { state: "missing-issue" } as const
+  if (coverage.reason === "empty") return { state: "unavailable" } as const
   if (coverage.reason === "row-failed") return { state: "row-error" } as const
   const comments = discussion.value()?.comments
   if (!comments) return { state: "loading" } as const
   return { state: "ready", keys: comments.keys() } as const
 }
 
-// On teardown, release the resolver and the mounts you own.
-function dispose() {
-  discussion.dispose()
-  thread.dispose()
-  issue.dispose()
-}
+// Dispose on route change or unmount.
+onCleanup(group.dispose)
 ```
+
+Register each view on both ends. Each must be a distinct primary-key lookup on the same table with matching parameter names and column bindings. Pass one string or finite number per parameter. The group validates every view before it starts the reads. If a mount throws during setup it releases the others. The accessor guards identity. It does not retarget the views on navigation. Dispose the old group and create one for the new route.
+
+Each part exposes its mounted `target` and a guarded `read` resolver. Use `read.value()` for the part's confirmed data. These views can advance independently, so avoid combining their results for decisions requiring a single transaction snapshot.
 
 Only a confirmed issue with an empty comments collection means there are no replies. `retry()` returns `true` when it starts a new read for the current target. It ignores repeated clicks during loading, disposed handles, changed route parameters and rejected writes. A new request epoch keeps earlier replies from replacing the retry. The [integration tests](../packages/planner/test/detail-runtime.test.ts) verify that the body stays mounted and the discussion can recover with zero or more comments.
 
-Pulse normally uses a single exact view with nested comments. In that arrangement a failed subscription affects the entire issue. Pulse hides unconfirmed data, keeps the local draft and offers Retry or Back to Issues. A retry reuses the same subscription and does not refetch the sidebar.
+Pulse normally uses a single exact view with nested comments. In that arrangement a failed subscription affects the entire issue. Pulse hides unconfirmed data, keeps the local draft and offers Retry or Back to Issues. The first Retry starts [separate body and discussion views](../examples/fullstack-vite-plus/src/shared/views.ts) in parallel. If the discussion fails again, Retry discussion refreshes only that part. The title editor keeps its focus and selection. The regular success path opens neither recovery view.
 
 ### Limits and fallback
 

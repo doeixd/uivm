@@ -32,6 +32,17 @@ export const IssueDetailFragment = IssueRowFragment.extend({
   }),
 });
 
+// Keep the relation explicit so the static compiler can follow it without
+// evaluating the application. The graph test checks both comment projections.
+export const IssueDiscussionFragment = fragment(issues, {
+  id: true,
+  projectId: true,
+  comments: includeFragment(CommentItemFragment, {
+    on: (issue, comment) => eq(comment.issueId, issue.id),
+    orderBy: (comment) => comment.createdAt,
+  }),
+});
+
 // Co-located fragment for sidebar & overview Project cards
 export const ProjectCardFragment = fragment(projects, {
   id: true,

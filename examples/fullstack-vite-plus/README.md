@@ -139,6 +139,8 @@ Pulse requests a [live detail group](../../docs/navigation-warming.md#start-a-de
 
 On project settings, the [shared bundle](src/shared/issue-bundle.ts) starts with the authorized project, then loads its first issue page and up to ten complete threads. The stepper also receives a live sibling index if its initial result fits within 500 rows and 128 KiB. All speculative snapshots share 256 KiB and must match the initial project watermark. When threads overflow, up to 24 KiB of that budget can deliver read-only issue bodies while comments load. Add `VIA_PROJECT=1 CHECK_LIST_MS=650` to the command below to start on Settings and check the time to visible issues after one delay.
 
+If a live issue request fails, **Retry** loads the issue and its discussion in parallel. If just the discussion fails again, **Retry discussion** leaves your editor, text selection and draft in place. See [the recovery API](../../docs/navigation-warming.md#retry-a-discussion-without-reloading-the-issue).
+
 Set `VITE_PULSE_BUNDLE=false` to disable this path. To test it against an empty HTML shell run `CHANNEL=chrome MODES=bundle NO_SSR=1 FIRST_INDEX=9 CHECK_FIRST_MS=250 COLD=1 DELAY=2000 DWELL=0 ROUNDS=3 npm run bench:navigation`.
 
 ### Compare the SSR-only experiment

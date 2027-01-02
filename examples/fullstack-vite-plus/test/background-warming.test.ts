@@ -26,7 +26,7 @@ import {
 import { createPulseRouter, pulseClientRouterDef, type AppControls } from "../src/client/router.js";
 import { createPulseRuntime } from "../src/server/runtime.js";
 import { pulseDb } from "../src/shared/tables.js";
-import { issueBodyView, projectIssueDetailsView } from "../src/shared/views.js";
+import { issueBodyView, issueDiscussionView, projectIssueDetailsView } from "../src/shared/views.js";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -54,6 +54,7 @@ interface ControlledTransport {
   readonly heldServerFrames: ServerMessage[];
   holdServerFrames: boolean;
   holdPredicate?: (msg: ServerMessage) => boolean;
+  deliver(msg: ServerMessage): void;
   flushAll(): void;
   idle(): Promise<void>;
 }
@@ -72,6 +73,7 @@ function createControlledTransport(): ControlledTransport {
     sentByClient,
     heldServerFrames,
     holdServerFrames: false,
+    deliver: deliverToClient,
     client: {
       send(msg: any) {
         sentByClient.push(msg as ClientMessage);
@@ -141,7 +143,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     const unbind = runtime.server.attachTransport(transport.server);
     const client = pulseDb.createClient({
       transport: transport.client,
-      views: [...pulseClientRouterDef.views, projectIssueDetailsView, issueBodyView],
+      views: [...pulseClientRouterDef.views, projectIssueDetailsView, issueBodyView, issueDiscussionView],
       persist: false,
       scheduler: pulseScheduler,
     });
@@ -821,56 +823,185 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     expect(details()).toHaveLength(10);
   });
 
-  it.each([false, true])("distinguishes a failed detail subscription from an empty issue and retries with the scoped draft (refresh: %s)", async refresh => {
+  // Hold actual server replies by cut. An injected control error can race
+  // the original success and a fresh retry, including retries on the same cut.
+  async function splitRecovery(issueId: string, refresh = false) {
     const env = setup("/projects/p-core/issues");
-    const issueId = "solid-5798";
-    const link = () => env.container.querySelector<HTMLAnchorElement>(`[data-open-issue="${issueId}"]`);
-    await waitFor(() => !!link());
+    const { container, transport, client } = env;
+    await waitFor(() => !!container.querySelector("[data-open-issue]"));
     const byIssue = { [issueId]: "Resume here", other: "Separate draft" };
-    env.client.db.commentDraft.set({ byIssue });
-    const retry = () => env.container.querySelector<HTMLButtonElement>("[data-retry-issue]");
-    const draft = () => env.container.querySelector<HTMLInputElement>("[data-comment-input]");
+    client.db.commentDraft.set({ byIssue });
+    const retry = () => container.querySelector<HTMLButtonElement>("[data-retry-issue]");
+    const draft = () => container.querySelector<HTMLInputElement>("[data-comment-input]");
+    const title = () => container.querySelector<HTMLTextAreaElement>("[data-detail-title]");
+    const retryDiscussion = () => container.querySelector<HTMLButtonElement>("[data-retry-discussion]");
+    const open = () => env.router.navigate("issueDetail", { projectId: "p-core", issueId });
     if (refresh) {
-      link()!.click();
+      void open();
       await waitFor(() => !!draft());
       expect(draft()?.value).toBe("Resume here");
+      expect(subscriptions(env, "issueBody")).toHaveLength(0);
+      expect(subscriptions(env, "issueDiscussion")).toHaveLength(0);
     }
-    const send = env.transport.client.send.bind(env.transport.client);
-    let attempts = 0;
-    vi.spyOn(env.transport.client, "send").mockImplementation(msg => {
-      if (msg.type === "subscribe" && msg.view === "issueDetail" &&
-          Object.values(msg.params).some(values => values.includes(issueId))) {
-        if (++attempts === 1) {
-          env.transport.server.send({ type: "frame", frame: {
-            cutId: "@controlError", watermark: 0n, deltas: [{
-              path: [msg.cutId, "subscribe"], weight: -1, clock: clock(0n, 0),
-              value: AsyncResult.fail(new Error("private failure details")),
-            }],
-          } });
-          return;
-        }
-        env.transport.holdPredicate = event => event.frame.cutId === msg.cutId;
-      }
-      send(msg);
-    });
-    if (refresh) env.transport.server.send({ type: "frame", frame: { cutId: "@resync", watermark: 0n, deltas: [] } });
-    else link()!.click();
+    type Read = "issueDetail" | "issueBody" | "issueDiscussion";
+    const requests = (view: Read) => subscriptions(env, view, issueId);
+    const matches = (msg: ServerMessage, view: Read) =>
+      requests(view).some(sub => sub.cutId === msg.frame.cutId);
+    transport.holdPredicate = msg => matches(msg, "issueDetail") || matches(msg, "issueBody") || matches(msg, "issueDiscussion");
+    const take = async (view: Read) => {
+      const index = () => transport.heldServerFrames.findIndex(msg => matches(msg, view));
+      await waitFor(() => index() >= 0);
+      return transport.heldServerFrames.splice(index(), 1)[0]!;
+    };
+    const fail = ({ frame }: ServerMessage) => transport.deliver({ type: "frame", frame: {
+      cutId: "@controlError", watermark: 0n, deltas: [{
+        path: [frame.cutId, "subscribe", String(frame.paramEpoch ?? 0)],
+        weight: -1, clock: clock(0n, 0), value: AsyncResult.fail(new Error("private failure details")),
+      }],
+    } });
+    if (refresh) transport.deliver({ type: "frame", frame: { cutId: "@resync", watermark: 0n, deltas: [] } });
+    else void open();
+    const original = await take("issueDetail");
+    fail(original);
     await waitFor(() => !!retry());
-    expect(env.container.textContent).toContain("Back to Issues");
-    expect(env.container.textContent).not.toContain("private failure details");
-    expect(env.container.querySelector('[data-empty-state="issue-not-found"], [data-detail-title], [data-comment-input]')).toBeNull();
-    expect(env.client.db.commentDraft.get().byIssue).toEqual(byIssue);
-    retry()!.click();
-    await waitFor(() => !retry() && env.transport.heldServerFrames.length > 0);
-    expect(attempts).toBe(2);
-    expect(env.container.querySelector("[data-detail-title], [data-comment-id]")).toBeNull();
-    expect(env.container.querySelector("[data-issue-detail-skeleton]")).toBeTruthy();
-    expect(draft()).toBeNull();
-    release(env);
+    expect(container.textContent).toContain("Back to Issues");
+    expect(container.textContent).not.toContain("private failure details");
+    expect(container.querySelector('[data-empty-state="issue-not-found"], [data-detail-title], [data-comment-input]')).toBeNull();
+    expect(client.db.commentDraft.get().byIssue).toEqual(byIssue);
+    expect(requests("issueBody")).toHaveLength(0);
+    expect(requests("issueDiscussion")).toHaveLength(0);
+    const start = retry()!;
+    start.click();
+    start.click();
+    // Both requests must reach the server before either result is released.
+    const [body, discussion] = await Promise.all([take("issueBody"), take("issueDiscussion")]);
+    const expectedCombined = refresh ? 2 : 1;
+    expect(requests("issueDetail")).toHaveLength(expectedCombined);
+    expect(requests("issueBody")).toHaveLength(1);
+    expect(requests("issueDiscussion")).toHaveLength(1);
+    transport.deliver(original);
+    await transport.idle();
+    flush();
+    expect(retry()).toBeNull();
+    expect(container.querySelector("[data-detail-title], [data-comment-id], [data-comment-input]")).toBeNull();
+    return { router: env.router, transport, container, client, byIssue, retry, retryDiscussion, draft, title,
+      requests, take, fail, body, discussion, expectedCombined };
+  }
+
+  it("saves a scoped draft from the recovered discussion without restarting either part", async () => {
+    const { transport, container, client, draft, body, discussion, requests } = await splitRecovery("solid-5798");
+    transport.holdPredicate = () => false;
+    transport.deliver(body);
+    transport.deliver(discussion);
     await waitFor(() => !!draft());
+    const input = draft()!;
+    input.value = "Posted after recovery";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    container.querySelector<HTMLButtonElement>("[data-add-comment]")!.click();
+    await waitFor(() => container.querySelectorAll("[data-comment-id]").length === 3);
+    await transport.idle();
+    flush();
+    expect(container.textContent).toContain("Posted after recovery");
+    expect(client.db.commentDraft.get().byIssue).toEqual({ other: "Separate draft" });
+    expect(requests("issueBody")).toHaveLength(1);
+    expect(requests("issueDiscussion")).toHaveLength(1);
+  });
+
+  it("releases both recovery reads before a late discussion can reach a different issue", async () => {
+    const { router, transport, body, discussion, client, title, draft } = await splitRecovery("solid-5798");
+    transport.deliver(body);
+    await waitFor(() => !!title());
+    const old = title()!.value;
+    void router.navigate("issueDetail", { projectId: "p-core", issueId: "solid-5796" });
+    await waitFor(() => !!title() && title()!.value !== old && !!draft());
+    const next = title()!.value;
+    await waitFor(() => !client.inspect().activeCuts.some(c =>
+      c.cutId === body.frame.cutId || c.cutId === discussion.frame.cutId));
+    transport.deliver(discussion);
+    await transport.idle();
+    flush();
+    expect(title()?.value).toBe(next);
+    expect(draft()?.value).not.toBe("Resume here");
+  });
+
+  it.each([false, true])("recovers in parallel and retries only discussion without disturbing the editor (refresh: %s)", async refresh => {
+    const { transport, container, client, byIssue, retryDiscussion, draft, title,
+      requests, take, fail, body, discussion, expectedCombined } = await splitRecovery("solid-5798", refresh);
+    transport.deliver(body);
+    await waitFor(() => title()?.readOnly === false);
+    const editor = title()!;
+    editor.focus();
+    editor.setSelectionRange(1, 3);
+    fail(discussion);
+    await waitFor(() => !!retryDiscussion());
+    expect(container.querySelector('[data-empty-state="comments-empty"], [data-comment-input]')).toBeNull();
+    expect(container.textContent).not.toContain("private failure details");
+    expect(document.activeElement).toBe(editor);
+    retryDiscussion()!.click();
+    const fresh = await take("issueDiscussion");
+    transport.deliver(discussion);
+    await transport.idle();
+    flush();
+    expect(draft()).toBeNull();
+    expect(container.querySelector("[data-comment-id]")).toBeNull();
+    expect(document.activeElement).toBe(editor);
+    expect(editor.readOnly).toBe(false);
+    transport.deliver(fresh);
+    await waitFor(() => !!draft());
+    expect(retryDiscussion()).toBeNull();
+    expect(container.querySelectorAll("[data-comment-id]")).toHaveLength(2);
     expect(draft()?.value).toBe("Resume here");
-    expect(env.client.db.commentDraft.get().byIssue).toEqual(byIssue);
-    expect(attempts).toBe(2);
+    expect(client.db.commentDraft.get().byIssue).toEqual(byIssue);
+    expect(title()).toBe(editor);
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([1, 3]);
+    expect(requests("issueDetail")).toHaveLength(expectedCombined);
+    expect(requests("issueBody")).toHaveLength(1);
+    expect(requests("issueDiscussion")).toHaveLength(2);
+  });
+
+  it("keeps a ready discussion hidden while the failed body retries independently", async () => {
+    const { transport, container, retry, draft, title, requests, take, fail, body, discussion } =
+      await splitRecovery("solid-5798");
+    transport.deliver(discussion);
+    fail(body);
+    await waitFor(() => !!retry());
+    expect(container.querySelector("[data-detail-title], [data-comment-id], [data-comment-input]")).toBeNull();
+    retry()!.click();
+    const fresh = await take("issueBody");
+    transport.deliver(body);
+    await transport.idle();
+    flush();
+    expect(title()).toBeNull();
+    expect(draft()).toBeNull();
+    transport.deliver(fresh);
+    await waitFor(() => !!draft());
+    expect(title()?.readOnly).toBe(false);
+    expect(draft()?.value).toBe("Resume here");
+    expect(container.querySelectorAll("[data-comment-id]")).toHaveLength(2);
+    expect(requests("issueDetail")).toHaveLength(1);
+    expect(requests("issueBody")).toHaveLength(2);
+    expect(requests("issueDiscussion")).toHaveLength(1);
+  });
+
+  it.each(["solid-5796", "missing-issue"])("distinguishes an empty discussion from a missing issue after recovery (%s)", async issueId => {
+    const { container, transport, body, discussion, draft, title } = await splitRecovery(issueId);
+    transport.deliver(discussion);
+    await transport.idle();
+    flush();
+    expect(draft()).toBeNull();
+    expect(container.querySelector('[data-empty-state="comments-empty"]')).toBeNull();
+    transport.deliver(body);
+    if (issueId === "missing-issue") {
+      await waitFor(() => !!container.querySelector('[data-empty-state="issue-not-found"]'));
+      expect(draft()).toBeNull();
+      expect(title()).toBeNull();
+    } else {
+      await waitFor(() => !!container.querySelector('[data-empty-state="comments-empty"]'));
+      expect(draft()?.value).toBe("Resume here");
+      expect(title()?.readOnly).toBe(false);
+    }
   });
 
   it.each([true, false])("keeps a parked overflow preview read-only and scoped to its issue (matches: %s)", async matches => {
