@@ -12,7 +12,7 @@ import {
 } from "@doeixd/uivm/client";
 import { delayTransport, offline, pipeTransport } from "@doeixd/uivm/pipeline";
 import { persistRouteData, type RouteDataCacheOptions } from "@doeixd/uivm/router";
-import { createPulseLatency } from "../src/shared/latency.js";
+import { createPulseLatency, pulseControlDelay } from "../src/shared/latency.js";
 import { createPulseControlFetch } from "../src/client/control-fetch.js";
 import { memoryRouteStorage, type RouteStorage } from "@doeixd/uivm/persistence";
 import { bindPulseCache } from "../src/client/route-cache.js";
@@ -29,6 +29,32 @@ import { createPulseRouter, pulseClientRouterDef, type AppControls } from "../sr
 import { createPulseRuntime } from "../src/server/runtime.js";
 import { pulseDb } from "../src/shared/tables.js";
 import { issueBodyView, issueDiscussionView, projectIssueDetailsView } from "../src/shared/views.js";
+
+it("releases control sockets immediately but keeps the full delay for batches containing reads", async () => {
+  vi.useFakeTimers();
+  const latency = createPulseLatency({ defaultDelayMs: 2000 });
+  try {
+    const middleware = pulseControlDelay(latency);
+    const send = (messages: ClientMessage[]) => middleware({
+      messages, request: new Request("https://pulse.test/control"), connId: "tab", session: { clientId: "tab" },
+    }, next);
+    const next = vi.fn(() => new Response("ok"));
+    const housekeeping: ClientMessage[] = [
+      { type: "unsubscribe", cutId: "old" },
+      { type: "setPriority", cutId: "parked", priority: "background" },
+    ];
+    const mixed = send([...housekeeping, { type: "subscribe", cutId: "fresh", view: "issues", params: {} }]);
+    await send(housekeeping);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(next).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await mixed;
+    expect(next).toHaveBeenCalledTimes(2);
+  } finally {
+    latency.close();
+    vi.useRealTimers();
+  }
+});
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

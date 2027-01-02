@@ -21,18 +21,32 @@ const shell = readFileSync(resolve(staticDir, "index.html"), "utf8");
 async function stored({ storage, view, issueId }) {
   const matches = ({ record, rows }) => record.view === view &&
     rows.some(row => row.table === "issues" && row.value.id === issueId);
-  function measure(entries) {
+  const encoder = new TextEncoder();
+  const bytes = entry => encoder.encode(JSON.stringify(entry)).length;
+  function measure(entries, physical) {
     const target = entries.find(matches);
     if (!target) return false;
-    const encoder = new TextEncoder();
-    const bytes = entry => encoder.encode(JSON.stringify(entry)).length;
-    return { routeBytes: bytes(target), cacheBytes: entries.reduce((n, entry) => n + bytes(entry), 0) };
+    const logical = entries.flatMap(entry => entry.rows);
+    // Compare UTF-8 row payloads on both sides. Reference keys, metadata
+    // and IndexedDB engine overhead are outside this comparison.
+    const payload = rows => rows.reduce((n, row) => n + bytes(row.value), 0);
+    const logicalPayloadBytes = payload(logical);
+    const physicalPayloadBytes = physical ? payload(physical) : logicalPayloadBytes;
+    return {
+      routeBytes: bytes(target),
+      cacheBytes: entries.reduce((n, entry) => n + bytes(entry), 0),
+      routes: entries.length,
+      logicalRows: logical.length,
+      physicalRows: physical?.length ?? logical.length,
+      logicalPayloadBytes, physicalPayloadBytes,
+      deduplicatedBytes: logicalPayloadBytes - physicalPayloadBytes,
+    };
   }
   if (storage === "session") {
     const key = Object.keys(sessionStorage).find(key => key.startsWith("pulse:reload:"));
     return key && measure(JSON.parse(sessionStorage.getItem(key)));
   }
-  const name = "uivm-route-data";
+  const name = storage === "normalized" ? "pulse-route-data-v3" : "uivm-route-data";
   if (!(await indexedDB.databases()).some(db => db.name === name)) return false;
   const db = await new Promise((resolve, reject) => {
     const request = indexedDB.open(name);
@@ -40,13 +54,28 @@ async function stored({ storage, view, issueId }) {
     request.onerror = () => reject(request.error);
   });
   try {
-    const tx = db.transaction(["routes", "rows"]);
+    const tx = db.transaction(storage === "normalized" ? ["routes", "refs", "rows"] : ["routes", "rows"]);
     const routes = tx.objectStore("routes").getAll();
+    const refs = storage === "normalized" && tx.objectStore("refs").getAll();
     const rows = tx.objectStore("rows").getAll();
     await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error); });
     const entries = new Map(routes.result.map(({ route, record }) => [route, { record, rows: [] }]));
-    for (const { route, row } of rows.result) entries.get(route).rows.push(row);
-    return measure([...entries.values()]);
+    if (!refs) {
+      for (const { route, row } of rows.result) entries.get(route).rows.push(row);
+      return measure([...entries.values()]);
+    }
+    // Each sample uses a fresh browser context with a single namespace.
+    const values = new Map(rows.result.map(row => [row.id, row]));
+    const counts = new Map();
+    for (const { route, table, key, id } of refs.result) {
+      if (!entries.has(route) || !values.has(id)) throw Error("Orphaned route reference");
+      entries.get(route).rows.push({ table, key, value: values.get(id).value });
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    for (const { id, count } of rows.result) {
+      if (counts.get(id) !== count) throw Error("Invalid shared row reference count");
+    }
+    return measure([...entries.values()], rows.result);
   } finally { db.close(); }
 }
 
@@ -59,6 +88,7 @@ async function sample(browser, url, storage, detail) {
     page.setDefaultTimeout(12000);
     await page.addInitScript(({ storage, detail, issue, comments }) => {
       sessionStorage.setItem("pulse:comparison", "bundle");
+      if (storage === "normalized") sessionStorage.setItem("pulse:normalized", "true");
       if (storage === "session") Object.defineProperty(window, "indexedDB", { value: undefined });
       const visible = node => node?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
       requestAnimationFrame(function check() {
@@ -111,6 +141,9 @@ async function sample(browser, url, storage, detail) {
     console.log({ storage, view, coldMs, reloadMs, ...timings, ...snapshot });
     assert.ok(snapshot.cacheBytes <= (storage === "session" ? 2 : 10) * 1024 * 1024);
     assert.equal(timings.sessionSnapshot, storage === "session", "Unexpected storage fallback");
+    // Waiting for a control socket can consume most of the artificial delay
+    // even when the preview beats the live frame by a few milliseconds.
+    assert.ok(timings.requestStartMs < delay / 2, "Reload queued behind delayed control requests");
     assert.ok(reloadMs < delay, `Reload waited for the server (${reloadMs} ms)`);
     await confirmed();
     if (error) throw error;
@@ -132,7 +165,7 @@ try {
     onClose: () => runtime.close(),
   });
   try {
-    for (const storage of ["indexedDB", "session"]) {
+    for (const storage of ["indexedDB", "normalized", "session"]) {
       for (const detail of [false, true]) await sample(browser, server.url, storage, detail);
     }
   } finally { await server.close(); }

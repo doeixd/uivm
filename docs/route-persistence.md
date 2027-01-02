@@ -33,4 +33,26 @@ If you leave a route before the write delay expires, the cache captures its conf
 
 Set `restore: false` to skip previews from previous sessions. The adapter still reads the namespace so expired entries and entries over the limit can be removed. A new binding in the same runtime waits for any reset already clearing its namespace.
 
+## Sharing identical rows between queries
+
+When several queries contain many of the same rows, try a normalized adapter. Give it a dedicated IndexedDB database name.
+
+```ts
+import { normalizedIndexedDBRouteStorage } from "@doeixd/uivm/pipeline";
+import { persistRouteDeltas } from "@doeixd/uivm/persistence";
+
+const shared = persistRouteDeltas(client, {
+  adapter: normalizedIndexedDBRouteStorage("tracker-shared-v1"),
+  key: "tracker",
+  version: 1,
+  scope: JSON.stringify([workspaceId, viewerId, permissions, tabId]),
+  views: ["allIssues", "myIssues"],
+  maxBytes: 10 * 1024 * 1024,
+});
+```
+
+Use plain JSON values. Two queries share a stored row only when namespace, table, key and the complete projected value match. Object property order can differ. Array order matters. If only one query changes, the other keeps its previous version. A single transaction updates query membership, reference counts, row values and metadata. Removing the last reference deletes the row. A missing reference or inconsistent count invalidates the read.
+
+The byte budget counts each query in full. Measure overlap first. Storing references and comparing values costs extra work, especially for small rows or queries with different projections. The adapter supplies previews and still obtains a fresh authorized snapshot on reconnect.
+
 Use `memoryRouteStorage()` for tests or session-local retention. Share that adapter instance across clients to simulate reloads. A custom `RouteStorage` implements `read`, `apply`, and `clear`. Apply each group of route replacements, patches, and drops in a single transaction. The existing synchronous `persistRouteData` API remains available for small Web Storage snapshots.

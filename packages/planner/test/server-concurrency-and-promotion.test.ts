@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AsyncResult, type DeltaFrame } from "@doeixd/uivm-core";
 import {
   createInMemoryTransport,
@@ -652,6 +652,8 @@ describe("Server Effect v4 Structured Concurrency, Priority Promotion & SSE Cont
   });
 
   it("7. browser SSE transport per-lane scheduling: independent cuts overlap under delay, actions bypass delayed cuts, same-cut & mutations stay strictly ordered, and resetSession cancels speculative queued POSTs while preserving unsubscribes", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
     const startTimes = new Map<string, number>();
     const finishOrder: string[] = [];
     const receivedActions: string[] = [];
@@ -716,21 +718,21 @@ describe("Server Effect v4 Structured Concurrency, Priority Promotion & SSE Cont
     });
 
     // Urgent action completes immediately without waiting behind delayed cuts or mutations!
-    await new Promise((r) => setTimeout(r, 25));
+    await vi.advanceTimersByTimeAsync(0);
     expect(receivedActions).toEqual(["demo.setApiDelay"]);
     expect(finishOrder).toEqual(["action:demo.setApiDelay"]);
 
-    // Wait for all lanes to finish (~2 * delayMs for the 2-deep cut-1 & mut lanes, NOT 6 * delayMs stacked!)
-    await new Promise((r) => setTimeout(r, delayMs * 2 + 60));
-    const totalElapsed = Date.now() - t0;
-
-    // Independent cuts cut-1, cut-2, cut-3 MUST have overlapped (started within 30ms of each other)!
-    const s1 = startTimes.get("subscribe:cut-1")!;
-    const s2 = startTimes.get("subscribe:cut-2")!;
-    const s3 = startTimes.get("subscribe:cut-3")!;
-    expect(Math.abs(s2 - s1)).toBeLessThan(delayMs / 2);
-    expect(Math.abs(s3 - s1)).toBeLessThan(delayMs / 2);
-    expect(totalElapsed).toBeLessThan(delayMs * 4);
+    // Independent lanes start together. Only same-lane successors wait.
+    for (const tag of ["subscribe:cut-1", "subscribe:cut-2", "subscribe:cut-3", "mutate:1"]) {
+      expect(startTimes.get(tag)).toBe(t0);
+    }
+    expect(startTimes.has("setLimit:cut-1")).toBe(false);
+    expect(startTimes.has("mutate:2")).toBe(false);
+    await vi.advanceTimersByTimeAsync(delayMs);
+    expect(startTimes.get("setLimit:cut-1")).toBe(t0 + delayMs);
+    expect(startTimes.get("mutate:2")).toBe(t0 + delayMs);
+    await vi.advanceTimersByTimeAsync(delayMs);
+    expect(finishOrder).toHaveLength(7);
 
     // Same-cut ordering: subscribe:cut-1 strictly before setLimit:cut-1
     expect(finishOrder.indexOf("subscribe:cut-1")).toBeLessThan(
@@ -763,7 +765,7 @@ describe("Server Effect v4 Structured Concurrency, Priority Promotion & SSE Cont
     cleanups.push(() => resetTransport.close());
 
     resetTransport.send({ type: "subscribe", cutId: "old-cut", view: "v", params: {} });
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.advanceTimersByTimeAsync(0);
     // Queue a speculative setLimit AND an unsubscribe behind in-flight subscribe:old-cut
     resetTransport.send({ type: "setLimit", cutId: "old-cut", limit: 100 });
     resetTransport.send({ type: "unsubscribe", cutId: "old-cut" });
@@ -774,7 +776,7 @@ describe("Server Effect v4 Structured Concurrency, Priority Promotion & SSE Cont
     resetTransport.send({ type: "subscribe", cutId: "new-cut", view: "v", params: {} });
 
     releaseBlocked();
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(sentAfterResetTest).toContain("subscribe:old-cut");
     expect(sentAfterResetTest).toContain("unsubscribe:old-cut");

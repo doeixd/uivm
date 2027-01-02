@@ -1,8 +1,21 @@
 import {
   createLatency,
+  delayControl,
+  type ControlMiddleware,
   type LatencyController,
   type LatencyOptions,
 } from "@doeixd/uivm/pipeline";
+
+import { sessionClientIdOf } from "./demo-session.js";
+
+// Holding cleanup POSTs for two seconds can occupy the last HTTP/1.1
+// connection during reload. Only skip latency for pure bookkeeping batches.
+export function pulseControlDelay(latency: LatencyController): ControlMiddleware {
+  const delayed = delayControl(latency, { lane: ctx => sessionClientIdOf(ctx.session), bypass: isDelayAction });
+  return (ctx, next) => ctx.messages.length && ctx.messages.every(m =>
+    m.type === "unsubscribe" || m.type === "setPriority")
+    ? next() : delayed(ctx, next);
+}
 
 export const PULSE_MAX_DELAY_MS = 2000;
 

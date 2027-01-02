@@ -9,7 +9,6 @@
  *   degrades another
  */
 import {
-  delayControl,
   type LatencyController,
 } from "@doeixd/uivm/pipeline";
 import {
@@ -26,7 +25,7 @@ import { setApiDelayAction, switchRoleAction } from "../src/shared/actions.js";
 import {
   clampPulseDelayMs,
   createPulseLatency,
-  isDelayAction,
+  pulseControlDelay,
 } from "../src/shared/latency.js";
 import { pulseRouterDef } from "../src/shared/routes.js";
 import { comments, issues, pulseDb } from "../src/shared/tables.js";
@@ -199,12 +198,7 @@ export class PulseRoom {
         getSession: (req, messages) => ({
           clientId: extractClientId(req, new URL(req.url), messages),
         }),
-        control: [
-          delayControl(this.latency, {
-            lane: (ctx) => sessionClientIdOf(ctx.session),
-            bypass: isDelayAction,
-          }),
-        ],
+        control: [pulseControlDelay(this.latency)],
       },
       forms: {
         issue: {

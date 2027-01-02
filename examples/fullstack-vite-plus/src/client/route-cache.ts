@@ -1,4 +1,5 @@
 import type { IvmClient } from "@doeixd/uivm/client";
+import { normalizedIndexedDBRouteStorage } from "@doeixd/uivm/pipeline";
 import {
   indexedDBRouteStorage, memoryRouteStorage, persistRouteDeltas,
   type RouteStorage, type StoredRoute,
@@ -34,7 +35,9 @@ function sessionRoutes(key: string): RouteStorage {
 }
 
 export function bindPulseCache(client: IvmClient, tab: string, restore: boolean,
-  primary = indexedDBRouteStorage()) {
+  primary = import.meta.env.VITE_NORMALIZED_ROUTES === "true" ||
+    (import.meta.env.MODE === "benchmark" && sessionStorage.getItem("pulse:normalized") === "true")
+    ? normalizedIndexedDBRouteStorage("pulse-route-data-v3") : indexedDBRouteStorage()) {
   // The demo role controls deletes only. Bump this scope if read permissions change.
   const key = `pulse:reload:v2:public:${tab}`;
   let fallback = false;

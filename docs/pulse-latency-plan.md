@@ -261,7 +261,9 @@ The [Pulse pilot](../examples/fullstack-vite-plus/src/client/route-cache.ts) cac
 
 Run `npm run bench:reload` in the example to compare cold and same-tab reload paint times with SSR disabled and 2,000 ms of server delay. The benchmark waits for a committed snapshot before refreshing and checks both the list and the full thread, then verifies live confirmation. It reports navigation time, time from the first response byte to preview, and serialized bytes for the target query and the whole cache. An immediate refresh before the first commit can still pay the network delay.
 
-Then normalize shared confirmed rows behind per-query manifests and commit changes, tombstones and revision checkpoints atomically. Negotiate resume with server reauthorization and gap-free replay. Fall back to a full snapshot on missing history or failed validation. Test quota exhaustion, two tabs, crashes, deletions, offline reload and late storage completion. Measure restore time and bytes separately.
+The [normalized adapter](route-persistence.md#sharing-identical-rows-between-queries) commits confirmed rows, query references, deletions and metadata atomically. Pulse keeps this opt-in. Each initial screen shared only one 231-byte row in the cold reload benchmark. The benchmark reports JSON payload savings before reference and index overhead. Node and Cloudflare apply simulated latency to data requests while allowing pure priority and unsubscribe batches to release their HTTP connections immediately.
+
+Next, persist revision checkpoints alongside changes and tombstones. Negotiate resume with server reauthorization and gap-free replay. Fall back to a full snapshot on missing history or failed validation. Test quota exhaustion, two tabs, crashes, deletions, offline reload and late storage completion. Measure restore time and bytes separately.
 
 ## Phase 4C. Evaluate workspace synchronization
 

@@ -6,7 +6,6 @@
  */
 import {
   LatencyOverflowError,
-  delayControl,
   type RouteMiddleware,
 } from "@doeixd/uivm/pipeline";
 import {
@@ -22,7 +21,7 @@ import { setApiDelayAction, switchRoleAction } from "../shared/actions.js";
 import {
   clampPulseDelayMs,
   createPulseLatency,
-  isDelayAction,
+  pulseControlDelay,
 } from "../shared/latency.js";
 import { ExpiringClientMap, extractClientId, sessionClientIdOf } from "../shared/demo-session.js";
 import { pulseRouterDef } from "../shared/routes.js";
@@ -155,7 +154,7 @@ export function createPulseRuntime(options?: {
     getSession: req => ({ clientId: clientId(req) }),
     sse: {
       heartbeatMs: 25_000,
-      control: [delayControl(latency, { lane: ctx => sessionClientIdOf(ctx.session), bypass: isDelayAction })],
+      control: [pulseControlDelay(latency)],
     },
     routeMiddleware: [delayRouteMiddleware],
     cors: { origin: "*", allowHeaders: ["x-pulse-client-id"] },
