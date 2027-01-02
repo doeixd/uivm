@@ -96,8 +96,12 @@ async function setup(supported = true) {
 describe("live prefix client", () => {
   it("adopts a confirmed child without a second subscribe and releases it on expiry", async () => {
     const h = await setup();
+    const inspect = () => h.binding.inspect("p", ["a", "b"]);
+    expect(inspect()).toEqual({ ready: [], empty: [], missing: ["a"] });
     expect(h.peek()).toBeUndefined();
     await h.deliver();
+    expect(inspect()).toEqual({ ready: ["a"], empty: [], missing: [] });
+    expect(h.binding.inspect("q", ["a"]).missing).toEqual(["a"]);
     expect(h.peek()).toMatchObject(a);
     expect((h.peek() as { comments: { keys(): string[] } }).comments.keys()).toEqual(["n"]);
     expect(h.sent.filter(m => m.type === "subscribe")).toHaveLength(1);
@@ -108,6 +112,7 @@ describe("live prefix client", () => {
     expect(h.peek()).toMatchObject({ ...a, body: "Changed" });
     await vi.advanceTimersByTimeAsync(5000);
     expect(h.peek()).toBeUndefined();
+    expect(inspect().missing).toEqual(["a"]);
     expect(h.releaseCount()).toBe(1);
     expect(h.server.stats().activeCuts).toBe(1);
   });

@@ -9,7 +9,7 @@ import {
 import { Deferred, Effect, Exit, Fiber, Queue } from "effect";
 import { protectAtomic, runAtomic } from "./atomic-server.js";
 import type { BundleDefinition } from "./pipeline/define-bundle.js";
-import { boundedBundleFrame, bundleParams, limitBundle } from "./pipeline/server-bundle.js";
+import { boundedBundleFrame, BundleOverflow, bundleParams, limitBundle } from "./pipeline/server-bundle.js";
 import { memoryAtomicStore } from "./atomic-store.js";
 import type { AtomicWire } from "./atomic.js";
 import {
@@ -4070,7 +4070,7 @@ export function createServer(config: ServerConfig): IvmServer {
     const ownerKey = ownerConnId !== undefined ? `${tid}\u0000${ownerConnId}` : `${tid}\u0000*`;
 
     // Deferred children inherit this connection, never the current SSE request.
-    const subscribe = (msg: Extract<ClientMessage, { type: "subscribe" }>, maxBytes?: number) => {
+    const subscribe = (msg: Extract<ClientMessage, { type: "subscribe" }>, maxBytes?: number, memberKey?: string) => {
       if (typeof msg.cutId !== "string" || typeof msg.view !== "string") return;
       const view = viewsByName.get(msg.view);
       if (!view) return;
@@ -4196,7 +4196,7 @@ export function createServer(config: ServerConfig): IvmServer {
         let transformInitial: ((frame: DeltaFrame) => DeltaFrame) | undefined;
         let onSent: (delivered?: boolean) => void = releasePermit;
         if (maxBytes !== undefined) {
-          transformInitial = frame => boundedBundleFrame(frame, maxBytes);
+          transformInitial = frame => boundedBundleFrame(frame, maxBytes, memberKey ? cleanParams[memberKey] : undefined);
           onSent = delivered => {
             releasePermit();
             // Explicit drops (no delivery attempt) belong to the caller's
@@ -4221,11 +4221,11 @@ export function createServer(config: ServerConfig): IvmServer {
             if (!releaseBundle || bundleReservations.get(cutKey) !== releaseBundle) return;
             releaseBundle();
             if (!delivered || !parentFrame || closed || target?.scope?.closed || cuts.get(cutKey) !== sessionCut) return;
-            const params = bundleParams(bundle, cleanParams, parentFrame);
+            const params = bundleParams(bundle, cleanParams, parentFrame, msg.bundle?.selected);
             if (params) subscribe({
               type: "subscribe", cutId: childId, view: bundle.detail.name,
               params, priority: "background",
-            }, bundle.maxBytes);
+            }, bundle.maxBytes, bundle.id.key);
           };
         }
         if (reuse && !isSource && hint && clientId) {
@@ -4335,6 +4335,12 @@ export function createServer(config: ServerConfig): IvmServer {
           unregisterConnectionFinalizer(sourceTransport, ownerConnId, `cut:${cutKey}`);
           unregisterConnectionFinalizer(sourceTransport, ownerConnId, `epoch:${cutKey}`);
           if (maxBytes === undefined) throw error;
+          // Re-enter ordinary admission and scope checks. Omitting memberKey
+          // makes this the last attempt even if the rows grew while queued.
+          if (memberKey && error instanceof BundleOverflow && error.members.length &&
+              !closed && !target?.scope?.closed) {
+            subscribe({ ...msg, params: { ...msg.params, [memberKey]: error.members } }, maxBytes);
+          }
           scheduleSubsetEviction();
         }
       });

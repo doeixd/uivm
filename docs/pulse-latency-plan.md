@@ -12,13 +12,15 @@ The [live-query roadmap](live-query-roadmap.md) owns the shared contracts and PR
 | Read decisions | [Passive planner](read-tracing.md) and completion recheck | Revision-aware acquisition and comparison with the authorized result |
 | Scheduling | Automatic benchmark mode protects ±3, orders extra sweep candidates by speed and allows one speculative grant during ordinary subscriptions | Server fairness, separate delay admission, competing-client traces and rollout evidence |
 | Writes | [Per-entity queue](../packages/planner/src/pipeline/intent-queue.ts) with versioned acknowledgments, rebase, rejection and retry | Versioned Pulse write endpoint, comment integration and durable replay |
-| Server graph | [One ordered page to one live detail group](navigation-warming.md#start-a-detail-group-without-ssr), server-authorized execution and exact fallback with or without SSR | Multi-level graphs, revision-aligned progressive parts and selective overflow recovery |
+| Server graph | [One ordered page to one live detail group](navigation-warming.md#start-a-detail-group-without-ssr), scoped execution, selective overflow recovery and exact fallback with or without SSR | Multi-level graphs and revision-aligned progressive parts |
 
 ### Cold page without SSR
 
 Pulse registers [one list and detail pair](../examples/fullstack-vite-plus/src/shared/issue-bundle.ts) on its Node, Worker and in-memory servers. Opening a project sends an optional child offer with the list subscription. The server sends the page first and derives the child IDs from those authorized rows. It independently evaluates detail and comment scopes for the same connection. One list request can therefore produce two live frames without waiting for another request from the browser. Their revisions can differ.
 
-The [client binding](../packages/planner/src/pipeline/bundle-client.ts) accepts a complete child frame into the parked cache. The selected issue gets its normal exact subscription. Older peers, unsupported filters, cancellations, failures and payloads over the first-frame budget fall back to ordinary navigation. The browser does not infer an empty thread from missing coverage.
+The [client binding](../packages/planner/src/pipeline/bundle-client.ts) accepts a complete child frame into the parked cache. If the group is too large, the server retries once with just the complete threads that fit. Pulse offers its focused issue when it belongs to the same project's sibling list. The server considers that ID first only within the authorized prefix. Older peers, unsupported filters, cancellations, failures and skipped members fall back to ordinary navigation. The browser does not infer an empty thread from missing coverage.
+
+The oversized fixture adds a 150,000-byte comment to the first issue. The other nine details arrive from the original list request. Inspection shows one missing ID until its exact read confirms the full thread.
 
 From the example directory, run the client-only benchmark against the real HTTP and SSE server. It serves an empty shell and clicks as soon as the list is usable. It does not wait for the bundle to finish.
 

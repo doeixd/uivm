@@ -18,6 +18,8 @@ export function createBundleClient(
   definition: BundleDefinition,
   options: {
     enabled?: (params: Params) => boolean;
+    /** Favor an intended member when only some complete threads will fit. */
+    selected?: (params: Params) => string | number | undefined;
     ttlMs?: number;
     timeoutMs?: number;
   } = {},
@@ -97,13 +99,15 @@ export function createBundleClient(
           const value = values?.[0];
           if (values?.length !== 1 || (typeof value !== "string" && typeof value !== "number")) return forward(msg);
           if ([...pending.values()].some(item => item.scope === value)) return forward(msg);
+          const selected = options.selected?.(msg.params);
           const cutId = "bundle:" + crypto.randomUUID();
           const timer = setTimeout(() => {
             if (take(cutId)) release(cutId, msg);
           }, timeoutMs);
           pending.set(cutId, { parent: msg, scope: value, timer });
           try {
-            forward({ ...msg, bundle: { cutId, detail: detail.name, first, maxBytes } });
+            forward({ ...msg, bundle: { cutId, detail: detail.name, first, maxBytes,
+              ...(selected === undefined ? {} : { selected }) } });
           } catch (error) {
             take(cutId);
             throw error;
@@ -147,6 +151,20 @@ export function createBundleClient(
         if (event.type === "session:reset") clear();
       });
       owner.onDispose(() => { disposed = true; stop(); clear(); client = undefined; });
+    },
+    /** Passive, bounded check of the current page, including exact reads
+     * acquired since the first frame. Never infer absence from a missing key. */
+    inspect<K extends string | number>(scopeValue: string | number, orderedKeys: readonly K[]) {
+      if (!client || disposed) throw new Error("Bind a live client before inspecting bundle coverage");
+      const ready: K[] = [], empty: K[] = [], missing: K[] = [];
+      const count = Math.min(first, list.plan.client.limit?.count ?? first);
+      for (const key of new Set(orderedKeys.slice(0, count))) {
+        const read = client.coverage(detail, { [detailScope.key]: scopeValue, [id.key]: key });
+        if (read.freshness === "live" && read.source === "exact" && read.state === "empty") empty.push(key);
+        else if (read.editable && (read.source === "exact" || read.source === "batch") && !read.missing.length) ready.push(key);
+        else missing.push(key);
+      }
+      return { ready, empty, missing };
     },
     cancelPending: () => clear(),
   };

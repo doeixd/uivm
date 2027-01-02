@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { DeltaFrame } from "@doeixd/uivm-core";
+import { stringifyDeltaFrame, type DeltaFrame } from "@doeixd/uivm-core";
 import { and, eq, param, table } from "../src/query.js";
 import { fragment, includeFragment } from "../src/fragment.js";
 import { view } from "../src/view-builder.js";
@@ -122,6 +122,50 @@ it("drops an oversized child without publishing an incomplete snapshot or retain
     expect(h.frames.map(f => f.frame.cutId)).toEqual(["parent"]);
     expect(h.server.stats()).toMatchObject({ activeCuts: 1, subscribeCount: 2 });
   } finally { h.server.close(); }
+});
+
+it("skips a large thread as a unit and streams updates only for retained members", async () => {
+  const h = setup(2048);
+  try {
+    h.server.insert(comments, { id: "雪".repeat(900), parent: "a" });
+    h.send(h.parent);
+    await tick();
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["parent", child]);
+    expect(h.frames[1]!.frame.deltas.map(d => d.path)).toEqual([["b"]]);
+    expect(h.server.stats()).toMatchObject({ activeCuts: 2, subscribeCount: 3 });
+    h.send({ type: "unsubscribe", cutId: "parent" });
+    h.server.insert(comments, { id: "excluded", parent: "a" });
+    h.server.insert(comments, { id: "included", parent: "b" });
+    await tick();
+    expect(h.frames.slice(2).flatMap(f => f.frame.deltas.map(d => d.path)))
+      .toEqual([["b", "comments", "included"]]);
+    h.disconnect("reader");
+    expect(h.server.stats().activeCuts).toBe(0);
+  } finally { h.server.close(); }
+});
+
+it("fits a complete thread at the exact encoded byte boundary and honors only in-page selection", async () => {
+  const reference = setup();
+  let bytes: number;
+  try {
+    reference.send({ ...reference.parent, bundle: { ...reference.parent.bundle, first: 1 } });
+    await tick();
+    bytes = new TextEncoder().encode(stringifyDeltaFrame(reference.frames[1]!.frame)).length;
+  } finally { reference.server.close(); }
+  for (const [selected, cap, expected] of [
+    ["c", bytes, "a"], ["b", bytes, "b"], ["a", bytes - 1, "b"],
+  ] as const) {
+    const h = setup();
+    try {
+      h.send({ ...h.parent, bundle: { ...h.parent.bundle, selected, maxBytes: cap } });
+      await tick();
+      const frame = h.frames[1]!.frame;
+      expect(frame.deltas.map(d => d.path)).toEqual(expected === "a"
+        ? [["a"], ["a", "comments", "public"]] : [["b"]]);
+      expect(new TextEncoder().encode(stringifyDeltaFrame(frame)).length).toBeLessThanOrEqual(cap);
+      expect(h.server.stats().subscribeCount).toBe(3);
+    } finally { h.server.close(); }
+  }
 });
 
 it("does not steal existing cuts or dispatch unregistered children", async () => {

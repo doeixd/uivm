@@ -32,6 +32,7 @@ export type ClientMessage =
       readonly bundle?: {
         readonly cutId: string;
         readonly detail: string;
+        readonly selected?: string | number;
         readonly first?: number;
         readonly maxBytes?: number;
       };

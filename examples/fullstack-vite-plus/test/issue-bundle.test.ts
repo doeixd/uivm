@@ -8,7 +8,7 @@ import { createPulseLatency } from "../src/shared/latency.js";
 import { pulseDb } from "../src/shared/tables.js";
 import { issueDetailView, projectIssuesView } from "../src/shared/views.js";
 
-it("delivers ten scoped live details in the list's 2 s wave without HTML, hydration or a second request", async () => {
+it.each([false, true])("delivers complete details in one 2 s wave without SSR (oversized thread: %s)", async oversized => {
   const projectId = "p-core";
   const issues = SEED_ISSUES.slice(0, 32).map((issue, index) => ({
     ...issue, projectId: index === 31 ? "p-ssr" : projectId,
@@ -17,6 +17,9 @@ it("delivers ten scoped live details in the list's 2 s wave without HTML, hydrat
   const comments = SEED_COMMENTS.slice(0, 2).map((comment, i) => ({
     ...comment, issueId: i ? "79" : "78",
   }));
+  if (oversized) comments.push({
+    ...comments[0]!, id: "large", issueId: "69", body: "雪".repeat(50_000),
+  });
   const views = [projectIssuesView, issueDetailView];
   const memory = createInMemoryTransport();
   const server = createServer({
@@ -39,9 +42,14 @@ it("delivers ten scoped live details in the list's 2 s wave without HTML, hydrat
     expect(list.values().map(i => i.id)).toEqual(Array.from({ length: 25 }, (_, i) => String(69 + i)));
     for (const issue of issues) {
       const evidence = client.coverage(issueDetailView, { projectId, issueId: issue.id });
-      expect(evidence.editable).toBe(issue.projectId === projectId && Number(issue.id) <= 78);
+      expect(evidence.editable).toBe(issue.projectId === projectId && Number(issue.id) <= 78 &&
+        !(oversized && issue.id === "69"));
     }
     expect(server.stats().activeCuts).toBe(2);
+    const order = list.values().map(row => row.id);
+    expect(binder.inspect(projectId, order)).toEqual({
+      ready: order.slice(oversized ? 1 : 0, 10), missing: oversized ? ["69"] : [], empty: [],
+    });
     const reads = () => sent.mock.calls.filter(([msg]) => msg.type === "subscribe");
     expect(reads()).toHaveLength(1);
     const params = { projectId, issueId: "78" };
@@ -52,6 +60,16 @@ it("delivers ten scoped live details in the list's 2 s wave without HTML, hydrat
     expect(client.coverage(issueDetailView, params).source).toBe("exact");
     expect(exact.first()?.comments.keys()).toEqual([comments[0]!.id]);
     expect(reads()).toHaveLength(2);
+    if (oversized) {
+      const skipped = client.mount(issueDetailView, { params: { projectId, issueId: "69" } });
+      expect(skipped.loading()).toBe(true);
+      expect(skipped.first()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(2050);
+      expect(skipped.first()?.comments.keys()).toEqual(["large"]);
+      expect(skipped.first()?.comments.values?.()[0]?.body).toEqual(comments[2]!.body);
+      expect(binder.inspect(projectId, order).missing).toEqual([]);
+      expect(reads()).toHaveLength(3);
+    }
   } finally {
     client.dispose();
     transport.close();

@@ -36,6 +36,7 @@ import { createBundleClient } from "@doeixd/uivm/pipeline"
 
 const pages = createBundleClient(pageBundle, {
   enabled: () => !hasLocalFilters(),
+  selected: () => focusedIssueId(), // Optional string or number, or undefined.
   ttlMs: 120_000,
   timeoutMs: 10_000,
 })
@@ -50,9 +51,20 @@ const list = browser.client.mount(projectIssuesView, { params: { projectId: "p-c
 Use one binding per client. For an existing transport pass `pages.wrap(transport)` to `db.createClient` and call `pages.bind(client)` before mounting. Put this wrapper outside any artificial delay stage. The [Pulse static example](../examples/fullstack-vite-plus/src/client/static-demo.ts) uses the same server and client code with an in-memory transport.
 
 - **Supported shape.** Both views select directly from the same table and expose the primary key and scope column. The list has one scope parameter. Project the sort columns and end the order with the unique primary key. The detail binds that scope plus its primary key and may include direct, unwindowed children. See the [Pulse views](../examples/fullstack-vite-plus/src/shared/views.ts).
-- **Limits.** The default is ten rows and 128 KiB for the serialized first child frame. The maximum count is 100. The lower of the client and server limits wins. The cap applies after executing the query and excludes subsequent live deltas. Oversize or incomplete groups are discarded as a unit. No partial thread is admitted as complete.
+- **Limits.** The default is ten rows and 128 KiB for the serialized first child frame. The maximum count is 100. The lower of the client and server limits wins. The cap applies after executing the query and excludes subsequent live deltas.
+- **Large threads.** When the first frame exceeds the cap, the server considers each issue and all of its comments together. It tries the selected issue first if it belongs to the authorized prefix, then the remaining issues in page order. It skips any thread that cannot fit and starts at most one narrower subscription under the original session. The server checks the replacement frame again. If nothing fits or the replacement outgrows the limit, normal reads still work. This can cost one additional server query without an additional browser request.
 - **Ownership.** The parent and child are separate live reads on the same connection. The child runs under the parent's session and normal read scopes. Its first frame can be newer than the parent. Opening an issue still establishes an exact subscription. Inspect `client.coverage(issueDetailView, params)` to distinguish a confirmed batch hit from a preview.
 - **Fallback.** A server without a matching registration ignores the offer. Unconfirmed offers time out. Changing parent parameters or leaving before delivery cancels pending work. Call `pages.cancelPending()` on an explicit cache clear. Confirmed groups live in the bounded parked cache until eviction, reset or expiry. A click before delivery can still take a cold read.
+
+### Find remaining gaps
+
+Pass the scope and ordered IDs after the page arrives. This reads current coverage for the configured prefix without requesting more data.
+
+```ts
+const { ready, empty, missing } = pages.inspect("p-core", list.rows.keys())
+```
+
+`ready` contains IDs with complete live exact or batch coverage. `empty` requires an exact live result confirming absence. `missing` includes previews, skipped threads and expired entries. Opening a skipped issue makes the normal exact request. Once it succeeds, the next inspection reflects its new coverage.
 
 ## Share and prioritize a request
 

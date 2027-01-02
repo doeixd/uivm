@@ -14,7 +14,7 @@ export function limitBundle(bundle: BundleDefinition, offer: Offer): BundleDefin
 /** The initial snapshot of a shared arrangement may be in insertion order.
  * Reconstruct the declared order from visible root columns only. Unknown
  * order or membership means no speculative child. */
-export function bundleParams(bundle: BundleDefinition, params: Params, frame: DeltaFrame): Params | undefined {
+export function bundleParams(bundle: BundleDefinition, params: Params, frame: DeltaFrame, selected?: string | number): Params | undefined {
   const { scope, detailScope, id, list, first } = bundle;
   const values = params[scope.key];
   if (values?.length !== 1 || Object.keys(params).length !== 1 ||
@@ -47,14 +47,55 @@ export function bundleParams(bundle: BundleDefinition, params: Params, frame: De
     return 0;
   });
   const count = Math.min(first, list.plan.client.limit?.count ?? first);
-  return { [detailScope.key]: values, [id.key]: rows.slice(0, count).map(row => row[id.serverColumn]) };
+  const members = rows.slice(0, count).map(row => row[id.serverColumn]!);
+  // Intent may change packing order, never expand authorized membership.
+  const at = selected === undefined ? -1 : members.indexOf(selected);
+  if (at > 0) members.unshift(...members.splice(at, 1));
+  return { [detailScope.key]: values, [id.key]: members };
 }
 
-/** A truncated first frame would invalidate every later live delta. Discard
- * the entire optional child instead, leaving normal reads available. */
-export function boundedBundleFrame(frame: DeltaFrame, maxBytes: number) {
-  if (frame.hasMore || new TextEncoder().encode(stringifyDeltaFrame(frame)).byteLength > maxBytes) {
-    throw new RangeError("Incomplete bundle snapshot");
+/** Internal signal to discard the original cut before registering a narrower
+ * one. Never filter a baseline in place while retaining unfiltered deltas. */
+export class BundleOverflow extends RangeError {
+  constructor(readonly members: readonly unknown[]) {
+    super("Bundle exceeds first-frame budget");
   }
-  return frame;
+}
+
+const encoder = new TextEncoder();
+const encodedSize = (frame: DeltaFrame) => encoder.encode(stringifyDeltaFrame(frame)).byteLength;
+
+export function boundedBundleFrame(frame: DeltaFrame, maxBytes: number, candidates?: readonly unknown[]) {
+  if (frame.hasMore) throw new RangeError("Incomplete bundle snapshot");
+  if (encodedSize(frame) <= maxBytes) return frame;
+  if (!candidates || candidates.length < 2) throw new BundleOverflow([]);
+
+  // Direct includes are keyed [root, field, child]. Charge the common JSON
+  // envelope once, then one comma between nonempty arrays of deltas.
+  const envelope = encodedSize({ ...frame, deltas: [] });
+  if (envelope >= maxBytes) throw new BundleOverflow([]);
+  const groups = new Map<string, DeltaFrame["deltas"][number][]>();
+  const roots = new Set<string>();
+  for (const delta of frame.deltas) {
+    const key = delta.path[0];
+    if (key === undefined || delta.weight !== 1 || !AsyncResult.isSuccess(delta.value) ||
+        delta.value.waiting || (delta.path.length !== 1 && delta.path.length !== 3)) {
+      throw new RangeError("Incomplete bundle member");
+    }
+    if (delta.path.length === 1) roots.add(key);
+    const group = groups.get(key);
+    if (group) group.push(delta);
+    else groups.set(key, [delta]);
+  }
+  let available = maxBytes - envelope;
+  const members: unknown[] = [];
+  for (const id of candidates) {
+    const deltas = groups.get(String(id));
+    if (!deltas || !roots.has(String(id))) continue;
+    const bytes = encodedSize({ ...frame, deltas }) - envelope + (members.length ? 1 : 0);
+    if (bytes > available) continue;
+    members.push(id);
+    available -= bytes;
+  }
+  throw new BundleOverflow(members);
 }
