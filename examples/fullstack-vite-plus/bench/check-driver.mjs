@@ -2,7 +2,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { installDriver, countSteps, stepPath } from "./driver.mjs";
+import { installDriver, countSteps, stepPath, firstFailure } from "./driver.mjs";
+
+test("first-click gate requires a confirmed issue and both editors within budget", () => {
+  const hit = { state: "complete", source: "batch", confirmed: true };
+  const first = { trace: { decision: hit }, edit: 40, comments: 50 };
+  assert.equal(firstFailure(first, 50), undefined);
+  assert.match(firstFailure(first, 49), /comments 50/);
+  assert.match(firstFailure({ ...first, edit: 51 }, 50), /editor 51/);
+  assert.match(firstFailure({ ...first, comments: undefined }, 50), /comments/);
+  for (const decision of [{ ...hit, confirmed: false }, { ...hit, state: "empty" }]) {
+    const miss = { ...first, trace: { decision, settled: hit } };
+    assert.match(firstFailure(miss, 50), /expected a confirmed/);
+    assert.equal(firstFailure(miss, 0), undefined);
+  }
+});
 
 // Deterministic browser clock. The URL changes immediately but the old
 // editable screen is held for holdMs. Only the third destination becomes live.

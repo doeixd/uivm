@@ -14,7 +14,22 @@ The [live-query roadmap](live-query-roadmap.md) owns the shared contracts and PR
 | Writes | [Per-entity queue](../packages/planner/src/pipeline/intent-queue.ts) with versioned acknowledgments, rebase, rejection and retry | Versioned Pulse write endpoint, comment integration and durable replay |
 | Server graph | [Bounded prefix selection](../packages/planner/src/pipeline/authorized-prefix.ts) and stable creation-time/ID ordering across the Pulse page, index and bulk details | Authorized server execution, framing, negotiation and exact fallback on the client |
 
-The one-exchange cold milestone remains open. The prefix resolver accepts an already authorized page. Its caller must independently authorize the child rows, check the scope and revision at handoff, and request exact reads for omitted members. Pulse still loads the list and a cold detail separately.
+### Cold SSR page experiment
+
+The [browser bootstrap](../examples/fullstack-vite-plus/src/client/main.ts) can start one [detail batch](../examples/fullstack-vite-plus/src/client/page-prefix.ts) before loading the initial route module. It takes up to ten distinct IDs in rendered order that also belong to the requested project in the SSR snapshot. That page supplies hints only. The normal detail subscription independently authorizes and maintains the rows and comments. A live member seeds an exact read on selection. Missing or unconfirmed data follows the normal cold path.
+
+Enable `VITE_PULSE_PREFIX=true` for an SSR build. The comparison build uses `MODES=prefix` instead. Verify from the example directory with Chrome installed.
+
+```sh
+for index in 0 4 9; do
+  CHANNEL=chrome MODES=prefix COLD=1 DELAY=2000 DWELL=0 \
+    FIRST_INDEX=$index CHECK_FIRST_MS=250 ROUNDS=3 npm run bench:navigation
+done
+```
+
+The gate requires a confirmed hit at click and both editors enabled within the limit. It never waits for prefix readiness. The default click follows list confirmation. `EARLY=1` exercises the separate race where someone clicks before list confirmation. In three local cold samples per position, the median click-to-editor times for the first, fifth and tenth issues were 71, 86 and 80 ms respectively. Both editors met the 250 ms limit in all nine runs. The earlier component-mount prototype missed one of three first-issue clicks.
+
+The one-exchange cold milestone remains open. The prefix resolver accepts an already authorized page. Its caller must independently authorize the child rows, check the scope and revision at handoff, and request exact reads for omitted members. The SSR experiment overlaps two subscriptions in the same delay window. It does not combine them into a single server response, enforce a byte cap on a future comments frame or accelerate a first visit without SSR hints.
 
 ## Starting point
 

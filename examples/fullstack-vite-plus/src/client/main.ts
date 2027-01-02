@@ -1,3 +1,5 @@
+import { renderedPrefix, warmPagePrefix } from "./page-prefix.js";
+import { prefixEnabled } from "../shared/issue-navigation.js";
 import { createPulseControlFetch } from "./control-fetch.js";
 import { persistRouteData } from "@doeixd/uivm/router";
 import { orderedControl, demoClientId } from "./services.js";
@@ -50,6 +52,20 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     restore: !browser.ssr,
   });
   const warming = createIssueWarmingCoordinator(client, router);
+
+  // Start before the lazy route module and hydration mount. The rendered order
+  // reflects local filters. Snapshot membership limits which hints we accept.
+  if (prefixEnabled && browser.ssr) {
+    const match = router.current();
+    const projectId = match.params.projectId;
+    if (projectId && (match.id === "issues" || match.id === "projectIndex")) {
+      const rows = browser.ssr.snapshot.tables.issues ?? [];
+      const ids = renderedPrefix(projectId, rows, document);
+      const prefix = warmPagePrefix(client, projectId);
+      warming.attach(prefix);
+      prefix.update(ids);
+    }
+  }
 
   // Sync initial pre-paint theme attribute, SSR role, and artificial API delay
   client.db.theme.set({

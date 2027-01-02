@@ -4,6 +4,9 @@ import { issueDetailView, projectIssueIndexView, projectIssuesView } from "./vie
 // Only the dedicated comparison build reads these switches.
 const comparison = import.meta.env?.MODE === "benchmark" && typeof window !== "undefined"
   ? sessionStorage.getItem("pulse:comparison") : null;
+export const prefixEnabled = import.meta.env?.MODE === "benchmark"
+  ? comparison === "prefix"
+  : import.meta.env?.VITE_PULSE_PREFIX === "true";
 const warm = comparison !== "off" && comparison !== "reuse";
 export const sweepMode = comparison === "auto" ? "auto" : comparison === "observe" ? "observe" : undefined;
 const detail = {

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { installDriver, countSteps, stepPath, confirmedHit } from "./bench/driver.mjs";
+import { installDriver, countSteps, stepPath, confirmedHit, firstFailure } from "./bench/driver.mjs";
 import { resolve } from "node:path";
 import { chromium } from "playwright";
 import { startNodeServer } from "@doeixd/uivm/node";
@@ -9,6 +9,11 @@ const early = process.env.EARLY === "1";
 const rounds = Number(process.env.ROUNDS ?? 5);
 const delay = Number(process.env.DELAY ?? 500);
 const dwell = Number(process.env.DWELL ?? 120);
+// MODES=prefix FIRST_INDEX=9 CHECK_FIRST_MS=250 DWELL=0 DELAY=2000
+const firstIndex = Number(process.env.FIRST_INDEX ?? 0);
+const checkFirstMs = Number(process.env.CHECK_FIRST_MS ?? 0);
+if (!Number.isSafeInteger(firstIndex) || firstIndex < 0 || !Number.isSafeInteger(checkFirstMs) || checkFirstMs < 0)
+  throw Error("Use nonnegative integers for FIRST_INDEX (zero-based) and CHECK_FIRST_MS (0 disables)");
 // STEP_PATH=++++--++ RAPID=1 DWELL=0 DELAY=2000 STEP_WAIT=4500 CHECK_HITS=1
 // '+' advances, '-' reverses. Explicit paths never bounce at a boundary.
 const explicitPath = process.env.STEP_PATH ?? "";
@@ -29,8 +34,8 @@ if (!["0", "1", "all"].includes(checkHits) || (checkHits !== "0" && !steps) || !
   throw Error("Use CHECK_HITS=0, 1 or all with steps and a positive HIT_MS");
 if (![rounds, delay, dwell, steps, stepWait].every(Number.isSafeInteger) || rounds < 1 || delay < 0 || delay > 2000 || dwell < 0 || steps < 0 || stepWait < 0)
   throw Error("Use positive ROUNDS, DELAY between 0 and 2000 and nonnegative DWELL (ms), STEP_WAIT (ms) and STEPS");
-if (modes.some(mode => !["off", "reuse", "warm", "both", "observe", "auto"].includes(mode)))
-  throw Error("MODES must be a comma-separated subset of off,reuse,warm,both,observe,auto");
+if (modes.some(mode => !["off", "reuse", "warm", "both", "observe", "auto", "prefix"].includes(mode)))
+  throw Error("MODES must be a comma-separated subset of off,reuse,warm,both,observe,auto,prefix");
 const seed = process.env.STEP_SEED === undefined ? undefined : Number(process.env.STEP_SEED);
 if (seed !== undefined && (explicitPath || !steps || !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff))
   throw Error("Use STEP_SEED with STEPS and a 32-bit unsigned seed");
@@ -102,7 +107,10 @@ async function sample(browser, url, mode) {
     await sampleCache();
     const initialBytes = bytes;
     const initialRequests = apiRequests;
-    const first = await measureClick(page, page.locator("[data-open-issue]").first());
+    const issues = page.locator("[data-open-issue]:visible");
+    const visibleCount = await issues.count();
+    if (firstIndex >= visibleCount) throw Error(`FIRST_INDEX=${firstIndex} out of range for ${visibleCount} visible issues`);
+    const first = await measureClick(page, issues.nth(firstIndex));
     // A rapid path must not silently gain a full API round trip of warming.
     if (!rapid || !steps) await page.waitForTimeout(delay + 300);
     first.sseBytes = bytes;
@@ -211,7 +219,7 @@ try {
     let commit;
     try { commit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { commit = "unknown"; }
     const config = { commit, browser: browser.version(), fixture: "p-core", cold, paceMs, seed, minHitRate,
-      rounds, delay, dwell, early, steps, stepWait, modes, path, rapid, checkHits, hitMs };
+      rounds, delay, dwell, early, firstIndex, checkFirstMs, steps, stepWait, modes, path, rapid, checkHits, hitMs };
     console.log(config);
     for (let r = 0; r < rounds; r++) {
       for (let i = 0; i < modes.length; i++) {
@@ -222,6 +230,8 @@ try {
         finally { if (cold) await server.close(); }
         samples[mode].push(result);
         console.log(mode, result.first, result.resources);
+        const failure = firstFailure(result.first, checkFirstMs);
+        if (failure) failures.push(`${mode} round ${r + 1} FIRST_INDEX=${firstIndex} ${failure}`);
         if (steps) result.counts = summarizeSteps(mode, r + 1, result.repeat);
       }
     }

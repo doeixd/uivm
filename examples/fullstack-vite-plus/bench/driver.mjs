@@ -127,6 +127,15 @@ export function confirmedHit({ confirmed, display, state, freshness }) {
   return display ? display.membership === "confirmed" : state === "complete" && freshness === "live";
 }
 
+export function firstFailure({ trace, edit, comments }, limit) {
+  if (!limit) return;
+  const { decision } = trace;
+  if (decision.state !== "complete" || !confirmedHit(decision))
+    return `expected a confirmed first hit at click, got ${decision.state} (${decision.source})`;
+  if (![edit, comments].every(ms => Number.isFinite(ms) && ms <= limit))
+    return `first editor ${edit} ms, comments ${comments} ms (limit ${limit} ms)`;
+}
+
 export function countSteps(rows) {
   let hits = 0, dropped = 0, cancelled = 0;
   for (const row of rows) {
