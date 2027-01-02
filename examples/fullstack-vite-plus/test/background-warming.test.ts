@@ -25,7 +25,7 @@ import {
 import { createPulseRouter, pulseClientRouterDef, type AppControls } from "../src/client/router.js";
 import { createPulseRuntime } from "../src/server/runtime.js";
 import { pulseDb } from "../src/shared/tables.js";
-import { projectIssueDetailsView } from "../src/shared/views.js";
+import { issueBodyView, projectIssueDetailsView } from "../src/shared/views.js";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -140,7 +140,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     const unbind = runtime.server.attachTransport(transport.server);
     const client = pulseDb.createClient({
       transport: transport.client,
-      views: [...pulseClientRouterDef.views, projectIssueDetailsView],
+      views: [...pulseClientRouterDef.views, projectIssueDetailsView, issueBodyView],
       persist: false,
       scheduler: pulseScheduler,
     });
@@ -818,6 +818,47 @@ describe("Pulse generous background warming, priority promotion & warming coordi
       await expectEditable(index);
     }
     expect(details()).toHaveLength(10);
+  });
+
+  it.each([true, false])("keeps a parked overflow preview read-only and scoped to its issue (matches: %s)", async matches => {
+    const env = setup("/projects/p-core/issues");
+    const issueId = "solid-5798";
+    const link = () => env.container.querySelector<HTMLAnchorElement>(`[data-open-issue="${issueId}"]`);
+    await waitFor(() => !!link());
+    const other = env.container.querySelector<HTMLElement>(`[data-open-issue]:not([data-open-issue="${issueId}"])`)!;
+    const body = env.client.mount(issueBodyView, {
+      params: { projectId: "p-core", issueId: matches ? issueId : other.dataset.openIssue! },
+    });
+    await waitFor(() => !!body.first());
+    const { description } = body.first()!;
+    const title = link()!.textContent!.trim();
+    env.client.park(body, { ttlMs: 120_000 });
+    env.transport.holdServerFrames = true;
+    link()!.click();
+    const field = (selector: string) => env.container.querySelector<HTMLTextAreaElement>(selector);
+    const text = () => field("textarea.detail-description");
+    await waitFor(() => !!field("[data-detail-title]"));
+    expect(field("[data-detail-title]")?.value).toBe(title);
+    expect(field("[data-detail-title]")?.readOnly).toBe(true);
+    if (matches) {
+      expect(text()?.value).toBe(description);
+      expect(text()?.readOnly).toBe(true);
+      expect(text()?.closest("[aria-hidden=true]")).toBeNull();
+      expect(env.container.querySelector(".skel-description")).toBeNull();
+    } else {
+      expect(text()).toBeNull();
+      expect(env.container.querySelector(".skel-description")).toBeTruthy();
+    }
+    expect(env.container.querySelector("[data-issue-comments-loading]")).toBeTruthy();
+    expect(env.container.querySelector("[data-comment-input], [data-comment-id]")).toBeNull();
+    expect(subscriptions(env, "issueBody")).toHaveLength(1);
+    env.transport.holdServerFrames = false;
+    release(env);
+    await waitFor(() => !!field("[data-comment-input]"));
+    if (matches) expect(text()?.value).toBe(description);
+    expect(text()?.readOnly).toBe(false);
+    expect(field("[data-detail-title]")?.readOnly).toBe(false);
+    expect(env.container.querySelector("[data-issue-comments-loading]")).toBeNull();
   });
 
   it("opens a confirmed header immediately without warming unbounded comment threads", async () => {

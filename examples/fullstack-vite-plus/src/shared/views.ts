@@ -170,6 +170,17 @@ export const pinnedIssuesView = defineView({
       .orderBy(({ pin }) => pin.position),
 });
 
+/** Root fields only. An oversized discussion stays unknown until the exact read. */
+const IssueBodyFragment = IssueRowFragment.extend({ description: true });
+export const issueBodyView = view("issueBody", {
+  from: { issues },
+  params: { projectId: param.string("p-core"), issueId: param.string("") },
+  wireProjection: "minimal",
+  query: (q, t, p) => q.from({ issues: t.issues })
+    .where(({ issues: i }) => and(eq(i.projectId, p.projectId), eq(i.id, p.issueId)))
+    .select(({ issues: i }) => IssueBodyFragment.select(q, i, t)),
+});
+
 /** Parameterized single-row cut: full detail + comments thread scoped to `:projectId` + `:issueId`. */
 export const issueDetailView = view("issueDetail", {
   from: { issues, comments },

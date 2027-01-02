@@ -40,6 +40,14 @@ const siblings = view("siblings", {
     .select(({ i }) => header.select(q, i, t))
     .orderBy(({ i }) => i.created, "desc").orderBy(({ i }) => i.id, "asc"),
 });
+const preview = view("preview", {
+  from: { issues }, params: { scope: param.string(), key: param.string() }, wireProjection: "minimal",
+  query: (q, t, p) => q.from({ i: t.issues })
+    .where(({ i }) => and(eq(i.project, p.scope), eq(i.id, p.key)))
+    .select(({ i }) => ({ id: i.id, project: i.project })),
+});
+const overflowPreview = { cutId: "bundle:preview", view: preview.name, maxBytes: 768 };
+const previewOptions = { previewBytes: 768, sameWatermark: true };
 const child = "bundle:group";
 const page = "bundle:page";
 const index = { cutId: "bundle:index", view: siblings.name, maxBytes: 4096, maxRows: 10 };
@@ -48,10 +56,12 @@ const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 function setup(maxBytes?: number, options: {
   maxQueueSize?: number; onFrame?: (id: string) => void; sameWatermark?: boolean; index?: typeof indexBudget;
-  onSubscribe?: (id: string) => void;
+  onSubscribe?: (id: string, params: Readonly<Record<string, readonly unknown[]>>) => void;
+  previewBytes?: number; deny?: (key: unknown) => boolean;
 } = {}) {
   const bundle = defineBundle({ parent: project, list, detail, first: 2, maxBytes,
     ...(options.index && { index: { view: siblings, ...options.index } }),
+    ...(options.previewBytes && { overflowPreview: { view: preview, maxBytes: options.previewBytes } }),
     ...(options.sameWatermark && { sameWatermark: true }),
   });
   const frames: Array<{ owner?: string; frame: DeltaFrame }> = [];
@@ -74,11 +84,11 @@ function setup(maxBytes?: number, options: {
     },
   };
   const server = createServer({
-    views: [project, list, detail, siblings], tables: [projects, issues, comments], transport, bundles: [bundle],
+    views: [project, list, detail, siblings, preview], tables: [projects, issues, comments], transport, bundles: [bundle],
     scheduler: { maxBackgroundQueries: 2, maxBackgroundQueriesPerClient: 1 },
-    onEvent(event) { if (event.type === "cut:subscribe") options.onSubscribe?.(event.cutId); },
+    onEvent(event) { if (event.type === "cut:subscribe") options.onSubscribe?.(event.cutId, event.params); },
     ...(options.maxQueueSize !== undefined && { maxQueueSize: options.maxQueueSize }),
-    scope: ({ session }) => row => session === "admin" || row.id !== "secret",
+    scope: ({ session }) => row => session === "admin" || (row.id !== "secret" && !options.deny?.(row.id)),
     initialData: {
       projects: [{ id: "p" }, { id: "secret" }],
       issues: [
@@ -96,6 +106,102 @@ function setup(maxBytes?: number, options: {
     bundle: { ...parent.bundle, page: { cutId: page, view: list.name } } } as const;
   return { server, frames, parent, chain, send, disconnect, switchOwner() { owner = "admin"; } };
 }
+
+it.each(["parent", "chain"] as const)("only previews the skipped authorized root from %s", async source => {
+  const h = setup(3000, previewOptions);
+  try {
+    h.server.insert(comments, { id: "雪".repeat(1800), parent: "a" });
+    const root = h[source];
+    h.send({ ...root, bundle: { ...root.bundle, overflowPreview } });
+    await tick();
+    const parts = h.frames.map(f => f.frame);
+    expect(parts.slice(-2).map(f => f.cutId)).toEqual([child, overflowPreview.cutId]);
+    expect(parts.at(-2)!.deltas.map(d => d.path)).toEqual([["b"]]);
+    expect(parts.at(-1)!.deltas.map(d => d.path)).toEqual([["a"]]);
+    expect(parts.every(f => f.watermark === parts[0]!.watermark)).toBe(true);
+    const bytes = parts.slice(1).map(f => new TextEncoder().encode(stringifyDeltaFrame(f)).length);
+    expect(bytes.at(-1)).toBeLessThanOrEqual(overflowPreview.maxBytes);
+    expect(bytes.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(3000);
+    h.server.delete(issues, "a");
+    await tick();
+    expect(h.frames.filter(f => f.frame.cutId === overflowPreview.cutId).at(-1)!.frame.deltas[0]!.weight).toBe(-1);
+    h.disconnect("reader");
+    expect(h.server.stats().activeCuts).toBe(0);
+  } finally { h.server.close(); }
+});
+
+it("uses the full detail budget before reserving preview bytes", async () => {
+  const h = setup(2400, { sameWatermark: true, previewBytes: 2399 });
+  try {
+    h.send({ ...h.parent, bundle: { ...h.parent.bundle, overflowPreview: { ...overflowPreview, maxBytes: 2399 } } });
+    await tick();
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["parent", child]);
+    expect(h.frames[1]!.frame.deltas).toHaveLength(3);
+    expect(h.server.stats().subscribeCount).toBe(2);
+  } finally { h.server.close(); }
+});
+
+it("can preview even a single thread when no full member fits", async () => {
+  const h = setup(1800, previewOptions);
+  try {
+    h.server.insert(comments, { id: "雪".repeat(1600), parent: "a" });
+    h.send({ ...h.parent, bundle: { ...h.parent.bundle, first: 1, overflowPreview } });
+    await tick();
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["parent", overflowPreview.cutId]);
+    expect(h.frames[1]!.frame.deltas.map(d => d.path)).toEqual([["a"]]);
+    expect(h.server.stats().activeCuts).toBe(2);
+  } finally { h.server.close(); }
+});
+
+it("excludes denied members before preview admission and rechecks preview visibility independently", async () => {
+  const denied = new Set<unknown>();
+  const requested: unknown[] = [];
+  const h = setup(2000, { ...previewOptions,
+    deny: key => denied.has(key),
+    onFrame(id) { if (id === "parent") denied.add("b"); },
+    onSubscribe(id, params) {
+      if (id === overflowPreview.cutId) {
+        requested.push(...Object.values(params).flat());
+        denied.add("a");
+      }
+    },
+  });
+  try {
+    h.server.insert(comments, { id: "雪".repeat(1600), parent: "a" });
+    h.send({ ...h.parent, bundle: { ...h.parent.bundle, overflowPreview } });
+    await tick();
+    expect(requested.sort()).toEqual(["a", "p"]);
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["parent"]);
+    expect(h.server.stats().activeCuts).toBe(1);
+  } finally { h.server.close(); }
+});
+
+it.each(["replacement", "cancel", "watermark", "bytes"])("discards a preview after %s", async reason => {
+  let detailStarts = 0;
+  const h = setup(2200, { ...previewOptions,
+    onSubscribe(id) {
+      if (id !== child || ++detailStarts !== 2) return;
+      if (reason === "cancel") h.send({ type: "unsubscribe", cutId: overflowPreview.cutId });
+      if (reason === "replacement") h.send({ type: "subscribe", view: list.name,
+        cutId: overflowPreview.cutId, params: h.parent.params });
+    },
+    onFrame(id) {
+      if (reason === "watermark" && id === child) h.server.insert(projects, { id: "change" });
+    },
+  });
+  try {
+    h.server.insert(comments, { id: "雪".repeat(1600), parent: "a" });
+    h.send({ ...h.parent, bundle: { ...h.parent.bundle, overflowPreview:
+      reason === "bytes" ? { ...overflowPreview, maxBytes: 1 } : overflowPreview } });
+    await tick();
+    expect(detailStarts).toBe(2);
+    const active = h.server.inspect().activeCuts;
+    expect(active.filter(c => c.cutId === overflowPreview.cutId).map(c => c.view))
+      .toEqual(reason === "replacement" ? [list.name] : []);
+    expect(active.some(c => c.cutId === child)).toBe(true);
+    expect(h.server.inspect().scheduler?.inFlightBackgroundQueries).toBe(0);
+  } finally { h.server.close(); }
+});
 
 it.each(["parent", "chain"] as const)("dispatches scoped details before the live index from %s", async source => {
   const h = setup(undefined, { index: indexBudget });

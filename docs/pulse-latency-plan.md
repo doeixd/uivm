@@ -20,7 +20,7 @@ Pulse registers [one navigation bundle](../examples/fullstack-vite-plus/src/shar
 
 The [client binding](../packages/planner/src/pipeline/bundle-client.ts) accepts a complete child frame into the parked cache. If the group is too large, the server retries once with just the complete threads that fit. Pulse offers its focused issue when it belongs to the same project's sibling list. The server considers that ID first only within the authorized prefix. Older peers, unsupported filters, cancellations, failures and skipped members fall back to ordinary navigation. The browser does not infer an empty thread from missing coverage.
 
-The oversized fixture adds a 150,000-byte comment to the first issue. The other nine details arrive from the original list request. Inspection shows one missing ID until its exact read confirms the full thread.
+The oversized fixture adds a 150,000-byte comment to the first issue. The other nine details arrive from the original list request. A separate [overflow preview](navigation-warming.md#preview-an-issue-when-its-discussion-is-too-large) supplies read-only fields for the skipped issue at the same initial watermark. Its discussion stays unknown and inspection still reports one missing detail until the exact read arrives.
 
 From the example directory, run the client-only benchmark against the real HTTP and SSE server. It serves an empty shell and clicks as soon as the list is usable. It does not wait for the bundle to finish.
 
@@ -229,6 +229,7 @@ const issueBundle = defineBundle({
   list: projectIssuesView,
   first: 10,
   detail: issueDetailView,
+  overflowPreview: { view: issueBodyView, maxBytes: 24 * 1024 },
   index: { view: projectIssueIndexView, maxRows: 500, maxBytes: 128 * 1024 },
   maxBytes: 256 * 1024,
   sameWatermark: true,

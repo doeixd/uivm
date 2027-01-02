@@ -144,6 +144,53 @@ it.each(["ok", "index ahead", "detail ahead", "wrong scope", "partial", "too man
   },
 );
 
+const bodyView = view("body", {
+  from: { issues }, params: { scope: param.string(), key: param.string() }, wireProjection: "minimal",
+  query: (q, t, p) => q.from({ i: t.issues })
+    .where(({ i }) => and(eq(i.project, p.scope), eq(i.id, p.key)))
+    .select(({ i }) => ({ id: i.id, project: i.project, body: i.body })),
+});
+
+it.each(["ok", "stale", "complete key", "wrong scope", "nonmember", "nested", "late", "full"])(
+  "admits only matching overflow roots on %s", async scenario => {
+    const definition = defineBundle({ list, detail, first: 2, sameWatermark: true,
+      overflowPreview: { view: bodyView, maxBytes: 4096 } });
+    const mem = createInMemoryTransport();
+    const sent: ClientMessage[] = [];
+    mem.server.onMessage(m => sent.push(m));
+    const onPart = vi.fn();
+    const binding = createBundleClient(definition, { onPart });
+    const client = createClient({ views: [list, detail, bodyView], transport: binding.wrap(mem.client) });
+    cleanup.push(() => client.dispose());
+    binding.bind(client);
+    client.mount(list, { params: { [definition.scope.key]: ["p"] } });
+    await mem.idle();
+    const request = sent.find(m => m.type === "subscribe");
+    if (request?.type !== "subscribe" || !request.bundle?.overflowPreview) throw Error("Expected preview offer");
+    const offer = request.bundle.overflowPreview;
+    const send = (cutId: string, rows: typeof a[], watermark = 5n, nested = false) =>
+      mem.server.send({ type: "frame", frame: { cutId, watermark,
+        deltas: rows.map(row => ({ path: nested ? [row.id, "comments", "n"] : [row.id],
+          weight: 1, value: AsyncResult.success(row) })) } });
+    send(request.cutId, [a, b]);
+    send(request.bundle.cutId, scenario === "full" ? [a, b] : [a]);
+    await mem.idle();
+    if (scenario === "late") binding.cancelPending();
+    const row = scenario === "complete key" ? a : scenario === "wrong scope" ? { ...b, project: "q" } :
+      scenario === "nonmember" ? { ...b, id: "z" } : b;
+    send(offer.cutId, [row], scenario === "stale" ? 4n : 5n, scenario === "nested");
+    await mem.idle();
+    expect(onPart).toHaveBeenCalledWith(expect.objectContaining({
+      part: "overflowPreview", state: scenario === "ok" ? "adopted" : scenario === "full" ? "unneeded" :
+        scenario === "late" ? "cancelled" : scenario === "stale" ? "watermark-mismatch" : "invalid",
+    }));
+    expect(onPart).toHaveBeenCalledTimes(2);
+    const read = client.coverage(detail, { [definition.detailScope.key]: ["p"], [definition.id.key]: ["b"] });
+    expect(read.editable).toBe(scenario === "full");
+    expect(binding.inspect("p", ["a", "b"]).missing).toEqual(scenario === "full" ? [] : ["b"]);
+  },
+);
+
 // Keep the real endpoint and live query graph. Delay only the first child reply.
 async function setup(supported = true) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

@@ -2,7 +2,7 @@ import { Query, type Collection } from "@tanstack/db";
 import { createLocalCollection, safeCleanupCollection } from "../collections.js";
 import { batchIdentity, projections } from "../projection-metadata.js";
 import { getTableMeta, type ViewDef } from "../query.js";
-import type { CutPlan, ParamSpec } from "../plan.js";
+import { computeWireProjectedColumns, type CutPlan, type ParamSpec } from "../plan.js";
 
 type View = ViewDef<any, any>;
 
@@ -12,10 +12,19 @@ type BundleIndex<I extends View> = {
   readonly maxBytes: number;
 };
 
-export interface BundleDefinition<L extends View = View, D extends View = View, P extends View = View, I extends View = View> {
+type OverflowPreview<V extends View> = {
+  readonly view: V;
+  readonly maxBytes: number;
+};
+
+export interface BundleDefinition<
+  L extends View = View, D extends View = View, P extends View = View,
+  I extends View = View, V extends View = View,
+> {
   readonly parent?: P;
   readonly parentId?: ParamSpec;
   readonly index?: BundleIndex<I> & { readonly scope: ParamSpec };
+  readonly overflowPreview?: OverflowPreview<V> & { readonly id: ParamSpec; readonly scope: ParamSpec };
   readonly sameWatermark?: boolean;
   readonly list: L;
   readonly detail: D;
@@ -76,18 +85,22 @@ function directIncludes(view: View) {
  * Declare a server-owned prefix over existing views. The list binds one scope
  * column. The detail binds that column and the root primary key. An optional
  * parent supplies the list scope from its own primary key. The optional
- * sibling index follows the same order without the page limit. Param names
+ * sibling index follows the same order without the page limit. An overflow
+ * preview can select direct detail fields at the same watermark. Param names
  * may differ between views. This checks query shape only, never authorization.
  */
-export function defineBundle<L extends View, D extends View, P extends View = View, I extends View = View>(options: {
+export function defineBundle<
+  L extends View, D extends View, P extends View = View, I extends View = View, V extends View = View,
+>(options: {
   readonly parent?: P;
   readonly index?: BundleIndex<I>;
+  readonly overflowPreview?: OverflowPreview<V>;
   readonly sameWatermark?: boolean;
   readonly list: L;
   readonly detail: D;
   readonly first?: number;
   readonly maxBytes?: number;
-}): BundleDefinition<L, D, P, I> {
+}): BundleDefinition<L, D, P, I, V> {
   const { parent, list, detail, first = 10, maxBytes = 128 * 1024 } = options;
   if (!Number.isSafeInteger(first) || first < 1 || first > 100 ||
       !Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new RangeError("Invalid bundle budget");
@@ -154,9 +167,45 @@ export function defineBundle<L extends View, D extends View, P extends View = Vi
     }
     index = Object.freeze({ view, scope: binding, maxRows, maxBytes: bytes });
   }
+
+  let overflowPreview;
+  if (options.overflowPreview !== undefined) {
+    const { view, maxBytes: bytes } = options.overflowPreview;
+    if (!options.sameWatermark) throw new TypeError("An overflow preview requires sameWatermark");
+    if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes >= maxBytes - (index?.maxBytes ?? 0)) {
+      throw new RangeError("Overflow preview budget must be positive and leave space after the index");
+    }
+    const plan = view.plan;
+    const projection = projections.get(plan);
+    const key = batchIdentity(plan);
+    const binding = plan.params.find(param => param !== key);
+    if (!projection || projection.root !== target.root ||
+        [list.name, detail.name, parent?.name, index?.view.name].includes(view.name) ||
+        plan.server.includes.length || plan.client.includes.length ||
+        !key || plan.params.length !== 2 || !binding || binding.key === key.key ||
+        binding.serverAlias !== plan.rootAlias || binding.serverColumn !== scope.serverColumn ||
+        projection.fields.get(key.serverColumn) !== key.serverColumn ||
+        projection.fields.get(binding.serverColumn) !== binding.serverColumn) {
+      throw new TypeError("Overflow preview requires a distinct, simple view keyed by the detail ID and scope");
+    }
+    for (const [field, column] of projection.fields) {
+      if (!column || target.fields.get(field) !== column) {
+        throw new TypeError("Overflow preview fields must be a direct subset of the detail projection");
+      }
+    }
+    // Minimal wire plans may still pull unselected columns used in ordering.
+    // Only the service's mandatory row version may accompany the selected fields.
+    const columns = computeWireProjectedColumns(view)?.[plan.root];
+    const selected = new Set(projection.fields.values());
+    if (!columns || columns.some(column => column !== projection.root.versionColumn && !selected.has(column))) {
+      throw new TypeError("Overflow preview requires minimal wire projection of the selected fields");
+    }
+    overflowPreview = Object.freeze({ view, maxBytes: bytes, id: key, scope: binding });
+  }
   const definition = {
     list, detail, first, maxBytes, scope, detailScope, id,
     ...(index && { index }),
+    ...(overflowPreview && { overflowPreview }),
     ...(options.sameWatermark && { sameWatermark: true }),
   };
   if (parent === undefined) return Object.freeze(definition);

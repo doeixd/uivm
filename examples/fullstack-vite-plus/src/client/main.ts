@@ -9,7 +9,7 @@ import { hydrate, type MountHandle } from "@doeixd/uivm/dom";
 import { setApiDelayAction, switchRoleAction } from "../shared/actions.js";
 import { pulseDb } from "../shared/tables.js";
 import { createReadTracer } from "@doeixd/uivm/devtools";
-import { issueDetailView, projectIssueDetailsView } from "../shared/views.js";
+import { issueDetailView, issueBodyView, projectIssueDetailsView } from "../shared/views.js";
 import { createPulseApp, type PulseAppOutlet } from "./App.js";
 import { createIssueWarmingCoordinator, projectListConfirmed, pulseScheduler } from "./issue-warming.js";
 import { pulseBrowserRouterDef, warmInitialBrowserSurfaces } from "./router-browser.js";
@@ -26,7 +26,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
   const browser = createBrowserClient(pulseDb, {
     ...(bundle && { wrapTransport: bundle.wrap }),
     router: pulseBrowserRouterDef,
-    views: [...pulseBrowserRouterDef.views, projectIssueDetailsView],
+    views: [...pulseBrowserRouterDef.views, projectIssueDetailsView, issueBodyView],
     sse: {
       fetch: createPulseControlFetch(fetch, (cut, params): boolean => {
         const read = client.coverage(issueDetailView, params);

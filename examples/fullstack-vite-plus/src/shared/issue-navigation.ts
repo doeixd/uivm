@@ -1,5 +1,5 @@
 import { defineListDetail, defineWarmPolicy, type PreviewOf } from "@doeixd/uivm/client";
-import { issueDetailView, projectIssueIndexView, projectIssuesView } from "./views.js";
+import { issueBodyView, issueDetailView, projectIssueIndexView, projectIssuesView } from "./views.js";
 
 // Only the dedicated comparison build reads these switches.
 const comparison = import.meta.env?.MODE === "benchmark" && typeof window !== "undefined"
@@ -35,6 +35,12 @@ export const issueNavigation = defineListDetail({
     retain: { ttlMs: 120_000 },
     list: { window: { settleMs: 280, chunkSize: 75, maxRows: 400 } },
   }),
+});
+
+// A parked overflow row can supply the full body while discussion membership
+// is still unknown. This relationship never schedules its own reads.
+export const issueBodyNavigation = defineListDetail({
+  ...common, list: issueBodyView, warm: false,
 });
 
 // The app shell supplies the available projects. Index rows supply all issue IDs.

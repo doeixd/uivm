@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, untrack } from "solid-js";
 import { defineSurface } from "@doeixd/uivm/client";
 import { bindHotkeys, createDraft, createTxState, effect, h, onCleanup, useHead } from "@doeixd/uivm/dom";
 import { routerLink } from "@doeixd/uivm/router";
-import { siblingNavigation, type IssuePreview } from "../../shared/issue-navigation.js";
+import { bundleEnabled, issueBodyNavigation, siblingNavigation, type IssuePreview } from "../../shared/issue-navigation.js";
 import { commentDraft, comments, filters, issues, pins, ui } from "../../shared/tables.js";
 import { filteredIssueIndexView, issueDetailView } from "../../shared/views.js";
 import {
@@ -173,12 +173,12 @@ function PropertiesRail(
 
 // On narrow screens the properties panel follows the thread. Reserve the
 // five-line description, a representative comment and the composer above it.
-function ThreadSkeleton() {
+function ThreadSkeleton(includeDescription = true) {
   const lines = () => ["92%", "78%", "61%"].map(width =>
     h.span({ class: "skel-box skel-detail-line", style: { width } }),
   );
   return [
-    h.div({ class: "detail-textarea detail-description skel-description" }, lines()),
+    ...(includeDescription ? [h.div({ class: "detail-textarea detail-description skel-description" }, lines())] : []),
     h.div({ class: "detail-divider" }),
     h.div(
       { class: "comments-section" },
@@ -242,13 +242,20 @@ export const IssueDetailPage = defineSurface(
     const pinnedProjectId = () =>
       props?.params?.projectId || req.services.router.params().projectId || "p-core";
 
+    const params = () => ({ projectId: pinnedProjectId(), issueId: pinnedIssueId() });
     const detail = req.services.client.resolveDetail(siblingNavigation, {
       target: req.views.detail,
       source: req.views.siblings.parent,
-      params: () => ({ projectId: pinnedProjectId(), issueId: pinnedIssueId() }),
+      params,
     });
-    onCleanup(() => detail.dispose());
-    const cachedSummary = () => detail.preview();
+    const body = bundleEnabled ? req.services.client.resolveDetail(issueBodyNavigation, {
+      target: req.views.detail, params,
+    }) : undefined;
+    onCleanup(() => { body?.dispose(); detail.dispose(); });
+    // Choose one confirmed source for the whole preview. The title, body and
+    // properties must change together if the parked row arrives or expires.
+    const cachedSummary = (): (IssuePreview & { description?: string }) | undefined =>
+      body?.preview() ?? detail.preview();
 
     useHead(() => {
       const cur = req.views.detail.first() ?? cachedSummary();
@@ -555,13 +562,27 @@ export const IssueDetailPage = defineSurface(
             readOnly: true,
             ref: (el) => attachTitleAutoSize(el, () => summary().title),
           }),
+          h.show(
+            () => summary().description !== undefined,
+            () => h.textarea({
+              class: "detail-textarea detail-description",
+              "aria-label": "Issue description",
+              rows: 5,
+              readOnly: true,
+              value: () => summary().description ?? "",
+            }),
+          ),
           h.div(
             {
               class: "detail-main detail-skeleton-delayed",
               "aria-hidden": "true",
               "data-issue-comments-loading": "true",
             },
-            ThreadSkeleton(),
+            h.show(
+              () => summary().description === undefined,
+              () => ThreadSkeleton(),
+              () => ThreadSkeleton(false),
+            ),
           ),
         ),
         PropertiesRail(summary),

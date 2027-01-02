@@ -24,7 +24,7 @@ import {
 } from "../shared/latency.js";
 import { pulseRouterDef } from "../shared/routes.js";
 import { pulseDb } from "../shared/tables.js";
-import { projectIssueDetailsView } from "../shared/views.js";
+import { issueBodyView, projectIssueDetailsView } from "../shared/views.js";
 import { createPulseApp, type PulseAppOutlet } from "./App.js";
 import { createIssueWarmingCoordinator, pulseScheduler } from "./issue-warming.js";
 import { pulseBrowserRouterDef, warmInitialBrowserSurfaces } from "./router-browser.js";
@@ -36,7 +36,7 @@ export function bootstrapStaticDemo(): void {
   const latency = createPulseLatency();
 
   const server = createServer({
-    views: [...pulseRouterDef.views, projectIssueDetailsView],
+    views: [...pulseRouterDef.views, projectIssueDetailsView, issueBodyView],
     bundles: [issueBundle],
     tables: pulseDb,
     initialData: {
@@ -83,7 +83,7 @@ export function bootstrapStaticDemo(): void {
   const bundle = createIssueBundleClient();
   const client = pulseDb.createClient({
     transport: bundle ? bundle.wrap(transport) : transport,
-    views: [...pulseBrowserRouterDef.views, projectIssueDetailsView],
+    views: [...pulseBrowserRouterDef.views, projectIssueDetailsView, issueBodyView],
     broadcast: `pulse:demo:local:${pulseClientId}`,
     scheduler: pulseScheduler,
   });

@@ -41,6 +41,8 @@ export type ClientMessage =
           readonly maxRows: number;
           readonly maxBytes: number;
         };
+        /** A separately authorized root projection for threads that cannot fit. */
+        readonly overflowPreview?: { readonly cutId: string; readonly view: string; readonly maxBytes: number };
         readonly sameWatermark?: boolean;
         readonly selected?: string | number;
         readonly first?: number;

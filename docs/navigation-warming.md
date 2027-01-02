@@ -102,11 +102,42 @@ With `sameWatermark: true`, each initial child frame must match the initial pare
 
 `onPart` reports a terminal outcome per offered cut, with no row data. Look for `adopted`, `invalid`, `failed`, `watermark-mismatch`, `cancelled` or `timeout`. A server that suppresses a frame, including an oversized or mismatched part, can appear as a timeout. Use `client.coverage` to check what remains live after adoption.
 
+### Preview an issue when its discussion is too large
+
+If one discussion would crowd out the rest of the page, a smaller keyed view can still deliver its title and description. [Pulse's body view](../examples/fullstack-vite-plus/src/shared/views.ts) selects direct fields with `wireProjection: "minimal"` and omits comments. Register it on both ends, then add it to the bundle.
+
+```ts
+const bundle = defineBundle({
+  list: projectIssuesView,
+  detail: issueDetailView,
+  sameWatermark: true,
+  overflowPreview: { view: issueBodyView, maxBytes: 24 * 1024 },
+})
+
+const bodyNavigation = defineListDetail({
+  list: issueBodyView,
+  detail: issueDetailView,
+  params: row => ({ projectId: row.projectId, issueId: row.id }),
+  preview: "auto",
+  warm: false,
+})
+
+const target = client.mount(issueDetailView, { params })
+const body = client.resolveDetail(bodyNavigation, { target, params: () => params })
+// Read these inside the UI's reactive scope. Dispose both handles on teardown.
+const description = () => body.field("description")
+const discussion = () => body.field("comments")
+```
+
+When the full group fits, no preview query runs. The binding reports `unneeded` for the reserved preview. On overflow the server sets aside the preview allowance **within** the detail budget, packs complete threads into the remainder and requests only the skipped, authorized root IDs. The preview must use the same table, scope, primary key and initial watermark. It must select a direct subset of the detail's root fields with no includes. Its own read policy also applies.
+
+Use one preview row for the entire read-only summary. An unavailable `comments` field means the discussion is unknown. Wait for the exact read before showing an empty state, enabling editing or posting a comment. If the preview also exceeds its budget, the ordinary detail read still works. See [Pulse's detail screen](../examples/fullstack-vite-plus/src/client/surfaces/IssueDetailPage.ts).
+
 ### Limits and fallback
 
 - **Supported shape.** The list and detail select directly from the same table and expose the primary key and scope column. The list has one scope parameter. Project the sort columns and end the order with the unique primary key. The detail binds that scope plus its primary key and may include direct, unwindowed children. See the [Pulse views](../examples/fullstack-vite-plus/src/shared/views.ts).
 - **Limits.** The default is ten detail rows and 128 KiB total for serialized initial child frames. The maximum detail count is 100. The lower of the client and server limits wins. The cap applies after executing the query and excludes subsequent live deltas.
-- **Large threads.** When the first frame exceeds the cap, the server considers each issue and all of its comments together. It tries the selected issue first if it belongs to the authorized prefix, then the remaining issues in page order. It skips any thread that cannot fit and starts at most one narrower subscription under the original session. The server checks the replacement frame again. If nothing fits or the replacement outgrows the limit, normal reads still work. This can cost one additional server query without an additional browser request.
+- **Large threads.** When the first frame exceeds the cap, the server considers each issue and all of its comments together. It tries the selected issue first if it belongs to the authorized prefix, then the remaining issues in page order. It skips any thread that cannot fit and starts at most one narrower subscription under the original session. The server checks the replacement frame again. If nothing fits or the replacement outgrows the limit, normal reads still work. This can cost one retry and, if configured, one preview query without another browser request.
 - **Ownership.** The parent and child are separate live reads on the same connection. The child runs under the parent's session and normal read scopes. Its first frame can be newer than the parent. Opening an issue still establishes an exact subscription. Inspect `client.coverage(issueDetailView, params)` to distinguish a confirmed batch hit from a preview.
 - **Fallback.** A server without a matching registration ignores the offer. Unconfirmed offers time out. Changing parent parameters or leaving before delivery cancels pending work. Call `pages.cancelPending()` on an explicit cache clear. Confirmed groups live in the bounded parked cache until eviction, reset or expiry. A click before delivery can still take a cold read.
 

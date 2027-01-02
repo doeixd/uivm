@@ -8,9 +8,9 @@ import { wrapTransport } from "./wrap.js";
 type Subscribe = Extract<ClientMessage, { type: "subscribe" }>;
 /** One terminal observation per offered branch. Excludes parameters and row data. */
 export interface BundlePartEvent {
-  readonly part: "page" | "detail" | "index";
+  readonly part: "page" | "detail" | "index" | "overflowPreview";
   readonly cutId: string;
-  readonly state: "adopted" | "cancelled" | "timeout" | "watermark-mismatch" | "invalid" | "failed";
+  readonly state: "adopted" | "unneeded" | "cancelled" | "timeout" | "watermark-mismatch" | "invalid" | "failed";
   readonly watermark?: bigint;
 }
 
@@ -18,6 +18,8 @@ type Pending = {
   parent: Subscribe;
   scope: string | number;
   indexId?: string;
+  previewId?: string;
+  completeKeys?: Set<string | number>;
   watermark?: bigint;
   remaining: number;
   pageId?: string;
@@ -40,7 +42,7 @@ export function createBundleClient(
     timeoutMs?: number;
   } = {},
 ) {
-  const { list, detail, index, scope, detailScope, id, first, maxBytes, sameWatermark } = definition;
+  const { list, detail, index, overflowPreview, scope, detailScope, id, first, maxBytes, sameWatermark } = definition;
   const { ttlMs = 120_000, timeoutMs = 10_000 } = options;
   for (const n of [ttlMs, timeoutMs]) {
     if (!Number.isSafeInteger(n) || n < 1 || n > 2147483647) throw new RangeError("Invalid bundle timing");
@@ -61,7 +63,8 @@ export function createBundleClient(
   function report(cutId: string, group: Pending, state: BundlePartEvent["state"], frame?: DeltaFrame) {
     const observe = options.onPart;
     if (!observe) return;
-    const part = cutId === group.pageId ? "page" : cutId === group.indexId ? "index" : "detail";
+    const part = cutId === group.pageId ? "page" : cutId === group.indexId ? "index" :
+      cutId === group.previewId ? "overflowPreview" : "detail";
     const watermark = frame?.watermark;
     queueMicrotask(() => {
       try { observe({ part, cutId, state, ...(watermark !== undefined && { watermark }) }); }
@@ -100,18 +103,26 @@ export function createBundleClient(
     group.pageKeys = keys;
     return { [scope.key]: [group.scope] };
   }
-  function paramsFor(frame: DeltaFrame, group: Pending) {
+  function paramsFor(frame: DeltaFrame, group: Pending, preview: boolean) {
     if (frame.hasMore || frame.paramEpoch || !frame.deltas.length) return;
     const keys = new Set<string | number>();
     for (const delta of frame.deltas) {
       if (delta.weight !== 1 || !AsyncResult.isSuccess(delta.value) || delta.value.waiting) return;
-      if (delta.path.length !== 1) continue;
+      if (delta.path.length !== 1) {
+        if (preview) return;
+        continue;
+      }
       const row = delta.value.value as Record<string, unknown>;
       const key = row?.[id.serverColumn];
       if ((typeof key !== "string" && typeof key !== "number") || String(key) !== delta.path[0] ||
           row[detailScope.serverColumn] !== group.scope || keys.has(key) || keys.size >= first ||
+          (preview && group.completeKeys?.has(key)) ||
           ((group.pageId || sameWatermark) && !group.pageKeys?.has(key))) return;
       keys.add(key);
+    }
+    if (preview) {
+      if (keys.size + (group.completeKeys?.size ?? 0) > first) return;
+      return { [overflowPreview!.id.key]: [...keys], [overflowPreview!.scope.key]: [group.scope] };
     }
     const includes = definition.detail.plan.server.includes;
     for (const delta of frame.deltas) {
@@ -122,6 +133,13 @@ export function createBundleClient(
       const parent = row?.[child.childColumn];
       if ((typeof parent !== "number" && typeof parent !== "string") ||
           !keys.has(parent) || String(parent) !== delta.path[0]) return;
+    }
+    if (group.previewId && pending.has(group.previewId)) {
+      group.completeKeys = keys;
+      if (keys.size === Math.min(first, group.pageKeys!.size)) {
+        take(group.previewId);
+        report(group.previewId, group, "unneeded");
+      }
     }
     if (keys.size) return { [id.key]: [...keys], [detailScope.key]: [group.scope] };
   }
@@ -176,17 +194,24 @@ export function createBundleClient(
             ? { cutId: "bundle:" + crypto.randomUUID(), view: index.view.name,
                 maxRows: index.maxRows, maxBytes: index.maxBytes }
             : undefined;
+          const previewOffer = overflowPreview && pending.size + slots + Number(!!indexOffer) < 4
+            ? { cutId: "bundle:" + crypto.randomUUID(), view: overflowPreview.view.name,
+                maxBytes: overflowPreview.maxBytes }
+            : undefined;
           const pageId = parentId ? "bundle:" + crypto.randomUUID() : undefined;
           const cutId = "bundle:" + crypto.randomUUID();
           const timer = setTimeout(() => clear(msg.cutId, "timeout"), timeoutMs);
-          const group: Pending = { parent: msg, scope: value, timer, remaining: slots + Number(!!indexOffer),
+          const group: Pending = { parent: msg, scope: value, timer, remaining: slots + Number(!!indexOffer) + Number(!!previewOffer),
+            ...(previewOffer && { previewId: previewOffer.cutId }),
             ...(pageId && { pageId }), ...(indexOffer && { indexId: indexOffer.cutId }) };
+          if (previewOffer) pending.set(previewOffer.cutId, group);
           if (indexOffer) pending.set(indexOffer.cutId, group);
           if (pageId) pending.set(pageId, group);
           pending.set(cutId, group);
           try {
             forward({ ...msg, bundle: { cutId, detail: detail.name, first, maxBytes,
               ...(sameWatermark && { sameWatermark }),
+              ...(previewOffer && { overflowPreview: previewOffer }),
               ...(indexOffer && { index: indexOffer }),
               ...(pageId && { page: { cutId: pageId, view: list.name } }),
               ...(selected === undefined ? {} : { selected }) } });
@@ -213,10 +238,11 @@ export function createBundleClient(
           }
           const isPage = frame.cutId === group.pageId;
           const isIndex = frame.cutId === group.indexId;
+          const isPreview = frame.cutId === group.previewId;
           const mismatch = sameWatermark && (group.watermark === undefined || group.watermark !== frame.watermark);
           const invalid = mismatch || (!isPage && group.pageId && !group.pageKeys);
           const params = invalid ? undefined : isPage || isIndex
-            ? pageParams(frame, group, isIndex) : paramsFor(frame, group);
+            ? pageParams(frame, group, isIndex) : paramsFor(frame, group, isPreview);
           if (!params || !client || disposed) {
             if (isPage || (group.pageId && !group.pageKeys)) clear(group.parent.cutId);
             return release(frame.cutId, group, mismatch ? "watermark-mismatch" : "invalid", frame);
@@ -227,7 +253,8 @@ export function createBundleClient(
           adopting = frame.cutId;
           let mounted;
           try {
-            mounted = client.mount(isPage ? list : isIndex ? index!.view : detail, { params, cutId: frame.cutId });
+            const view = isPage ? list : isIndex ? index!.view : isPreview ? overflowPreview!.view : detail;
+            mounted = client.mount(view, { params, cutId: frame.cutId });
           } catch {
             if (isPage) clear(group.parent.cutId);
             return release(frame.cutId, group, "failed", frame);

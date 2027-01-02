@@ -4100,10 +4100,14 @@ export function createServer(config: ServerConfig): IvmServer {
       const bundle = handoff?.bundle ?? (!msg.window && !msg.paramEpoch && !msg.projectionReuse && !msg.planFingerprint &&
         config.bundles && msg.bundle && matchBundle(config.bundles, viewsByName, view, msg.cutId, msg.bundle));
       const indexId = bundle && bundle.index ? handoff?.indexId ?? msg.bundle?.index?.cutId : undefined;
-      const reservation = bundle ? reserveBundle(
+      const overflow = branch?.part.kind === "detail" ? branch.part.preview : undefined;
+      const previewId = bundle && bundle.overflowPreview
+        ? handoff?.previewId ?? msg.bundle?.overflowPreview?.cutId : overflow?.cutId;
+      const reservation = bundle || overflow ? reserveBundle(
         bundleReservations, cutKey, childId ? makeCutKey(sourceTransport, ownerConnId, childId) : undefined,
         pageId ? makeCutKey(sourceTransport, ownerConnId, pageId) : undefined,
         indexId ? makeCutKey(sourceTransport, ownerConnId, indexId) : undefined,
+        previewId ? makeCutKey(sourceTransport, ownerConnId, previewId) : undefined,
         key => cuts.has(key) || pendingSubscribes.has(key),
       ) : undefined;
       const releaseBundle = reservation?.release;
@@ -4200,8 +4204,8 @@ export function createServer(config: ServerConfig): IvmServer {
           let parentFrame: DeltaFrame | undefined;
           let remaining = bundle ? bundle.maxBytes : 0;
           transformInitial = frame => {
-            if (branch) remaining = checkBundleFrame(frame, branch, cleanParams);
-            if (reservation) parentFrame = frame;
+            if (branch) remaining = checkBundleFrame(frame, branch, cleanParams, reservation?.hasPreview());
+            if (reservation && bundle) parentFrame = frame;
             return frame;
           };
           onSent = delivered => {
@@ -4217,6 +4221,7 @@ export function createServer(config: ServerConfig): IvmServer {
                 }, { ...proof, maxBytes: remaining, part: {
                   kind: "page", bundle,
                   ...(next.detail && childId && { childId }),
+                  ...(next.detail && next.preview && previewId && { previewId }),
                   ...(next.index && indexId && { indexId }),
                   ...(selected !== undefined && { selected }),
                 } });
@@ -4229,7 +4234,12 @@ export function createServer(config: ServerConfig): IvmServer {
                   if (params && next.detail && childId && remaining > 0) subscribe({
                     type: "subscribe", cutId: childId, view: bundle.detail.name,
                     params, priority: "background",
-                  }, { ...proof, maxBytes: remaining, part: { kind: "detail", memberKey: bundle.id.key } });
+                  }, { ...proof, maxBytes: remaining, part: {
+                    kind: "detail", memberKey: bundle.id.key,
+                    ...(next.preview && previewId && bundle.overflowPreview && {
+                      preview: { ...bundle.overflowPreview, cutId: previewId, scopeValue: params[bundle.detailScope.key]![0] },
+                    }),
+                  } });
                 });
                 if (params && allowance && indexRequested && index && indexId) subscribe({
                   type: "subscribe", cutId: indexId, view: index.view.name, priority: "background",
@@ -4340,6 +4350,11 @@ export function createServer(config: ServerConfig): IvmServer {
           view: view.name,
           params: cleanParams,
         });
+        if (cuts.get(cutKey) !== sessionCut) {
+          releaseBundle?.();
+          releasePermit();
+          return;
+        }
         ensureSubsetLoaded(plan, cleanParams);
         sessionCut.start(cleanParams, incomingEpoch, {
           priority: effectivePriority,
@@ -4352,7 +4367,7 @@ export function createServer(config: ServerConfig): IvmServer {
         try {
           executeSubscribe(release, rank);
         } catch (error) {
-          releaseBundle?.();
+          const next = reservation?.take();
           release();
           cuts.get(cutKey)?.dispose();
           cuts.delete(cutKey);
@@ -4362,10 +4377,17 @@ export function createServer(config: ServerConfig): IvmServer {
           // Re-enter ordinary admission and scope checks. Omitting memberKey
           // makes this the last attempt even if the rows grew while queued.
           const memberKey = branch.part.kind === "detail" && branch.part.memberKey;
-          if (memberKey && error instanceof BundleOverflow && error.members.length &&
-              !closed && !target?.scope?.closed) {
-            subscribe({ ...msg, params: { ...msg.params, [memberKey]: error.members } },
-              { ...branch, part: { kind: "detail" } });
+          if (memberKey && error instanceof BundleOverflow && !closed && !target?.scope?.closed) {
+            const retry = () => {
+              if (error.members.length) subscribe({ ...msg, params: { ...msg.params, [memberKey]: error.members } },
+                { ...branch, maxBytes: branch.maxBytes - error.allowance, part: { kind: "detail" } });
+            };
+            if (overflow && next?.preview && error.skipped.length) {
+              if (next.beforePreview(retry)) subscribe({
+                type: "subscribe", priority: "background", cutId: overflow.cutId, view: overflow.view.name,
+                params: { [overflow.scope.key]: [overflow.scopeValue], [overflow.id.key]: error.skipped },
+              }, { ...branch, maxBytes: error.allowance, part: { kind: "preview", preview: overflow } });
+            } else retry();
           }
           scheduleSubsetEviction();
         }

@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { and, eq, param, table } from "../src/query.js";
+import { and, eq, param, table, upper } from "../src/query.js";
 import { fragment, includeFragment } from "../src/fragment.js";
 import { view } from "../src/view-builder.js";
 import { defineBundle } from "../src/pipeline/define-bundle.js";
@@ -29,6 +29,83 @@ function withComments(limit?: number) {
   });
 }
 const detail = withComments();
+
+describe("overflow previews", () => {
+  function preview(mode = "valid") {
+    const source = mode === "other" ? table<Issue>("issues") : issues;
+    return view("preview", {
+      from: { source }, params: { group: param.string(), selected: param.string() },
+      wireProjection: mode === "full" ? "full" : "minimal",
+      query: (q, t, p) => {
+        const rows = q.from({ item: t.source })
+          .where(({ item }) => mode === "unkeyed" ? eq(item.projectId, p.group) :
+            and(eq(item.id, mode === "reuse" ? p.group : p.selected),
+              eq(mode === "scope" ? item.title : item.projectId, p.group)))
+          .select(({ item }) => ({
+            id: mode === "key" ? item.title : item.id,
+            projectId: mode === "remap" ? item.title : item.projectId,
+            title: mode === "computed" ? upper(item.title) : mode === "column" ? item.createdAt : item.title,
+            ...(mode === "extra" ? { another: item.createdAt } : {}),
+          }));
+        if (mode === "limit") return rows.limit(1);
+        if (mode === "hidden") return rows.orderBy(({ item }) => item.createdAt);
+        return rows;
+      },
+    });
+  }
+  const overflowPreview = { view: preview(), maxBytes: 64 };
+  const options = { list, detail, sameWatermark: true, overflowPreview };
+
+  it("preserves the preview type and maps both route bindings by column", () => {
+    const bundle = defineBundle(options);
+    expectTypeOf(bundle.overflowPreview!.view).toEqualTypeOf<typeof overflowPreview.view>();
+    expect(bundle.overflowPreview?.view).toBe(overflowPreview.view);
+    expect(bundle.overflowPreview?.maxBytes).toBe(64);
+    expect(bundle.overflowPreview?.id).toMatchObject({ column: "selected", serverColumn: "id" });
+    expect(bundle.overflowPreview?.scope).toMatchObject({ column: "group", serverColumn: "projectId" });
+    expect(Object.isFrozen(bundle.overflowPreview)).toBe(true);
+    expect(defineBundle({ list, detail })).not.toHaveProperty("overflowPreview");
+  });
+
+  it("requires a shared watermark and a strict sub-budget after the index", () => {
+    for (const sameWatermark of [undefined, false]) {
+      expect(() => defineBundle({ ...options, sameWatermark })).toThrow(/sameWatermark/);
+    }
+    const siblings = view("siblings", {
+      from: { issues }, params: { projectId: param.string() },
+      query: (q, t, p) => q.from({ i: t.issues }).where(({ i }) => eq(i.projectId, p.projectId))
+        .select(({ i }) => header.select(q, i, t)).orderBy(({ i }) => i.createdAt, "desc").orderBy(({ i }) => i.id),
+    });
+    const index = { view: siblings, maxRows: 10, maxBytes: 36 };
+    expect(defineBundle({ ...options, index, maxBytes: 101 }).overflowPreview?.maxBytes).toBe(64);
+    expect(() => defineBundle({ ...options, index, maxBytes: 100 })).toThrow(RangeError);
+    expect(() => defineBundle({ ...options, index, maxBytes: 99 })).toThrow(RangeError);
+    for (const maxBytes of [0, -1, NaN, 1.5, Infinity, 128 * 1024]) {
+      expect(() => defineBundle({ ...options, overflowPreview: { ...overflowPreview, maxBytes } })).toThrow(RangeError);
+    }
+    expect(() => defineBundle({ ...options, index, overflowPreview: {
+      ...overflowPreview, view: { ...overflowPreview.view, name: index.view.name },
+    } })).toThrow(/distinct/);
+  });
+
+  it("refuses incorrect bindings, includes, limits and name collisions", () => {
+    for (const mode of ["other", "key", "scope", "reuse", "unkeyed", "remap", "limit"]) {
+      expect(() => defineBundle({ ...options, overflowPreview: { view: preview(mode), maxBytes: 1 } }), mode)
+        .toThrow(/keyed/);
+    }
+    for (const candidate of [{ ...detail, name: "nested" }, { ...overflowPreview.view, name: list.name },
+      { ...overflowPreview.view, name: detail.name }]) {
+      expect(() => defineBundle({ ...options, overflowPreview: { view: candidate, maxBytes: 1 } })).toThrow(/distinct/);
+    }
+  });
+
+  it("requires direct detail columns in both selection and wire projection", () => {
+    for (const mode of ["computed", "column", "extra", "full", "hidden"]) {
+      expect(() => defineBundle({ ...options, overflowPreview: { view: preview(mode), maxBytes: 1 } }), mode)
+        .toThrow(/direct subset|minimal wire/);
+    }
+  });
+});
 
 describe("optional sibling index", () => {
   function sibling(mode = "valid") {
