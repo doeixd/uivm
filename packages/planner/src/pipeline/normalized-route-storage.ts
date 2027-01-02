@@ -1,3 +1,4 @@
+import { canonical } from "./route-json.js";
 import type { RouteRecord, RouteRow, RouteRowKey, RouteStorage, RouteStorageChange } from "../route-storage.js";
 
 type Manifest = { route: string; record: RouteRecord; size: number };
@@ -10,22 +11,6 @@ function request<T>(req: IDBRequest<T>) {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
-}
-
-// Compare whole projections. A changed field, a missing field or a different
-// child order needs a separate version. Never merge columns across queries.
-function canonical(row: RouteRow["value"]) {
-  function normalize(value: unknown): unknown {
-    if (value === null || typeof value === "string" || typeof value === "boolean" ||
-        (typeof value === "number" && Number.isFinite(value))) return value;
-    if (Array.isArray(value)) return Array.from(value, normalize);
-    if (typeof value !== "object" ||
-        (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null))
-      throw new TypeError("Expected JSON route data");
-    return Object.fromEntries(Object.keys(value).sort().map(key =>
-      [key, normalize((value as Record<string, unknown>)[key])]));
-  }
-  return JSON.stringify(normalize(row));
 }
 
 function openStore(name: string) {

@@ -1,6 +1,8 @@
 import { defineBundle } from "@doeixd/uivm/pipeline";
 import { activeProjectView, issueBodyView, issueDetailView, projectIssueIndexView, projectIssuesView } from "./views.js";
 
+export const resumableViews = [projectIssuesView.name, projectIssueIndexView.name];
+
 export const issueBundle = defineBundle({
   parent: activeProjectView,
   list: projectIssuesView,

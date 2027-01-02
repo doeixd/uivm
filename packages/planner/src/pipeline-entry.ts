@@ -1,3 +1,5 @@
+export { createRouteResumeClient } from "./pipeline/route-resume-client.js";
+export { createRouteResumeServer } from "./pipeline/route-resume-server.js";
 export { normalizedIndexedDBRouteStorage } from "./pipeline/normalized-route-storage.js";
 export * from "./pipeline/intent-queue.js";
 export * from "./pipeline/authorized-prefix.js";

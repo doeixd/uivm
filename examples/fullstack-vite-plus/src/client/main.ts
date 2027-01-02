@@ -1,4 +1,6 @@
 import { renderedPrefix, warmPagePrefix } from "./page-prefix.js";
+import { createRouteResumeClient } from "@doeixd/uivm/pipeline";
+import { resumableViews } from "../shared/issue-bundle.js";
 import { createIssueBundleClient } from "./issue-bundle.js";
 import { prefixEnabled } from "../shared/issue-navigation.js";
 import { createPulseControlFetch } from "./control-fetch.js";
@@ -23,8 +25,21 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
 
   // One-call browser bootstrap: SSE + persistent offline queue + BroadcastChannel + SSR hydration + router!
   const bundle = createIssueBundleClient();
+  const resumes: { view: string; reused: number; received: number }[] = [];
+  const resume = createRouteResumeClient({
+    views: resumableViews,
+    // Only the conditional subscription waits. Render cached rows and start
+    // the other requests while the disk read finishes.
+    waitForRestoreMs: (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming)?.type === "reload" ? 180 : 0,
+    ...(import.meta.env.MODE === "benchmark" && {
+      onResume: (view: string, reused: number, received: number) => resumes.push({ view, reused, received }),
+    }),
+  });
   const browser = createBrowserClient(pulseDb, {
-    ...(bundle && { wrapTransport: bundle.wrap }),
+    wrapTransport(transport) {
+      const wire = resume.wrap(transport);
+      return bundle ? bundle.wrap(wire) : wire;
+    },
     router: pulseBrowserRouterDef,
     views: [...pulseBrowserRouterDef.views, projectIssueDetailsView, issueBodyView, issueDiscussionView],
     sse: {
@@ -47,7 +62,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
   const { client, router, ssrExtra, setOnline } = browser;
   bundle?.bind(client);
   // Only public reads. Keep viewer-specific state and optimistic writes out.
-  const reload = bindPulseCache(client, pulseClientId, !browser.ssr);
+  const reload = bindPulseCache(client, pulseClientId, !browser.ssr, undefined, resume);
   const warming = createIssueWarmingCoordinator(client, router, bundle);
   if (bundle) warming.attach({ clear: bundle.cancelPending, dispose: bundle.cancelPending });
 
@@ -170,6 +185,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
         pulseTrace: (issueId: string) => traces.begin(issueDetailView, {
           projectId: router.current().params.projectId!, issueId,
         }),
+        pulseResumes: () => resumes.slice(),
         pulseLastTrace: () => traces.snapshot().at(-1),
         pulseCuts: () => client.activeCuts(),
         // Snapshot before navigating from Settings. Keep keys and row data

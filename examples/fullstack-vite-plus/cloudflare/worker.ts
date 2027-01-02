@@ -30,7 +30,8 @@ import {
 import { pulseRouterDef } from "../src/shared/routes.js";
 import { comments, issues, pulseDb } from "../src/shared/tables.js";
 import { issueBodyView, issueDiscussionView, projectIssueDetailsView } from "../src/shared/views.js";
-import { issueBundle } from "../src/shared/issue-bundle.js";
+import { createRouteResumeServer } from "@doeixd/uivm/pipeline";
+import { issueBundle, resumableViews } from "../src/shared/issue-bundle.js";
 
 export type DemoRole = "admin" | "member";
 
@@ -153,6 +154,7 @@ export class PulseRoom {
     this.server = createServer({
       views: [...pulseRouterDef.views, projectIssueDetailsView, issueBodyView, issueDiscussionView],
       bundles: [issueBundle],
+      routeResume: createRouteResumeServer({ views: resumableViews }),
       tables: pulseDb,
       persistence: { persist: (ops) => persistence.persist(ops) },
       initialData,

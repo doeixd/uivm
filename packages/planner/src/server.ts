@@ -232,6 +232,10 @@ export interface ServerConfig {
   readonly compiledPlans?: CompiledPlanBundle;
   /** Opt in to validated first-frame projection reuse on unscoped, dynamic cuts. */
   readonly projectionReuse?: ProjectionReuse;
+  /** Optional first-frame compression after authorization and bundle planning. */
+  readonly routeResume?: {
+    compress(view: string, paramsKey: string, offer: string, frame: DeltaFrame): DeltaFrame;
+  };
   /** Optional zero-overhead observability / DevTools hook. */
   readonly onEvent?: (event: ServerDevEvent) => void;
 }
@@ -4354,6 +4358,19 @@ export function createServer(config: ServerConfig): IvmServer {
           releaseBundle?.();
           releasePermit();
           return;
+        }
+        // Bundle branches must be planned against the complete authorized
+        // frame. Only the final transport payload can omit unchanged rows.
+        const resume = config.routeResume;
+        const offer = msg.routeResume;
+        if (resume && typeof offer === "string" && !hasScope && !branch && !incomingEpoch &&
+            !windowSpec && !useCompiled && !clientFp && !hint) {
+          const prepare = transformInitial;
+          transformInitial = frame => {
+            const full = prepare?.(frame) ?? frame;
+            try { return resume.compress(view.name, canonicalParamsKey(cleanParams), offer, full); }
+            catch { return full; }
+          };
         }
         ensureSubsetLoaded(plan, cleanParams);
         sessionCut.start(cleanParams, incomingEpoch, {

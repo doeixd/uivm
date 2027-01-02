@@ -263,7 +263,9 @@ Run `npm run bench:reload` in the example to compare cold and same-tab reload pa
 
 The [normalized adapter](route-persistence.md#sharing-identical-rows-between-queries) commits confirmed rows, query references, deletions and metadata atomically. Pulse keeps this opt-in. Each initial screen shared only one 231-byte row in the cold reload benchmark. The benchmark reports JSON payload savings before reference and index overhead. Node and Cloudflare apply simulated latency to data requests while allowing pure priority and unsubscribe batches to release their HTTP connections immediately.
 
-Next, persist revision checkpoints alongside changes and tombstones. Negotiate resume with server reauthorization and gap-free replay. Fall back to a full snapshot on missing history or failed validation. Test quota exhaustion, two tabs, crashes, deletions, offline reload and late storage completion. Measure restore time and bytes separately.
+[Conditional snapshots](route-persistence.md#sending-fewer-rows-on-reload) now cover the public issue list and sibling index. Each checkpoint derives from the committed rows, so an edit and its checkpoint cannot commit separately. The server runs the authorized query, sends changed rows and identifies retained members in current order. Missing members are removed during snapshot reconciliation. A missing checkpoint falls back to a full frame. A pending disk read can hold those two subscriptions for up to 180 ms on reload. Rendering, other reads and cold navigation continue independently.
+
+`bench:reload` records UTF-8 bytes from the first matching SSE event and verifies live confirmation after the preview. This measures one subscription, excluding HTTP headers and other frames. Remaining work includes durable change history, replay across server restarts and support for scoped and nested reads. The current protocol reconciles final state without replaying intermediate events.
 
 ## Phase 4C. Evaluate workspace synchronization
 

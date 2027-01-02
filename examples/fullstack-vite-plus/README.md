@@ -92,7 +92,9 @@ The server sends an initial result and subsequent changes over Server-Sent Event
 
 ### Compare navigation policies in Chrome
 
-Run `npm run bench:reload` with Chrome installed to compare cold loads and same-tab refreshes under a 2 s delay. It disables SSR and checks the issue list and an issue with comments, then repeats with normalized storage and with IndexedDB disabled. Set `VITE_NORMALIZED_ROUTES=true` to try sharing identical rows across queries in a regular build. The default adapter keeps separate rows because these first screens have little overlap.
+Run `npm run bench:reload` with Chrome installed to compare cold loads and same-tab refreshes under a 2 s delay. It disables SSR and checks the issue list and an issue with comments, then repeats with normalized storage and with IndexedDB disabled. The benchmark also compares the first SSE payloads for the list and sibling index. With [conditional snapshots](../../docs/route-persistence.md#sending-fewer-rows-on-reload), the server confirms which rows to keep and sends values only for new or changed rows. A server restart or expired checkpoint can still require a full snapshot.
+
+Set `VITE_NORMALIZED_ROUTES=true` to try sharing identical rows across queries in a regular build. The default adapter keeps separate rows because these first screens have little overlap.
 
 From this example directory, run `npx playwright install chromium` once and then `npm run bench:navigation`. The [benchmark](bench-navigation.mjs) builds a separate production bundle, starts a loopback server with in-memory SQLite and rotates through four modes with a fresh browser context for each run. `off` disables both list/detail policies, `reuse` enables previews, `warm` enables intent-based preloading and `both` uses the normal Pulse policy. Route code prefetch remains enabled throughout.
 

@@ -56,6 +56,7 @@ export const SubscribeMessageSchema = Schema.Struct({
   params: ParamsSchema,
   paramEpoch: Schema.optionalKey(FiniteNumberSchema),
   planFingerprint: Schema.optionalKey(Schema.String),
+  routeResume: Schema.optionalKey(Schema.String),
   priority: Schema.optionalKey(PrioritySchema),
   clientId: Schema.optionalKey(Schema.String),
   window: Schema.optionalKey(SubscribeWindowSchema),

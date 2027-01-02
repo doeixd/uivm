@@ -28,6 +28,8 @@ export type ClientMessage =
       readonly params: Record<string, readonly unknown[]>;
       readonly paramEpoch?: number;
       readonly planFingerprint?: string;
+      /** Empty to register the initial frame, otherwise an exact route checkpoint. */
+      readonly routeResume?: string;
       /** Optional server-registered detail prefix. Peers may ignore the offer. */
       readonly bundle?: {
         readonly cutId: string;

@@ -18,14 +18,14 @@ const shell = readFileSync(resolve(staticDir, "index.html"), "utf8");
 
 // Wait for a committed record for this exact view, not just database creation.
 // This runs only before reload and never adds time to the measured preview.
-async function stored({ storage, view, issueId }) {
-  const matches = ({ record, rows }) => record.view === view &&
+async function stored({ storage, view, resumeView, issueId }) {
+  const matches = ({ record, rows }, name) => record.view === name &&
     rows.some(row => row.table === "issues" && row.value.id === issueId);
   const encoder = new TextEncoder();
   const bytes = entry => encoder.encode(JSON.stringify(entry)).length;
   function measure(entries, physical) {
-    const target = entries.find(matches);
-    if (!target) return false;
+    const target = entries.find(entry => matches(entry, view));
+    if (!target || !entries.some(entry => matches(entry, resumeView))) return false;
     const logical = entries.flatMap(entry => entry.rows);
     // Compare UTF-8 row payloads on both sides. Reference keys, metadata
     // and IndexedDB engine overhead are outside this comparison.
@@ -79,13 +79,53 @@ async function stored({ storage, view, issueId }) {
   } finally { db.close(); }
 }
 
+// Match each foreground control to its first SSE payload. Scope by document
+// and stream because a reload can reuse cut IDs while the old stream drains.
+async function observeFrames(page, view) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Network.enable");
+  const visits = [];
+  let current;
+  cdp.on("Network.requestWillBeSent", ({ requestId, type, request }) => {
+    if (type === "Document") {
+      current = {};
+      visits.push(current);
+    }
+    if (!current) return;
+    const path = new URL(request.url).pathname;
+    if (type === "EventSource" && path === "/api/uivm/events") current.stream = requestId;
+    if (current.cut || !request.postData || path !== "/api/uivm/control") return;
+    const messages = [JSON.parse(request.postData)].flat();
+    const subscription = messages.find(m => m.type === "subscribe" && m.view === view &&
+      m.priority !== "background" && m.priority !== "idle" &&
+      Object.values(m.params).some(values => values.length === 1 && values[0] === issue.projectId));
+    if (subscription) current.cut = subscription.cutId;
+  });
+  cdp.on("Network.eventSourceMessageReceived", ({ requestId, data }) => {
+    if (!current?.cut || current.bytes || current.stream !== requestId) return;
+    const message = JSON.parse(data);
+    if (message.type === "frame" && message.frame.cutId === current.cut) {
+      // UTF-8 payload as delivered, before application decoding. Excludes
+      // HTTP headers, SSE delimiters and other subscriptions on the stream.
+      current.bytes = Buffer.byteLength(data);
+    }
+  });
+  return () => {
+    const [cold, reload] = visits;
+    assert.ok(cold?.bytes && reload?.bytes, `Missing first-frame SSE data for ${view}`);
+    return { coldFrameBytes: cold.bytes, reloadFrameBytes: reload.bytes };
+  };
+}
+
 async function sample(browser, url, storage, detail) {
   const page = await browser.newPage();
   const view = detail ? "issueDetail" : "projectIssues";
+  const resumeView = detail ? "projectIssueIndex" : "projectIssues";
   let error;
   page.on("pageerror", e => { error ??= e; });
   try {
     page.setDefaultTimeout(12000);
+    const transfer = await observeFrames(page, resumeView);
     await page.addInitScript(({ storage, detail, issue, comments }) => {
       sessionStorage.setItem("pulse:comparison", "bundle");
       if (storage === "normalized") sessionStorage.setItem("pulse:normalized", "true");
@@ -122,7 +162,7 @@ async function sample(browser, url, storage, detail) {
     // truthy even when the backing store still has no matching record.
     const deadline = Date.now() + 12_000;
     let snapshot;
-    while (!(snapshot = await page.evaluate(stored, { storage, view, issueId: issue.id }))) {
+    while (!(snapshot = await page.evaluate(stored, { storage, view, resumeView, issueId: issue.id }))) {
       assert.ok(Date.now() < deadline, "Route data was never committed");
       await page.waitForTimeout(100);
     }
@@ -146,6 +186,13 @@ async function sample(browser, url, storage, detail) {
     assert.ok(timings.requestStartMs < delay / 2, "Reload queued behind delayed control requests");
     assert.ok(reloadMs < delay, `Reload waited for the server (${reloadMs} ms)`);
     await confirmed();
+    const resumed = await page.waitForFunction(name => window.pulseResumes().find(r => r.view === name),
+      resumeView, { timeout: 4000 });
+    const { reused, received } = await resumed.jsonValue();
+    const { coldFrameBytes, reloadFrameBytes } = transfer();
+    console.log({ storage, resumeView, reused, received, coldFrameBytes, reloadFrameBytes });
+    assert.ok(reused > 0, `No confirmed rows reused for ${resumeView}`);
+    assert.ok(reloadFrameBytes < coldFrameBytes, `No first-frame payload reduction for ${resumeView}`);
     if (error) throw error;
   } catch (cause) {
     throw Error(`${storage} ${view} reload failed`, { cause: error ?? cause });

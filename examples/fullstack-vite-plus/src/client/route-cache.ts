@@ -1,5 +1,5 @@
 import type { IvmClient } from "@doeixd/uivm/client";
-import { normalizedIndexedDBRouteStorage } from "@doeixd/uivm/pipeline";
+import { type createRouteResumeClient, normalizedIndexedDBRouteStorage } from "@doeixd/uivm/pipeline";
 import {
   indexedDBRouteStorage, memoryRouteStorage, persistRouteDeltas,
   type RouteStorage, type StoredRoute,
@@ -37,7 +37,8 @@ function sessionRoutes(key: string): RouteStorage {
 export function bindPulseCache(client: IvmClient, tab: string, restore: boolean,
   primary = import.meta.env.VITE_NORMALIZED_ROUTES === "true" ||
     (import.meta.env.MODE === "benchmark" && sessionStorage.getItem("pulse:normalized") === "true")
-    ? normalizedIndexedDBRouteStorage("pulse-route-data-v3") : indexedDBRouteStorage()) {
+    ? normalizedIndexedDBRouteStorage("pulse-route-data-v3") : indexedDBRouteStorage(),
+  resume?: ReturnType<typeof createRouteResumeClient>) {
   // The demo role controls deletes only. Bump this scope if read permissions change.
   const key = `pulse:reload:v2:public:${tab}`;
   let fallback = false;
@@ -46,13 +47,15 @@ export function bindPulseCache(client: IvmClient, tab: string, restore: boolean,
   const off = client.subscribeEvents(event => {
     if (event.type === "session:reset") {
       stopped = true;
+      resume?.clear();
       off();
     }
   });
   function bind() {
+    const storage = fallback ? sessionRoutes(key) : primary;
     return persistRouteDeltas(client, {
       key, scope: JSON.stringify(["pulse", tab, "public"]), version: 2,
-      adapter: fallback ? sessionRoutes(key) : primary,
+      adapter: restore && resume ? resume.storage(storage) : storage,
       views: ["allProjects", "activeProject", "projectStats", "projectIssues",
         "issueCommentCounts", "projectIssueIndex", "issueDetail", "issueBody", "issueDiscussion"],
       includeWarm: true, restore, ttlMs: 86_400_000,

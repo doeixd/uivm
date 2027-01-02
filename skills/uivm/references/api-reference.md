@@ -24,7 +24,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
 | [@doeixd/uivm/warming](#doeixduivmwarming) | 6 | Route-aware warming and scoped batches of detail queries |
 | [@doeixd/uivm/persistence](#doeixduivmpersistence) | 18 | Collection mirrors, route snapshots, and incremental memory and IndexedDB adapters |
-| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 45 | Shared route storage, live bundles, transport observers, latency simulation, and offline behavior |
+| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 47 | Route checkpoints, shared storage, live bundles, transport observers, latency simulation, and offline behavior |
 | [@doeixd/uivm/protocol](#doeixduivmprotocol) | 60 | Packet types, message schemas, validation, and decoding |
 | [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
 | [@doeixd/uivm/transports](#doeixduivmtransports) | 41 | SSE, WebSocket, and MessagePort clients |
@@ -2115,6 +2115,8 @@ Transport observers, latency simulation, and offline behavior.
 | `delayControl` | **Function** | `ControlMiddleware` adapter scheduling decoded SSE control POST requests through a |
 | `delayTransport` | **Function** | Client-to-server send delay stage backed by a `LatencyController`. |
 | `observeTransport` | **Function** | Observe traffic through a transport wrapper. |
+| `createRouteResumeClient` | **function** | Pair `wrap(transport)` with `storage(adapter)` on one client. Offer exact cached rows for eligible subscriptions. Clear on session changes. |
+| `createRouteResumeServer` | **function** | Pass to `createServer({ routeResume })` to compare authorized root snapshots with bounded checkpoint history. |
 | `normalizedIndexedDBRouteStorage` | **function** · `(name?: string) => RouteStorage` | Store identical JSON projections once per namespace, with atomic query membership and reference counts. Use a dedicated database name. |
 | `offline` | **Function** | Add offline queuing to a transport pipeline. |
 | `pipeTransport` | **Function** | Compose transport middleware in order. |
