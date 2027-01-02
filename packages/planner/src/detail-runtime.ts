@@ -31,6 +31,8 @@ export interface ResolvedDetail<N extends Navigation> {
   preview(): PreviewOf<N> | undefined;
   value(): DetailRow<N> | undefined;
   ready(): boolean;
+  /** Reissue a failed exact read with a fresh epoch. Never replays a write. */
+  retry(): boolean;
   coverage(): DetailCoverage;
   field<K extends keyof DetailRow<N>>(key: K):
     | { readonly available: false }
@@ -44,6 +46,7 @@ export type AutoDetail<D extends AnyView> = ListDetailDef<AnyView, D, Partial<Vi
 export interface DetailMount extends MountedView<any> {
   readonly rootMeta: { readonly name: string };
   detailPhysical(): DetailMount;
+  resubscribe(): void;
   detailPhase(): "waiting" | "confirmed" | "failed" | "disposed";
   detailEntry(key: string): Entry<any, unknown> | undefined;
 }
@@ -200,7 +203,7 @@ export class DetailIndex {
   /** Never evaluate accessors from the inspector or retain rows/route params. */
   inspect() {
     return {
-      resolvers: Array.from(this.#resolvers, ({ view, coverage }) => ({ view, coverage })),
+      resolvers: Array.from(this.#resolvers, item => ({ ...item })),
       bindings: Array.from(this.#bindings, binding => binding.inspect()),
     };
   }
@@ -316,9 +319,9 @@ export class DetailIndex {
           }
         }
         for (const hold of this.#holds) {
-          if (hold.detail !== view || hold.key !== (def ?? inferListDetail(hold.source.view, view))?.projection.key(params)) continue;
+          if (hold.detail !== view) continue;
           const relation = def?.list === hold.source.view ? def : inferListDetail(hold.source.view, view);
-          if (!relation) continue;
+          if (!relation || hold.key !== relation.projection.key(params)) continue;
           const result = trySource(hold.source, relation);
           if (result) return result;
         }
@@ -326,8 +329,7 @@ export class DetailIndex {
       return { coverage: { state: "validating", fields: [], reason: reason ?? "no-coverage" } };
     };
     const observed = { view: view.name, coverage: { state: "absent", fields: [] } as DetailCoverage };
-    const resolvers = this.#resolvers;
-    resolvers.add(observed);
+    this.#resolvers.add(observed);
     const snapshot = () => {
       const result = compute();
       observed.coverage = result.coverage;
@@ -340,15 +342,20 @@ export class DetailIndex {
       value: () => snapshot().value,
       ready: () => snapshot().coverage.state === "ready",
       coverage: () => snapshot().coverage,
+      retry: () => {
+        if (snapshot().coverage.reason !== "target-failed") return false;
+        this.#owned(options.target, view)!.detailPhysical().resubscribe();
+        return true;
+      },
       field(key) {
         const { value, preview } = snapshot();
         const row = value ?? preview;
         return row && Object.hasOwn(row, key) ? { available: true, value: row[key] } : { available: false };
       },
-      dispose() {
+      dispose: () => {
         if (disposed) return;
         disposed = true;
-        resolvers.delete(observed);
+        this.#resolvers.delete(observed);
         stopped.invalidate();
       },
     };

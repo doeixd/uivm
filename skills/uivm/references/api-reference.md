@@ -141,7 +141,7 @@ Schema and view definitions, client state, writes, and preloading.
 | `ListDetailDef` | **Type** | Shared list and detail view declaration. |
 | `PreviewOf` | **Type** | Infer common fields or an explicitly narrowed projection. |
 | `PreviewProjection` | **Type** | Compatibility, identity and projection checks for a source row. |
-| `ResolvedDetail` | **Type** | Borrowed preview, authoritative value, readiness and field accessors. |
+| `ResolvedDetail` | **Type** | Borrowed preview, authoritative value, readiness and field accessors. `retry()` restarts only a failed target read with matching parameters and returns whether it started. It never retries writes. |
 | `DetailCoverage` | **Type** | Current projection state, fields, source, freshness and safe diagnostics. |
 | `ResolveDetailOptions` | **Type** | Target mount, parameter reader and optional source mount. |
 | `defineWarmPolicy` | **Function** | Preserve a reusable warming policy with literal types. |

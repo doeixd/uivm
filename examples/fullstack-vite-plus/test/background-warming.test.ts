@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AsyncResult, clock } from "@doeixd/uivm/core";
 import {
   createMemoryUrlAdapter,
   createInMemoryTransport,
@@ -818,6 +819,58 @@ describe("Pulse generous background warming, priority promotion & warming coordi
       await expectEditable(index);
     }
     expect(details()).toHaveLength(10);
+  });
+
+  it.each([false, true])("distinguishes a failed detail subscription from an empty issue and retries with the scoped draft (refresh: %s)", async refresh => {
+    const env = setup("/projects/p-core/issues");
+    const issueId = "solid-5798";
+    const link = () => env.container.querySelector<HTMLAnchorElement>(`[data-open-issue="${issueId}"]`);
+    await waitFor(() => !!link());
+    const byIssue = { [issueId]: "Resume here", other: "Separate draft" };
+    env.client.db.commentDraft.set({ byIssue });
+    const retry = () => env.container.querySelector<HTMLButtonElement>("[data-retry-issue]");
+    const draft = () => env.container.querySelector<HTMLInputElement>("[data-comment-input]");
+    if (refresh) {
+      link()!.click();
+      await waitFor(() => !!draft());
+      expect(draft()?.value).toBe("Resume here");
+    }
+    const send = env.transport.client.send.bind(env.transport.client);
+    let attempts = 0;
+    vi.spyOn(env.transport.client, "send").mockImplementation(msg => {
+      if (msg.type === "subscribe" && msg.view === "issueDetail" &&
+          Object.values(msg.params).some(values => values.includes(issueId))) {
+        if (++attempts === 1) {
+          env.transport.server.send({ type: "frame", frame: {
+            cutId: "@controlError", watermark: 0n, deltas: [{
+              path: [msg.cutId, "subscribe"], weight: -1, clock: clock(0n, 0),
+              value: AsyncResult.fail(new Error("private failure details")),
+            }],
+          } });
+          return;
+        }
+        env.transport.holdPredicate = event => event.frame.cutId === msg.cutId;
+      }
+      send(msg);
+    });
+    if (refresh) env.transport.server.send({ type: "frame", frame: { cutId: "@resync", watermark: 0n, deltas: [] } });
+    else link()!.click();
+    await waitFor(() => !!retry());
+    expect(env.container.textContent).toContain("Back to Issues");
+    expect(env.container.textContent).not.toContain("private failure details");
+    expect(env.container.querySelector('[data-empty-state="issue-not-found"], [data-detail-title], [data-comment-input]')).toBeNull();
+    expect(env.client.db.commentDraft.get().byIssue).toEqual(byIssue);
+    retry()!.click();
+    await waitFor(() => !retry() && env.transport.heldServerFrames.length > 0);
+    expect(attempts).toBe(2);
+    expect(env.container.querySelector("[data-detail-title], [data-comment-id]")).toBeNull();
+    expect(env.container.querySelector("[data-issue-detail-skeleton]")).toBeTruthy();
+    expect(draft()).toBeNull();
+    release(env);
+    await waitFor(() => !!draft());
+    expect(draft()?.value).toBe("Resume here");
+    expect(env.client.db.commentDraft.get().byIssue).toEqual(byIssue);
+    expect(attempts).toBe(2);
   });
 
   it.each([true, false])("keeps a parked overflow preview read-only and scoped to its issue (matches: %s)", async matches => {

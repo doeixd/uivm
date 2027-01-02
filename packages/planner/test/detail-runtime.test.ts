@@ -1,6 +1,9 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
+import { AsyncResult, clock } from "@doeixd/uivm-core";
+import type { ClientMessage } from "../src/transport.js";
+import { createPostFailureFrame } from "../src/transport-internal.js";
 import { and, eq, param, table } from "../src/query.js";
-import { fragment } from "../src/fragment.js";
+import { fragment, includeFragment } from "../src/fragment.js";
 import { view } from "../src/view-builder.js";
 import { defineListDetail } from "../src/list-detail.js";
 import { createMemoryHarness } from "../src/testing.js";
@@ -33,6 +36,62 @@ const row = { id: "a", projectId: "p", title: "A" };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const dispose of cleanups.splice(0)) await dispose(); });
 
+it.each([true, false])("retries a discussion without refreshing its independent body (empty: %s)", async empty => {
+  const notes = table<{ id: string; issueId: string; text: string }>("notes");
+  const thread = fragment(issues, {
+    id: true, projectId: true,
+    comments: includeFragment(fragment(notes, { id: true, issueId: true, text: true }), {
+      on: (issue, note) => eq(issue.id, note.issueId), orderBy: note => note.id,
+    }),
+  });
+  const discussion = view("discussion", {
+    from: { issues, notes }, params: { projectId: param.string(), issueId: param.string() },
+    wireProjection: "minimal",
+    query: (q, t, p) => q.from({ i: t.issues })
+      .where(({ i }) => and(eq(i.projectId, p.projectId), eq(i.id, p.issueId)))
+      .select(({ i }) => thread.select(q, i, t)),
+  });
+  const h = createMemoryHarness({
+    views: [detail, discussion], tables: [issues, notes],
+    initialData: {
+      issues: [{ ...row, description: "Visible" }],
+      notes: [{ id: "n", issueId: empty ? "b" : "a", text: "Hello" }],
+    },
+  });
+  cleanups.push(() => h.dispose());
+  const reads: string[] = [];
+  const send = h.transport.client.send;
+  h.transport.client.send = msg => {
+    if (msg.type === "subscribe") {
+      reads.push(msg.view);
+      if (msg.view === discussion.name && !msg.paramEpoch) {
+        h.transport.server.send(createPostFailureFrame(msg, Error("Disconnected"), 0n)!);
+        return;
+      }
+    }
+    send(msg);
+  };
+  const params = () => route;
+  const main = h.client.resolveViewDetail(detail, { params, target: h.client.mount(detail, { params: route }) });
+  const replies = h.client.resolveViewDetail(discussion, {
+    params, target: h.client.mount(discussion, { params: route }),
+  });
+  await h.flush();
+  const original = main.value();
+  expect(original?.description).toBe("Visible");
+  expect(replies.coverage().reason).toBe("target-failed");
+  expect(replies.field("comments").available).toBe(false);
+  expect(replies.retry()).toBe(true);
+  expect(replies.field("comments").available).toBe(false);
+  expect(main.value()).toBe(original);
+  await h.flush();
+  expect(replies.ready()).toBe(true);
+  expect(replies.field("comments").available).toBe(true);
+  expect(replies.value()?.comments.keys()).toEqual(empty ? [] : ["n"]);
+  expect(main.value()).toBe(original);
+  expect(reads).toEqual([detail.name, discussion.name, discussion.name]);
+});
+
 async function fixture(source = list) {
   const h = createMemoryHarness({
     views: [list, index, detail], tables: [issues],
@@ -44,6 +103,120 @@ async function fixture(source = list) {
   expect(mounted.value("a")).toMatchObject(row);
   return { ...h, mounted };
 }
+
+describe("resolved detail retry", () => {
+  // Hold read requests at the transport boundary. Fail them using the same
+  // control frames as an HTTP POST failure, then let the real server recover.
+  function setup() {
+    const h = createMemoryHarness({
+      views: [detail], tables: [issues],
+      initialData: { issues: [{ ...row, description: "Exact" }] },
+      server: { authorize: () => false },
+    });
+    cleanups.push(() => h.dispose());
+    const requests: Extract<ClientMessage, { type: "subscribe" | "updateParams" }>[] = [];
+    const forward = h.transport.client.send.bind(h.transport.client);
+    h.transport.client.send = message => {
+      if (message.type === "subscribe" || message.type === "updateParams") requests.push(message);
+      else forward(message);
+    };
+    let active = route;
+    const target = h.client.mount(detail, { params: route });
+    const result = h.client.resolveDetail(relation, { target, params: () => active });
+    const fail = async (n: number) => {
+      h.transport.server.send(createPostFailureFrame(requests[n], Error("connection lost"), 0n)!);
+      await h.flush();
+    };
+    const confirm = async (n: number) => {
+      forward(requests[n]!);
+      await h.flush();
+    };
+    const change = (issueId: string, updateTarget = true) => {
+      active = { ...route, issueId };
+      if (updateTarget) target.updateParams(Object.fromEntries(
+        detail.plan.params.map(p => [p.key, [active[p.column as keyof typeof route]]]),
+      ));
+    };
+    return { ...h, target, result, requests, fail, confirm, change };
+  }
+
+  it("starts one new epoch per failed subscription and ignores earlier control errors and data", async () => {
+    const { target, result, requests, fail, confirm, transport, flush } = setup();
+    expect(result.retry()).toBe(false);
+    await fail(0);
+    expect(result.coverage()).toMatchObject({ state: "terminal", reason: "target-failed" });
+    expect(target.loading()).toBe(false);
+    expect(result.retry()).toBe(true);
+    expect(target.loading()).toBe(true);
+    expect(result.ready()).toBe(false);
+    expect(result.retry()).toBe(false);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toMatchObject({
+      type: "subscribe", cutId: target.cutId, params: requests[0]!.params,
+      paramEpoch: (requests[0]!.paramEpoch ?? 0) + 1,
+    });
+    await fail(0);
+    transport.server.send({ type: "frame", frame: {
+      cutId: target.cutId, paramEpoch: requests[0]!.paramEpoch, watermark: 0n,
+      deltas: [{ path: ["a"], weight: 1, clock: clock(0n, 0),
+        value: AsyncResult.success({ ...row, description: "Stale" }) }],
+    } });
+    await flush();
+    expect(target.loading()).toBe(true);
+    expect(target.value("a")).toBeUndefined();
+    expect(result.retry()).toBe(false);
+    await fail(1);
+    expect(result.retry()).toBe(true);
+    expect(requests[2]?.paramEpoch).toBe(requests[1]!.paramEpoch! + 1);
+    await confirm(2);
+    expect(result.value()).toEqual({ ...row, description: "Exact" });
+    expect(result.ready()).toBe(true);
+    expect(target.loading()).toBe(false);
+    expect(result.retry()).toBe(false);
+    expect(requests).toHaveLength(3);
+  });
+
+  it("recovers a failed parameter switch as a confirmed empty result", async () => {
+    const { result, target, requests, confirm, change, fail } = setup();
+    await confirm(0);
+    expect(result.value()?.id).toBe("a");
+    change("missing");
+    expect(requests[1]?.type).toBe("updateParams");
+    await fail(1);
+    expect(result.coverage().reason).toBe("target-failed");
+    expect(result.retry()).toBe(true);
+    expect(result.value()).toBeUndefined();
+    expect(requests[2]).toMatchObject({ type: "subscribe", params: requests[1]!.params });
+    await confirm(2);
+    expect(result.ready()).toBe(true);
+    expect(result.coverage().reason).toBe("empty");
+    expect(result.preview()).toBeUndefined();
+    expect(target.value("a")).toBeUndefined();
+    expect(result.retry()).toBe(false);
+  });
+
+  it.each(["route", "resolver", "target"] as const)("refuses a retry after losing its %s", async mode => {
+    const { result, target, requests, fail, change } = setup();
+    await fail(0);
+    expect(result.coverage().reason).toBe("target-failed");
+    if (mode === "route") change("b", false);
+    if (mode === "resolver") result.dispose();
+    if (mode === "target") target.dispose();
+    expect(result.retry()).toBe(false);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("does not turn a rejected mutation into a subscription retry", async () => {
+    const { result, target, confirm, flush, requests } = setup();
+    await confirm(0);
+    const write = target.tx.update(issues, "a", old => ({ ...old, title: "Forbidden" }));
+    await expect(write.settled).rejects.toBeDefined();
+    await flush();
+    expect(result.coverage().reason).toBe("row-failed");
+    expect(result.retry()).toBe(false);
+    expect(requests).toHaveLength(1);
+  });
+});
 
 describe("client-local preview coverage", () => {
   it("reads confirmed scalar fields only and keeps the borrowed live target", async () => {

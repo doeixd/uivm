@@ -1170,7 +1170,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   detailPhase(): "disposed" | "waiting" | "failed" | "confirmed" {
     if (this.#disposed) return "disposed";
     if (this.sharedPhysical) return this.sharedPhysical.runtime.detailPhase();
-    if (this.#detailFailed) return "failed" as const;
+    if (this.#detailFailed) return "failed";
     return this.#_conf && !this.#_awP && !this.#_awS && !this.#_lVal ? "confirmed" as const : "waiting" as const;
   }
 
@@ -1242,7 +1242,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       !sharedPhysical &&
       client.canUseHydration(view, this.#currentParams, subscribeOpts?.isWarmSpeculative);
 
-    this.remote = !sharedPhysical && (this.plan.placement !== "local" || false);
+    this.remote = !sharedPhysical && this.plan.placement !== "local";
     if (sharedPhysical) {
       this.rootMirror = sharedPhysical.runtime.rootMirror;
     } else {
@@ -1449,7 +1449,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       ? sharedPhysical.runtime.expanding
       : lv(() => this.#_flWin, false, this.#_eLs);
 
-    this.tx = client.txFor(sharedPhysical ? sharedPhysical.runtime : this);
+    this.tx = client.txFor(this.detailPhysical());
 
     // Track `$hasPendingWrites` transitions incrementally in O(Δ) on rootMirror
     this.#rootSub = this.rootMirror.collection.subscribeChanges((changes: any[]) => {
@@ -1532,7 +1532,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
   }
 
   get watermark(): bigint {
-    return this.sharedPhysical ? this.sharedPhysical.runtime.watermark : this._wm;
+    return this.detailPhysical()._wm;
   }
 
   #createServerMirror(meta: TableMeta, id: string, useHydration = true): ManualCollection {
@@ -2284,12 +2284,12 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     else this.#clearHolds(true);
     if (msgType === "subscribe" || msgType === "updateParams") {
       this.#detailFailed = true;
+      if (msgType === "subscribe") {
+        this.#_initFl = this.#_awS = false;
+        this.#setLoading(false);
+      }
       notifySet(this.#client.terminal, this);
       this.#client.details.transition(this);
-    }
-    if (msgType === "subscribe") {
-      this.#_initFl = this.#_awS = false;
-      this.#setLoading(false);
     }
     return true;
   }
@@ -2653,7 +2653,7 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
       demand: this.#owners?.size ? { owners: this.#owners.size, visible: this.#visibleOwners, priority: this.#ownerPriority } : undefined,
       confirmedRows: cov.confirmedRows,
       targetRows: cov.targetRows,
-      expanding: (this.sharedPhysical?.runtime ?? this).#_flWin,
+      expanding: this.detailPhysical().#_flWin,
       hasMore: cov.hasMore,
       freshness: (cov.freshness === "warming" ? "loading" : cov.freshness) as "live" | "loading" | "stale",
       error: err !== undefined ? (err instanceof Error ? err.message : String(err)) : undefined,
@@ -2756,7 +2756,9 @@ class MountRuntime<RowType = any> implements MountedView<RowType> {
     this.#paramEpoch += 1;
     this.#_awP = true;
     this.#_awS = true;
+    const retry = this.#detailFailed;
     this.#detailFailed = false;
+    if (retry && !this.#_lOne) this.#setLoading(true);
     this.#client.details.transition(this);
     this.#_reconc = true;
     this.#_iRef.clear();

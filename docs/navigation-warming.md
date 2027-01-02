@@ -133,6 +133,43 @@ When the full group fits, no preview query runs. The binding reports `unneeded` 
 
 Use one preview row for the entire read-only summary. An unavailable `comments` field means the discussion is unknown. Wait for the exact read before showing an empty state, enabling editing or posting a comment. If the preview also exceeds its budget, the ordinary detail read still works. See [Pulse's detail screen](../examples/fullstack-vite-plus/src/client/surfaces/IssueDetailPage.ts).
 
+### Retry a discussion without reloading the issue
+
+The retry boundary is a subscription. When issue text and discussion need independent retries, use two views scoped to the same project and issue. Have the discussion view project the issue key and include its comments. Mount both immediately so the discussion can start while the body loads.
+
+```ts
+const params = { projectId: "p-core", issueId: "42" }
+const issue = client.mount(issueBodyView, { params })
+const thread = client.mount(discussionView, { params })
+const discussion = client.resolveViewDetail(discussionView, {
+  target: thread,
+  params: () => params,
+})
+
+function readComments() {
+  const coverage = discussion.coverage()
+  if (coverage.reason === "target-failed") {
+    return { state: "failed", retry: discussion.retry } as const
+  }
+  if (coverage.reason === "empty") return { state: "missing-issue" } as const
+  if (coverage.reason === "row-failed") return { state: "row-error" } as const
+  const comments = discussion.value()?.comments
+  if (!comments) return { state: "loading" } as const
+  return { state: "ready", keys: comments.keys() } as const
+}
+
+// On teardown, release the resolver and the mounts you own.
+function dispose() {
+  discussion.dispose()
+  thread.dispose()
+  issue.dispose()
+}
+```
+
+Only a confirmed issue with an empty comments collection means there are no replies. `retry()` returns `true` when it starts a new read for the current target. It ignores repeated clicks during loading, disposed handles, changed route parameters and rejected writes. A new request epoch keeps earlier replies from replacing the retry. The [integration tests](../packages/planner/test/detail-runtime.test.ts) verify that the body stays mounted and the discussion can recover with zero or more comments.
+
+Pulse normally uses a single exact view with nested comments. In that arrangement a failed subscription affects the entire issue. Pulse hides unconfirmed data, keeps the local draft and offers Retry or Back to Issues. A retry reuses the same subscription and does not refetch the sidebar.
+
 ### Limits and fallback
 
 - **Supported shape.** The list and detail select directly from the same table and expose the primary key and scope column. The list has one scope parameter. Project the sort columns and end the order with the unique primary key. The detail binds that scope plus its primary key and may include direct, unwindowed children. See the [Pulse views](../examples/fullstack-vite-plus/src/shared/views.ts).

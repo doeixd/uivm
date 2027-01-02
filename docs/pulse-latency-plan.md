@@ -247,6 +247,8 @@ For the launch fixture, verify the first ten eligible issues actually fit the re
 
 ## Phase 4A. Show useful fields as they become available
 
+**Available now.** [Read retries](navigation-warming.md#retry-a-discussion-without-reloading-the-issue) operate on one failed subscription. Independent views can retry separately. Pulse keeps the exact issue and its nested discussion together, so its Retry action revalidates both. The local comment draft and pins survive read failures. Lower-level retries for a single include inside a combined subscription remain open.
+
 Render the route, breadcrumb, stepper and compatible title, status, priority and assignee immediately. Reserve space for the description and comments. Give each missing section its own loading, error and retry state. Preserve focus, scroll and draft text during reconciliation. Enable editing only with the authority and revision required by that operation.
 
 Start with direct fields from existing projections. Then add revision-tagged field groups and finally relation membership. Compare with exact reads through out-of-order replies, revoked access, stale storage and concurrent edits. Never combine incompatible revisions or expose another issue's comments.

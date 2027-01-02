@@ -256,9 +256,24 @@ export const IssueDetailPage = defineSurface(
     // properties must change together if the parked row arrives or expires.
     const cachedSummary = (): (IssuePreview & { description?: string }) | undefined =>
       body?.preview() ?? detail.preview();
+    // Subscription errors are distinct from row-level mutation rejections.
+    // A failed target cannot establish either authorization or absence.
+    const readPhase = createMemo<"failed" | "retrying" | "empty" | "normal">((previous) => {
+      const { state, reason } = detail.coverage();
+      if (reason === "target-failed") return "failed";
+      // Refreshes can retain an old row while re-subscribing. Once a read
+      // fails, only a settled result for this route may reveal the editor.
+      const row = req.views.detail.first();
+      if (reason === "params-mismatch" || (row && (row.id !== pinnedIssueId() || row.projectId !== pinnedProjectId())))
+        return "retrying";
+      if ((previous === "failed" || previous === "retrying") && state !== "ready" && reason !== "row-failed")
+        return "retrying";
+      return reason === "empty" ? "empty" : "normal";
+    });
+    const activeIssue = () => readPhase() === "normal" ? req.views.detail.first() : undefined;
 
     useHead(() => {
-      const cur = req.views.detail.first() ?? cachedSummary();
+      const cur = readPhase() === "normal" ? activeIssue() ?? cachedSummary() : undefined;
       return {
         title: `${cur?.key ?? "Issue"} · ${cur?.title ?? "Detail"} — Pulse`,
       };
@@ -272,10 +287,10 @@ export const IssueDetailPage = defineSurface(
     createEffect(
       () => ({
         id: pinnedIssueId(),
-        cur: req.views.detail.first(),
-        loading: req.views.detail.loading(),
+        cur: activeIssue(),
+        empty: readPhase() === "empty",
       }),
-      ({ id, cur, loading }) => {
+      ({ id, cur, empty }) => {
         queueMicrotask(() => {
           if (detailSyncDisposed) return;
           if (cur) {
@@ -285,7 +300,7 @@ export const IssueDetailPage = defineSurface(
                 draft.title = cur.title;
               });
             }
-          } else if (id && !loading) {
+          } else if (id && empty) {
             if (req.state.pins.has(id)) {
               req.state.pins.delete(id);
             }
@@ -466,8 +481,6 @@ export const IssueDetailPage = defineSurface(
         savedBackQuery(),
       );
 
-    const activeIssue = () => req.views.detail.first();
-
     bindHotkeys(
       {
         j: {
@@ -589,8 +602,14 @@ export const IssueDetailPage = defineSurface(
       ),
     ];
 
-    return h.div(
-      { class: "page" },
+    const backToIssues = () => h.button(
+      { type: "button", class: "btn btn-sm", onClick: () => goBack() },
+      ChevronLeftIcon(13),
+      h.span("Back to Issues"),
+      h.span({ class: "kbd" }, "u"),
+    );
+
+    const renderDetail = () =>
       h.matchOne(req.views.detail, {
         onInitial: () =>
           h.show(
@@ -604,12 +623,7 @@ export const IssueDetailPage = defineSurface(
             title: "Issue not found",
             description: "This issue may have been deleted or moved to another project.",
             testId: "issue-not-found",
-            action: h.button(
-              { type: "button", class: "btn btn-sm", onClick: () => goBack() },
-              ChevronLeftIcon(13),
-              h.span("Back to Issues"),
-              h.span({ class: "kbd" }, "u"),
-            ),
+            action: backToIssues(),
           }),
         onSuccess: (issue, res) => [
           h.div(
@@ -833,7 +847,23 @@ export const IssueDetailPage = defineSurface(
             }),
           ),
         ],
-      }),
+      });
+
+    return h.div(
+      { class: "page" },
+      h.show(() => readPhase() === "failed", () => EmptyState({
+        icon: AlertCircleIcon(16),
+        title: h.span({ role: "alert" }, "Couldn’t load this issue"),
+        description: "Try again to load the issue and its discussion.",
+        testId: "issue-load-error",
+        action: [
+          h.button({
+            type: "button", class: "btn btn-sm btn-primary", "data-retry-issue": "true",
+            onClick: () => { detail.retry(); },
+          }, "Retry"),
+          backToIssues(),
+        ],
+      }), () => h.show(() => readPhase() === "retrying", IssueDetailSkeleton, renderDetail)),
     );
   },
 );
