@@ -41,6 +41,54 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+const projects = table<{ id: string }>("projects");
+const project = view("project", {
+  from: { projects }, params: { key: param.string() },
+  query: (q, t, p) => q.from({ x: t.projects }).where(({ x }) => eq(x.id, p.key))
+    .select(({ x }) => ({ id: x.id })),
+});
+
+it.each(["cancel", "timeout", "wrong scope", "detail first", "foreground"])(
+  "releases both pending children on %s", async scenario => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const chain = defineBundle({ parent: project, list, detail, first: 1 });
+    const views = [project, list, detail];
+    const mem = createInMemoryTransport();
+    const server = createServer({
+      transport: mem.server, tables: [projects, issues, comments], views, bundles: [chain],
+      initialData: { projects: [{ id: "p" }], issues: [a, b], comments: [note] },
+    });
+    cleanup.push(() => server.close());
+    const replies: ((bad?: boolean) => void)[] = [];
+    const binding = createBundleClient(chain, { timeoutMs: 500 });
+    const transport = binding.wrap(wrapTransport(mem.client, {
+      receive(msg, forward) {
+        if (msg.type !== "frame" || !msg.frame.cutId.startsWith("bundle:")) return forward(msg);
+        replies.push(bad => forward(bad ? { ...msg, frame: { ...msg.frame,
+          deltas: msg.frame.deltas.map(d => ({ ...d, value: AsyncResult.success(c) })) } } : msg));
+      },
+    }));
+    const client = createClient({ views, transport });
+    cleanup.push(() => client.dispose());
+    binding.bind(client);
+    const root = client.mount(project, { params: { [chain.parentId!.key]: ["p"] } });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(replies).toHaveLength(2);
+    expect(binding.pendingPage(list.name, "p")).toBe(true);
+    expect(binding.pendingPage(list.name, "q")).toBe(false);
+    if (scenario === "cancel") root.dispose();
+    if (scenario === "timeout") await vi.advanceTimersByTimeAsync(510);
+    if (scenario === "wrong scope") replies[0]!(true);
+    if (scenario === "detail first") replies[1]!();
+    if (scenario === "foreground") client.mount(list, { params: { [chain.scope.key]: ["p"] } });
+    expect(binding.pendingPage(list.name, "p")).toBe(false);
+    for (const reply of replies.slice(0, 2)) reply();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(binding.inspect("p", ["a"]).ready).toEqual([]);
+    expect(server.stats().activeCuts).toBe(scenario === "cancel" ? 0 : scenario === "foreground" ? 3 : 1);
+  },
+);
+
 // Keep the real endpoint and live query graph. Delay only the first child reply.
 async function setup(supported = true) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

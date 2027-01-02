@@ -9,6 +9,12 @@ import { TRANSPORT_ROUTING } from "../src/transport-internal.js";
 import type { ClientMessage, ServerTransportRouting, Transport } from "../src/transport.js";
 
 const issues = table<{ id: string; project: string; created: number }>("issues");
+const projects = table<{ id: string }>("projects");
+const project = view("project", {
+  from: { projects }, params: { key: param.string() },
+  query: (q, t, p) => q.from({ pr: t.projects }).where(({ pr }) => eq(pr.id, p.key))
+    .select(({ pr }) => ({ id: pr.id })),
+});
 const comments = table<{ id: string; parent: string }>("comments");
 const header = fragment(issues, { id: true, project: true, created: true });
 const thread = header.extend({
@@ -29,10 +35,11 @@ const detail = view("detail", {
     .select(({ i }) => thread.select(q, i, t)),
 });
 const child = "bundle:group";
+const page = "bundle:page";
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 function setup(maxBytes?: number, options: { maxQueueSize?: number; onFrame?: (id: string) => void } = {}) {
-  const bundle = defineBundle({ list, detail, first: 2, maxBytes });
+  const bundle = defineBundle({ parent: project, list, detail, first: 2, maxBytes });
   const frames: Array<{ owner?: string; frame: DeltaFrame }> = [];
   let owner = "reader";
   let send!: (msg: ClientMessage) => void;
@@ -53,11 +60,12 @@ function setup(maxBytes?: number, options: { maxQueueSize?: number; onFrame?: (i
     },
   };
   const server = createServer({
-    views: [list, detail], tables: [issues, comments], transport, bundles: [bundle],
+    views: [project, list, detail], tables: [projects, issues, comments], transport, bundles: [bundle],
     scheduler: { maxBackgroundQueries: 2, maxBackgroundQueriesPerClient: 1 },
     ...(options.maxQueueSize !== undefined && { maxQueueSize: options.maxQueueSize }),
     scope: ({ session }) => row => session === "admin" || row.id !== "secret",
     initialData: {
+      projects: [{ id: "p" }, { id: "secret" }],
       issues: [
         { id: "c", project: "p", created: 0 }, { id: "b", project: "p", created: 2 },
         { id: "a", project: "p", created: 2 }, { id: "secret", project: "p", created: 3 },
@@ -68,8 +76,133 @@ function setup(maxBytes?: number, options: { maxQueueSize?: number; onFrame?: (i
   });
   const parent = { type: "subscribe", view: list.name, cutId: "parent",
     params: { [bundle.scope.key]: ["p"] }, bundle: { cutId: child, detail: detail.name } } as const;
-  return { server, frames, parent, send, disconnect, switchOwner() { owner = "admin"; } };
+  const chain = { type: "subscribe", view: project.name, cutId: "root",
+    params: { [bundle.parentId!.key]: ["p"] },
+    bundle: { ...parent.bundle, page: { cutId: page, view: list.name } } } as const;
+  return { server, frames, parent, chain, send, disconnect, switchOwner() { owner = "admin"; } };
 }
+
+it("hands off a scoped paginated page and live group only after an authorized parent", async () => {
+  const h = setup();
+  try {
+    h.server.insert(issues, { id: "d", project: "p", created: 0 });
+    h.send(h.chain);
+    h.switchOwner();
+    await tick();
+    expect(h.frames.map(f => [f.owner, f.frame.cutId])).toEqual([
+      ["reader", "root"], ["reader", page], ["reader", child],
+    ]);
+    expect(h.frames[1]!.frame.hasMore).toBe(true);
+    expect(h.frames[2]!.frame.deltas.map(d => d.path)).toEqual(expect.arrayContaining([
+      ["a"], ["b"], ["a", "comments", "public"],
+    ]));
+    expect(h.frames[2]!.frame.deltas).toHaveLength(3);
+    h.server.insert(comments, { id: "new", parent: "b" });
+    h.server.insert(issues, { id: "latest", project: "p", created: 10 });
+    await tick();
+    expect(h.frames.slice(3).filter(f => f.frame.cutId === page).flatMap(f => f.frame.deltas.map(d => d.path)))
+      .toContainEqual(["latest"]);
+    expect(h.frames.slice(3).filter(f => f.frame.cutId === child).flatMap(f => f.frame.deltas.map(d => d.path)))
+      .toEqual([["b", "comments", "new"]]);
+    h.disconnect("reader");
+    expect(h.server.stats().activeCuts).toBe(0);
+  } finally { h.server.close(); }
+});
+
+it("refuses a denied, missing or ambiguous parent even when its issues are readable", async () => {
+  const h = setup();
+  try {
+    h.server.insert(issues, { id: "orphan", project: "secret", created: 10 });
+    for (const [index, values] of [["secret"], ["absent"], ["p", "secret"]].entries()) {
+      h.send({ ...h.chain, cutId: "project" + index, params: { [project.plan.params[0]!.key]: values } });
+      await tick();
+    }
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["project0", "project1", "project2"]);
+    expect(h.server.stats().subscribeCount).toBe(3);
+  } finally { h.server.close(); }
+});
+
+it.each([["root", 0], [page, 1], [child, 2]] as const)(
+  "cancels %s and only its outstanding descendants before handoff", async (cutId, count) => {
+    const h = setup();
+    try {
+      h.send(h.chain);
+      h.send({ type: "unsubscribe", cutId });
+      await tick();
+      expect(h.frames.map(f => f.frame.cutId)).toEqual(["root", page].slice(0, count));
+      expect(h.server.stats().activeCuts).toBe(count);
+    } finally { h.server.close(); }
+  },
+);
+
+it("enforces the combined initial page and detail byte cap at exact boundaries", async () => {
+  const reference = setup();
+  const size = (frame: DeltaFrame) => new TextEncoder().encode(stringifyDeltaFrame(frame)).byteLength;
+  let pageSize: number, total: number;
+  try {
+    reference.send(reference.chain);
+    await tick();
+    pageSize = size(reference.frames[1]!.frame);
+    total = pageSize + size(reference.frames[2]!.frame);
+  } finally { reference.server.close(); }
+  for (const [limit, count] of [[pageSize - 1, 1], [pageSize, 2], [total, 3]] as const) {
+    const h = setup(limit);
+    try {
+      h.send(h.chain);
+      await tick();
+      expect(h.server.stats().activeCuts).toBe(count);
+      expect(h.frames).toHaveLength(count);
+      expect(h.frames.slice(1).reduce((n, f) => n + size(f.frame), 0)).toBeLessThanOrEqual(limit);
+    } finally { h.server.close(); }
+  }
+});
+
+it("keeps the adopted page when a detail is cancelled during its delivery", async () => {
+  const h = setup(undefined, { onFrame(id) {
+    if (id === page) h.send({ type: "unsubscribe", cutId: child });
+  } });
+  try {
+    h.send(h.chain);
+    await tick();
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["root", page]);
+    h.send({ type: "unsubscribe", cutId: "root" });
+    expect(h.server.stats().activeCuts).toBe(1);
+    h.send({ type: "unsubscribe", cutId: page });
+    expect(h.server.stats().activeCuts).toBe(0);
+  } finally { h.server.close(); }
+});
+
+it("preserves a newly occupied detail ID when the original parent is cancelled", async () => {
+  const h = setup();
+  try {
+    h.send(h.chain);
+    h.send({ type: "unsubscribe", cutId: child });
+    h.send(h.parent);
+    h.send({ type: "unsubscribe", cutId: "root" });
+    await tick();
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["parent", child]);
+    expect(h.server.stats().activeCuts).toBe(2);
+  } finally { h.server.close(); }
+});
+
+it("rejects unregistered, recursive, conflicting or already occupied page slots", async () => {
+  const h = setup();
+  try {
+    const { bundle, ...ordinary } = h.parent;
+    h.send({ ...ordinary, cutId: page });
+    for (const [i, override] of [
+      { cutId: "root" }, { cutId: child }, { view: detail.name }, { view: project.name },
+      { bundle: h.chain.bundle }, {},
+    ].entries()) {
+      h.send({ ...h.chain, bundle: { ...h.chain.bundle, page: {
+        ...h.chain.bundle.page, cutId: i === 5 ? page : "bundle:p" + i, ...override,
+      } } });
+      await tick();
+    }
+    expect(h.server.stats().subscribeCount).toBe(7);
+    expect(h.server.stats().activeCuts).toBe(2);
+  } finally { h.server.close(); }
+});
 
 it("dispatches one ordered group in the original connection scope with independently scoped comments", async () => {
   const h = setup();

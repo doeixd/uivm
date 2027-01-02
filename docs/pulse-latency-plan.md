@@ -12,7 +12,7 @@ The [live-query roadmap](live-query-roadmap.md) owns the shared contracts and PR
 | Read decisions | [Passive planner](read-tracing.md) and completion recheck | Revision-aware acquisition and comparison with the authorized result |
 | Scheduling | Automatic benchmark mode protects ±3, orders extra sweep candidates by speed and allows one speculative grant during ordinary subscriptions | Server fairness, separate delay admission, competing-client traces and rollout evidence |
 | Writes | [Per-entity queue](../packages/planner/src/pipeline/intent-queue.ts) with versioned acknowledgments, rebase, rejection and retry | Versioned Pulse write endpoint, comment integration and durable replay |
-| Server graph | [One ordered page to one live detail group](navigation-warming.md#start-a-detail-group-without-ssr), scoped execution, selective overflow recovery and exact fallback with or without SSR | Multi-level graphs and revision-aligned progressive parts |
+| Server graph | [Optional project → ordered page → live detail group](navigation-warming.md#start-one-level-earlier), scoped execution, selective overflow recovery and exact fallback with or without SSR | Branching graphs and revision-aligned progressive parts |
 
 ### Cold page without SSR
 
@@ -30,6 +30,8 @@ for index in 0 4 9; do
     FIRST_INDEX=$index CHECK_FIRST_MS=250 ROUNDS=3 npm run bench:navigation
 done
 ```
+
+For a cold project start, add `VIA_PROJECT=1 CHECK_LIST_MS=650` and use `FIRST_INDEX=9`. This loads Settings first, waits for the configured delay plus 300 ms, then navigates to Issues. The list timer starts at navigation and the editor timer starts at the issue click. In three cold Chrome 159 runs with SSR off and a 2,000 ms delay, the list appeared in 223–238 ms and the tenth issue was editable in 31–36 ms. A subsequent run missed the 650 ms list check at 1,911 ms. Five traced repeats took 239–257 ms for the list and 32–44 ms for the editor. The outlier is unexplained. These are local measurements. Starting navigation before the project response can still trigger a cold read.
 
 With Chrome 159 and the p-core fixture all nine clicks found live coverage. Median click-to-editor times were 49, 49 and 61 ms for the first, fifth and tenth issues. A single control run with `MODES=both` took 2,034 ms for the tenth issue. These timings exclude the initial list wait. The [static transport test](../examples/fullstack-vite-plus/test/issue-bundle.test.ts) checks all ten keys, a nonmember, scoped comments and the number of requests under a fake clock.
 

@@ -90,7 +90,7 @@ export function bootstrapStaticDemo(): void {
 
   bundle?.bind(client);
   const router = pulseBrowserRouterDef.createClientRouter(client);
-  const warming = createIssueWarmingCoordinator(client, router);
+  const warming = createIssueWarmingCoordinator(client, router, bundle);
   if (bundle) warming.attach({ clear: bundle.cancelPending, dispose: bundle.cancelPending });
 
   client.db.theme.set({

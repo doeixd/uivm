@@ -2,13 +2,76 @@ import { AsyncResult, stringifyDeltaFrame, type DeltaFrame } from "@doeixd/uivm-
 import type { Params } from "../plan.js";
 import type { BundleDefinition } from "./define-bundle.js";
 import type { ClientMessage } from "../transport.js";
+import type { ViewDef } from "../query.js";
 
 type Offer = NonNullable<Extract<ClientMessage, { type: "subscribe" }>["bundle"]>;
 
-export function limitBundle(bundle: BundleDefinition, offer: Offer): BundleDefinition | undefined {
+const validId = (id: unknown) => typeof id === "string" && /^bundle:[\w-]{1,128}$/.test(id);
+
+/** A caller can select a registered edge or chain, never provide a query graph. */
+export function matchBundle(
+  bundles: readonly BundleDefinition[], views: ReadonlyMap<string, ViewDef<any, any>>,
+  view: ViewDef<any, any>, cutId: string, offer: Offer,
+): BundleDefinition | undefined {
+  if (!validId(offer.cutId) || offer.cutId === cutId || typeof offer.detail !== "string" ||
+      Object.keys(offer).some(key => !["cutId", "detail", "first", "maxBytes", "page", "selected"].includes(key))) return;
+  const { page, selected } = offer;
+  if (selected !== undefined && typeof selected !== "string" && !Number.isFinite(selected)) return;
+  if (page !== undefined && (!page || !validId(page.cutId) || page.cutId === cutId ||
+      page.cutId === offer.cutId || typeof page.view !== "string" ||
+      Object.keys(page).some(key => key !== "cutId" && key !== "view"))) return;
+  const bundle = bundles.find(b =>
+    b.detail === views.get(offer.detail) &&
+    (page ? b.parent === view && b.parentId && b.list === views.get(page.view) : b.list === view));
+  if (!bundle) return;
   const { first = bundle.first, maxBytes = bundle.maxBytes } = offer;
   if (!Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1) return;
   return { ...bundle, first: Math.min(first, bundle.first), maxBytes: Math.min(maxBytes, bundle.maxBytes) };
+}
+
+/** Reserve all cut IDs together. Cancelling the tail must not remove the
+ * page. A new reservation can reuse an ID immediately after cancellation. */
+export function reserveBundle(
+  owners: Map<string, () => void>, root: string, child: string, page: string | undefined,
+  busy: (key: string) => boolean,
+) {
+  if (owners.has(child) || busy(child) || (page && (owners.has(page) || busy(page)))) return;
+  function cancelChild() {
+    if (owners.get(child) === cancelChild) owners.delete(child);
+  }
+  function release() {
+    if (owners.get(root) !== release) return;
+    owners.delete(root);
+    if (page) {
+      owners.delete(page);
+      cancelChild();
+    } else owners.delete(child);
+  }
+  owners.set(root, release);
+  if (page) owners.set(page, release);
+  owners.set(child, page ? cancelChild : release);
+  return {
+    release,
+    take() {
+      if (owners.get(root) !== release) return;
+      const detail = !page || owners.get(child) === cancelChild;
+      release();
+      return { detail };
+    },
+  };
+}
+
+/** Authorize the transition from one parent row, never from route params alone. */
+export function pageParams(bundle: BundleDefinition, params: Params, frame: DeltaFrame): Params | undefined {
+  const id = bundle.parentId;
+  if (!id || frame.hasMore || frame.deltas.length !== 1 || Object.keys(params).length !== 1) return;
+  const values = params[id.key];
+  if (values?.length !== 1 || !(typeof values[0] === "string" || Number.isFinite(values[0]))) return;
+  const delta = frame.deltas[0]!;
+  if (delta.weight !== 1 || delta.path.length !== 1 || delta.path[0] !== String(values[0]) ||
+      !AsyncResult.isSuccess(delta.value) || delta.value.waiting ||
+      (delta.value.value as Record<string, unknown>)?.[id.serverColumn] !== values[0]) return;
+  return { [bundle.scope.key]: [values[0]] };
 }
 
 /** The initial snapshot of a shared arrangement may be in insertion order.
@@ -64,6 +127,12 @@ export class BundleOverflow extends RangeError {
 
 const encoder = new TextEncoder();
 const encodedSize = (frame: DeltaFrame) => encoder.encode(stringifyDeltaFrame(frame)).byteLength;
+
+export function remainingBundleBytes(frame: DeltaFrame, maxBytes: number) {
+  const remaining = maxBytes - encodedSize(frame);
+  if (remaining < 0) throw new BundleOverflow([]);
+  return remaining;
+}
 
 export function boundedBundleFrame(frame: DeltaFrame, maxBytes: number, candidates?: readonly unknown[]) {
   if (frame.hasMore) throw new RangeError("Incomplete bundle snapshot");

@@ -32,6 +32,8 @@ export type ClientMessage =
       readonly bundle?: {
         readonly cutId: string;
         readonly detail: string;
+        /** When present, start from a registered parent and reserve a live page before details. */
+        readonly page?: { readonly cutId: string; readonly view: string };
         readonly selected?: string | number;
         readonly first?: number;
         readonly maxBytes?: number;

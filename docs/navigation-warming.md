@@ -50,7 +50,31 @@ const list = browser.client.mount(projectIssuesView, { params: { projectId: "p-c
 
 Use one binding per client. For an existing transport pass `pages.wrap(transport)` to `db.createClient` and call `pages.bind(client)` before mounting. Put this wrapper outside any artificial delay stage. The [Pulse static example](../examples/fullstack-vite-plus/src/client/static-demo.ts) uses the same server and client code with an in-memory transport.
 
-- **Supported shape.** Both views select directly from the same table and expose the primary key and scope column. The list has one scope parameter. Project the sort columns and end the order with the unique primary key. The detail binds that scope plus its primary key and may include direct, unwindowed children. See the [Pulse views](../examples/fullstack-vite-plus/src/shared/views.ts).
+### Start one level earlier
+
+A project settings page already reads the project by ID. To prepare the issue list and its first threads on that same request, add a parent to the shared definition. Register all three views on both ends and use this definition in place of `pageBundle`.
+
+```ts
+const projectBundle = defineBundle({
+  parent: activeProjectView,
+  list: projectIssuesView,
+  detail: issueDetailView,
+  first: 10,
+  maxBytes: 128 * 1024,
+})
+
+const pages = createBundleClient(projectBundle, {
+  fromParent: () => location.pathname.endsWith("/settings"),
+})
+```
+
+The parent must select a single primary key by equality and project that key. The list must have a limit of 1–100 rows. Only a confirmed parent row matching the request starts the scoped page. Only confirmed page members can start the detail group. The page and group share one byte budget. Each query applies its own read policy. A direct list subscription still works when `fromParent` returns false.
+
+Pass `pending: pages.pendingPage` to `bindNavigationWarming` to skip duplicate background reads during delivery. Start the parent subscription before scheduling sidebar work. A foreground list may interrupt pending work. After delivery, mounting the list with the same parameters adopts the parked page.
+
+### Limits and fallback
+
+- **Supported shape.** The list and detail select directly from the same table and expose the primary key and scope column. The list has one scope parameter. Project the sort columns and end the order with the unique primary key. The detail binds that scope plus its primary key and may include direct, unwindowed children. See the [Pulse views](../examples/fullstack-vite-plus/src/shared/views.ts).
 - **Limits.** The default is ten rows and 128 KiB for the serialized first child frame. The maximum count is 100. The lower of the client and server limits wins. The cap applies after executing the query and excludes subsequent live deltas.
 - **Large threads.** When the first frame exceeds the cap, the server considers each issue and all of its comments together. It tries the selected issue first if it belongs to the authorized prefix, then the remaining issues in page order. It skips any thread that cannot fit and starts at most one narrower subscription under the original session. The server checks the replacement frame again. If nothing fits or the replacement outgrows the limit, normal reads still work. This can cost one additional server query without an additional browser request.
 - **Ownership.** The parent and child are separate live reads on the same connection. The child runs under the parent's session and normal read scopes. Its first frame can be newer than the parent. Opening an issue still establishes an exact subscription. Inspect `client.coverage(issueDetailView, params)` to distinguish a confirmed batch hit from a preview.

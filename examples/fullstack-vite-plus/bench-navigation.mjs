@@ -9,7 +9,12 @@ import { createPulseRuntime } from "./src/server/runtime.ts";
 const early = process.env.EARLY === "1";
 // NO_SSR=1 COLD=1 MODES=bundle FIRST_INDEX=9 DWELL=0 DELAY=2000 CHECK_FIRST_MS=250
 const noSsr = process.env.NO_SSR === "1";
+const viaProject = process.env.VIA_PROJECT === "1";
+const checkListMs = Number(process.env.CHECK_LIST_MS ?? 0);
+if (!Number.isSafeInteger(checkListMs) || checkListMs < 0 || (checkListMs && !viaProject))
+  throw Error("CHECK_LIST_MS requires VIA_PROJECT=1 and a nonnegative integer");
 const listPath = "/projects/p-core/issues";
+const entryPath = viaProject ? "/projects/p-core/settings" : listPath;
 const rounds = Number(process.env.ROUNDS ?? 5);
 const delay = Number(process.env.DELAY ?? 500);
 const dwell = Number(process.env.DWELL ?? 120);
@@ -88,7 +93,7 @@ async function sample(browser, url, mode) {
         controlMessages += messages.length;
         largestBatch = Math.max(largestBatch, messages.length);
         if (process.env.TRACE_BATCHES === "1")
-          console.log("POST", Date.now(), messages.map(m => [m.type, m.view, m.priority].filter(Boolean).join("/")).join(" "));
+          console.log("POST", Date.now(), messages.map(m => [m.type, m.view, m.priority, m.bundle?.page?.view, m.bundle?.detail].filter(Boolean).join("/")).join(" "));
       }
       if (request.postData) requestBodyBytes += Buffer.byteLength(request.postData);
     });
@@ -105,7 +110,18 @@ async function sample(browser, url, mode) {
       bytes += Buffer.byteLength(e.data);
     });
     await page.addInitScript(installDriver, mode);
-    await page.goto(new URL(listPath, url).href, { waitUntil: "domcontentloaded" });
+    await page.goto(new URL(entryPath, url).href, { waitUntil: "domcontentloaded" });
+    if (viaProject) {
+      await page.waitForFunction(() => window.pulseCuts);
+      // Navigate after one delay, without polling for detail coverage.
+      await page.waitForTimeout(delay + 300);
+      const start = Date.now();
+      await page.locator(`a[href="${listPath}"]`).first().evaluate(link => link.click());
+      await page.locator("[data-open-issue]").first().waitFor();
+      const listMs = Date.now() - start;
+      console.log("Settings to list (ms)", listMs);
+      if (checkListMs && listMs > checkListMs) throw Error(`List took ${listMs} ms (limit ${checkListMs} ms)`);
+    }
     await page.waitForFunction(() => window.pulseCuts && document.querySelector("[data-open-issue]"));
     // Without SSR the rows already came from the server. Never wait for
     // detail coverage or a second list frame before testing the first click.
@@ -215,7 +231,7 @@ async function startServer() {
   const runtime = createPulseRuntime({ dbPath: ":memory:", initialDelayMs: delay });
   return startNodeServer({
     host: "127.0.0.1", port: 0, staticDir,
-    handler: noSsr ? clientOnlyHandler(runtime.handler, listPath, shell) : runtime.handler,
+    handler: noSsr ? clientOnlyHandler(runtime.handler, entryPath, shell) : runtime.handler,
     ssr: noSsr ? undefined : runtime.ssr,
     getExtra: () => ({ role: runtime.getRole(), apiDelayMs: runtime.getDelayMs() }),
     onClose: () => runtime.close(),
@@ -227,7 +243,7 @@ try {
   try {
     let commit;
     try { commit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { commit = "unknown"; }
-    const config = { commit, browser: browser.version(), fixture: "p-core", cold, noSsr, paceMs, seed, minHitRate,
+    const config = { commit, browser: browser.version(), fixture: "p-core", cold, noSsr, viaProject, paceMs, seed, minHitRate,
       rounds, delay, dwell, early, firstIndex, checkFirstMs, steps, stepWait, modes, path, rapid, checkHits, hitMs };
     console.log(config);
     for (let r = 0; r < rounds; r++) {

@@ -2082,8 +2082,8 @@ Transport observers, latency simulation, and offline behavior.
 | Symbol | Kind / Signature | Description |
 |---|---|---|
 | `BundleDefinition` | **Interface** | Registered scoped list and detail views, their parameter mapping, and prefix limits. |
-| `defineBundle` | **function** | Validate one ordered list and one keyed detail view. Register the result in server.bundles alongside the views. |
-| `createBundleClient` | **function** | Wrap the transport before creating the client and bind the client before mounting. Eligible parent subscriptions can seed independently authorized live children. |
+| `defineBundle` | **function** | Validate one ordered list and one keyed detail view. Optional `parent` requires a primary-key lookup and a list limit of 1–100. Register all views and the bundle on the server. |
+| `createBundleClient` | **function** | Wrap the transport before creating the client and bind the client before mounting. Use `fromParent` to restrict project-triggered pages and `pending: pages.pendingPage` in navigation warming. Page and detail frames share the byte budget. |
 | `AuthorizedPrefix` | **Interface** | Server-owned ordered page, scope and revision guard, independent child authorization, matching and encoding callbacks. |
 | `resolveAuthorizedPrefix` | **function** | Select up to ten authorized members by default, with a 128 KiB encoded-part budget. Returns partial results or a safe fallback. |
 | `IntentBase` | **Interface** | Authoritative value and numeric version for one entity. |

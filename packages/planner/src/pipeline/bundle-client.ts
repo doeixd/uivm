@@ -9,14 +9,19 @@ type Subscribe = Extract<ClientMessage, { type: "subscribe" }>;
 type Pending = {
   parent: Subscribe;
   scope: string | number;
+  detailId: string;
+  pageId?: string;
+  pageKeys?: Set<string | number>;
   timer: ReturnType<typeof setTimeout>;
 };
 
-/** One optional live child per foreground list subscription. The server owns
+/** Warm a page and its details or just the details of a foreground page. The server owns
  * the choice of keys. Only its confirmed initial frame admits a cache entry. */
 export function createBundleClient(
   definition: BundleDefinition,
   options: {
+    /** Restrict parent-triggered pages, e.g. to routes without a foreground list. */
+    fromParent?: (params: Params) => boolean;
     enabled?: (params: Params) => boolean;
     /** Favor an intended member when only some complete threads will fit. */
     selected?: (params: Params) => string | number | undefined;
@@ -37,8 +42,8 @@ export function createBundleClient(
   function take(cutId: string) {
     const item = pending.get(cutId);
     if (item) {
-      clearTimeout(item.timer);
       pending.delete(cutId);
+      if (!pending.has(item.detailId) && !(item.pageId && pending.has(item.pageId))) clearTimeout(item.timer);
     }
     return item;
   }
@@ -48,12 +53,27 @@ export function createBundleClient(
     } catch { /* Connection teardown also releases the server lease. */ }
   }
   function clear(parentId?: string) {
-    for (const [key, { parent }] of pending) {
-      if (parentId === undefined || parent.cutId === parentId) {
+    for (const [key, { parent, pageId }] of pending) {
+      if (parentId === undefined || parent.cutId === parentId || pageId === parentId) {
         take(key);
         release(key, parent);
       }
     }
+  }
+  function pageParams(frame: DeltaFrame, group: Pending) {
+    if (frame.paramEpoch || frame.deltas.length > list.plan.server.limit!.count) return;
+    const keys = new Set<string | number>();
+    for (const delta of frame.deltas) {
+      if (delta.path.length !== 1 || delta.weight !== 1 ||
+          !AsyncResult.isSuccess(delta.value) || delta.value.waiting) return;
+      const row = delta.value.value as Record<string, unknown>;
+      const key = row?.[list.plan.rootKeyColumn];
+      if ((typeof key !== "string" && typeof key !== "number") || String(key) !== delta.path[0] ||
+          row[scope.serverColumn] !== group.scope || keys.has(key)) return;
+      keys.add(key);
+    }
+    group.pageKeys = keys;
+    return { [scope.key]: [group.scope] };
   }
   function paramsFor(frame: DeltaFrame, group: Pending) {
     if (frame.hasMore || frame.paramEpoch || !frame.deltas.length) return;
@@ -64,7 +84,8 @@ export function createBundleClient(
       const row = delta.value.value as Record<string, unknown>;
       const key = row?.[id.serverColumn];
       if ((typeof key !== "string" && typeof key !== "number") || String(key) !== delta.path[0] ||
-          row[detailScope.serverColumn] !== group.scope || keys.has(key) || keys.size >= first) return;
+          row[detailScope.serverColumn] !== group.scope || keys.has(key) || keys.size >= first ||
+          (group.pageId && !group.pageKeys?.has(key))) return;
       keys.add(key);
     }
     const includes = definition.detail.plan.server.includes;
@@ -89,27 +110,39 @@ export function createBundleClient(
           // synchronous mount echo, never a reconnect or subsequent update.
           if (msg.type === "subscribe" && msg.cutId === adopting) return;
           if (msg.type === "unsubscribe" || msg.type === "updateParams") clear(msg.cutId);
-          if (disposed || msg.type !== "subscribe" || msg.view !== list.name || msg.bundle ||
+          if (disposed || msg.type !== "subscribe") return forward(msg);
+          const parentId = msg.view === definition.parent?.name ? definition.parentId : undefined;
+          if ((!parentId && msg.view !== list.name) || msg.bundle ||
               msg.planFingerprint || msg.projectionReuse || msg.window || msg.paramEpoch ||
-              msg.priority === "idle" || msg.priority === "background" || pending.size >= 4 ||
+              msg.priority === "idle" || msg.priority === "background" || pending.size + (parentId ? 2 : 1) > 4 ||
               globalThis.document?.hidden || !globalThis.crypto?.randomUUID ||
               (globalThis.navigator as Navigator & { connection?: { saveData?: boolean } })?.connection?.saveData ||
-              options.enabled?.(msg.params) === false) return forward(msg);
-          const values = msg.params[scope.key];
+              (parentId && options.fromParent?.(msg.params) === false)) return forward(msg);
+          const values = msg.params[(parentId ?? scope).key];
           const value = values?.[0];
           if (values?.length !== 1 || (typeof value !== "string" && typeof value !== "number")) return forward(msg);
-          if ([...pending.values()].some(item => item.scope === value)) return forward(msg);
-          const selected = options.selected?.(msg.params);
+          const params = parentId ? { [scope.key]: [value] } : msg.params;
+          if (options.enabled?.(params) === false) return forward(msg);
+          const existing = [...pending.values()].find(item => item.scope === value);
+          if (existing) {
+            if (parentId || !existing.pageId || !pending.has(existing.pageId)) return forward(msg);
+            clear(existing.pageId);
+          }
+          if (parentId && (!client || client.hasForegroundCut(list.name, params) ||
+              client.coverage(list, params).freshness === "live")) return forward(msg);
+          const selected = options.selected?.(params);
+          const pageId = parentId ? "bundle:" + crypto.randomUUID() : undefined;
           const cutId = "bundle:" + crypto.randomUUID();
-          const timer = setTimeout(() => {
-            if (take(cutId)) release(cutId, msg);
-          }, timeoutMs);
-          pending.set(cutId, { parent: msg, scope: value, timer });
+          const timer = setTimeout(() => clear(msg.cutId), timeoutMs);
+          const group: Pending = { parent: msg, scope: value, timer, detailId: cutId, ...(pageId && { pageId }) };
+          if (pageId) pending.set(pageId, group);
+          pending.set(cutId, group);
           try {
             forward({ ...msg, bundle: { cutId, detail: detail.name, first, maxBytes,
+              ...(pageId && { page: { cutId: pageId, view: list.name } }),
               ...(selected === undefined ? {} : { selected }) } });
           } catch (error) {
-            take(cutId);
+            clear(msg.cutId);
             throw error;
           }
         },
@@ -119,15 +152,21 @@ export function createBundleClient(
           if (frame.cutId === "@resync") clear();
           const group = take(frame.cutId);
           if (!group) return forward(msg);
-          const params = paramsFor(frame, group);
-          if (!params || !client || disposed) return release(frame.cutId, group.parent);
+          const isPage = frame.cutId === group.pageId;
+          const params = isPage ? pageParams(frame, group) : paramsFor(frame, group);
+          if (!params || !client || disposed) {
+            clear(group.parent.cutId);
+            return release(frame.cutId, group.parent);
+          }
+          if (isPage && !frame.deltas.length) clear(group.parent.cutId);
           // Use the normal mirror, nested include reconciliation and bounded
           // parked cache. The independent exact view remains the write owner.
           adopting = frame.cutId;
           let mounted;
           try {
-            mounted = client.mount(detail, { params, cutId: frame.cutId });
+            mounted = client.mount(isPage ? list : detail, { params, cutId: frame.cutId });
           } catch {
+            clear(group.parent.cutId);
             return release(frame.cutId, group.parent);
           } finally {
             adopting = undefined;
@@ -165,6 +204,9 @@ export function createBundleClient(
         else missing.push(key);
       }
       return { ready, empty, missing };
+    },
+    pendingPage(view: string, owner?: string | number) {
+      return view === list.name && [...pending].some(([key, item]) => key === item.pageId && item.scope === owner);
     },
     cancelPending: () => clear(),
   };

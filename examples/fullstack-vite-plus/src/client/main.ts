@@ -55,7 +55,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
     includeWarm: true,
     restore: !browser.ssr,
   });
-  const warming = createIssueWarmingCoordinator(client, router);
+  const warming = createIssueWarmingCoordinator(client, router, bundle);
   if (bundle) warming.attach({ clear: bundle.cancelPending, dispose: bundle.cancelPending });
 
   // Start before the lazy route module and hydration mount. The rendered order

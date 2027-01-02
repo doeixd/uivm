@@ -13,6 +13,8 @@ export interface NavigationPolicy<Routes extends readonly Route[]> {
   sweep: DetailSweepOptions;
   /** Omit for the fixed policy. Observe records decisions without applying them. */
   warm?: "auto" | "observe";
+  /** Avoid duplicate speculation while a server bundle is supplying the page. */
+  pending?: (view: string, owner?: string) => boolean;
   ttlMs?: number;
 }
 
@@ -24,7 +26,7 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
   const { list, detail } = policy.navigation;
   const scope = list.plan.params[0]?.column;
   const identity = detail.plan.params.find(p => p.serverColumn === detail.plan.rootKeyColumn)?.column;
-  if (!scope || !identity) throw new TypeError("Expected a scoped list and a detail key");
+  if (!scope || !identity) throw new TypeError("Expected scoped index and keyed detail");
   const shared = new Set<string>(), scoped = new Set<string>();
   const destinations = new Set<string>(policy.destinations);
   const lists = new Set<string>(), details = new Set<string>();
@@ -42,7 +44,7 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
     }
   }
   visit(policy.routes);
-  const sweep = policy.navigation.warm !== false && bindDetailSweep(client, policy.navigation, policy.sweep, policy.warm);
+  const sweep = policy.navigation.warm === false ? undefined : bindDetailSweep(client, policy.navigation, policy.sweep, policy.warm);
   const jobs = new Map<string, { handle: PreloadHandle; priority: "idle" | "background" }>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
@@ -55,19 +57,19 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
     // timer cannot resume the previous route before the sidebar timer fires.
     const current = !match.notFound && match.chain.some(layer => layer.route.path.split("/").includes(":" + scope))
       ? match.params[scope!] : undefined;
-    if (sweep) sweep.update(current ?? "", details.has(match.id) ? match.params[identity!] ?? "" : "", ids);
+    sweep?.update(current ?? "", details.has(match.id) ? match.params[identity!] ?? "" : "", ids);
     if (timer) return;
-    const required = new Set(match.chain.flatMap(layer => layer.route.views ?? []).map(v => v.name));
+    const required = match.chain.flatMap(layer => layer.route.views ?? []).map(v => v.name);
     const wanted = new Set<string>();
     function warm(view: string, owner?: string) {
       const key = JSON.stringify([view, owner]);
       wanted.add(key);
-      if (required.has(view) && (!owner || owner === current)) return;
+      if (required.includes(view) && (!owner || owner === current)) return;
       const priority = current && owner && current !== owner ? "idle" : "background";
       const previous = jobs.get(key);
       if (previous?.priority === priority) return;
       const params = owner ? { [scope!]: owner } : undefined;
-      if (client.hasForegroundCut(view, params)) return;
+      if (policy.pending?.(view, owner) || client.hasForegroundCut(view, params)) return;
       if (previous && priority === "background") {
         previous.handle.promote(priority);
         previous.priority = priority;
@@ -114,16 +116,16 @@ export function bindNavigationWarming<const Routes extends readonly Route[]>(
     cancel(false);
   });
   return {
-    inspect: () => sweep ? sweep.inspect() : undefined,
+    inspect: () => sweep?.inspect(),
     /** Change an instrumented sweep without dropping its budget or restarting live reads. */
-    setMode(mode: "auto" | "observe") { if (sweep) sweep.setMode(mode); },
+    setMode(mode: "auto" | "observe") { sweep?.setMode(mode); },
     update,
     clear({ cooldownMs }: { cooldownMs: number }) {
       if (disposed) return;
       cancel();
-      if (sweep) sweep.clear({ cooldownMs });
+      sweep?.clear({ cooldownMs });
       timer = setTimeout(() => { timer = undefined; if (latest) update(...latest); }, cooldownMs);
     },
-    dispose() { disposed = true; off(); cancel(); if (sweep) sweep.dispose(); },
+    dispose() { disposed = true; off(); cancel(); sweep?.dispose(); },
   };
 }

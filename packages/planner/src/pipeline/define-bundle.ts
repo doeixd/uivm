@@ -6,7 +6,9 @@ import type { ParamSpec } from "../plan.js";
 
 type View = ViewDef<any, any>;
 
-export interface BundleDefinition<L extends View = View, D extends View = View> {
+export interface BundleDefinition<L extends View = View, D extends View = View, P extends View = View> {
+  readonly parent?: P;
+  readonly parentId?: ParamSpec;
   readonly list: L;
   readonly detail: D;
   readonly first: number;
@@ -44,59 +46,61 @@ function directIncludes(view: View) {
 
 /**
  * Declare a server-owned prefix over existing views. The list binds one scope
- * column. The detail binds that column and the root primary key. Param names
+ * column. The detail binds that column and the root primary key. An optional
+ * parent supplies the list scope from its own primary key. Param names
  * may differ between views. This checks query shape only, never authorization.
  */
-export function defineBundle<L extends View, D extends View>(options: {
+export function defineBundle<L extends View, D extends View, P extends View = View>(options: {
+  readonly parent?: P;
   readonly list: L;
   readonly detail: D;
   readonly first?: number;
   readonly maxBytes?: number;
-}): BundleDefinition<L, D> {
-  const { list, detail, first = 10, maxBytes = 128 * 1024 } = options;
+}): BundleDefinition<L, D, P> {
+  const { parent, list, detail, first = 10, maxBytes = 128 * 1024 } = options;
   if (!Number.isSafeInteger(first) || first < 1 || first > 100 ||
       !Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new RangeError("Invalid bundle budget");
 
-  const parent = list.plan;
+  const page = list.plan;
   const child = detail.plan;
-  const source = projections.get(parent);
+  const source = projections.get(page);
   const target = projections.get(child);
   if (!source?.simpleTarget || !target?.simpleTarget || source.root !== target.root ||
-      source.root.customKey || list.name === detail.name || parent.server.includes.length ||
-      parent.client.includes.length || child.client.includes.length) {
+      source.root.customKey || list.name === detail.name || page.server.includes.length ||
+      page.client.includes.length || child.client.includes.length) {
     throw new TypeError("Bundle requires simple, distinct server views of the same table");
   }
 
-  const scope = parent.params[0];
+  const scope = page.params[0];
   const id = batchIdentity(child);
   const detailScope = child.params.find(spec => spec !== id);
-  if (parent.params.length !== 1 || !scope || scope.serverAlias !== parent.rootAlias ||
-      scope.serverColumn === parent.rootKeyColumn || child.params.length !== 2 || !id ||
+  if (page.params.length !== 1 || !scope || scope.serverAlias !== page.rootAlias ||
+      scope.serverColumn === page.rootKeyColumn || child.params.length !== 2 || !id ||
       !detailScope || detailScope.key === id.key || detailScope.serverAlias !== child.rootAlias ||
       detailScope.serverColumn !== scope.serverColumn) {
     throw new TypeError("Bundle requires a shared scope and a separate detail primary key parameter");
   }
   for (const projection of [source, target]) {
-    for (const column of [scope.serverColumn, parent.rootKeyColumn]) {
+    for (const column of [scope.serverColumn, page.rootKeyColumn]) {
       if (projection.fields.get(column) !== column) {
         throw new TypeError("Bundle views must project their scope and primary key directly");
       }
     }
   }
 
-  const order = parent.server.orderBy;
+  const order = page.server.orderBy;
   const seen = new Set<string>();
-  if (!order.length || order.length !== parent.client.orderBy.length ||
-      parent.server.limit?.count !== parent.client.limit?.count ||
+  if (!order.length || order.length !== page.client.orderBy.length ||
+      page.server.limit?.count !== page.client.limit?.count ||
       !order.every(({ expression, compareOptions }, index) => {
         const ref = expression as { type?: string; path?: string[] } | undefined;
         const column = ref?.path?.[1];
-        if (ref?.type !== "ref" || ref.path?.length !== 2 || ref.path[0] !== parent.rootAlias ||
+        if (ref?.type !== "ref" || ref.path?.length !== 2 || ref.path[0] !== page.rootAlias ||
             !column || seen.has(column) || source.fields.get(column) !== column ||
             !["asc", "desc"].includes(compareOptions.direction) || compareOptions.nulls !== "first" ||
             Object.keys(compareOptions).some(key => key !== "nulls" && key !== "direction")) return false;
         seen.add(column);
-        return (index === order.length - 1) === (column === parent.rootKeyColumn);
+        return (index === order.length - 1) === (column === page.rootKeyColumn);
       })) {
     throw new TypeError("Bundle list requires explicit root ordering ending in the unique primary key");
   }
@@ -104,5 +108,23 @@ export function defineBundle<L extends View, D extends View>(options: {
     throw new TypeError("Bundle detail supports only direct, unwindowed primary key includes");
   }
 
-  return Object.freeze({ list, detail, first, maxBytes, scope, detailScope, id });
+  const definition = { list, detail, first, maxBytes, scope, detailScope, id };
+  if (parent === undefined) return Object.freeze(definition);
+
+  const count = page.server.limit?.count;
+  if (count === undefined || !Number.isSafeInteger(count) || count < 1 || count > 100) {
+    throw new RangeError("A parent bundle requires a bounded list page of 1 to 100 rows");
+  }
+  const plan = parent.plan;
+  const projection = projections.get(plan);
+  const parentId = batchIdentity(plan);
+  if (!parentId || plan.params.length !== 1 || !projection || projection.root.customKey ||
+      plan.server.includes.length || plan.client.includes.length ||
+      projection.fields.get(plan.rootKeyColumn) !== plan.rootKeyColumn) {
+    throw new TypeError("Bundle parent must select and project one primary key by parameter equality");
+  }
+  if (parent.name === list.name || parent.name === detail.name || plan.root === page.root) {
+    throw new TypeError("Bundle parent must have a distinct table and view name");
+  }
+  return Object.freeze({ ...definition, parent, parentId });
 }

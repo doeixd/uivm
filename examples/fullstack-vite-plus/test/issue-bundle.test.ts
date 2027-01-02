@@ -2,13 +2,14 @@ import { expect, it, vi } from "vitest";
 import { createInMemoryTransport } from "@doeixd/uivm/client";
 import { createBundleClient, delayTransport, offline, pipeTransport } from "@doeixd/uivm/pipeline";
 import { createServer } from "@doeixd/uivm/server";
-import { SEED_COMMENTS, SEED_ISSUES } from "../src/db/solid-seed.js";
+import { SEED_COMMENTS, SEED_ISSUES, SEED_PROJECTS } from "../src/db/solid-seed.js";
 import { issueBundle } from "../src/shared/issue-bundle.js";
 import { createPulseLatency } from "../src/shared/latency.js";
 import { pulseDb } from "../src/shared/tables.js";
-import { issueDetailView, projectIssuesView } from "../src/shared/views.js";
+import { activeProjectView, issueDetailView, projectIssuesView } from "../src/shared/views.js";
 
-it.each([false, true])("delivers complete details in one 2 s wave without SSR (oversized thread: %s)", async oversized => {
+it.each([[false, false], [true, false], [false, true], [true, true]])(
+  "delivers details in one 2 s wave without SSR (oversized: %s, via project: %s)", async (oversized, viaProject) => {
   const projectId = "p-core";
   const issues = SEED_ISSUES.slice(0, 32).map((issue, index) => ({
     ...issue, projectId: index === 31 ? "p-ssr" : projectId,
@@ -20,11 +21,11 @@ it.each([false, true])("delivers complete details in one 2 s wave without SSR (o
   if (oversized) comments.push({
     ...comments[0]!, id: "large", issueId: "69", body: "雪".repeat(50_000),
   });
-  const views = [projectIssuesView, issueDetailView];
+  const views = [activeProjectView, projectIssuesView, issueDetailView];
   const memory = createInMemoryTransport();
   const server = createServer({
     views, tables: pulseDb, bundles: [issueBundle],
-    initialData: { issues, comments }, transport: memory.server,
+    initialData: { issues, comments, projects: SEED_PROJECTS }, transport: memory.server,
   });
   vi.useFakeTimers();
   const latency = createPulseLatency({ defaultDelayMs: 2000 });
@@ -34,18 +35,23 @@ it.each([false, true])("delivers complete details in one 2 s wave without SSR (o
   const client = pulseDb.createClient({ views, transport, persist: false });
   binder.bind(client);
   try {
-    const list = client.mount(projectIssuesView, { params: { projectId } });
+    const mountList = () => client.mount(projectIssuesView, { params: { projectId } });
+    const direct = viaProject ? undefined : mountList();
+    const root = direct ?? client.mount(activeProjectView, { params: { projectId } });
+    expect(binder.pendingPage(projectIssuesView.name, projectId)).toBe(viaProject);
     await vi.advanceTimersByTimeAsync(1999);
-    expect(list.loading()).toBe(true);
+    expect(root.loading()).toBe(true);
     expect(server.stats().activeCuts).toBe(0);
     await vi.advanceTimersByTimeAsync(51);
+    expect(binder.pendingPage(projectIssuesView.name, projectId)).toBe(false);
+    const list = direct ?? mountList();
     expect(list.values().map(i => i.id)).toEqual(Array.from({ length: 25 }, (_, i) => String(69 + i)));
     for (const issue of issues) {
       const evidence = client.coverage(issueDetailView, { projectId, issueId: issue.id });
       expect(evidence.editable).toBe(issue.projectId === projectId && Number(issue.id) <= 78 &&
         !(oversized && issue.id === "69"));
     }
-    expect(server.stats().activeCuts).toBe(2);
+    expect(server.stats().activeCuts).toBe(viaProject ? 3 : 2);
     const order = list.values().map(row => row.id);
     expect(binder.inspect(projectId, order)).toEqual({
       ready: order.slice(oversized ? 1 : 0, 10), missing: oversized ? ["69"] : [], empty: [],

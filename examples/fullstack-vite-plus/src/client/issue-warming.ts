@@ -40,8 +40,9 @@ export const pulseScheduler = {
 
 /** Warm the next route layer without making its data a route dependency.
  * Keep ownership above the outlet so switching surfaces can adopt in-flight reads. */
-export function workspaceWarming(client: IvmClient, router: PulseRouter, projects: () => readonly string[], predict?: (scope: string, active: string, coldMs: number) => readonly string[]) {
+export function workspaceWarming(client: IvmClient, router: PulseRouter, projects: () => readonly string[], predict?: (scope: string, active: string, coldMs: number) => readonly string[], pending?: IssueWarmingCoordinator["pendingPage"]) {
   const warming = bindNavigationWarming(client, {
+    ...(pending && { pending }),
     routes: pulseRoutes,
     destinations: pulseHierarchy.sidebar,
     navigation: siblingNavigation,
@@ -50,6 +51,9 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
   });
   return { ...warming, update() {
     const match = router.current(), ids = projects();
+    // On a cold settings route the shell runs before the parent subscribes.
+    // Wait for the authorized sidebar before scheduling another page read.
+    if (pending && match.id === "settings" && !ids.length) return;
     untrack(() => warming.update(match, ids));
   } };
 }
@@ -57,6 +61,7 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
 /** Pulse owns keyboard repeat and the cache button across route changes.
  * Per-view timers, demand and leases belong to bindListDetail. */
 export interface IssueWarmingCoordinator {
+  pendingPage?(view: string, owner?: string): boolean;
   readonly enabled: boolean;
   readonly lookahead?: ReturnType<typeof createLookahead>;
   attach(nav: Navigation): () => void;
@@ -73,7 +78,7 @@ export const NOOP_WARMING_COORDINATOR: IssueWarmingCoordinator = {
   dispose() {},
 };
 
-export function createIssueWarmingCoordinator(client: IvmClient, _router: PulseRouter): IssueWarmingCoordinator {
+export function createIssueWarmingCoordinator(client: IvmClient, _router: PulseRouter, bundle?: Pick<IssueWarmingCoordinator, "pendingPage">): IssueWarmingCoordinator {
   const lookahead = sweepMode === "auto" ? createLookahead() : undefined;
   const bindings = new Set<Navigation>();
   let cooldownUntil = 0;
@@ -88,6 +93,7 @@ export function createIssueWarmingCoordinator(client: IvmClient, _router: PulseR
   });
   return {
     enabled: true,
+    ...(bundle?.pendingPage && { pendingPage: bundle.pendingPage }),
     ...(lookahead && { lookahead }),
     attach(nav) {
       bindings.add(nav);

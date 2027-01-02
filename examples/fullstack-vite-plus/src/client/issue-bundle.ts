@@ -7,6 +7,8 @@ export function createIssueBundleClient() {
   if (!bundleEnabled) return;
   let readUi: (() => UiState) | undefined;
   const binding = createBundleClient(issueBundle, {
+    // Issue routes already request their own page or exact detail.
+    fromParent: () => /\/projects\/[^/]+\/settings\/?$/.test(location.pathname),
     selected(params) {
       const ui = readUi?.();
       const siblings = ui?.siblingList;
