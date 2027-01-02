@@ -8,6 +8,7 @@
     "dev": "vp dev",
     "build": "vp build",
     "bench:navigation": "vp build --mode benchmark --outDir node_modules/.pulse-bench && node --conditions=browser --import tsx bench-navigation.mjs",
+    "bench:reload": "vp build --mode benchmark --outDir node_modules/.pulse-bench && node --conditions=browser --import tsx bench-reload.mjs",
     "preview": "vp preview",
     "start": "node --conditions=browser src/server/prod.ts",
     "check": "vp check",

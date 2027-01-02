@@ -74,51 +74,76 @@ export function memoryRouteStorage(): RouteStorage {
 // after strings, so this upper bound includes precisely the matching keys.
 const prefix = (...keys: string[]) => IDBKeyRange.bound(keys, [...keys, []], false, true);
 
-/** Lazy browser adapter. One transaction per flush writes only changed keys. */
+/** Lazy browser adapter. One transaction per flush writes only changed keys.
+ * A separate, bounded sweep on first open retires abandoned tab namespaces. */
 export function indexedDBRouteStorage(name = "uivm-route-data"): RouteStorage {
-  function transaction<T>(
-    mode: IDBTransactionMode,
-    enqueue: (routes: IDBObjectStore, rows: IDBObjectStore) => () => T,
-  ): Promise<T> {
-    return new Promise((resolve, reject) => {
-      const open = indexedDB.open(name, 1);
-      open.onupgradeneeded = () => {
-        open.result.createObjectStore("routes");
-        open.result.createObjectStore("rows");
-      };
-      open.onerror = () => reject(open.error);
+  let opening: Promise<IDBDatabase> | undefined;
+  let swept = false;
+  const stores = ["routes", "rows"];
+
+  function connect() {
+    return new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open(name, 2);
       let blocked = false;
       open.onblocked = () => {
         blocked = true;
         reject(new Error("Route storage upgrade blocked"));
       };
+      open.onupgradeneeded = ({ oldVersion }) => {
+        if (blocked) return open.transaction!.abort();
+        if (!oldVersion) for (const store of stores) open.result.createObjectStore(store);
+        open.transaction!.objectStore("routes").createIndex("expiry", "record.expiresAt");
+      };
+      open.onerror = () => { opening = undefined; reject(open.error); };
       open.onsuccess = () => {
+        opening = undefined;
         const db = open.result;
-        let tx: IDBTransaction | undefined;
-        try {
-          if (blocked) return;
-          tx = db.transaction(["routes", "rows"], mode);
-          tx.onabort = () => reject(tx?.error ?? new Error("Route storage transaction aborted"));
-          const result = enqueue(tx.objectStore("routes"), tx.objectStore("rows"));
-          tx.oncomplete = () => {
-            try { resolve(result()); }
-            catch (error) { reject(error); }
-          };
-        } catch (error) {
-          tx?.abort();
-          reject(error);
-        } finally {
-          db.close();
-        }
+        if (blocked) return db.close();
+        // All callers waiting on this open enqueue synchronously before close.
+        resolve(db);
+        queueMicrotask(() => db.close());
       };
     });
   }
 
+  async function run<T>(
+    mode: IDBTransactionMode,
+    enqueue: (routes: IDBObjectStore, rows: IDBObjectStore) => () => T,
+  ): Promise<T> {
+    const db = await (opening ??= connect());
+    if (!swept) {
+      const gc = db.transaction(stores, "readwrite");
+      const routes = gc.objectStore("routes");
+      const expired = routes.index("expiry").getAllKeys(IDBKeyRange.upperBound(Date.now()), 256);
+      expired.onsuccess = () => {
+        for (const key of expired.result) {
+          routes.delete(key);
+          gc.objectStore("rows").delete(prefix(...key as string[]));
+        }
+      };
+      swept = true;
+      gc.onabort = () => { swept = false; };
+    }
+    const finish = await new Promise<() => T>((resolve, reject) => {
+      const tx = db.transaction(stores, mode);
+      tx.onabort = () => reject(tx.error ?? new Error("Route storage aborted"));
+      try {
+        const result = enqueue(tx.objectStore("routes"), tx.objectStore("rows"));
+        tx.oncomplete = () => resolve(result);
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
+    });
+    return finish();
+  }
+
   return {
     read(namespace) {
-      return transaction("readonly", (routes, rows) => {
-        const metadata = routes.getAll(prefix(namespace));
-        const values = rows.getAll(prefix(namespace));
+      return run("readonly", (routes, rows) => {
+        const range = prefix(namespace);
+        const metadata = routes.getAll(range);
+        const values = rows.getAll(range);
         return () => {
           const entries = new Map<string, { record: RouteRecord; rows: RouteRow[] }>();
           for (const { route, record } of metadata.result) entries.set(route, { record, rows: [] });
@@ -128,10 +153,16 @@ export function indexedDBRouteStorage(name = "uivm-route-data"): RouteStorage {
       });
     },
     apply(namespace, changes) {
-      return transaction("readwrite", (routes, rows) => {
+      return run("readwrite", (routes, rows) => {
         for (const change of changes) {
           const { route } = change;
           if (change.type !== "patch") rows.delete(prefix(namespace, route));
+          else {
+            // A sleeping tab can lose its baseline to expiration. A patch alone
+            // would publish an incomplete route, so invalidate the whole flush.
+            const base = routes.getKey([namespace, route]);
+            base.onsuccess = () => { if (!base.result) routes.transaction.abort(); };
+          }
           if (change.type === "drop") {
             routes.delete([namespace, route]);
             continue;
@@ -144,9 +175,10 @@ export function indexedDBRouteStorage(name = "uivm-route-data"): RouteStorage {
       });
     },
     clear(namespace) {
-      return transaction("readwrite", (routes, rows) => {
-        routes.delete(prefix(namespace));
-        rows.delete(prefix(namespace));
+      return run("readwrite", (routes, rows) => {
+        const range = prefix(namespace);
+        routes.delete(range);
+        rows.delete(range);
         return () => {};
       });
     },

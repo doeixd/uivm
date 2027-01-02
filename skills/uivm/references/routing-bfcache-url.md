@@ -256,10 +256,29 @@ const cache = persistRouteData(browser.client, {
 cache.dispose();
 ```
 
-- `"session"` uses sessionStorage. `"device"` uses localStorage. A custom synchronous `StorageLike` supplies `getItem`, `setItem`, and optionally `removeItem`. For asynchronous stores, use `captureRouteData` and `restoreRouteData` with your own I/O and expiry handling.
+- `"session"` uses sessionStorage. `"device"` uses localStorage. A custom synchronous `StorageLike` supplies `getItem`, `setItem`, and optionally `removeItem`. For asynchronous IndexedDB storage use the incremental adapter below.
 - Use a versioned key per account, authorization scope and schema. Avoid sensitive data. The browser can edit stored previews. Live subscriptions still revalidate every mount. A matching preview can make `loading()` false while `coverage().freshness` is still `"warming"`.
 - Writes coalesce for 750 ms by default and flush on pagehide. The default size limit is 524,288 characters. `cache.flush()` saves immediately. `cache.clear()` removes the snapshot and pending restores. Session resets and outgoing mutations or actions invalidate the stored snapshot. Dispose the adapter when changing identities and install a new one with the correct key.
 - Only confirmed query data is eligible. Expanded lists restore their declared initial window. The live cache, offline mutation queue and local draft persistence each have separate lifetimes.
+
+For larger views, install this binding before mounting and let the storage read run alongside the connection. A late preview can fill a pending view. Live data wins.
+
+```ts
+import { indexedDBRouteStorage, persistRouteDeltas } from "@doeixd/uivm/persistence";
+
+const reload = persistRouteDeltas(browser.client, {
+  adapter: indexedDBRouteStorage(),
+  key: "tracker",
+  scope: JSON.stringify([workspaceId, viewerId, permissions, tabId]),
+  version: 2,
+  views: ["projectIssues", "issueDetail"],
+  maxBytes: 10 * 1024 * 1024,
+  ttlMs: 86_400_000,
+  restore: !browser.ssr,
+});
+```
+
+Use a distinct namespace per writer. For JSON-compatible rows, `maxBytes` bounds serialized queries including metadata, excluding storage overhead. Oversized queries are skipped whole. On sign-out, await `reload.clear()` and call `reload.dispose()` before binding the new scope. Handle storage errors through `onError` and keep live reads available.
 
 ## 3. Unified Route Contracts (`route()`, `routeFragment()`, `defineContractRouter()`)
 

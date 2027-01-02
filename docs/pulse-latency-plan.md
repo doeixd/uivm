@@ -58,7 +58,7 @@ This older SSR experiment overlaps two browser subscriptions. It remains availab
 
 - [Pulse's policy](../examples/fullstack-vite-plus/src/shared/issue-navigation.ts) already requests three neighbors on either side together. It then sweeps outward in up to three batches of 48 keys, targeting 48 KiB each. Secondary project indexes can overlap. The [scheduler](../packages/planner/src/scheduler.ts) lets warming proceed while a live batch supplies the current editor.
 - [Read traces](read-tracing.md) and the [Chrome benchmark](../examples/fullstack-vite-plus/bench-navigation.mjs) measure edits, comments, interrupted steps, POSTs and bytes. Recent local warm runs reached 11–22 ms after 2.5 seconds of preparation. They do not establish cold-start or sustained navigation performance.
-- [Pulse](../examples/fullstack-vite-plus/src/client/main.ts) restores selected session snapshots. UIVM already supports [incremental IndexedDB route storage](route-persistence.md), [projection reuse](projection-composition.md) and [atomic operations](atomic-mutations.md). Extend these implementations.
+- [Pulse](../examples/fullstack-vite-plus/src/client/route-cache.ts) restores public previews from IndexedDB with a session fallback. UIVM already supports [incremental IndexedDB route storage](route-persistence.md), [projection reuse](projection-composition.md) and [atomic operations](atomic-mutations.md). Extend these implementations.
 
 ## Architecture and ownership
 
@@ -257,7 +257,9 @@ Add two delivery choices. Use **snapshot** for invariant-sensitive groups such a
 
 ## Phase 4B. Make refresh and reopen useful
 
-Pilot the existing IndexedDB adapter on public Pulse views with a proposed 10 MiB cap and 24-hour maximum age. Read alongside connection setup. Scope entries by workspace, viewer, permissions and schema. Restore eligible data as a preview, let live data win, and clear or quarantine invalid data on logout or role change. Preserve session storage as a fallback.
+The [Pulse pilot](../examples/fullstack-vite-plus/src/client/route-cache.ts) caches confirmed public queries for up to 24 hours in IndexedDB (10 MiB per tab identity, 512 entries). Storage reads overlap connection setup. Live frames take precedence and SSR skips disk previews. A storage failure starts a fresh sessionStorage baseline (2 MiB, 64 entries). The demo role changes delete permissions only. The namespace includes the demo identity, public read policy and schema generation. A session reset retires the binding.
+
+Run `npm run bench:reload` in the example to compare cold and same-tab reload paint times with SSR disabled and 2,000 ms of server delay. The benchmark waits for a committed snapshot before refreshing and checks both the list and the full thread, then verifies live confirmation. It reports navigation time, time from the first response byte to preview, and serialized bytes for the target query and the whole cache. An immediate refresh before the first commit can still pay the network delay.
 
 Then normalize shared confirmed rows behind per-query manifests and commit changes, tombstones and revision checkpoints atomically. Negotiate resume with server reauthorization and gap-free replay. Fall back to a full snapshot on missing history or failed validation. Test quota exhaustion, two tabs, crashes, deletions, offline reload and late storage completion. Measure restore time and bytes separately.
 

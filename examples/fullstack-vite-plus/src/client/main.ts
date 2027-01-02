@@ -2,7 +2,7 @@ import { renderedPrefix, warmPagePrefix } from "./page-prefix.js";
 import { createIssueBundleClient } from "./issue-bundle.js";
 import { prefixEnabled } from "../shared/issue-navigation.js";
 import { createPulseControlFetch } from "./control-fetch.js";
-import { persistRouteData } from "@doeixd/uivm/router";
+import { bindPulseCache } from "./route-cache.js";
 import { orderedControl, demoClientId } from "./services.js";
 import { createBrowserClient } from "@doeixd/uivm/client";
 import { hydrate, type MountHandle } from "@doeixd/uivm/dom";
@@ -47,14 +47,7 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
   const { client, router, ssrExtra, setOnline } = browser;
   bundle?.bind(client);
   // Only public reads. Keep viewer-specific state and optimistic writes out.
-  const reload = persistRouteData(client, {
-    key: `pulse:reload:v1:${pulseClientId}`,
-    storage: "session",
-    views: ["allProjects", "activeProject", "projectStats", "projectIssues",
-      "issueCommentCounts", "projectIssueIndex", "issueDetail"],
-    includeWarm: true,
-    restore: !browser.ssr,
-  });
+  const reload = bindPulseCache(client, pulseClientId, !browser.ssr);
   const warming = createIssueWarmingCoordinator(client, router, bundle);
   if (bundle) warming.attach({ clear: bundle.cancelPending, dispose: bundle.cancelPending });
 

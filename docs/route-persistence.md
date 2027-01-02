@@ -12,6 +12,7 @@ const cache = persistRouteDeltas(client, {
   version: 1,
   views: ["projectIssues", "issueDetail"],
   maxEntries: 64,
+  maxBytes: 10 * 1024 * 1024,
   ttlMs: 120_000,
   writeDelayMs: 250,
   onError: error => console.warn("Route cache unavailable", error),
@@ -21,6 +22,10 @@ const cache = persistRouteDeltas(client, {
 Install the cache before mounting routes. Mount immediately to overlap the storage read with the network. A late cache hit can populate a still-loading view. A live response always wins. Await `cache.ready` before mounting only if the first render needs to include available previews.
 
 A preview is scoped to one view and its exact parameters. The first server frame reconciles changed and removed records. After the initial capture, each mirror reports changed keys. A flush reads those keys from the confirmed base, skips pending writes, and commits row changes and route metadata atomically. Restoring a paginated query uses its declared first window. Set `includeWarm: true` to include warm and parked cuts. The entry limit counts queries, so choose bounded queries when their child records can be large.
+
+Set `maxBytes` for JSON-compatible data to cap the sum of the UTF-8 JSON sizes of each `{ record, rows }` in one namespace. This excludes IndexedDB overhead and other tabs. The cache counts changed rows incrementally. It keeps whole queries, prioritizes foreground cuts at flush, and drops entries that no longer fit. Omit the option to skip byte accounting. The limit does not bound the initial adapter read.
+
+IndexedDB upgrades the store on first use and removes up to 256 expired entries across namespaces on the first connection per adapter. A blocked upgrade reports an error. If another tab has reclaimed the baseline of a sleeping tab, a patch fails atomically so the next capture can write a complete replacement.
 
 Only opt in to data safe for browser storage, including any hidden columns and nested rows. Use a different scope per identity and permission set. Increment the version for incompatible schemas. Use independent keys for concurrent writers. On sign-out, `await cache.clear()` and call `cache.dispose()` before switching identities. A client session reset also retires the binding and initiates asynchronous removal. Reinstall it for the new session.
 

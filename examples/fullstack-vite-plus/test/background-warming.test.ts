@@ -14,6 +14,8 @@ import { delayTransport, offline, pipeTransport } from "@doeixd/uivm/pipeline";
 import { persistRouteData, type RouteDataCacheOptions } from "@doeixd/uivm/router";
 import { createPulseLatency } from "../src/shared/latency.js";
 import { createPulseControlFetch } from "../src/client/control-fetch.js";
+import { memoryRouteStorage, type RouteStorage } from "@doeixd/uivm/persistence";
+import { bindPulseCache } from "../src/client/route-cache.js";
 import { orderedControl } from "../src/client/services.js";
 import { flush, mount } from "@doeixd/uivm/dom";
 import { createPulseApp } from "../src/client/App.js";
@@ -133,7 +135,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     }
   });
 
-  function setup(initialUrl = "/projects/p-core/issues", hold?: ControlledTransport["holdPredicate"], cache?: RouteDataCacheOptions,
+  function setup(initialUrl = "/projects/p-core/issues", hold?: ControlledTransport["holdPredicate"], cache?: RouteDataCacheOptions | { primary: RouteStorage; tab: string },
     pendingPage?: IssueWarmingCoordinator["pendingPage"]) {
     const dir = mkdtempSync(join(tmpdir(), "uivm-pulse-warm-"));
     dirs.push(dir);
@@ -147,7 +149,9 @@ describe("Pulse generous background warming, priority promotion & warming coordi
       persist: false,
       scheduler: pulseScheduler,
     });
-    const mirror = cache && persistRouteData(client, cache);
+    const mirror = cache && ("primary" in cache
+      ? bindPulseCache(client, cache.tab, true, cache.primary)
+      : persistRouteData(client, cache));
     const urlAdapter = createMemoryUrlAdapter(initialUrl);
     const router = createPulseRouter(client, undefined, urlAdapter);
     const warming: IssueWarmingCoordinator = createIssueWarmingCoordinator(client, router, pendingPage ? { pendingPage } : undefined);
@@ -299,6 +303,35 @@ describe("Pulse generous background warming, priority promotion & warming coordi
       second.client.resetSession();
       expect(store.getItem(key)).toBeNull();
     } finally { store.removeItem(key); }
+  });
+
+  it("recaptures a complete session preview after quota failure and isolates other tabs", async () => {
+    const url = "/projects/p-core/issues/solid-5798";
+    const key = "pulse:reload:v2:public:quota";
+    sessionStorage.removeItem(key);
+    const primary = memoryRouteStorage();
+    const cache = { primary, tab: "quota" };
+    try {
+      const first = setup(url, undefined, cache);
+      const comments = (env: Env) => env.container.querySelectorAll("[data-comment-id]").length;
+      await waitFor(() => comments(first) === 2);
+      await first.mirror!.flush();
+      expect(sessionStorage.getItem(key)).toBeNull();
+      primary.apply = async () => { throw new DOMException("Full", "QuotaExceededError"); };
+      // A different live route triggers a write while the first detail is still active.
+      first.client.mount(issueBodyView, { params: { projectId: "p-core", issueId: "solid-5798" } });
+      await waitFor(() => !!sessionStorage.getItem(key)?.includes("solid-5798"));
+      first.mirror!.dispose();
+
+      const other = setup(url, () => true, { primary, tab: "other" });
+      const second = setup(url, () => true, cache);
+      await waitFor(() => comments(second) === 2);
+      expect(comments(other)).toBe(0);
+      second.client.resetSession();
+      await waitFor(() => sessionStorage.getItem(key) === "[]");
+    } finally {
+      sessionStorage.removeItem(key);
+    }
   });
 
   it("queues the workspace in one wave, promotes an interrupted list, and never waits for other projects", async () => {
