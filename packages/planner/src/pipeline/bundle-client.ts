@@ -6,10 +6,20 @@ import type { BundleDefinition } from "./define-bundle.js";
 import { wrapTransport } from "./wrap.js";
 
 type Subscribe = Extract<ClientMessage, { type: "subscribe" }>;
+/** One terminal observation per offered branch. Excludes parameters and row data. */
+export interface BundlePartEvent {
+  readonly part: "page" | "detail" | "index";
+  readonly cutId: string;
+  readonly state: "adopted" | "cancelled" | "timeout" | "watermark-mismatch" | "invalid" | "failed";
+  readonly watermark?: bigint;
+}
+
 type Pending = {
   parent: Subscribe;
   scope: string | number;
-  detailId: string;
+  indexId?: string;
+  watermark?: bigint;
+  remaining: number;
   pageId?: string;
   pageKeys?: Set<string | number>;
   timer: ReturnType<typeof setTimeout>;
@@ -25,11 +35,12 @@ export function createBundleClient(
     enabled?: (params: Params) => boolean;
     /** Favor an intended member when only some complete threads will fit. */
     selected?: (params: Params) => string | number | undefined;
+    onPart?: (event: BundlePartEvent) => void;
     ttlMs?: number;
     timeoutMs?: number;
   } = {},
 ) {
-  const { list, detail, scope, detailScope, id, first, maxBytes } = definition;
+  const { list, detail, index, scope, detailScope, id, first, maxBytes, sameWatermark } = definition;
   const { ttlMs = 120_000, timeoutMs = 10_000 } = options;
   for (const n of [ttlMs, timeoutMs]) {
     if (!Number.isSafeInteger(n) || n < 1 || n > 2147483647) throw new RangeError("Invalid bundle timing");
@@ -43,25 +54,38 @@ export function createBundleClient(
     const item = pending.get(cutId);
     if (item) {
       pending.delete(cutId);
-      if (!pending.has(item.detailId) && !(item.pageId && pending.has(item.pageId))) clearTimeout(item.timer);
+      if (--item.remaining === 0) clearTimeout(item.timer);
     }
     return item;
   }
-  function release(cutId: string, parent: Subscribe) {
+  function report(cutId: string, group: Pending, state: BundlePartEvent["state"], frame?: DeltaFrame) {
+    const observe = options.onPart;
+    if (!observe) return;
+    const part = cutId === group.pageId ? "page" : cutId === group.indexId ? "index" : "detail";
+    const watermark = frame?.watermark;
+    queueMicrotask(() => {
+      try { observe({ part, cutId, state, ...(watermark !== undefined && { watermark }) }); }
+      catch { /* Observers cannot interrupt delivery. */ }
+    });
+  }
+  function release(cutId: string, group: Pending, state: BundlePartEvent["state"] = "cancelled", frame?: DeltaFrame) {
+    report(cutId, group, state, frame);
+    const { parent } = group;
     try {
       inner?.send({ type: "unsubscribe", cutId, ...(parent.clientId && { clientId: parent.clientId }) });
     } catch { /* Connection teardown also releases the server lease. */ }
   }
-  function clear(parentId?: string) {
+  function clear(parentId?: string, state: BundlePartEvent["state"] = "cancelled") {
     for (const [key, { parent, pageId }] of pending) {
       if (parentId === undefined || parent.cutId === parentId || pageId === parentId) {
-        take(key);
-        release(key, parent);
+        release(key, take(key)!, state);
       }
     }
   }
-  function pageParams(frame: DeltaFrame, group: Pending) {
-    if (frame.paramEpoch || frame.deltas.length > list.plan.server.limit!.count) return;
+  function pageParams(frame: DeltaFrame, group: Pending, isIndex = false) {
+    const limit = isIndex ? index!.maxRows : list.plan.server.limit?.count;
+    if (frame.paramEpoch || (isIndex && frame.hasMore) ||
+        (limit !== undefined && frame.deltas.length > limit)) return;
     const keys = new Set<string | number>();
     for (const delta of frame.deltas) {
       if (delta.path.length !== 1 || delta.weight !== 1 ||
@@ -72,6 +96,7 @@ export function createBundleClient(
           row[scope.serverColumn] !== group.scope || keys.has(key)) return;
       keys.add(key);
     }
+    if (isIndex) return { [index!.scope.key]: [group.scope] };
     group.pageKeys = keys;
     return { [scope.key]: [group.scope] };
   }
@@ -85,7 +110,7 @@ export function createBundleClient(
       const key = row?.[id.serverColumn];
       if ((typeof key !== "string" && typeof key !== "number") || String(key) !== delta.path[0] ||
           row[detailScope.serverColumn] !== group.scope || keys.has(key) || keys.size >= first ||
-          (group.pageId && !group.pageKeys?.has(key))) return;
+          ((group.pageId || sameWatermark) && !group.pageKeys?.has(key))) return;
       keys.add(key);
     }
     const includes = definition.detail.plan.server.includes;
@@ -111,10 +136,21 @@ export function createBundleClient(
           if (msg.type === "subscribe" && msg.cutId === adopting) return;
           if (msg.type === "unsubscribe" || msg.type === "updateParams") clear(msg.cutId);
           if (disposed || msg.type !== "subscribe") return forward(msg);
+          // An exact index subscription owns this read from here on. Its
+          // sibling detail group can still finish on the original request.
+          if (index && msg.view === index.view.name) {
+            const keys = msg.params[index.scope.key];
+            for (const [key, item] of pending) {
+              if (key === item.indexId && keys?.length === 1 && keys[0] === item.scope) {
+                take(key);
+                release(key, item);
+              }
+            }
+          }
           const parentId = msg.view === definition.parent?.name ? definition.parentId : undefined;
           if ((!parentId && msg.view !== list.name) || msg.bundle ||
               msg.planFingerprint || msg.projectionReuse || msg.window || msg.paramEpoch ||
-              msg.priority === "idle" || msg.priority === "background" || pending.size + (parentId ? 2 : 1) > 4 ||
+              msg.priority === "idle" || msg.priority === "background" ||
               globalThis.document?.hidden || !globalThis.crypto?.randomUUID ||
               (globalThis.navigator as Navigator & { connection?: { saveData?: boolean } })?.connection?.saveData ||
               (parentId && options.fromParent?.(msg.params) === false)) return forward(msg);
@@ -130,15 +166,28 @@ export function createBundleClient(
           }
           if (parentId && (!client || client.hasForegroundCut(list.name, params) ||
               client.coverage(list, params).freshness === "live")) return forward(msg);
+          const slots = parentId ? 2 : 1;
+          if (pending.size + slots > 4) return forward(msg);
           const selected = options.selected?.(params);
+          const indexParams = index && { [index.scope.key]: [value] };
+          const indexOffer = index && indexParams && client && pending.size + slots < 4 &&
+            !client.hasForegroundCut(index.view.name, indexParams) &&
+            client.coverage(index.view, indexParams).freshness !== "live"
+            ? { cutId: "bundle:" + crypto.randomUUID(), view: index.view.name,
+                maxRows: index.maxRows, maxBytes: index.maxBytes }
+            : undefined;
           const pageId = parentId ? "bundle:" + crypto.randomUUID() : undefined;
           const cutId = "bundle:" + crypto.randomUUID();
-          const timer = setTimeout(() => clear(msg.cutId), timeoutMs);
-          const group: Pending = { parent: msg, scope: value, timer, detailId: cutId, ...(pageId && { pageId }) };
+          const timer = setTimeout(() => clear(msg.cutId, "timeout"), timeoutMs);
+          const group: Pending = { parent: msg, scope: value, timer, remaining: slots + Number(!!indexOffer),
+            ...(pageId && { pageId }), ...(indexOffer && { indexId: indexOffer.cutId }) };
+          if (indexOffer) pending.set(indexOffer.cutId, group);
           if (pageId) pending.set(pageId, group);
           pending.set(cutId, group);
           try {
             forward({ ...msg, bundle: { cutId, detail: detail.name, first, maxBytes,
+              ...(sameWatermark && { sameWatermark }),
+              ...(indexOffer && { index: indexOffer }),
               ...(pageId && { page: { cutId: pageId, view: list.name } }),
               ...(selected === undefined ? {} : { selected }) } });
           } catch (error) {
@@ -151,12 +200,26 @@ export function createBundleClient(
           const frame: DeltaFrame = msg.frame;
           if (frame.cutId === "@resync") clear();
           const group = take(frame.cutId);
-          if (!group) return forward(msg);
+          if (!group) {
+            if (sameWatermark && pending.size) {
+              for (const item of pending.values()) {
+                if (item.parent.cutId !== frame.cutId || item.watermark !== undefined) continue;
+                item.watermark = frame.watermark;
+                if (!item.pageId && !pageParams(frame, item)) clear(frame.cutId);
+                break;
+              }
+            }
+            return forward(msg);
+          }
           const isPage = frame.cutId === group.pageId;
-          const params = isPage ? pageParams(frame, group) : paramsFor(frame, group);
+          const isIndex = frame.cutId === group.indexId;
+          const mismatch = sameWatermark && (group.watermark === undefined || group.watermark !== frame.watermark);
+          const invalid = mismatch || (!isPage && group.pageId && !group.pageKeys);
+          const params = invalid ? undefined : isPage || isIndex
+            ? pageParams(frame, group, isIndex) : paramsFor(frame, group);
           if (!params || !client || disposed) {
-            clear(group.parent.cutId);
-            return release(frame.cutId, group.parent);
+            if (isPage || (group.pageId && !group.pageKeys)) clear(group.parent.cutId);
+            return release(frame.cutId, group, mismatch ? "watermark-mismatch" : "invalid", frame);
           }
           if (isPage && !frame.deltas.length) clear(group.parent.cutId);
           // Use the normal mirror, nested include reconciliation and bounded
@@ -164,18 +227,24 @@ export function createBundleClient(
           adopting = frame.cutId;
           let mounted;
           try {
-            mounted = client.mount(isPage ? list : detail, { params, cutId: frame.cutId });
+            mounted = client.mount(isPage ? list : isIndex ? index!.view : detail, { params, cutId: frame.cutId });
           } catch {
-            clear(group.parent.cutId);
-            return release(frame.cutId, group.parent);
+            if (isPage) clear(group.parent.cutId);
+            return release(frame.cutId, group, "failed", frame);
           } finally {
             adopting = undefined;
           }
           try {
             forward(msg);
-            if (mounted.loading() || disposed) mounted.dispose();
-            else client.park(mounted, { ttlMs });
+            if (mounted.loading() || disposed) {
+              mounted.dispose();
+              report(frame.cutId, group, "failed", frame);
+            } else {
+              client.park(mounted, { ttlMs });
+              report(frame.cutId, group, "adopted", frame);
+            }
           } catch (error) {
+            report(frame.cutId, group, "failed", frame);
             mounted.dispose();
             throw error;
           }
@@ -206,7 +275,11 @@ export function createBundleClient(
       return { ready, empty, missing };
     },
     pendingPage(view: string, owner?: string | number) {
-      return view === list.name && [...pending].some(([key, item]) => key === item.pageId && item.scope === owner);
+      for (const [key, item] of pending) {
+        if (item.scope === owner && ((view === list.name && key === item.pageId) ||
+            (view === index?.view.name && key === item.indexId))) return true;
+      }
+      return false;
     },
     cancelPending: () => clear(),
   };

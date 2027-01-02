@@ -24,7 +24,7 @@ This index follows the built workspace on main. The root import and its subpaths
 | [@doeixd/uivm/testing](#doeixduivmtesting) | 21 | In-memory harnesses, fixtures, and multi-client testing |
 | [@doeixd/uivm/warming](#doeixduivmwarming) | 6 | Route-aware warming and scoped batches of detail queries |
 | [@doeixd/uivm/persistence](#doeixduivmpersistence) | 18 | Collection mirrors, route snapshots, and incremental memory and IndexedDB adapters |
-| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 42 | Live bundles, transport observers, latency simulation, and offline behavior |
+| [@doeixd/uivm/pipeline](#doeixduivmpipeline) | 43 | Live bundles, transport observers, latency simulation, and offline behavior |
 | [@doeixd/uivm/protocol](#doeixduivmprotocol) | 60 | Packet types, message schemas, validation, and decoding |
 | [@doeixd/uivm/codecs/binary](#doeixduivmcodecsbinary) | 4 | Binary packet encoding and stream decoding |
 | [@doeixd/uivm/transports](#doeixduivmtransports) | 41 | SSE, WebSocket, and MessagePort clients |
@@ -2081,9 +2081,10 @@ Transport observers, latency simulation, and offline behavior.
 
 | Symbol | Kind / Signature | Description |
 |---|---|---|
-| `BundleDefinition` | **Interface** | Registered scoped list and detail views, their parameter mapping, and prefix limits. |
-| `defineBundle` | **function** | Validate one ordered list and one keyed detail view. Optional `parent` requires a primary-key lookup and a list limit of 1–100. Register all views and the bundle on the server. |
-| `createBundleClient` | **function** | Wrap the transport before creating the client and bind the client before mounting. Use `fromParent` to restrict project-triggered pages and `pending: pages.pendingPage` in navigation warming. Page and detail frames share the byte budget. |
+| `BundleDefinition` | **Interface** | Registered views, parameter mapping, sibling index and initial delivery limits. |
+| `BundlePartEvent` | **Interface** | Terminal status of one offered page, index or detail cut. Includes a watermark when a frame was observed. |
+| `defineBundle` | **function** | Validate one ordered list and one keyed detail view. Optional `parent` requires a primary-key lookup and a list limit of 1–100. Optional `index: { view, maxRows, maxBytes }` adds a complete sibling index in the same order. `sameWatermark: true` checks initial frames only. Register all views and the bundle on the server. |
+| `createBundleClient` | **function** | Wrap the transport before creating the client and bind the client before mounting. Use `fromParent` to restrict project-triggered pages and `pending: pages.pendingPage` in navigation warming. Page, detail and index snapshots share the byte budget. `onPart` observes terminal outcomes for each offered cut. |
 | `AuthorizedPrefix` | **Interface** | Server-owned ordered page, scope and revision guard, independent child authorization, matching and encoding callbacks. |
 | `resolveAuthorizedPrefix` | **function** | Select up to ten authorized members by default, with a 128 KiB encoded-part budget. Returns partial results or a safe fallback. |
 | `IntentBase` | **Interface** | Authoritative value and numeric version for one entity. |

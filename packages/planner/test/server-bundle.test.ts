@@ -34,12 +34,26 @@ const detail = view("detail", {
     .where(({ i }) => and(eq(i.project, p.group), eq(i.id, p.issue)))
     .select(({ i }) => thread.select(q, i, t)),
 });
+const siblings = view("siblings", {
+  from: { issues }, params: { ownerId: param.string() },
+  query: (q, t, p) => q.from({ i: t.issues }).where(({ i }) => eq(i.project, p.ownerId))
+    .select(({ i }) => header.select(q, i, t))
+    .orderBy(({ i }) => i.created, "desc").orderBy(({ i }) => i.id, "asc"),
+});
 const child = "bundle:group";
 const page = "bundle:page";
+const index = { cutId: "bundle:index", view: siblings.name, maxBytes: 4096, maxRows: 10 };
+const indexBudget = { maxBytes: 4096, maxRows: 10 };
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
-function setup(maxBytes?: number, options: { maxQueueSize?: number; onFrame?: (id: string) => void } = {}) {
-  const bundle = defineBundle({ parent: project, list, detail, first: 2, maxBytes });
+function setup(maxBytes?: number, options: {
+  maxQueueSize?: number; onFrame?: (id: string) => void; sameWatermark?: boolean; index?: typeof indexBudget;
+  onSubscribe?: (id: string) => void;
+} = {}) {
+  const bundle = defineBundle({ parent: project, list, detail, first: 2, maxBytes,
+    ...(options.index && { index: { view: siblings, ...options.index } }),
+    ...(options.sameWatermark && { sameWatermark: true }),
+  });
   const frames: Array<{ owner?: string; frame: DeltaFrame }> = [];
   let owner = "reader";
   let send!: (msg: ClientMessage) => void;
@@ -60,8 +74,9 @@ function setup(maxBytes?: number, options: { maxQueueSize?: number; onFrame?: (i
     },
   };
   const server = createServer({
-    views: [project, list, detail], tables: [projects, issues, comments], transport, bundles: [bundle],
+    views: [project, list, detail, siblings], tables: [projects, issues, comments], transport, bundles: [bundle],
     scheduler: { maxBackgroundQueries: 2, maxBackgroundQueriesPerClient: 1 },
+    onEvent(event) { if (event.type === "cut:subscribe") options.onSubscribe?.(event.cutId); },
     ...(options.maxQueueSize !== undefined && { maxQueueSize: options.maxQueueSize }),
     scope: ({ session }) => row => session === "admin" || row.id !== "secret",
     initialData: {
@@ -81,6 +96,103 @@ function setup(maxBytes?: number, options: { maxQueueSize?: number; onFrame?: (i
     bundle: { ...parent.bundle, page: { cutId: page, view: list.name } } } as const;
   return { server, frames, parent, chain, send, disconnect, switchOwner() { owner = "admin"; } };
 }
+
+it.each(["parent", "chain"] as const)("dispatches scoped details before the live index from %s", async source => {
+  const h = setup(undefined, { index: indexBudget });
+  try {
+    h.server.insert(issues, { id: "d", project: "p", created: -1 });
+    const root = h[source];
+    h.send({ ...root, bundle: { ...root.bundle, index, sameWatermark: true } });
+    h.switchOwner();
+    await tick();
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(
+      source === "parent" ? ["parent", child, index.cutId] : ["root", page, child, index.cutId],
+    );
+    expect(h.frames.every(f => f.owner === "reader")).toBe(true);
+    expect(h.frames.at(-1)!.frame.deltas.map(d => d.path[0]).sort()).toEqual(["a", "b", "c", "d"]);
+    h.server.insert(issues, { id: "e", project: "p", created: -2 });
+    await tick();
+    expect(h.frames.at(-1)!.frame.cutId).toBe(index.cutId);
+    expect(h.frames.at(-1)!.frame.deltas.map(d => d.path)).toEqual([["e"]]);
+  } finally { h.server.close(); }
+});
+
+it.each([index.cutId, child])("cancels %s before the parent arrives while retaining its sibling", async id => {
+  const h = setup(undefined, { index: indexBudget });
+  try {
+    h.send({ ...h.chain, bundle: { ...h.chain.bundle, index } });
+    h.send({ type: "unsubscribe", cutId: id });
+    await tick();
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["root", page, id === child ? index.cutId : child]);
+    expect(h.server.stats().activeCuts).toBe(3);
+  } finally { h.server.close(); }
+});
+
+it.each([false, true])("honors synchronous index cancellation during detail admission (replace=%s)", async replace => {
+  const h = setup(undefined, { index: indexBudget, onSubscribe(id) {
+    if (id !== child) return;
+    h.send({ type: "unsubscribe", cutId: index.cutId });
+    if (replace) h.send({ type: "subscribe", cutId: index.cutId, view: list.name, params: h.parent.params });
+  } });
+  try {
+    h.send({ ...h.chain, bundle: { ...h.chain.bundle, index } });
+    await tick();
+    const reused = h.server.inspect().activeCuts.filter(c => c.cutId === index.cutId);
+    expect(reused.map(c => c.view)).toEqual(replace ? [list.name] : []);
+    expect(h.server.stats().subscribeCount).toBe(replace ? 4 : 3);
+    expect(h.frames.some(f => f.frame.cutId === child)).toBe(true);
+  } finally { h.server.close(); }
+});
+
+it.each([
+  [2, 10, 4096, 4096], [10, 2, 4096, 4096], [10, 10, 1, 4096], [10, 10, 4096, 1],
+])("drops the entire index at row limits %i/%i and byte limits %i/%i", async (rows, maxRows, bytes, maxBytes) => {
+  const h = setup(undefined, { index: { maxBytes: bytes, maxRows: rows } });
+  try {
+    h.send({ ...h.parent, bundle: { ...h.parent.bundle, index: { ...index, maxRows, maxBytes } } });
+    await tick();
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(["parent", child]);
+    expect(h.server.stats()).toMatchObject({ activeCuts: 2, subscribeCount: 3 });
+    expect(h.server.inspect().scheduler?.inFlightBackgroundQueries).toBe(0);
+  } finally { h.server.close(); }
+});
+
+it("reserves index bytes before packing detail and charges nothing when the index is omitted", async () => {
+  for (const offer of [true, false]) {
+    const h = setup(index.maxBytes + 1, { index: indexBudget });
+    try {
+      h.send({ ...h.parent, bundle: { ...h.parent.bundle, ...(offer && { index }) } });
+      await tick();
+      expect(h.frames.map(f => f.frame.cutId)).toEqual(["parent", offer ? index.cutId : child]);
+    } finally { h.server.close(); }
+  }
+});
+
+it.each(["root", page, child])("rejects late branches when the watermark changes after %s", async after => {
+  const h = setup(undefined, { index: indexBudget, sameWatermark: after === page,
+    onFrame(id) {
+      if (id === after) h.server.insert(projects, { id: "revision-change" });
+    },
+  });
+  try {
+    h.send({ ...h.chain, bundle: { ...h.chain.bundle, index, sameWatermark: after !== page } });
+    await tick();
+    const expected = ["root", page, child];
+    expect(h.frames.map(f => f.frame.cutId)).toEqual(expected.slice(0, expected.indexOf(after) + 1));
+    expect(h.server.stats().activeCuts).toBe(h.frames.length);
+    expect(h.server.inspect().scheduler).toMatchObject({ inFlightBackgroundQueries: 0, queuedBackgroundTasks: 0 });
+  } finally { h.server.close(); }
+});
+
+it("requires a nonempty authorized list before requesting an index", async () => {
+  const h = setup(undefined, { index: indexBudget });
+  try {
+    h.send({ ...h.parent, params: { [list.plan.params[0]!.key]: ["missing"] },
+      bundle: { ...h.parent.bundle, index } });
+    await tick();
+    expect(h.server.stats()).toMatchObject({ activeCuts: 1, subscribeCount: 1 });
+  } finally { h.server.close(); }
+});
 
 it("hands off a scoped paginated page and live group only after an authorized parent", async () => {
   const h = setup();

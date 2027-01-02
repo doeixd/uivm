@@ -7,6 +7,16 @@ import type { ViewDef } from "../query.js";
 type Offer = NonNullable<Extract<ClientMessage, { type: "subscribe" }>["bundle"]>;
 
 const validId = (id: unknown) => typeof id === "string" && /^bundle:[\w-]{1,128}$/.test(id);
+const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
+
+export interface BundleBranch {
+  readonly maxBytes: number;
+  readonly watermark?: bigint;
+  readonly part:
+    | { kind: "detail"; memberKey?: string }
+    | { kind: "index"; maxRows: number }
+    | { kind: "page"; bundle: BundleDefinition; childId?: string; indexId?: string; selected?: string | number };
+}
 
 /** A caller can select a registered edge or chain, never provide a query graph. */
 export function matchBundle(
@@ -14,8 +24,14 @@ export function matchBundle(
   view: ViewDef<any, any>, cutId: string, offer: Offer,
 ): BundleDefinition | undefined {
   if (!validId(offer.cutId) || offer.cutId === cutId || typeof offer.detail !== "string" ||
-      Object.keys(offer).some(key => !["cutId", "detail", "first", "maxBytes", "page", "selected"].includes(key))) return;
-  const { page, selected } = offer;
+      Object.keys(offer).some(key =>
+        !["cutId", "detail", "first", "maxBytes", "page", "selected", "index", "sameWatermark"].includes(key))) return;
+  const { page, selected, index, sameWatermark } = offer;
+  if (sameWatermark !== undefined && typeof sameWatermark !== "boolean") return;
+  if (index !== undefined && (!index || !validId(index.cutId) || index.cutId === cutId ||
+      index.cutId === offer.cutId || index.cutId === page?.cutId || typeof index.view !== "string" ||
+      !positive(index.maxRows) || !positive(index.maxBytes) ||
+      Object.keys(index).some(key => !["cutId", "view", "maxRows", "maxBytes"].includes(key)))) return;
   if (selected !== undefined && typeof selected !== "string" && !Number.isFinite(selected)) return;
   if (page !== undefined && (!page || !validId(page.cutId) || page.cutId === cutId ||
       page.cutId === offer.cutId || typeof page.view !== "string" ||
@@ -25,38 +41,69 @@ export function matchBundle(
     (page ? b.parent === view && b.parentId && b.list === views.get(page.view) : b.list === view));
   if (!bundle) return;
   const { first = bundle.first, maxBytes = bundle.maxBytes } = offer;
-  if (!Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1) return;
-  return { ...bundle, first: Math.min(first, bundle.first), maxBytes: Math.min(maxBytes, bundle.maxBytes) };
+  if (!positive(first) || !positive(maxBytes)) return;
+  const { index: registered, ...base } = bundle;
+  return {
+    ...base, first: Math.min(first, bundle.first), maxBytes: Math.min(maxBytes, bundle.maxBytes),
+    sameWatermark: !!(sameWatermark || bundle.sameWatermark),
+    ...(index && registered && views.get(index.view) === registered.view && {
+      index: {
+        ...registered,
+        maxRows: Math.min(index.maxRows, registered.maxRows),
+        maxBytes: Math.min(index.maxBytes, registered.maxBytes),
+      },
+    }),
+  };
 }
 
 /** Reserve all cut IDs together. Cancelling the tail must not remove the
  * page. A new reservation can reuse an ID immediately after cancellation. */
 export function reserveBundle(
-  owners: Map<string, () => void>, root: string, child: string, page: string | undefined,
+  owners: Map<string, () => void>, root: string, child: string | undefined,
+  page: string | undefined, index: string | undefined,
   busy: (key: string) => boolean,
 ) {
-  if (owners.has(child) || busy(child) || (page && (owners.has(page) || busy(page)))) return;
-  function cancelChild() {
-    if (owners.get(child) === cancelChild) owners.delete(child);
+  if (page && (owners.has(page) || busy(page))) return;
+  function reserve(key: string | undefined) {
+    if (!key || owners.has(key) || busy(key)) return;
+    const owned = () => owners.get(key) === cancel;
+    const cancel = () => { if (owned()) owners.delete(key); };
+    owners.set(key, cancel);
+    return { owned, cancel };
   }
+  const detailSlot = reserve(child);
+  const indexSlot = reserve(index);
+  if (!page && !detailSlot && !indexSlot) return;
   function release() {
     if (owners.get(root) !== release) return;
     owners.delete(root);
-    if (page) {
-      owners.delete(page);
-      cancelChild();
-    } else owners.delete(child);
+    if (page) owners.delete(page);
+    detailSlot?.cancel();
+    indexSlot?.cancel();
   }
   owners.set(root, release);
   if (page) owners.set(page, release);
-  owners.set(child, page ? cancelChild : release);
   return {
     release,
     take() {
       if (owners.get(root) !== release) return;
-      const detail = !page || owners.get(child) === cancelChild;
+      const detail = detailSlot?.owned();
+      const hasIndex = indexSlot?.owned();
       release();
-      return { detail };
+      return {
+        detail, index: hasIndex,
+        // A subscription can synchronously notify observers. Keep the sibling
+        // cancellable across those callbacks, including unsubscribe + ID reuse.
+        beforeIndex(startDetail: () => void) {
+          const hold = hasIndex ? reserve(index) : undefined;
+          try {
+            startDetail();
+            return hold?.owned();
+          } finally {
+            hold?.cancel();
+          }
+        },
+      };
     },
   };
 }
@@ -132,6 +179,23 @@ export function remainingBundleBytes(frame: DeltaFrame, maxBytes: number) {
   const remaining = maxBytes - encodedSize(frame);
   if (remaining < 0) throw new BundleOverflow([]);
   return remaining;
+}
+
+/** Only the initial handoff is budgeted. Never deliver a partial index as the
+ * baseline for a full live query. Watermark equality is an admission check. */
+export function checkBundleFrame(frame: DeltaFrame, branch: BundleBranch, params: Params) {
+  const { watermark, part, maxBytes } = branch;
+  if (watermark !== undefined && frame.watermark !== watermark) {
+    throw new RangeError("Bundle watermark changed");
+  }
+  if (part.kind === "page") return remainingBundleBytes(frame, maxBytes);
+  if (part.kind === "index" && (frame.deltas.length > part.maxRows ||
+      frame.deltas.some(d => d.path.length !== 1 || d.weight !== 1 ||
+        !AsyncResult.isSuccess(d.value) || d.value.waiting))) {
+    throw new RangeError("Invalid bundle index");
+  }
+  boundedBundleFrame(frame, maxBytes, part.kind === "detail" && part.memberKey ? params[part.memberKey] : undefined);
+  return 0;
 }
 
 export function boundedBundleFrame(frame: DeltaFrame, maxBytes: number, candidates?: readonly unknown[]) {

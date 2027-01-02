@@ -130,7 +130,8 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     }
   });
 
-  function setup(initialUrl = "/projects/p-core/issues", hold?: ControlledTransport["holdPredicate"], cache?: RouteDataCacheOptions) {
+  function setup(initialUrl = "/projects/p-core/issues", hold?: ControlledTransport["holdPredicate"], cache?: RouteDataCacheOptions,
+    pendingPage?: IssueWarmingCoordinator["pendingPage"]) {
     const dir = mkdtempSync(join(tmpdir(), "uivm-pulse-warm-"));
     dirs.push(dir);
     const runtime = createPulseRuntime({ dbPath: join(dir, "pulse.sqlite") });
@@ -146,7 +147,7 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     const mirror = cache && persistRouteData(client, cache);
     const urlAdapter = createMemoryUrlAdapter(initialUrl);
     const router = createPulseRouter(client, undefined, urlAdapter);
-    const warming: IssueWarmingCoordinator = createIssueWarmingCoordinator(client, router);
+    const warming: IssueWarmingCoordinator = createIssueWarmingCoordinator(client, router, pendingPage ? { pendingPage } : undefined);
     const controls: AppControls = {
       setOnline: () => {},
       setRole: async () => {},
@@ -181,6 +182,21 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     env.transport.holdPredicate = undefined;
     env.transport.flushAll();
   };
+
+  it("starts comment counts before the Settings sidebar arrives without racing the parent page", async () => {
+    let parentSubscribed = false;
+    const env = setup("/projects/p-core/settings", () => true, undefined,
+      (view, owner) => parentSubscribed && view === "projectIssues" && owner === "p-core");
+    await waitFor(() => subscriptions(env, "activeProject").length > 0 &&
+      subscriptions(env, "issueCommentCounts").length > 0 && subscriptions(env, "projectStats").length > 0);
+    expect(subscriptions(env, "projectIssues")).toHaveLength(0);
+    parentSubscribed = true;
+    release(env);
+    await waitFor(() => subscriptions(env, "projectIssues").length > 0);
+    expect(subscriptions(env, "projectIssues", "p-core")).toHaveLength(0);
+    expect(subscriptions(env, "issueCommentCounts")).toHaveLength(1);
+    expect(subscriptions(env, "projectStats")).toHaveLength(1);
+  });
 
   it("warms outward, then other projects in batches and opens an editable thread before its response", async () => {
     const env = setup("/projects/p-compiler/issues");
@@ -484,6 +500,33 @@ describe("Pulse generous background warming, priority promotion & warming coordi
     await Promise.all([old, send("setPriority")]);
     expect(sent).toHaveLength(3);
     expect(sent[2]).toEqual({ type: "setPriority" });
+  });
+
+  it("groups parking updates across frame tasks without blocking the next route", async () => {
+    vi.useFakeTimers();
+    try {
+      const sent: unknown[] = [];
+      const post = createPulseControlFetch(async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)));
+        return new Response();
+      });
+      const send = (message: object) => post("/control", { method: "POST", body: JSON.stringify(message) });
+      const updates = Array.from({ length: 5 }, (_, i) => ({
+        type: "setPriority", cutId: "cut" + i, priority: i ? "background" : "idle",
+      }));
+      const pending = [];
+      for (const message of updates) {
+        pending.push(send(message));
+        await vi.advanceTimersByTimeAsync(6);
+      }
+      const read = { type: "subscribe", view: "projectIssues" };
+      const promote = { type: "setPriority", priority: "user-visible", cutId: "intent" };
+      await Promise.all([send(read), send(promote)]);
+      expect(sent).toEqual([[read, promote]]);
+      await vi.advanceTimersByTimeAsync(2);
+      await Promise.all(pending);
+      expect(sent).toEqual([[read, promote], updates]);
+    } finally { vi.useRealTimers(); }
   });
 
   it("batches covered editors across steps without delaying a cold read, promotion or write", async () => {

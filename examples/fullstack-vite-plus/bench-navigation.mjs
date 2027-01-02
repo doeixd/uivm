@@ -111,21 +111,25 @@ async function sample(browser, url, mode) {
     });
     await page.addInitScript(installDriver, mode);
     await page.goto(new URL(entryPath, url).href, { waitUntil: "domcontentloaded" });
+    let listAtClick;
     if (viaProject) {
       await page.waitForFunction(() => window.pulseCuts);
       // Navigate after one delay, without polling for detail coverage.
       await page.waitForTimeout(delay + 300);
-      const start = Date.now();
-      await page.locator(`a[href="${listPath}"]`).first().evaluate(link => link.click());
-      await page.locator("[data-open-issue]").first().waitFor();
-      const listMs = Date.now() - start;
-      console.log("Settings to list (ms)", listMs);
-      if (checkListMs && listMs > checkListMs) throw Error(`List took ${listMs} ms (limit ${checkListMs} ms)`);
+      // Use the browser clock and the same visible-frame check as direct
+      // visits. Locator polling can add hundreds of ms after the rows paint.
+      listAtClick = await page.locator(`a[href="${listPath}"]`).first().evaluate(link => {
+        const state = window.pulseListState();
+        window.loadMetrics.listIntentMs = Math.round(performance.now());
+        link.click();
+        return state;
+      });
+      await page.waitForFunction(() => window.loadMetrics.listVisibleMs !== undefined);
     }
     await page.waitForFunction(() => window.pulseCuts && document.querySelector("[data-open-issue]"));
     // Without SSR the rows already came from the server. Never wait for
     // detail coverage or a second list frame before testing the first click.
-    if (!early && !noSsr) await page.waitForFunction(() => window.pulseConfirmed());
+    if (!early && !noSsr && !viaProject) await page.waitForFunction(() => window.pulseConfirmed());
     await sampleCache();
     const initialBytes = bytes;
     const initialRequests = apiRequests;
@@ -175,11 +179,26 @@ async function sample(browser, url, mode) {
     if (!bytes) throw Error("No SSE data recorded. Check the Chromium network instrumentation.");
     const load = await page.evaluate(() => {
       const nav = performance.getEntriesByType("navigation")[0];
-      return { ttfbMs: Math.round(nav.responseStart), domContentLoadedMs: Math.round(nav.domContentLoadedEventEnd),
+      const result = { ttfbMs: Math.round(nav.responseStart), domContentLoadedMs: Math.round(nav.domContentLoadedEventEnd),
         ...window.loadMetrics };
+      // A live page can still wait for its JS chunk behind delayed control
+      // requests on HTTP/1.1. Separate browser queueing from response time.
+      for (const entry of performance.getEntriesByType("resource")) {
+        const match = /\/(IssuesPage|IssueDetailPage)-[^/]+\.js$/.exec(new URL(entry.name).pathname);
+        if (!match) continue;
+        const key = match[1] === "IssuesPage" ? "listChunk" : "detailChunk";
+        result[key + "StartMs"] = Math.round(entry.startTime);
+        result[key + "QueueMs"] = Math.round(entry.requestStart - entry.startTime);
+        result[key + "EndMs"] = Math.round(entry.responseEnd);
+      }
+      return result;
     });
     [first, ...repeat].forEach((row, index) => { row.intentId = index + 1; });
-    return { load: { ...load, firstControlMs, firstSseMs }, first, repeat, resources };
+    if (viaProject) {
+      load.settingsToListMs = load.listVisibleMs - load.listIntentMs;
+      console.log("Settings to list (ms)", load.settingsToListMs, listAtClick);
+    }
+    return { load: { ...load, firstControlMs, firstSseMs }, listAtClick, first, repeat, resources };
   } catch (error) {
     throw new Error(`Navigation sample failed (${mode}): ${(pageError ?? error).message}`, { cause: pageError ?? error });
   } finally {
@@ -244,7 +263,7 @@ try {
     let commit;
     try { commit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { commit = "unknown"; }
     const config = { commit, browser: browser.version(), fixture: "p-core", cold, noSsr, viaProject, paceMs, seed, minHitRate,
-      rounds, delay, dwell, early, firstIndex, checkFirstMs, steps, stepWait, modes, path, rapid, checkHits, hitMs };
+      rounds, delay, dwell, early, firstIndex, checkFirstMs, checkListMs, steps, stepWait, modes, path, rapid, checkHits, hitMs };
     console.log(config);
     for (let r = 0; r < rounds; r++) {
       for (let i = 0; i < modes.length; i++) {
@@ -254,6 +273,8 @@ try {
         try { result = await sample(browser, server.url, mode); }
         finally { if (cold) await server.close(); }
         samples[mode].push(result);
+        if (checkListMs && !(result.load.settingsToListMs <= checkListMs))
+          failures.push(`${mode} round ${r + 1} list took ${result.load.settingsToListMs} ms (limit ${checkListMs} ms)`);
         console.log(mode, result.first, result.resources);
         const failure = firstFailure(result.first, checkFirstMs);
         if (failure) failures.push(`${mode} round ${r + 1} FIRST_INDEX=${firstIndex} ${failure}`);

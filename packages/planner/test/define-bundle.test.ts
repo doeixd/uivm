@@ -30,6 +30,86 @@ function withComments(limit?: number) {
 }
 const detail = withComments();
 
+describe("optional sibling index", () => {
+  function sibling(mode = "valid") {
+    const source = mode === "table" ? table<Issue>("issues") : issues;
+    return view("siblings", {
+      from: { source }, params: { group: param.string() }, wireProjection: "minimal",
+      query: (q, t, p) => {
+        const rows = q.from({ item: t.source })
+          .where(({ item }) => eq(mode === "scope" ? item.title : item.projectId, p.group))
+          .select(({ item }) => ({
+            id: mode === "key" ? item.title : item.id,
+            projectId: mode === "remap" ? item.title : item.projectId,
+            createdAt: item.createdAt, title: item.title,
+          }));
+        if (mode === "short") return rows.orderBy(({ item }) => item.id);
+        const ordered = rows.orderBy(({ item }) => mode === "column" ? item.title : item.createdAt,
+          mode === "direction" ? "asc" : "desc").orderBy(({ item }) => item.id);
+        return mode === "limit" ? ordered.limit(50) : ordered;
+      },
+    });
+  }
+  const index = { view: sibling(), maxRows: 500, maxBytes: 65_536 };
+
+  it("preserves view typing and matches columns across aliases and parameter names", () => {
+    const bundle = defineBundle({ list, detail, index, sameWatermark: true });
+    expectTypeOf(bundle.index!.view).toEqualTypeOf<typeof index.view>();
+    expect(bundle.index?.view).toBe(index.view);
+    expect(bundle.index?.scope).toMatchObject({ column: "group", serverColumn: "projectId" });
+    expect(bundle.index?.maxRows).toBe(500);
+    expect(bundle.index?.maxBytes).toBe(65_536);
+    expect(bundle.sameWatermark).toBe(true);
+    expect(Object.isFrozen(bundle.index)).toBe(true);
+  });
+
+  it("allows either option independently and preserves the prior default shape", () => {
+    expect(defineBundle({ list, detail, index })).not.toHaveProperty("sameWatermark");
+    expect(defineBundle({ list, detail, sameWatermark: true })).not.toHaveProperty("index");
+    expect(defineBundle({ list, detail, sameWatermark: false })).not.toHaveProperty("sameWatermark");
+    expect(() => defineBundle({ list, detail, sameWatermark: "false" as never })).toThrow(/boolean/);
+  });
+
+  it("requires explicit bounded rows and reserves bytes for the other branches", () => {
+    const configure = (maxRows: number, maxBytes: number) =>
+      defineBundle({ list, detail, maxBytes: 100, index: { view: index.view, maxRows, maxBytes } });
+    expect(configure(1, 1).index?.maxRows).toBe(1);
+    expect(configure(1000, 99).index?.maxBytes).toBe(99);
+    for (const n of [undefined as never, 0, -1, 0.2, NaN, Infinity]) {
+      expect(() => configure(n, 1)).toThrow(RangeError);
+      expect(() => configure(1, n)).toThrow(RangeError);
+    }
+    expect(() => configure(1001, 1)).toThrow(RangeError);
+    expect(() => configure(1, 100)).toThrow(RangeError);
+    expect(() => configure(1, 101)).toThrow(RangeError);
+  });
+
+  it("rejects a bounded, misordered, differently scoped, or unrelated index", () => {
+    for (const mode of ["table", "scope", "key", "remap", "short", "direction", "column", "limit"]) {
+      const candidate = sibling(mode);
+      expect(() => defineBundle({ list, detail, index: { ...index, view: candidate } }), mode).toThrow(/index/);
+    }
+    for (const name of [list.name, detail.name]) {
+      expect(() => defineBundle({ list, detail, index: { ...index, view: { ...index.view, name } } })).toThrow(/index/);
+    }
+  });
+
+  it("rejects a nested thread in the sibling index", () => {
+    const nested = header.extend({
+      comments: includeFragment(fragment(comments, { id: true, issueId: true }), {
+        on: (i, c) => eq(c.issueId, i.id),
+      }),
+    });
+    const expanded = view("siblingThreads", {
+      from: { issues, comments }, params: { projectId: param.string() },
+      query: (q, t, p) => q.from({ i: t.issues })
+        .where(({ i }) => eq(i.projectId, p.projectId)).select(({ i }) => nested.select(q, i, t))
+        .orderBy(({ i }) => i.createdAt, "desc").orderBy(({ i }) => i.id),
+    });
+    expect(() => defineBundle({ list, detail, index: { ...index, view: expanded } })).toThrow(/index/);
+  });
+});
+
 describe("optional bundle parent", () => {
   const projects = table<{ id: string; slug: string }>("projects");
   const parent = view("activeProject", {

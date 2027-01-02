@@ -89,6 +89,61 @@ it.each(["cancel", "timeout", "wrong scope", "detail first", "foreground"])(
   },
 );
 
+const siblingIndex = view("siblings", {
+  from: { issues }, params: { owner: param.string() }, wireProjection: "minimal",
+  query: (q, t, p) => q.from({ i: t.issues }).where(({ i }) => eq(i.project, p.owner))
+    .select(({ i }) => ({ id: i.id, project: i.project })).orderBy(({ i }) => i.id),
+});
+
+it.each(["ok", "index ahead", "detail ahead", "wrong scope", "partial", "too many", "foreground", "cancel"])(
+  "keeps independent branches isolated on %s", async scenario => {
+    const definition = defineBundle({ list, detail, first: 1, sameWatermark: true,
+      index: { view: siblingIndex, maxRows: 2, maxBytes: 4096 } });
+    const mem = createInMemoryTransport();
+    const sent: ClientMessage[] = [];
+    mem.server.onMessage(message => sent.push(message));
+    const onPart = vi.fn(() => { throw Error("observer failed"); });
+    const binding = createBundleClient(definition, { onPart });
+    const client = createClient({ views: [list, detail, siblingIndex], transport: binding.wrap(mem.client) });
+    cleanup.push(() => client.dispose());
+    binding.bind(client);
+    client.mount(list, { params: { [definition.scope.key]: ["p"] } });
+    await mem.idle();
+    const request = sent.find(m => m.type === "subscribe");
+    if (request?.type !== "subscribe" || !request.bundle?.index) throw Error("Expected an index offer");
+    const indexId = request.bundle.index.cutId;
+    const detailId = request.bundle.cutId;
+    const send = (cutId: string, rows: typeof a[], watermark = 7n, hasMore = false) =>
+      mem.server.send({ type: "frame", frame: { cutId, watermark, hasMore,
+        deltas: rows.map(row => ({ path: [row.id], weight: 1, value: AsyncResult.success(row) })) } });
+    send(request.cutId, [a, b]);
+    await mem.idle();
+    expect(binding.pendingPage(siblingIndex.name, "p")).toBe(true);
+    const params = { [definition.index!.scope.key]: ["p"] };
+    if (scenario === "foreground") client.mount(siblingIndex, { params });
+    if (scenario === "cancel") binding.cancelPending();
+    send(indexId, scenario === "wrong scope" ? [c] :
+      scenario === "too many" ? [a, b, { ...c, project: "p" }] : [a, b],
+      scenario === "index ahead" ? 8n : 7n, scenario === "partial");
+    send(detailId, [a], scenario === "detail ahead" ? 8n : 7n);
+    await mem.idle();
+    const indexOk = scenario === "ok" || scenario === "detail ahead";
+    const detailOk = scenario !== "detail ahead" && scenario !== "cancel";
+    expect(binding.pendingPage(siblingIndex.name, "p")).toBe(false);
+    expect(binding.inspect("p", ["a"]).ready).toEqual(detailOk ? ["a"] : []);
+    expect(client.coverage(siblingIndex, params).editable).toBe(indexOk);
+    const cancelled = sent.filter(m => m.type === "unsubscribe").map(m => m.cutId);
+    expect(cancelled.includes(indexId)).toBe(!indexOk);
+    expect(cancelled.includes(detailId)).toBe(!detailOk);
+    expect(onPart).toHaveBeenCalledTimes(2);
+    expect(onPart).toHaveBeenCalledWith(expect.objectContaining({
+      part: "index", cutId: indexId, state: indexOk ? "adopted" :
+        scenario === "index ahead" ? "watermark-mismatch" :
+        scenario === "foreground" || scenario === "cancel" ? "cancelled" : "invalid",
+    }));
+  },
+);
+
 // Keep the real endpoint and live query graph. Delay only the first child reply.
 async function setup(supported = true) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

@@ -2,6 +2,7 @@ import { createLookahead } from "./lookahead.js";
 import { untrack } from "solid-js";
 import { bindNavigationWarming } from "@doeixd/uivm/warming";
 import { detailSweep, siblingNavigation, sweepMode } from "../shared/issue-navigation.js";
+import { issueCommentCountsView, projectStatsView } from "../shared/views.js";
 import type { IvmClient } from "@doeixd/uivm/client";
 import { pulseHierarchy, pulseRoutes } from "../shared/routes.js";
 import type { PulseRouter } from "./services.js";
@@ -49,13 +50,31 @@ export function workspaceWarming(client: IvmClient, router: PulseRouter, project
     warm: sweepMode,
     sweep: { ...detailSweep, maxScopes: projectLimit, ...(predict && { predict }) },
   });
-  return { ...warming, update() {
-    const match = router.current(), ids = projects();
-    // On a cold settings route the shell runs before the parent subscribes.
-    // Wait for the authorized sidebar before scheduling another page read.
-    if (pending && match.id === "settings" && !ids.length) return;
-    untrack(() => warming.update(match, ids));
-  } };
+  // The initial foreground route holds background requests until its first
+  // response. Start the two unscoped dependencies of the bundled list in
+  // that same exchange. Normal sidebar warming adopts the same scheduler jobs.
+  const initial: ReturnType<IvmClient["demand"]>[] = [];
+  if (pending && router.current().id === "settings" && !globalThis.document?.hidden &&
+      globalThis.navigator?.onLine !== false &&
+      !(globalThis.navigator as Navigator & { connection?: { saveData?: boolean } })?.connection?.saveData) {
+    for (const view of [issueCommentCountsView.name, projectStatsView.name]) {
+      if (client.hasForegroundCut(view) || client.coverage(view).freshness === "live") continue;
+      initial.push(client.demand(view, undefined, { priority: "user-visible", reason: "route", ttlMs: 120_000 }));
+    }
+  }
+  const release = () => { for (const handle of initial.splice(0)) handle.release(); };
+  return {
+    ...warming,
+    clear(options: { cooldownMs: number }) { release(); warming.clear(options); },
+    dispose() { release(); warming.dispose(); },
+    update() {
+      const match = router.current(), ids = projects();
+      // Wait for the parent subscription before scheduling another page read.
+      if (pending && match.id === "settings" && !ids.length) return;
+      untrack(() => warming.update(match, ids));
+      release();
+    },
+  };
 }
 
 /** Pulse owns keyboard repeat and the cache button across route changes.

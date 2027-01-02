@@ -137,7 +137,7 @@ Open [localhost:4173](http://localhost:4173). The `tsx` runner resolves the sour
 
 Pulse requests a [live detail group](../../docs/navigation-warming.md#start-a-detail-group-without-ssr) alongside the project page by default. The server selects up to ten IDs from the authorized page and streams their details and comments over the existing connection. This works in the static demo and with SSR disabled. The list still pays the configured delay. An early click, an active local filter or an oversized first frame can still need a cold read.
 
-On project settings, the [shared bundle](src/shared/issue-bundle.ts) starts with the authorized project, then loads its first issue page and up to ten complete threads. Both speculative frames share 128 KiB. Add `VIA_PROJECT=1 CHECK_LIST_MS=650` to the command below to start on Settings and check the time to visible issues after one delay.
+On project settings, the [shared bundle](src/shared/issue-bundle.ts) starts with the authorized project, then loads its first issue page and up to ten complete threads. The stepper also receives a live sibling index if its initial result fits within 500 rows and 128 KiB. All speculative snapshots share 256 KiB and must match the initial project watermark. Add `VIA_PROJECT=1 CHECK_LIST_MS=650` to the command below to start on Settings and check the time to visible issues after one delay.
 
 Set `VITE_PULSE_BUNDLE=false` to disable this path. To test it against an empty HTML shell run `CHANNEL=chrome MODES=bundle NO_SSR=1 FIRST_INDEX=9 CHECK_FIRST_MS=250 COLD=1 DELAY=2000 DWELL=0 ROUNDS=3 npm run bench:navigation`.
 

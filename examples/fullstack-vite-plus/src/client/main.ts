@@ -179,6 +179,22 @@ if (import.meta.env.VITE_STATIC_DEMO === "true") {
         }),
         pulseLastTrace: () => traces.snapshot().at(-1),
         pulseCuts: () => client.activeCuts(),
+        // Snapshot before navigating from Settings. Keep keys and row data
+        // out of benchmark reports, including failures and cold misses.
+        pulseListState: () => {
+          const projectId = router.current().params.projectId!;
+          const read = (view: string, params?: { projectId: string }) => {
+            const { source, freshness, state } = client.coverage(view, params);
+            return { source, freshness, state };
+          };
+          return {
+            pending: bundle?.pendingPage("projectIssues", projectId) ?? false,
+            page: read("projectIssues", { projectId }),
+            index: read("projectIssueIndex", { projectId }),
+            comments: read("issueCommentCounts"),
+            stats: read("projectStats"),
+          };
+        },
         pulseConfirmed: () => confirmed,
         // Only inspect at measurement boundaries. Per-frame sampling uses pulseCuts.
         pulseMetrics: () => {

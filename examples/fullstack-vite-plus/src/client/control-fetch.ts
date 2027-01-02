@@ -16,7 +16,7 @@ export function createPulseControlFetch(
   };
   // Idle callbacks run on separate frames. Group them without delaying
   // foreground reads or priority promotions behind the idle window.
-  const lanes: { immediate?: Batch; idle?: Batch; refresh?: Batch; cleanup?: Batch } = {};
+  const lanes: { immediate?: Batch; idle?: Batch; refresh?: Batch; cleanup?: Batch; background?: Batch } = {};
   return (url, init) => {
     const body = init?.body;
     if (typeof body !== "string" || init?.method !== "POST") return send(url, init);
@@ -25,6 +25,10 @@ export function createPulseControlFetch(
     // editor. Cold reads, intent and promotions still go out this microtask.
     let lane: keyof typeof lanes = "immediate";
     if (type === "unsubscribe") lane = "cleanup";
+    // Independent SSE frames can each park a cut in a different task. A POST
+    // per downgrade exhausts HTTP/1.1 sockets and queues the next route chunk
+    // behind the artificial delay. Keep foreground promotions immediate.
+    else if (type === "setPriority" && (priority === "idle" || priority === "background")) lane = "background";
     else if (type === "subscribe") {
       if (priority === "idle") lane = "idle";
       else if (!priority && view === "issueDetail" && covered?.(cutId, params)) lane = "refresh";
@@ -33,7 +37,7 @@ export function createPulseControlFetch(
     const key = JSON.stringify([url, init.headers, init.credentials, clientId]);
     if (!pending || pending.key !== key || pending.signal?.aborted || pending.bodies.length >= 32) {
       const bodies: string[] = [];
-      const windowMs = lane === "idle" ? 80 : lane === "refresh" ? 120 : 0;
+      const windowMs = lane === "idle" ? 80 : lane === "refresh" ? 120 : lane === "background" ? 32 : 0;
       const ready = windowMs ? new Promise<void>(resolve => setTimeout(resolve, windowMs)) : Promise.resolve();
       const response = ready.then(() => {
         if (lanes[lane]?.bodies === bodies) delete lanes[lane];

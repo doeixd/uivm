@@ -12,11 +12,11 @@ The [live-query roadmap](live-query-roadmap.md) owns the shared contracts and PR
 | Read decisions | [Passive planner](read-tracing.md) and completion recheck | Revision-aware acquisition and comparison with the authorized result |
 | Scheduling | Automatic benchmark mode protects ±3, orders extra sweep candidates by speed and allows one speculative grant during ordinary subscriptions | Server fairness, separate delay admission, competing-client traces and rollout evidence |
 | Writes | [Per-entity queue](../packages/planner/src/pipeline/intent-queue.ts) with versioned acknowledgments, rebase, rejection and retry | Versioned Pulse write endpoint, comment integration and durable replay |
-| Server graph | [Optional project → ordered page → live detail group](navigation-warming.md#start-one-level-earlier), scoped execution, selective overflow recovery and exact fallback with or without SSR | Branching graphs and revision-aligned progressive parts |
+| Server graph | [Optional project → ordered page → independent detail and sibling index branches](navigation-warming.md#warm-the-sibling-index-alongside-details), initial watermark checks, scoped execution, selective overflow recovery and exact fallback with or without SSR | Revision proofs for individual fields and relations, transactional snapshots and explicit server skip reasons |
 
 ### Cold page without SSR
 
-Pulse registers [one list and detail pair](../examples/fullstack-vite-plus/src/shared/issue-bundle.ts) on its Node, Worker and in-memory servers. Opening a project sends an optional child offer with the list subscription. The server sends the page first and derives the child IDs from those authorized rows. It independently evaluates detail and comment scopes for the same connection. One list request can therefore produce two live frames without waiting for another request from the browser. Their revisions can differ.
+Pulse registers [one navigation bundle](../examples/fullstack-vite-plus/src/shared/issue-bundle.ts) on its Node, Worker and in-memory servers. The list request starts live details with comments and a separate sibling index from the authorized page. On Settings the active project request also starts the page. The server checks each view's scope and each initial frame's watermark. Later live updates arrive independently.
 
 The [client binding](../packages/planner/src/pipeline/bundle-client.ts) accepts a complete child frame into the parked cache. If the group is too large, the server retries once with just the complete threads that fit. Pulse offers its focused issue when it belongs to the same project's sibling list. The server considers that ID first only within the authorized prefix. Older peers, unsupported filters, cancellations, failures and skipped members fall back to ordinary navigation. The browser does not infer an empty thread from missing coverage.
 
@@ -31,7 +31,9 @@ for index in 0 4 9; do
 done
 ```
 
-For a cold project start, add `VIA_PROJECT=1 CHECK_LIST_MS=650` and use `FIRST_INDEX=9`. This loads Settings first, waits for the configured delay plus 300 ms, then navigates to Issues. The list timer starts at navigation and the editor timer starts at the issue click. In three cold Chrome 159 runs with SSR off and a 2,000 ms delay, the list appeared in 223–238 ms and the tenth issue was editable in 31–36 ms. A subsequent run missed the 650 ms list check at 1,911 ms. Five traced repeats took 239–257 ms for the list and 32–44 ms for the editor. The outlier is unexplained. These are local measurements. Starting navigation before the project response can still trigger a cold read.
+For a cold project start, add `VIA_PROJECT=1 CHECK_LIST_MS=650` and use `FIRST_INDEX=9`. This loads Settings first, waits for the configured delay plus 300 ms, then navigates to Issues. The browser measures from navigation to the first animation frame with a visible issue, then from the issue click to an editable form. Starting navigation before the project response can still trigger a cold read.
+
+An intermittent 1.9 s stall occurred even with live data. Chrome queued the Issues JavaScript behind delayed HTTP/1.1 requests for up to 1,743 ms. Pulse now batches background priority changes for 32 ms and starts shared counts and stats alongside the project. In five local Chrome 159 runs with SSR off and 2,000 ms delay, Settings → Issues took 58–81 ms and the tenth issue became editable in 41–57 ms. The sibling index was live at every click. The old locator polling timings include additional automation overhead.
 
 With Chrome 159 and the p-core fixture all nine clicks found live coverage. Median click-to-editor times were 49, 49 and 61 ms for the first, fifth and tenth issues. A single control run with `MODES=both` took 2,034 ms for the tenth issue. These timings exclude the initial list wait. The [static transport test](../examples/fullstack-vite-plus/test/issue-bundle.test.ts) checks all ten keys, a nonmember, scoped comments and the number of requests under a fake clock.
 
@@ -219,16 +221,18 @@ projectId ─┬─ project header
 
 Pulse's [project page and index](../examples/fullstack-vite-plus/src/shared/views.ts) order by creation time. Establish a stable ID tie-breaker in both paths before selecting a prefix. The visible list also has browser-owned filters. For the first slice use the unfiltered server page. With local filters, send only a proven equivalent predicate or fall back to explicit authorized keys once known. Never claim the first ten server rows are the first ten filtered rows.
 
-Start with a single scoped list and primary-key detail. The proposed declaration belongs on the existing list/detail definition.
+Start with a single scoped list and primary-key detail. The shared declaration reuses existing views.
 
 ```ts
-// Design sketch. Keep the ordinary view definitions and exact-read fallback.
-bundle: {
-  index: projectIssueIndexView,
-  initial: { from: projectIssuesView, first: 10 },
+const issueBundle = defineBundle({
+  parent: activeProjectView,
+  list: projectIssuesView,
+  first: 10,
   detail: issueDetailView,
-  maxBytes: 128 * 1024,
-}
+  index: { view: projectIssueIndexView, maxRows: 500, maxBytes: 128 * 1024 },
+  maxBytes: 256 * 1024,
+  sameWatermark: true,
+})
 ```
 
 1. Compile an explicit mapping from the ordered parent keys to the child scope and ID parameters. Reject ambiguous keys, unsupported filters, unstable ordering, cycles and side effects. Add inference from route declarations only after it matches explicit plans.
@@ -238,7 +242,7 @@ bundle: {
 
 Compare every result with standalone authorized queries. Test empty projects, ties, changed filters, role changes, deletion between parts, partial failure and deep links. A directly requested issue outranks speculative first-page details.
 
-For the launch fixture, verify the first ten eligible issues actually fit the proposed 128 KiB cap. For oversize fixtures, require partial delivery with explicit gaps, prioritized completion of the selected issue and no false hit. An old peer follows the existing list/detail path without a separate capability round trip.
+For the launch fixture, verify the first ten eligible issues actually fit the remaining detail budget after page and index allocation. For oversize fixtures, require partial delivery with explicit gaps, prioritized completion of the selected issue and no false hit. An old peer follows the existing list/detail path without a separate capability round trip.
 
 ## Phase 4A. Show useful fields as they become available
 

@@ -34,6 +34,14 @@ export type ClientMessage =
         readonly detail: string;
         /** When present, start from a registered parent and reserve a live page before details. */
         readonly page?: { readonly cutId: string; readonly view: string };
+        /** Independent, bounded sibling index derived from an authorized page. */
+        readonly index?: {
+          readonly cutId: string;
+          readonly view: string;
+          readonly maxRows: number;
+          readonly maxBytes: number;
+        };
+        readonly sameWatermark?: boolean;
         readonly selected?: string | number;
         readonly first?: number;
         readonly maxBytes?: number;

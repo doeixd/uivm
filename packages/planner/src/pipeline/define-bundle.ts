@@ -2,13 +2,21 @@ import { Query, type Collection } from "@tanstack/db";
 import { createLocalCollection, safeCleanupCollection } from "../collections.js";
 import { batchIdentity, projections } from "../projection-metadata.js";
 import { getTableMeta, type ViewDef } from "../query.js";
-import type { ParamSpec } from "../plan.js";
+import type { CutPlan, ParamSpec } from "../plan.js";
 
 type View = ViewDef<any, any>;
 
-export interface BundleDefinition<L extends View = View, D extends View = View, P extends View = View> {
+type BundleIndex<I extends View> = {
+  readonly view: I;
+  readonly maxRows: number;
+  readonly maxBytes: number;
+};
+
+export interface BundleDefinition<L extends View = View, D extends View = View, P extends View = View, I extends View = View> {
   readonly parent?: P;
   readonly parentId?: ParamSpec;
+  readonly index?: BundleIndex<I> & { readonly scope: ParamSpec };
+  readonly sameWatermark?: boolean;
   readonly list: L;
   readonly detail: D;
   readonly first: number;
@@ -16,6 +24,26 @@ export interface BundleDefinition<L extends View = View, D extends View = View, 
   readonly scope: ParamSpec;
   readonly detailScope: ParamSpec;
   readonly id: ParamSpec;
+}
+
+// Compare projected columns and direction independently of the view's alias.
+function stableOrder(plan: CutPlan, fields: ReadonlyMap<string, string | undefined>) {
+  const order = plan.server.orderBy;
+  const seen = new Set<string>();
+  if (!order.length || order.length !== plan.client.orderBy.length ||
+      plan.server.limit?.count !== plan.client.limit?.count) return;
+  const terms = [];
+  for (const { expression, compareOptions } of order) {
+    const ref = expression as { type?: string; path?: string[] } | undefined;
+    const column = ref?.path?.[1];
+    if (ref?.type !== "ref" || ref.path?.length !== 2 || ref.path[0] !== plan.rootAlias ||
+        !column || seen.has(column) || fields.get(column) !== column ||
+        !["asc", "desc"].includes(compareOptions.direction) || compareOptions.nulls !== "first" ||
+        Object.keys(compareOptions).some(key => key !== "nulls" && key !== "direction")) return;
+    seen.add(column);
+    terms.push({ column, direction: compareOptions.direction });
+  }
+  if (terms.at(-1)?.column === plan.rootKeyColumn) return terms;
 }
 
 // The cut retains a correlation and child order, but drops nested subqueries and
@@ -47,19 +75,25 @@ function directIncludes(view: View) {
 /**
  * Declare a server-owned prefix over existing views. The list binds one scope
  * column. The detail binds that column and the root primary key. An optional
- * parent supplies the list scope from its own primary key. Param names
+ * parent supplies the list scope from its own primary key. The optional
+ * sibling index follows the same order without the page limit. Param names
  * may differ between views. This checks query shape only, never authorization.
  */
-export function defineBundle<L extends View, D extends View, P extends View = View>(options: {
+export function defineBundle<L extends View, D extends View, P extends View = View, I extends View = View>(options: {
   readonly parent?: P;
+  readonly index?: BundleIndex<I>;
+  readonly sameWatermark?: boolean;
   readonly list: L;
   readonly detail: D;
   readonly first?: number;
   readonly maxBytes?: number;
-}): BundleDefinition<L, D, P> {
+}): BundleDefinition<L, D, P, I> {
   const { parent, list, detail, first = 10, maxBytes = 128 * 1024 } = options;
   if (!Number.isSafeInteger(first) || first < 1 || first > 100 ||
       !Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new RangeError("Invalid bundle budget");
+  if (options.sameWatermark !== undefined && typeof options.sameWatermark !== "boolean") {
+    throw new TypeError("sameWatermark must be a boolean");
+  }
 
   const page = list.plan;
   const child = detail.plan;
@@ -88,27 +122,43 @@ export function defineBundle<L extends View, D extends View, P extends View = Vi
     }
   }
 
-  const order = page.server.orderBy;
-  const seen = new Set<string>();
-  if (!order.length || order.length !== page.client.orderBy.length ||
-      page.server.limit?.count !== page.client.limit?.count ||
-      !order.every(({ expression, compareOptions }, index) => {
-        const ref = expression as { type?: string; path?: string[] } | undefined;
-        const column = ref?.path?.[1];
-        if (ref?.type !== "ref" || ref.path?.length !== 2 || ref.path[0] !== page.rootAlias ||
-            !column || seen.has(column) || source.fields.get(column) !== column ||
-            !["asc", "desc"].includes(compareOptions.direction) || compareOptions.nulls !== "first" ||
-            Object.keys(compareOptions).some(key => key !== "nulls" && key !== "direction")) return false;
-        seen.add(column);
-        return (index === order.length - 1) === (column === page.rootKeyColumn);
-      })) {
+  const order = stableOrder(page, source.fields);
+  if (!order) {
     throw new TypeError("Bundle list requires explicit root ordering ending in the unique primary key");
   }
   if (!directIncludes(detail)) {
     throw new TypeError("Bundle detail supports only direct, unwindowed primary key includes");
   }
 
-  const definition = { list, detail, first, maxBytes, scope, detailScope, id };
+  let index;
+  if (options.index !== undefined) {
+    const { view, maxRows, maxBytes: bytes } = options.index;
+    if (!Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > 1000 ||
+        !Number.isSafeInteger(bytes) || bytes < 1 || bytes >= maxBytes) {
+      throw new RangeError("Bundle index requires 1–1000 rows and a positive byte budget below the bundle total");
+    }
+    const plan = view.plan;
+    const projection = projections.get(plan);
+    const binding = plan.params[0];
+    if (!projection?.simpleTarget || projection.root !== source.root ||
+        [list.name, detail.name, parent?.name].includes(view.name) ||
+        plan.server.includes.length || plan.client.includes.length || plan.server.limit || plan.client.limit ||
+        plan.params.length !== 1 || !binding || binding.serverAlias !== plan.rootAlias ||
+        binding.serverColumn !== scope.serverColumn || projection.fields.get(binding.serverColumn) !== binding.serverColumn) {
+      throw new TypeError("Bundle index must be a distinct, unbounded view of the same table and scope");
+    }
+    const terms = stableOrder(plan, projection.fields);
+    if (!terms || terms.length !== order.length || terms.some(({ column, direction }, i) =>
+      column !== order[i]!.column || direction !== order[i]!.direction)) {
+      throw new TypeError("Bundle index must match list ordering including the primary key");
+    }
+    index = Object.freeze({ view, scope: binding, maxRows, maxBytes: bytes });
+  }
+  const definition = {
+    list, detail, first, maxBytes, scope, detailScope, id,
+    ...(index && { index }),
+    ...(options.sameWatermark && { sameWatermark: true }),
+  };
   if (parent === undefined) return Object.freeze(definition);
 
   const count = page.server.limit?.count;

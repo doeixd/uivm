@@ -72,10 +72,40 @@ The parent must select a single primary key by equality and project that key. Th
 
 Pass `pending: pages.pendingPage` to `bindNavigationWarming` to skip duplicate background reads during delivery. Start the parent subscription before scheduling sidebar work. A foreground list may interrupt pending work. After delivery, mounting the list with the same parameters adopts the parked page.
 
+### Warm the sibling index alongside details
+
+A stepper needs the ordered IDs beyond the current page. Add an independent index branch to the same declaration and register its view on the server and client.
+
+```ts
+const navigation = defineBundle({
+  parent: activeProjectView,
+  list: projectIssuesView,
+  detail: issueDetailView,
+  first: 10,
+  index: { view: projectIssueIndexView, maxRows: 500, maxBytes: 128 * 1024 },
+  maxBytes: 256 * 1024,
+  sameWatermark: true,
+})
+
+const pages = createBundleClient(navigation, {
+  onPart({ part, state, watermark }) {
+    console.debug(part, state, watermark)
+  },
+})
+```
+
+The index must use the same table, scope column and stable ordering as the list. It has no query limit or includes. The server runs it under its own read policy after a nonempty authorized page. The index can include rows outside the page. Only page members can supply detail keys.
+
+The initial page, when speculative, is charged first. The server reserves the index allowance and dispatches details first using the remaining bytes. The index snapshot must fit in full within both limits (1–1,000 rows and a byte allowance below the total). These limits apply to initial delivery. They do not cap database work or future live updates. On overflow the stepper can still request the ordinary index. A foreground index request cancels its speculative counterpart without cancelling details.
+
+With `sameWatermark: true`, each initial child frame must match the initial parent frame's server watermark. A mismatch skips that branch. Each accepted view continues to update independently. Equal watermarks do not establish a transactional snapshot across data sources. Omit this option to allow independently timed initial frames.
+
+`onPart` reports a terminal outcome per offered cut, with no row data. Look for `adopted`, `invalid`, `failed`, `watermark-mismatch`, `cancelled` or `timeout`. A server that suppresses a frame, including an oversized or mismatched part, can appear as a timeout. Use `client.coverage` to check what remains live after adoption.
+
 ### Limits and fallback
 
 - **Supported shape.** The list and detail select directly from the same table and expose the primary key and scope column. The list has one scope parameter. Project the sort columns and end the order with the unique primary key. The detail binds that scope plus its primary key and may include direct, unwindowed children. See the [Pulse views](../examples/fullstack-vite-plus/src/shared/views.ts).
-- **Limits.** The default is ten rows and 128 KiB for the serialized first child frame. The maximum count is 100. The lower of the client and server limits wins. The cap applies after executing the query and excludes subsequent live deltas.
+- **Limits.** The default is ten detail rows and 128 KiB total for serialized initial child frames. The maximum detail count is 100. The lower of the client and server limits wins. The cap applies after executing the query and excludes subsequent live deltas.
 - **Large threads.** When the first frame exceeds the cap, the server considers each issue and all of its comments together. It tries the selected issue first if it belongs to the authorized prefix, then the remaining issues in page order. It skips any thread that cannot fit and starts at most one narrower subscription under the original session. The server checks the replacement frame again. If nothing fits or the replacement outgrows the limit, normal reads still work. This can cost one additional server query without an additional browser request.
 - **Ownership.** The parent and child are separate live reads on the same connection. The child runs under the parent's session and normal read scopes. Its first frame can be newer than the parent. Opening an issue still establishes an exact subscription. Inspect `client.coverage(issueDetailView, params)` to distinguish a confirmed batch hit from a preview.
 - **Fallback.** A server without a matching registration ignores the offer. Unconfirmed offers time out. Changing parent parameters or leaving before delivery cancels pending work. Call `pages.cancelPending()` on an explicit cache clear. Confirmed groups live in the bounded parked cache until eviction, reset or expiry. A click before delivery can still take a cold read.

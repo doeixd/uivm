@@ -10,8 +10,7 @@ import { Deferred, Effect, Exit, Fiber, Queue } from "effect";
 import { protectAtomic, runAtomic } from "./atomic-server.js";
 import type { BundleDefinition } from "./pipeline/define-bundle.js";
 import {
-  boundedBundleFrame, BundleOverflow, bundleParams, matchBundle, pageParams,
-  remainingBundleBytes, reserveBundle,
+  type BundleBranch, BundleOverflow, bundleParams, checkBundleFrame, matchBundle, pageParams, reserveBundle,
 } from "./pipeline/server-bundle.js";
 import { memoryAtomicStore } from "./atomic-store.js";
 import type { AtomicWire } from "./atomic.js";
@@ -4075,7 +4074,7 @@ export function createServer(config: ServerConfig): IvmServer {
     // Deferred children inherit this connection, never the current SSE request.
     const subscribe = (
       msg: Extract<ClientMessage, { type: "subscribe" }>,
-      maxBytes?: number, memberKey?: string, isPage = false,
+      branch?: BundleBranch,
     ) => {
       if (typeof msg.cutId !== "string" || typeof msg.view !== "string") return;
       const view = viewsByName.get(msg.view);
@@ -4084,6 +4083,8 @@ export function createServer(config: ServerConfig): IvmServer {
       const incomingEpoch = typeof msg.paramEpoch === "number" ? msg.paramEpoch : 0;
       const existingCut = cuts.get(cutKey);
       const latestQueuedEpoch = pendingSubscribes.get(cutKey)?.epoch;
+      if (branch && (closed || target?.scope?.closed || existingCut || pendingSubscribes.has(cutKey) ||
+          bundleReservations.has(cutKey))) return;
       // Reject stale subscribe BEFORE cancelling queued work or disposing the live cut!
       if (
         (existingCut && incomingEpoch < existingCut.getParamEpoch()) ||
@@ -4092,14 +4093,17 @@ export function createServer(config: ServerConfig): IvmServer {
         return;
       }
       bundleReservations.get(cutKey)?.();
-      const childId = msg.bundle?.cutId;
+      const handoff = branch?.part.kind === "page" ? branch.part : undefined;
+      const childId = handoff?.childId ?? msg.bundle?.cutId;
       const pageId = msg.bundle?.page?.cutId;
-      const selected = msg.bundle?.selected;
-      const bundle = !msg.window && !msg.paramEpoch && !msg.projectionReuse && !msg.planFingerprint &&
-        config.bundles && msg.bundle && matchBundle(config.bundles, viewsByName, view, msg.cutId, msg.bundle);
-      const reservation = bundle && childId ? reserveBundle(
-        bundleReservations, cutKey, makeCutKey(sourceTransport, ownerConnId, childId),
+      const selected = handoff?.selected ?? msg.bundle?.selected;
+      const bundle = handoff?.bundle ?? (!msg.window && !msg.paramEpoch && !msg.projectionReuse && !msg.planFingerprint &&
+        config.bundles && msg.bundle && matchBundle(config.bundles, viewsByName, view, msg.cutId, msg.bundle));
+      const indexId = bundle && bundle.index ? handoff?.indexId ?? msg.bundle?.index?.cutId : undefined;
+      const reservation = bundle ? reserveBundle(
+        bundleReservations, cutKey, childId ? makeCutKey(sourceTransport, ownerConnId, childId) : undefined,
         pageId ? makeCutKey(sourceTransport, ownerConnId, pageId) : undefined,
+        indexId ? makeCutKey(sourceTransport, ownerConnId, indexId) : undefined,
         key => cuts.has(key) || pendingSubscribes.has(key),
       ) : undefined;
       const releaseBundle = reservation?.release;
@@ -4192,14 +4196,11 @@ export function createServer(config: ServerConfig): IvmServer {
         const isSource = reuse?.isSource(view);
         let transformInitial: ((frame: DeltaFrame) => DeltaFrame) | undefined;
         let onSent: (delivered?: boolean) => void = releasePermit;
-        if (maxBytes !== undefined || reservation) {
+        if (branch || reservation) {
           let parentFrame: DeltaFrame | undefined;
-          let remaining = maxBytes ?? (bundle ? bundle.maxBytes : 0);
+          let remaining = bundle ? bundle.maxBytes : 0;
           transformInitial = frame => {
-            if (maxBytes !== undefined) {
-              if (isPage) remaining = remainingBundleBytes(frame, maxBytes);
-              else boundedBundleFrame(frame, maxBytes, memberKey ? cleanParams[memberKey] : undefined);
-            }
+            if (branch) remaining = checkBundleFrame(frame, branch, cleanParams);
             if (reservation) parentFrame = frame;
             return frame;
           };
@@ -4207,27 +4208,38 @@ export function createServer(config: ServerConfig): IvmServer {
             releasePermit();
             const next = reservation?.take();
             if (closed || target?.scope?.closed || cuts.get(cutKey) !== sessionCut) return;
-            if (delivered && next && bundle && childId && parentFrame && remaining > 0) {
+            if (delivered && next && bundle && parentFrame && remaining > 0) {
+              const proof = bundle.sameWatermark ? { watermark: parentFrame.watermark } : {};
               if (pageId) {
                 const params = pageParams(bundle, cleanParams, parentFrame);
                 if (params) subscribe({
                   type: "subscribe", cutId: pageId, view: bundle.list.name, params, priority: "background",
-                  ...(next.detail && { bundle: {
-                    cutId: childId, detail: bundle.detail.name, first: bundle.first, maxBytes: remaining,
-                    ...(selected !== undefined && { selected }),
-                  } }),
-                }, remaining, undefined, true);
+                }, { ...proof, maxBytes: remaining, part: {
+                  kind: "page", bundle,
+                  ...(next.detail && childId && { childId }),
+                  ...(next.index && indexId && { indexId }),
+                  ...(selected !== undefined && { selected }),
+                } });
               } else {
                 const params = bundleParams(bundle, cleanParams, parentFrame, selected);
-                if (params) subscribe({
-                  type: "subscribe", cutId: childId, view: bundle.detail.name,
-                  params, priority: "background",
-                }, remaining, bundle.id.key);
+                const index = bundle.index;
+                const allowance = next.index && index ? Math.min(remaining, index.maxBytes) : 0;
+                remaining -= allowance;
+                const indexRequested = next.beforeIndex(() => {
+                  if (params && next.detail && childId && remaining > 0) subscribe({
+                    type: "subscribe", cutId: childId, view: bundle.detail.name,
+                    params, priority: "background",
+                  }, { ...proof, maxBytes: remaining, part: { kind: "detail", memberKey: bundle.id.key } });
+                });
+                if (params && allowance && indexRequested && index && indexId) subscribe({
+                  type: "subscribe", cutId: indexId, view: index.view.name, priority: "background",
+                  params: { [index.scope.key]: params[bundle.detailScope.key]! },
+                }, { ...proof, maxBytes: allowance, part: { kind: "index", maxRows: index.maxRows } });
               }
             }
             // Explicit drops (no delivery attempt) belong to the caller's
             // unsubscribe, replacement or connection teardown path.
-            if (delivered !== false || maxBytes === undefined) return;
+            if (delivered !== false || !branch) return;
             // A failed handoff cannot leave a live stream without a baseline.
             // Do not interfere with newer subscriptions reusing the same ID.
             cuts.delete(cutKey);
@@ -4346,12 +4358,14 @@ export function createServer(config: ServerConfig): IvmServer {
           cuts.delete(cutKey);
           unregisterConnectionFinalizer(sourceTransport, ownerConnId, `cut:${cutKey}`);
           unregisterConnectionFinalizer(sourceTransport, ownerConnId, `epoch:${cutKey}`);
-          if (maxBytes === undefined) throw error;
+          if (!branch) throw error;
           // Re-enter ordinary admission and scope checks. Omitting memberKey
           // makes this the last attempt even if the rows grew while queued.
+          const memberKey = branch.part.kind === "detail" && branch.part.memberKey;
           if (memberKey && error instanceof BundleOverflow && error.members.length &&
               !closed && !target?.scope?.closed) {
-            subscribe({ ...msg, params: { ...msg.params, [memberKey]: error.members } }, maxBytes);
+            subscribe({ ...msg, params: { ...msg.params, [memberKey]: error.members } },
+              { ...branch, part: { kind: "detail" } });
           }
           scheduleSubsetEviction();
         }
